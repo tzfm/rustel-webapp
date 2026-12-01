@@ -102,6 +102,7 @@ struct Engine {
     held: Vec<(u64, u64)>,
     turned: u64,
     catalog: SampleCatalog,
+    horizon_secs: f64,
     needs_fill: bool,
     traces_enabled: bool,
     events_scratch: Vec<Event>,
@@ -280,7 +281,7 @@ impl Engine {
         self.state = PlaybackState::Playing {
             takeover_frame: 0,
             covered: 0,
-            reach: FIRST_REACH_SECS,
+            reach: FIRST_REACH_SECS.min(self.horizon_secs),
         };
     }
 
@@ -310,7 +311,7 @@ impl Engine {
         self.state = PlaybackState::Playing {
             takeover_frame: takeover,
             covered: prev_covered,
-            reach: FIRST_REACH_SECS,
+            reach: FIRST_REACH_SECS.min(self.horizon_secs),
         };
     }
 
@@ -429,11 +430,10 @@ impl Engine {
             return;
         }
         let now = frame as f64 / f64::from(self.sample_rate);
+        let horizon = self.horizon_secs;
+        let refill_batch = REFILL_BATCH_SECS.min(horizon * 0.25);
         let through = now + reach;
-        if !self.needs_fill
-            && reach >= HORIZON_SECS
-            && self.queried_secs() >= through - REFILL_BATCH_SECS
-        {
+        if !self.needs_fill && reach >= horizon && self.queried_secs() >= through - refill_batch {
             return;
         }
         self.needs_fill = false;
@@ -491,7 +491,7 @@ impl Engine {
         let next_reach = if hit_cap {
             reach
         } else {
-            (reach + REACH_STEP_SECS).min(HORIZON_SECS)
+            (reach + REACH_STEP_SECS).min(horizon)
         };
         if tick_status == TickStatus::Refused {
             self.layout
@@ -672,6 +672,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         held: Vec::new(),
         turned: 0,
         catalog: SampleCatalog::default(),
+        horizon_secs: HORIZON_SECS,
         needs_fill: true,
         traces_enabled: true,
         events_scratch: Vec::new(),
@@ -820,6 +821,20 @@ pub extern "C" fn engine_set_traces(enabled: u32) {
         engine.scheduler.set_trace_enabled(on);
         if !on {
             engine.trace_json.clear();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_horizon(secs: f64) {
+    if let Some(engine) = engine()
+        && secs.is_finite()
+    {
+        let h = secs.clamp(0.04, HORIZON_SECS);
+        engine.horizon_secs = h;
+        engine.scheduler.set_horizon(h);
+        if let PlaybackState::Playing { reach, .. } = &mut engine.state {
+            *reach = (*reach).min(h);
         }
     }
 }
@@ -1386,6 +1401,40 @@ mod tests {
         assert!(
             max_pending_cap <= PENDING_CAP,
             "pending capacity exceeded PENDING_CAP: {max_pending_cap} > {PENDING_CAP}"
+        );
+        assert_eq!(layout.refused.get(), 0);
+    }
+
+    #[test]
+    fn custom_horizon_bounds_synchronous_offline_lookahead() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
+        engine_set_traces(0);
+        engine_set_horizon(0.04);
+        engine_set_cps(10.0, 0.0);
+        let dense = b"c3*64";
+        unsafe { ptr::copy_nonoverlapping(dense.as_ptr(), layout.text, dense.len()) };
+        assert_eq!(engine_set_pattern(dense.len() as u32, 0, 0, 0.0), 0);
+        engine_play(0.0);
+        let mut total = 0u32;
+        let mut max_held = 0usize;
+        for turn in 0..100u64 {
+            let frame = turn * 512;
+            total += engine_turn(frame as f64, 64);
+            let eng = engine().unwrap();
+            max_held = max_held.max(eng.held.len());
+            assert!(
+                eng.pending.capacity() == 0,
+                "40ms offline horizon should emit directly without allocating pending"
+            );
+        }
+        assert!(
+            total >= 600,
+            "expected >= 600 events over ~1.07s, got {total}"
+        );
+        assert!(
+            max_held < 128,
+            "expected small in-flight pool under 40ms horizon, got {max_held}"
         );
         assert_eq!(layout.refused.get(), 0);
     }

@@ -135,6 +135,7 @@ interface EngineExports {
   engine_trace_len(): number;
   engine_trace_ptr(): number;
   engine_set_traces(enabled: number): void;
+  engine_set_horizon(secs: number): void;
   engine_install_scales(len: number): number;
   engine_scales_loaded(): number;
   engine_set_sample_variants(nameLen: number, count: number): void;
@@ -501,32 +502,6 @@ function promote(message: Extract<ToWorker, { type: "promote" }>): void {
   send({ type: "promoted", id: message.id, playing: words[P_PLAYING] !== 0 });
 }
 
-function encodeWavPcm16(samples: Float32Array, sampleRate: number, channels: number): ArrayBuffer {
-  const dataBytes = samples.length * 2;
-  const buf = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buf);
-  view.setUint32(0, 0x52494646); // RIFF
-  view.setUint32(4, 36 + dataBytes, true);
-  view.setUint32(8, 0x57415645); // WAVE
-  view.setUint32(12, 0x666d7420); // fmt
-  view.setUint32(16, 16, true);
-  view.setUint32(20, 1 | (channels << 16), true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * channels * 2, true);
-  view.setUint32(32, (channels * 2) | (16 << 16), true);
-  view.setUint32(36, 0x64617461); // data
-  view.setUint32(40, dataBytes, true);
-  // Direct Int16Array bulk write on little-endian platforms (4x faster than DataView.setInt16).
-  const pcm16 = new Int16Array(buf, 44, samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const s = samples[i];
-    if (s <= -1) pcm16[i] = -32768;
-    else if (s >= 1) pcm16[i] = 32767;
-    else pcm16[i] = s < 0 ? (s * 32768 - 0.5) | 0 : (s * 32767 + 0.5) | 0;
-  }
-  return buf;
-}
-
 /** Sandboxed faster-than-real-time offline WAV renderer using fresh engine + dsp instances. */
 async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" }>): Promise<void> {
   await secured;
@@ -541,8 +516,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const eng = host.binding.exports as unknown as EngineExports;
   const engAddr = eng.engine_init(sr);
   if (engAddr === 0) throw new Error("engine init failed");
-  // Skip JSON trace encoding during offline WAV export.
+  // Skip JSON trace encoding and use tight synchronous lookahead during offline WAV export.
   eng.engine_set_traces(0);
+  eng.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
   if (message.scalesJson) eng.engine_install_scales(writeScratchStr(message.scalesJson, eng));
   const ef = new Uint32Array(eng.memory.buffer, engAddr, 10);
   const engRecords = ef[4];
@@ -564,7 +540,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   eng.engine_play(0);
 
   const dsp = new Wasm.Instance(message.dsp, {}).exports as unknown as OfflineDspExports;
-  const dspAddr = dsp.dsp_init(sr, 2048);
+  const dspAddr = dsp.dsp_init(sr, 256);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
   const dspInbox = df[1];
@@ -573,8 +549,23 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const dspReverbNeed = df[9];
 
   const totalFrames = Math.ceil(duration * sr);
+  const totalSamples = totalFrames * 2;
   const totalQuanta = Math.ceil(totalFrames / 128);
-  const out = new Float32Array(totalQuanta * 128 * 2);
+  const dataBytes = totalSamples * 2;
+  const wav = new ArrayBuffer(44 + dataBytes);
+  const hdr = new DataView(wav);
+  hdr.setUint32(0, 0x52494646); // RIFF
+  hdr.setUint32(4, 36 + dataBytes, true);
+  hdr.setUint32(8, 0x57415645); // WAVE
+  hdr.setUint32(12, 0x666d7420); // fmt
+  hdr.setUint32(16, 16, true);
+  hdr.setUint32(20, 1 | (2 << 16), true);
+  hdr.setUint32(24, sr, true);
+  hdr.setUint32(28, sr * 4, true);
+  hdr.setUint32(32, 4 | (16 << 16), true);
+  hdr.setUint32(36, 0x64617461); // data
+  hdr.setUint32(40, dataBytes, true);
+  const pcm16 = new Int16Array(wav, 44, totalSamples);
 
   // Hoist TypedArray views out of the inner quantum loop (rebuild only if wasm grows).
   let engBuf: ArrayBuffer | null = null;
@@ -605,11 +596,13 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   syncEng();
   syncDsp();
 
+  let more = false;
   for (let q = 0; q < totalQuanta; q += 1) {
     const frame = q * 128;
     let count = 0;
-    if ((q & 3) === 0) {
+    if ((q & 3) === 0 || more) {
       count = eng.engine_turn(frame, 64);
+      more = count === 64;
       syncEng();
       ctrlDst.set(ctrlSrc, 0);
       ctrlDst[CONTROL_WORDS] = 0;
@@ -622,11 +615,16 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
       dsp.dsp_service_reverb();
       syncDsp();
     }
-    out.set(mixView, q * 256);
+    const base = q * 256;
+    const end = Math.min(256, totalSamples - base);
+    for (let i = 0; i < end; i += 1) {
+      const s = mixView[i];
+      if (s <= -1) pcm16[base + i] = -32768;
+      else if (s >= 1) pcm16[base + i] = 32767;
+      else pcm16[base + i] = s < 0 ? (s * 32768 - 0.5) | 0 : (s * 32767 + 0.5) | 0;
+    }
   }
 
-  const trimmed = out.subarray(0, totalFrames * 2);
-  const wav = encodeWavPcm16(trimmed, sr, 2);
   send({ type: "wavReady", id: message.id, bytes: wav }, [wav]);
 }
 

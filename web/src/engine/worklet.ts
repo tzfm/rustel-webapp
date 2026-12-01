@@ -66,7 +66,7 @@ import {
 } from "./bridge.ts";
 
 const INBOX_RECORDS = 64;
-const VOICES = 384;
+const VOICES = 256;
 const STAGE_SLOTS = 2048;
 const STAGE_MASK = STAGE_SLOTS - 1;
 const PEAK_WINDOW = 32;
@@ -217,7 +217,7 @@ function createRenderer(
   let stageTail = 0;
   let curGen = 0;
   let curTakeover = 0;
-  const admitFrames = Math.round(sampleRate * 0.04);
+  const admitFrames = Math.round(sampleRate * 0.024);
   const snapshot = new Int32Array(CONTROL_WORDS);
   const telemetry = new Int32Array(TELEMETRY_WORDS);
   const mixerScratch = new Int32Array(MIXER_WORDS);
