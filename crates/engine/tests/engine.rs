@@ -16,8 +16,8 @@ use rustel_web_engine::binding::state::keep;
 use rustel_web_engine::{
     EngineLayout, FAILED, LEAD_FRAMES, PLAY_LEAD_FRAMES, POSITION_WORDS, PUBLISHED_WORDS,
     RECORD_CAPACITY, SEND_BUDGET, TEXT_CAPACITY, engine_adopt, engine_canonical_event, engine_init,
-    engine_play, engine_position, engine_set_cps, engine_set_pattern, engine_set_score,
-    engine_stop, engine_turn,
+    engine_play, engine_position, engine_register_sample, engine_scratch, engine_set_cps,
+    engine_set_pattern, engine_set_score, engine_stop, engine_turn,
 };
 use rustel_web_wire::{CONTROL_WORDS, WireEvent as AudioEvent, canonical_event};
 
@@ -305,7 +305,7 @@ struct Sound {
 impl Sound {
     fn new() -> Self {
         // SAFETY: the layout lives in the module state until the next init.
-        let dsp = unsafe { dsp_init(RATE, 64).as_ref() }.expect("the renderer starts");
+        let dsp = unsafe { dsp_init(RATE, 2048).as_ref() }.expect("the renderer starts");
         Self {
             dsp,
             heard: Vec::new(),
@@ -317,28 +317,29 @@ impl Sound {
     /// up to the frame `until`.
     fn feed(&mut self, records: &[AudioEvent], control: (u64, u64), until: u64) {
         let dsp = self.dsp;
-        for (at, record) in records.iter().enumerate() {
-            // SAFETY: the inbox holds 64 records of `record_bytes` bytes.
-            unsafe {
-                let bytes = ptr::from_ref(record).cast();
-                ptr::copy_nonoverlapping(
-                    bytes,
-                    dsp.inbox.add(at * dsp.record_bytes),
-                    dsp.record_bytes,
-                );
-            }
-        }
-        self.delivered += records.len() as u32;
         // SAFETY: the control area holds `CONTROL_WORDS` words.
         let words = unsafe { slice::from_raw_parts_mut(dsp.control, CONTROL_WORDS) };
         for (at, value) in [control.0, control.1].into_iter().enumerate() {
             words[at * 2] = value as u32;
             words[at * 2 + 1] = (value >> 32) as u32;
         }
-        let mut count = records.len() as u32;
-        while self.heard.len() as u64 / 2 < until {
-            dsp_render((self.heard.len() / 2) as f64, count);
-            count = 0;
+        self.delivered += records.len() as u32;
+        let mut offset = 0;
+        while self.heard.len() as u64 / 2 < until || offset < records.len() {
+            let batch = (records.len() - offset).min(INBOX_RECORDS);
+            for at in 0..batch {
+                // SAFETY: the inbox holds `INBOX_RECORDS` records of `record_bytes` bytes.
+                unsafe {
+                    let bytes = ptr::from_ref(&records[offset + at]).cast();
+                    ptr::copy_nonoverlapping(
+                        bytes,
+                        dsp.inbox.add(at * dsp.record_bytes),
+                        dsp.record_bytes,
+                    );
+                }
+            }
+            offset += batch;
+            dsp_render((self.heard.len() / 2) as f64, batch as u32);
             // SAFETY: the output area holds one quantum of stereo floats.
             self.heard
                 .extend_from_slice(unsafe { slice::from_raw_parts(dsp.output, QUANTUM * 2) });
@@ -476,8 +477,8 @@ fn pool(written: &[AudioEvent], frame: u64) -> usize {
 /// one at each onset, in order. The renderer refuses none and takes none late.
 fn holds_the_budget_with_a_dense_score() {
     let glue = Glue::init();
-    engine_set_cps(1.0, 0.0);
-    glue.set("c3*96", 0, 0, 0);
+    engine_set_cps(10.0, 0.0);
+    glue.set("c3*128", 0, 0, 0);
     let play = 4_800;
     let start = play + PLAY_LEAD_FRAMES;
     engine_play(play as f64);
@@ -493,17 +494,22 @@ fn holds_the_budget_with_a_dense_score() {
         assert!(held <= SEND_BUDGET, "{held} events held at frame {frame}");
         widest = widest.max(held);
     }
-    // The first turn fills the budget, and the pool stays near the budget.
-    assert!(widest >= SEND_BUDGET - 2, "{widest}");
-    // One event at each onset of 96 a second: none skipped, none doubled.
+    // The budget caps the pool below voice capacity and keeps lookahead well above 1 s.
+    assert!(widest >= SEND_BUDGET - 64, "{widest}");
+    // One event at each onset of 1280 a second: none skipped, none doubled.
     for (k, event) in written.iter().enumerate() {
-        assert_eq!(event.target_frame, start + k as u64 * CYCLE / 96, "{k}");
+        let expected = start + (k as u64 * CYCLE) / 1280;
+        assert!(
+            event.target_frame.abs_diff(expected) <= 1,
+            "{k}: got {} expected {expected}",
+            event.target_frame
+        );
         assert_eq!(event.onset_id, k as u64);
     }
-    // The last turn covers 60 events, which is 0.625 s.
+    // The last turn covers ~1984 events at 1280/s (~1.55 s).
     let last = play + 399 * TURN;
     let ahead = written.last().unwrap().target_frame - last;
-    assert!((28_000..=30_000).contains(&ahead), "{ahead}");
+    assert!((68_000..=78_000).contains(&ahead), "{ahead}");
     let [_, late, _, refused] = sound.counts();
     assert_eq!((late, refused), (0, 0));
 
@@ -514,6 +520,44 @@ fn holds_the_budget_with_a_dense_score() {
     assert!((1..=SEND_BUDGET).contains(&again.len()));
     assert_eq!(again[0].target_frame, 100_000 + PLAY_LEAD_FRAMES);
     assert!(again.iter().all(|record| record.generation == 2));
+}
+
+/// Long overlapping samples (e.g. 10 s piano hits at 256 events/s) must never
+/// lock up the in-flight budget or starve lookahead in the renderer.
+fn long_overlapping_samples_never_starve_budget() {
+    let glue = Glue::init();
+    let name = b"piano";
+    let ptr = engine_scratch(name.len() as u32);
+    // SAFETY: scratch holds `name.len()` bytes.
+    unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len()) };
+    engine_register_sample(name.len() as u32, 0, 1, 10.0, 0.0, 0.0, 0.0, 0, 0);
+    engine_set_cps(2.0, 0.0);
+    assert!(glue.set("piano*128", 1, 0, 0) >= 0);
+    let play = 4_800;
+    engine_play(play as f64);
+    let mut sound = Sound::new();
+    let mut min_ahead = u64::MAX;
+    for turn in 0..400 {
+        let frame = play + turn * TURN;
+        let records = glue.turn(frame, FREE);
+        sound.feed(&records, glue.published(), frame + TURN);
+        if turn >= 20 {
+            let pos = glue.position();
+            let covered = u64::from(pos[2]) | (u64::from(pos[3]) << 32);
+            min_ahead = min_ahead.min(covered.saturating_sub(frame));
+        }
+    }
+    assert!(
+        min_ahead >= RATE as u64,
+        "expected >= 1s lookahead with 10s overlapping samples, got {min_ahead} frames"
+    );
+    let [accepted, late, _, refused] = sound.counts();
+    assert!(
+        accepted >= 1000,
+        "expected >= 1000 accepted, got {accepted}"
+    );
+    assert_eq!((late, refused), (0, 0));
+    assert_eq!(dsp_allocations(), 0);
 }
 
 /// The first engine makes turns 0 to `HANG_TURN`, then hangs. One second later
@@ -692,10 +736,9 @@ fn engine_exports() {
     plays_a_score_pattern();
     delivers_every_event_with_few_free_records();
     holds_the_budget_with_a_dense_score();
-    // The queries of a sparse score reach 2 s past the last turn, less one
-    // refill step of 50 ms. A dense score is covered by its budget: 60 events at
-    // 48 a second.
+    long_overlapping_samples_never_starve_budget();
+    // Both sparse and dense scores now reach the full 2 s horizon less one refill step.
     continues_in_a_second_engine("c3 e3 g3 c4", "d3 f3 a3", 93_600..=96_000);
-    continues_in_a_second_engine("c3*32", "d3*32", 54_000..=66_000);
+    continues_in_a_second_engine("c3*32", "d3*32", 93_600..=96_000);
     adopts_a_stopped_position();
 }

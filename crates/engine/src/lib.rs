@@ -24,7 +24,7 @@ use samples::{FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
 pub const ERROR_CAPACITY: usize = 512;
-pub const RECORD_CAPACITY: usize = 128;
+pub const RECORD_CAPACITY: usize = 256;
 pub const PUBLISHED_WORDS: usize = CONTROL_WORDS - 1;
 pub const POSITION_WORDS: usize = 13;
 pub const LEAD_FRAMES: u64 = 384;
@@ -33,7 +33,11 @@ pub const FAILED: i32 = -1;
 
 const HORIZON_SECS: f64 = 2.0;
 const REFILL_BATCH_SECS: f64 = 0.045;
-pub const SEND_BUDGET: usize = 60;
+const FILL_SLICE_SECS: f64 = 0.05;
+const INITIAL_FILL_EVENT_CAP: usize = 96;
+const CATCHUP_FILL_EVENT_CAP: usize = 192;
+pub const SEND_BUDGET: usize = 1984;
+const MAX_HELD_ACTIVE: usize = rustel_audio::MAX_ACTIVE_VOICES;
 const SAMPLE_VOICE_SECS: f64 = 0.3;
 const FIRST_REACH_SECS: f64 = 0.5;
 const REACH_STEP_SECS: f64 = 0.5;
@@ -266,6 +270,7 @@ impl Engine {
                 .replace_pattern(self.pattern.clone(), first_onset, Some(self.cps));
         self.scheduler.rebase_start_anchor(first_onset);
         self.anchor = (first_onset, 0.0);
+        self.pending.clear();
         self.held.clear();
         self.last_query_error = None;
         self.state = PlaybackState::Playing {
@@ -350,19 +355,51 @@ impl Engine {
         let through = now + reach;
         if !self.needs_fill
             && reach >= HORIZON_SECS
-            && self.queried_secs() >= through - REFILL_BATCH_SECS
+            && (self.queried_secs() >= through - REFILL_BATCH_SECS
+                || self.pending.len() >= SEND_BUDGET)
         {
             return;
         }
         self.needs_fill = false;
         self.clock.set(now);
         self.scheduler.set_horizon(reach);
-        let next_reach = (reach + REACH_STEP_SECS).min(HORIZON_SECS);
+        let max_slice_cycles = (FILL_SLICE_SECS * self.cps).max(0.001);
+        let event_cap = if self.queried_secs() < now + 0.15 {
+            INITIAL_FILL_EVENT_CAP
+        } else {
+            CATCHUP_FILL_EVENT_CAP
+        };
         let mut tick_status = TickStatus::HorizonFull;
-        let events = rustel_core::with_callback_host(&binding::host::HOST, || {
-            tick_status = self.scheduler.tick(&self.clock);
-            self.scheduler.drain_through(&self.clock, through)
+        let mut events = Vec::new();
+        let mut hit_cap = false;
+        rustel_core::with_callback_host(&binding::host::HOST, || {
+            loop {
+                let remaining = through - self.queried_secs();
+                tick_status = if remaining > FILL_SLICE_SECS * 2.0 {
+                    self.scheduler
+                        .tick_with_max_span_cycles(&self.clock, max_slice_cycles)
+                } else {
+                    self.scheduler.tick(&self.clock)
+                };
+                let mut batch = self.scheduler.drain_through(&self.clock, through);
+                events.append(&mut batch);
+                if tick_status != TickStatus::Filled || self.queried_secs() >= through - 1e-6 {
+                    break;
+                }
+                if events.len() >= event_cap {
+                    hit_cap = true;
+                    break;
+                }
+            }
         });
+        if hit_cap {
+            self.needs_fill = true;
+        }
+        let next_reach = if hit_cap {
+            reach
+        } else {
+            (reach + REACH_STEP_SECS).min(HORIZON_SECS)
+        };
         if tick_status == TickStatus::Refused {
             self.layout
                 .refused
@@ -435,6 +472,22 @@ impl Engine {
         }
         if !self.held.is_empty() {
             self.held.retain(|(_, end)| *end > frame);
+            let active = self
+                .held
+                .iter()
+                .filter(|(onset, _)| *onset <= frame)
+                .count();
+            if active > MAX_HELD_ACTIVE {
+                let mut excess = active - MAX_HELD_ACTIVE;
+                self.held.retain(|(onset, _)| {
+                    if *onset <= frame && excess > 0 {
+                        excess -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
         }
         self.turned = frame;
         let max_out = free.min(RECORD_CAPACITY);

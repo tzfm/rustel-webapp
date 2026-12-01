@@ -17,9 +17,9 @@ const TURN_FRAMES = 480;
 const TURNS = 200;
 // Seconds of a dense score, and its rates in events a second.
 const DENSE_SECONDS = 12;
-const DENSE_RATES = [32, 64, 96, 128];
+const DENSE_RATES = [32, 64, 96, 128, 512];
 // Event records the glue stages for one render call, at most.
-const INBOX_RECORDS = 64;
+const INBOX_RECORDS = 128;
 // Words of the wire control block. The last one is the stop flag.
 const CONTROL_WORDS = 9;
 const PUBLISHED_WORDS = 8;
@@ -72,7 +72,7 @@ const engineModule = new WebAssembly.Module(readFileSync(enginePath));
 function play(pattern, cps, turns) {
   const dsp = new WebAssembly.Instance(dspModule, {}).exports;
   const engine = new WebAssembly.Instance(engineModule, IMPORTS).exports;
-  const dspLayout = layoutOf(dsp, dsp.dsp_init(RATE, 64), DSP_FIELDS);
+  const dspLayout = layoutOf(dsp, dsp.dsp_init(RATE, 2048), DSP_FIELDS);
   const engineLayout = layoutOf(engine, engine.engine_init(RATE), ENGINE_FIELDS);
 
   // Both modules build one event layout, or the page stops.

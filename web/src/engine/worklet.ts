@@ -63,8 +63,8 @@ import {
   wordsFloat64,
 } from "./bridge.ts";
 
-const INBOX_RECORDS = 64;
-const VOICES = 64;
+const INBOX_RECORDS = 128;
+const VOICES = 2048;
 const PEAK_WINDOW = 32;
 const MODULE_TELEMETRY_WORDS = 8;
 const MODULE_CONTROL_WORDS = CONTROL_WORDS + 1;
@@ -255,19 +255,20 @@ class Renderer extends AudioWorkletProcessor {
 
   handle(message: ToWorklet): void {
     this.ensureViews();
+    const { dsp } = this;
     switch (message.type) {
       case "canonical":
         if (this.sameSize && message.bytes.length === this.recordBytes) {
           this.views.bytes.set(message.bytes, this.layout.inbox);
-          this.verified = this.dsp.dsp_canonical_matches() === 1;
+          this.verified = dsp.dsp_canonical_matches() === 1;
         }
         this.reply({ type: "canonical", ok: this.verified });
         break;
       case "allocations":
-        this.reply({ type: "allocations", count: this.dsp.dsp_allocations() });
+        this.reply({ type: "allocations", count: dsp.dsp_allocations() });
         break;
       case "sample-begin": {
-        const ptr = this.dsp.dsp_sample_begin(
+        const ptr = dsp.dsp_sample_begin(
           message.id,
           message.sampleRate,
           message.channels,
@@ -290,30 +291,26 @@ class Renderer extends AudioWorkletProcessor {
       case "sample-commit": {
         let ok = false;
         if (this.stagingId === message.id) {
-          ok = this.dsp.dsp_sample_commit(message.id) >= 0;
+          ok = dsp.dsp_sample_commit(message.id) >= 0;
           this.ensureViews();
-          this.cachedSampleBytes = this.dsp.dsp_sample_bytes() >>> 0;
-          this.stagingPtr = 0;
-          this.stagingId = 0;
-          this.stagingLen = 0;
+          this.cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
+          this.stagingPtr = this.stagingId = this.stagingLen = 0;
         }
         this.reply({ type: "sample-committed", id: message.id, ok });
         break;
       }
       case "sample-clear":
-        this.dsp.dsp_sample_clear(message.id);
+        dsp.dsp_sample_clear(message.id);
         this.ensureViews();
-        this.cachedSampleBytes = this.dsp.dsp_sample_bytes() >>> 0;
+        this.cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
         break;
       case "samples-clear-all":
-        for (let id = 1; id < 2048; id += 1) {
-          this.dsp.dsp_sample_clear(id);
-        }
+        for (let id = 1; id < 2048; id += 1) dsp.dsp_sample_clear(id);
         this.ensureViews();
         this.cachedSampleBytes = 0;
         break;
       case "reverbs-clear":
-        this.dsp.dsp_clear_reverbs();
+        dsp.dsp_clear_reverbs();
         this.ensureViews();
         this.cachedReverbBytes = 0;
         break;
@@ -450,25 +447,26 @@ class Renderer extends AudioWorkletProcessor {
       outputs[0][1].set(views.outR);
     }
 
-    const peakL = views.meters[0];
-    const peakR = views.meters[1];
-    const lufsDb = views.meters[2];
-    const auditionPeak = views.meters[3];
+    const m = views.meters;
+    const peakL = m[0];
+    const peakR = m[1];
+    const lufsDb = m[2];
+    const auditionPeak = m[3];
     const peak = peakL > peakR ? peakL : peakR;
     if (auditionPeak > 1e-5) {
       this.auditionGrace = 160;
     } else if (this.auditionGrace > 0) {
       this.auditionGrace -= 1;
     }
-    this.silentStopped =
-      stopped !== 0 &&
-      this.auditionGrace === 0 &&
-      peak === 0 &&
-      auditionPeak === 0 &&
-      this.windowPeak === 0 &&
-      this.lastWindowPeak === 0 &&
-      this.windowAuditionPeak === 0 &&
-      this.lastWindowAuditionPeak === 0;
+    if (peak > this.windowPeak) this.windowPeak = peak;
+    if (peakL > this.windowPeakL) this.windowPeakL = peakL;
+    if (peakR > this.windowPeakR) this.windowPeakR = peakR;
+    if (auditionPeak > this.windowAuditionPeak) this.windowAuditionPeak = auditionPeak;
+    const shown = Math.max(this.windowPeak, this.lastWindowPeak);
+    const shownL = Math.max(this.windowPeakL, this.lastWindowPeakL);
+    const shownR = Math.max(this.windowPeakR, this.lastWindowPeakR);
+    const shownAud = Math.max(this.windowAuditionPeak, this.lastWindowAuditionPeak);
+    this.silentStopped = stopped !== 0 && this.auditionGrace === 0 && shown === 0 && shownAud === 0;
 
     // Push rendered audio into the lock-free visual tap ring only when a scope/spectrum/vectorscope wants it.
     if (this.needTap && !idleStopped) {
@@ -498,25 +496,18 @@ class Renderer extends AudioWorkletProcessor {
     }
 
     this.quanta += 1;
-    if (peak > this.windowPeak) this.windowPeak = peak;
-    if (peakL > this.windowPeakL) this.windowPeakL = peakL;
-    if (peakR > this.windowPeakR) this.windowPeakR = peakR;
-    if (auditionPeak > this.windowAuditionPeak) this.windowAuditionPeak = auditionPeak;
-    const shown = Math.max(this.windowPeak, this.lastWindowPeak);
-    const shownL = Math.max(this.windowPeakL, this.lastWindowPeakL);
-    const shownR = Math.max(this.windowPeakR, this.lastWindowPeakR);
-    const shownAud = Math.max(this.windowAuditionPeak, this.lastWindowAuditionPeak);
     if ((this.quanta & (PEAK_WINDOW - 1)) === 0) {
       this.lastWindowPeak = this.windowPeak;
-      this.windowPeak = 0;
       this.lastWindowPeakL = this.windowPeakL;
-      this.windowPeakL = 0;
       this.lastWindowPeakR = this.windowPeakR;
-      this.windowPeakR = 0;
       this.lastWindowAuditionPeak = this.windowAuditionPeak;
-      this.windowAuditionPeak = 0;
       this.lastDspPeak = this.windowDspPeak;
-      this.windowDspPeak = 0;
+      this.windowPeak =
+        this.windowPeakL =
+        this.windowPeakR =
+        this.windowAuditionPeak =
+        this.windowDspPeak =
+          0;
     }
     const telemetry = this.telemetry;
     telemetry[T_QUANTA] = this.quanta | 0;

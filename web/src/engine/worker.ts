@@ -564,7 +564,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   eng.engine_play(0);
 
   const dsp = new Wasm.Instance(message.dsp, {}).exports as unknown as OfflineDspExports;
-  const dspAddr = dsp.dsp_init(sr, 64);
+  const dspAddr = dsp.dsp_init(sr, 2048);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
   const dspInbox = df[1];
@@ -608,8 +608,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   for (let q = 0; q < totalQuanta; q += 1) {
     const frame = q * 128;
     let count = 0;
-    if ((q & 15) === 0) {
-      count = eng.engine_turn(frame, 64);
+    if ((q & 7) === 0) {
+      count = eng.engine_turn(frame, 128);
       syncEng();
       ctrlDst.set(ctrlSrc, 0);
       ctrlDst[CONTROL_WORDS] = 0;
@@ -739,17 +739,19 @@ async function handle(message: ToWorker): Promise<void> {
     case "clearSamples":
       engine.engine_clear_samples();
       break;
-    case "lane":
-      if (message.action === "mute" && message.lane !== undefined) {
-        engine.engine_set_lane_mute(message.lane, message.value ? 1 : 0);
-      } else if (message.action === "solo") {
-        engine.engine_set_lane_solo(message.lane ?? -1);
-      } else if (message.action === "transpose" && message.lane !== undefined) {
-        engine.engine_set_lane_transpose(message.lane, Math.trunc(message.value ?? 0));
-      } else if (message.action === "clear") {
+    case "lane": {
+      const { action, lane, value } = message;
+      if (action === "mute" && lane !== undefined) {
+        engine.engine_set_lane_mute(lane, value ? 1 : 0);
+      } else if (action === "solo") {
+        engine.engine_set_lane_solo(lane ?? -1);
+      } else if (action === "transpose" && lane !== undefined) {
+        engine.engine_set_lane_transpose(lane, Math.trunc(value ?? 0));
+      } else if (action === "clear") {
         engine.engine_clear_lane_controls();
       }
       break;
+    }
     case "midiCc":
       engine.engine_set_midi_cc(message.channel, message.cc, message.value);
       break;

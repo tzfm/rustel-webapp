@@ -24,7 +24,7 @@ use rustel_web_wire::{
 static ALLOCATOR: TripwireAlloc = TripwireAlloc;
 
 pub const QUANTUM: usize = 128;
-pub const INBOX_RECORDS: usize = 64;
+pub const INBOX_RECORDS: usize = 128;
 pub const TELEMETRY_WORDS: usize = 8;
 
 pub const ACCEPTED: usize = 0;
@@ -36,7 +36,8 @@ pub const ROLE_CONFLICTS: usize = 5;
 pub const FLUSHED: usize = 6;
 pub const GENERATION: usize = 7;
 
-const RING_RECORDS: usize = 128;
+const RING_RECORDS: usize = 256;
+const DEFAULT_WEB_POLYPHONY: usize = 64;
 const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -718,14 +719,15 @@ fn count(word: &mut u32, by: usize) {
 pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspLayout {
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate)
         || voice_capacity == 0
-        || voice_capacity > 1024
+        || voice_capacity > 4096
     {
         return ptr::null();
     }
     let _ = rustel_audio::set_sample_pcm_ceiling(MAX_SAMPLE_FLOATS * size_of::<f32>());
-    let Ok(live) = LiveScalarBackend::new(sample_rate, voice_capacity as usize) else {
+    let Ok(mut live) = LiveScalarBackend::new(sample_rate, voice_capacity as usize) else {
         return ptr::null();
     };
+    live.set_max_polyphony((voice_capacity as usize).min(DEFAULT_WEB_POLYPHONY));
     let canonical = canonical_event();
     let ring = Ring::new(RING_RECORDS);
     ring.push(unpack(canonical));
