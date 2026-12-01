@@ -608,8 +608,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   for (let q = 0; q < totalQuanta; q += 1) {
     const frame = q * 128;
     let count = 0;
-    if ((q & 7) === 0) {
-      count = eng.engine_turn(frame, 128);
+    if ((q & 3) === 0) {
+      count = eng.engine_turn(frame, 64);
       syncEng();
       ctrlDst.set(ctrlSrc, 0);
       ctrlDst[CONTROL_WORDS] = 0;

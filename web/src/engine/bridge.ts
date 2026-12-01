@@ -18,7 +18,7 @@
 const Atom = Atomics;
 
 export const QUANTUM = 128;
-export const RING_SLOTS = 1024;
+export const RING_SLOTS = 512;
 export const MAX_ORBITS = 16;
 
 export const CONTROL_SEQ = 0;

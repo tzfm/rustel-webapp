@@ -295,512 +295,495 @@ function parseWebAudioFontZones(text: string): RawFontZone[] {
 }
 
 export class SampleManager {
-  private readonly cb: SampleManagerCallbacks;
-  private readonly catalog = new Map<string, string[]>();
-  private readonly gmFonts = new Map<string, string[]>();
-  private gmBase = "";
-  private gmFontsPromise: Promise<void> | null = null;
-  private readonly fetchedManifests = new Set<string>();
-  private defaultsPromise: Promise<void> | null = null;
-  private readonly states = new Map<string, SampleSlotState>();
-  private readonly resident = new Map<string, ResidentEntry>();
-  private readonly readyMeta = new Map<string, ReadySampleMeta>();
-  private readonly readyFonts = new Map<string, ReadyFontMeta>();
-  private readonly waveforms = new Map<string, { peaks: number[]; durationSecs: number }>();
-  private readonly localNames = new Map<string, number>();
-  private residentBytes = 0;
-  private nextSlotId = 1;
-  private freeSlotIds: number[] = [];
-  private tick = 0;
-  private epoch = 0;
+  syncWorker: () => void;
+  registerSpecs: (specs: readonly SampleSpec[]) => Promise<void>;
+  requestBatch: (items: readonly [string, number][]) => void;
+  getCatalog: () => Promise<SampleCatalogEntry[]>;
+  emitCachedWaveform: (sound: string, variant: number) => void;
+  installLocalFile: (sound: string, variant: number, bytes: ArrayBuffer) => Promise<void>;
+  clearAll: () => void;
 
-  constructor(callbacks: SampleManagerCallbacks) {
-    this.cb = callbacks;
-  }
+  constructor(cb: SampleManagerCallbacks) {
+    const catalog = new Map<string, string[]>();
+    const gmFonts = new Map<string, string[]>();
+    let gmBase = "";
+    let gmFontsPromise: Promise<void> | null = null;
+    const fetchedManifests = new Set<string>();
+    let defaultsPromise: Promise<void> | null = null;
+    const states = new Map<string, SampleSlotState>();
+    const resident = new Map<string, ResidentEntry>();
+    const readyMeta = new Map<string, ReadySampleMeta>();
+    const readyFonts = new Map<string, ReadyFontMeta>();
+    const waveforms = new Map<string, { peaks: number[]; durationSecs: number }>();
+    const localNames = new Map<string, number>();
+    let residentBytes = 0;
+    let nextSlotId = 1;
+    let freeSlotIds: number[] = [];
+    let tick = 0;
+    let epoch = 0;
 
-  private emitVariantsBatch(entries: [string, number][]): void {
-    if (entries.length > 0) this.cb.notifyWorkersVariantsBatch(entries);
-  }
+    const emitVariantsBatch = (entries: [string, number][]): void => {
+      if (entries.length > 0) cb.notifyWorkersVariantsBatch(entries);
+    };
 
-  /** Replays known variant counts, ready samples, and ready fonts onto a freshly started Worker. */
-  syncWorker(): void {
-    const batch: [string, number][] = [];
-    for (const [sound, urls] of this.catalog) {
-      batch.push([sound, urls.length]);
-    }
-    for (const [sound, files] of this.gmFonts) {
-      batch.push([sound, files.length]);
-    }
-    this.emitVariantsBatch(batch);
-    for (const meta of this.readyMeta.values()) {
-      this.cb.notifyWorkersReady(meta);
-    }
-    for (const font of this.readyFonts.values()) {
-      this.cb.notifyWorkersFontReady(font);
-    }
-  }
-
-  async registerSpecs(specs: readonly SampleSpec[]): Promise<void> {
-    for (const spec of specs) {
-      if (typeof spec.source === "string") {
-        await this.loadManifestUrl(resolvePackShorthand(spec.source));
-      } else if (spec.source !== null && typeof spec.source === "object") {
-        this.ingestMap(spec.source as Record<string, unknown>, spec.baseUrl ?? "");
+    const fetchManifest = async (url: string): Promise<Record<string, unknown> | null> => {
+      if (!isAllowedSampleUrl(url) || fetchedManifests.has(url)) return null;
+      fetchedManifests.add(url);
+      try {
+        const json = JSON.parse(
+          decoder.decode(await fetchCapped(url, MAX_MANIFEST_BYTES)),
+        ) as Record<string, unknown>;
+        if (!json || typeof json !== "object") throw 0;
+        return json;
+      } catch {
+        fetchedManifests.delete(url);
+        return null;
       }
-    }
-  }
+    };
 
-  private async fetchManifest(url: string): Promise<Record<string, unknown> | null> {
-    if (!isAllowedSampleUrl(url) || this.fetchedManifests.has(url)) return null;
-    this.fetchedManifests.add(url);
-    try {
-      const json = JSON.parse(decoder.decode(await fetchCapped(url, MAX_MANIFEST_BYTES))) as Record<
-        string,
-        unknown
-      >;
-      if (!json || typeof json !== "object") throw 0;
-      return json;
-    } catch {
-      this.fetchedManifests.delete(url);
-      return null;
-    }
-  }
-
-  private ingestFetched(url: string, json: Record<string, unknown> | null): void {
-    if (json !== null) this.ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1));
-  }
-
-  private async loadManifestUrl(url: string): Promise<void> {
-    this.ingestFetched(url, await this.fetchManifest(url));
-  }
-
-  private ingestMap(map: Record<string, unknown>, fallbackBase: string): void {
-    const base = typeof map._base === "string" ? map._base : fallbackBase;
-    const batch: [string, number][] = [];
-    for (const [key, value] of Object.entries(map)) {
-      if (key.startsWith("_")) continue;
-      const list: string[] = [];
-      const add = (item: unknown) => {
-        if (typeof item === "string") {
-          const u = joinUrl(base, item);
-          if (isAllowedSampleUrl(u)) list.push(u);
-        }
-      };
-      if (typeof value === "string") {
-        add(value);
-      } else if (Array.isArray(value)) {
-        for (const item of value) add(item);
-      } else if (value !== null && typeof value === "object") {
-        for (const item of Object.values(value as Record<string, unknown>)) add(item);
-      }
-      if (list.length > 0) {
-        this.catalog.set(key, list);
-        batch.push([key, list.length]);
-      }
-    }
-    this.emitVariantsBatch(batch);
-  }
-
-  private ensureDefaults(): Promise<void> {
-    if (this.defaultsPromise === null) {
-      this.defaultsPromise = Promise.all(DEFAULT_PACKS.map((u) => this.fetchManifest(u))).then(
-        (maps) => {
-          maps.forEach((m, i) => {
-            this.ingestFetched(DEFAULT_PACKS[i], m);
-          });
-          if (this.fetchedManifests.size === 0) this.defaultsPromise = null;
-        },
-      );
-    }
-    return this.defaultsPromise;
-  }
-
-  private ensureGmFonts(): Promise<void> {
-    if (this.gmFontsPromise === null) {
-      this.gmFontsPromise = (async () => {
-        try {
-          const response = await fetch(new URL("gm-fonts.json", import.meta.url));
-          if (!response.ok) throw 0;
-          const json = (await response.json()) as {
-            base?: string;
-            fonts?: Record<string, string[]>;
-          };
-          if (typeof json.base !== "string" || !isAllowedSampleUrl(json.base)) throw 0;
-          this.gmBase = json.base.replace(/\/+$/, "");
-          const batch: [string, number][] = [];
-          for (const [name, files] of Object.entries(json.fonts ?? {})) {
-            if (Array.isArray(files) && files.length > 0) {
-              this.gmFonts.set(name, files);
-              batch.push([name, files.length]);
-            }
+    const ingestMap = (map: Record<string, unknown>, fallbackBase: string): void => {
+      const base = typeof map._base === "string" ? map._base : fallbackBase;
+      const batch: [string, number][] = [];
+      for (const [key, value] of Object.entries(map)) {
+        if (key.startsWith("_")) continue;
+        const list: string[] = [];
+        const add = (item: unknown) => {
+          if (typeof item === "string") {
+            const u = joinUrl(base, item);
+            if (isAllowedSampleUrl(u)) list.push(u);
           }
-          this.emitVariantsBatch(batch);
-        } catch {
-          this.gmFontsPromise = null;
+        };
+        if (typeof value === "string") {
+          add(value);
+        } else if (Array.isArray(value)) {
+          for (const item of value) add(item);
+        } else if (value !== null && typeof value === "object") {
+          for (const item of Object.values(value as Record<string, unknown>)) add(item);
         }
-      })();
-    }
-    return this.gmFontsPromise;
-  }
-
-  /** Requests one or more `(sound, variant)` slots discovered during scheduling. */
-  requestBatch(items: readonly [string, number][]): void {
-    for (const [sound, variant] of items) {
-      void this.ensureLoaded(sound, variant);
-    }
-  }
-
-  private allocateSlotId(): number | null {
-    const reused = this.freeSlotIds.pop();
-    if (reused !== undefined) return reused;
-    if (this.nextSlotId > MAX_SLOT_ID) return null;
-    return this.nextSlotId++;
-  }
-
-  private releaseSlotIds(ids: readonly number[]): void {
-    for (const id of ids) {
-      this.cb.evictFromWorklet(id);
-      this.freeSlotIds.push(id);
-    }
-  }
-
-  private dropResident(key: string, previous: ResidentEntry, release = true): void {
-    this.residentBytes = Math.max(0, this.residentBytes - previous.bytes);
-    if (release) this.releaseSlotIds(previous.ids);
-    this.resident.delete(key);
-    this.readyMeta.delete(key);
-    this.readyFonts.delete(key);
-  }
-
-  private evictToFit(neededBytes: number): void {
-    while (this.residentBytes + neededBytes > MAX_RESIDENT_BYTES && this.resident.size > 0) {
-      let oldest: ResidentEntry | undefined;
-      for (const entry of this.resident.values()) {
-        if (oldest === undefined || entry.lastUsed < oldest.lastUsed) oldest = entry;
-      }
-      if (oldest === undefined) break;
-      this.dropResident(oldest.key, oldest);
-      this.states.set(oldest.key, "absent");
-      this.cb.notifyWorkersState(oldest.sound, oldest.variant, "absent");
-      this.cb.onStatus(oldest.sound, oldest.variant, "evicted");
-    }
-  }
-
-  private async stageAndCommit(
-    key: string,
-    sound: string,
-    variant: number,
-    bytes: number,
-    items: readonly { sampleRate: number; channels: number; pcm: Float32Array }[],
-    myEpoch: number,
-  ): Promise<number[] | null> {
-    const previous = this.resident.get(key);
-    let ids: number[] | null = null;
-    if (previous !== undefined) {
-      if (previous.ids.length === items.length) ids = previous.ids;
-      this.dropResident(key, previous, ids === null);
-    }
-    this.evictToFit(bytes);
-    if (ids === null) {
-      ids = [];
-      for (let i = 0; i < items.length; i += 1) {
-        const id = this.allocateSlotId();
-        if (id === null) {
-          this.releaseSlotIds(ids);
-          throw new Error("sample bank full");
+        if (list.length > 0) {
+          catalog.set(key, list);
+          batch.push([key, list.length]);
         }
-        ids.push(id);
       }
-    }
-    const results = await Promise.all(
-      items.map((it, i) =>
-        this.cb.installToWorklet(ids[i], it.sampleRate, it.channels, it.pcm, CHUNK_FLOATS),
-      ),
-    );
-    if (myEpoch !== this.epoch) return null;
-    if (results.includes(false)) {
-      this.releaseSlotIds(ids);
-      throw new Error("commit failed");
-    }
-    this.resident.set(key, { key, sound, variant, ids, bytes, lastUsed: ++this.tick });
-    this.residentBytes += bytes;
-    this.states.set(key, "ready");
-    return ids;
-  }
+      emitVariantsBatch(batch);
+    };
 
-  private markFailed(sound: string, variant: number, key: string, detail?: string): void {
-    this.states.set(key, "failed");
-    this.cb.notifyWorkersState(sound, variant, "failed");
-    if (detail !== undefined) this.cb.onStatus(sound, variant, "failed", detail);
-  }
+    const ingestFetched = (url: string, json: Record<string, unknown> | null): void => {
+      if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1));
+    };
 
-  private beginLoad(sound: string, variant: number, url: string): string | null {
-    const key = `${sound}:${variant}`;
-    const current = this.states.get(key) ?? "absent";
-    if (current === "loading" || current === "ready") {
-      const existing = this.resident.get(key);
-      if (existing !== undefined) existing.lastUsed = ++this.tick;
-      return null;
-    }
-    if (!isAllowedSampleUrl(url)) {
-      this.markFailed(sound, variant, key, "blocked URL");
-      return null;
-    }
-    this.states.set(key, "loading");
-    this.cb.notifyWorkersState(sound, variant, "loading");
-    this.cb.onStatus(sound, variant, "loading");
-    return key;
-  }
+    const ensureDefaults = (): Promise<void> => {
+      if (defaultsPromise === null) {
+        defaultsPromise = Promise.all(DEFAULT_PACKS.map((u) => fetchManifest(u))).then((maps) => {
+          maps.forEach((m, i) => {
+            ingestFetched(DEFAULT_PACKS[i], m);
+          });
+          if (fetchedManifests.size === 0) defaultsPromise = null;
+        });
+      }
+      return defaultsPromise;
+    };
 
-  private async ensureLoaded(sound: string, rawVariant: number): Promise<void> {
-    const myEpoch = this.epoch;
-    if (sound.startsWith("gm_") && !this.catalog.has(sound)) {
-      await this.ensureGmFonts();
-      const files = this.gmFonts.get(sound);
-      if (files !== undefined && files.length > 0) {
-        await this.ensureFontLoaded(sound, rawVariant, files, myEpoch);
+    const ensureGmFonts = (): Promise<void> => {
+      if (gmFontsPromise === null) {
+        gmFontsPromise = (async () => {
+          try {
+            const response = await fetch(new URL("gm-fonts.json", import.meta.url));
+            if (!response.ok) throw 0;
+            const json = (await response.json()) as {
+              base?: string;
+              fonts?: Record<string, string[]>;
+            };
+            if (typeof json.base !== "string" || !isAllowedSampleUrl(json.base)) throw 0;
+            gmBase = json.base.replace(/\/+$/, "");
+            const batch: [string, number][] = [];
+            for (const [name, files] of Object.entries(json.fonts ?? {})) {
+              if (Array.isArray(files) && files.length > 0) {
+                gmFonts.set(name, files);
+                batch.push([name, files.length]);
+              }
+            }
+            emitVariantsBatch(batch);
+          } catch {
+            gmFontsPromise = null;
+          }
+        })();
+      }
+      return gmFontsPromise;
+    };
+
+    const allocateSlotId = (): number | null => {
+      const reused = freeSlotIds.pop();
+      if (reused !== undefined) return reused;
+      if (nextSlotId > MAX_SLOT_ID) return null;
+      return nextSlotId++;
+    };
+
+    const releaseSlotIds = (ids: readonly number[]): void => {
+      for (const id of ids) {
+        cb.evictFromWorklet(id);
+        freeSlotIds.push(id);
+      }
+    };
+
+    const dropResident = (key: string, previous: ResidentEntry, release = true): void => {
+      residentBytes = Math.max(0, residentBytes - previous.bytes);
+      if (release) releaseSlotIds(previous.ids);
+      resident.delete(key);
+      readyMeta.delete(key);
+      readyFonts.delete(key);
+    };
+
+    const evictToFit = (neededBytes: number): void => {
+      while (residentBytes + neededBytes > MAX_RESIDENT_BYTES && resident.size > 0) {
+        let oldest: ResidentEntry | undefined;
+        for (const entry of resident.values()) {
+          if (oldest === undefined || entry.lastUsed < oldest.lastUsed) oldest = entry;
+        }
+        if (oldest === undefined) break;
+        dropResident(oldest.key, oldest);
+        states.set(oldest.key, "absent");
+        cb.notifyWorkersState(oldest.sound, oldest.variant, "absent");
+        cb.onStatus(oldest.sound, oldest.variant, "evicted");
+      }
+    };
+
+    const stageAndCommit = async (
+      key: string,
+      sound: string,
+      variant: number,
+      bytes: number,
+      items: readonly { sampleRate: number; channels: number; pcm: Float32Array }[],
+      myEpoch: number,
+    ): Promise<number[] | null> => {
+      const previous = resident.get(key);
+      let ids: number[] | null = null;
+      if (previous !== undefined) {
+        if (previous.ids.length === items.length) ids = previous.ids;
+        dropResident(key, previous, ids === null);
+      }
+      evictToFit(bytes);
+      if (ids === null) {
+        ids = [];
+        for (let i = 0; i < items.length; i += 1) {
+          const id = allocateSlotId();
+          if (id === null) {
+            releaseSlotIds(ids);
+            throw new Error("sample bank full");
+          }
+          ids.push(id);
+        }
+      }
+      const results = await Promise.all(
+        items.map((it, i) =>
+          cb.installToWorklet(ids[i], it.sampleRate, it.channels, it.pcm, CHUNK_FLOATS),
+        ),
+      );
+      if (myEpoch !== epoch) return null;
+      if (results.includes(false)) {
+        releaseSlotIds(ids);
+        throw new Error("commit failed");
+      }
+      resident.set(key, { key, sound, variant, ids, bytes, lastUsed: ++tick });
+      residentBytes += bytes;
+      states.set(key, "ready");
+      return ids;
+    };
+
+    const markFailed = (sound: string, variant: number, key: string, detail?: string): void => {
+      states.set(key, "failed");
+      cb.notifyWorkersState(sound, variant, "failed");
+      if (detail !== undefined) cb.onStatus(sound, variant, "failed", detail);
+    };
+
+    const beginLoad = (sound: string, variant: number, url: string): string | null => {
+      const key = `${sound}:${variant}`;
+      const current = states.get(key) ?? "absent";
+      if (current === "loading" || current === "ready") {
+        const existing = resident.get(key);
+        if (existing !== undefined) existing.lastUsed = ++tick;
+        return null;
+      }
+      if (!isAllowedSampleUrl(url)) {
+        markFailed(sound, variant, key, "blocked URL");
+        return null;
+      }
+      states.set(key, "loading");
+      cb.notifyWorkersState(sound, variant, "loading");
+      cb.onStatus(sound, variant, "loading");
+      return key;
+    };
+
+    const installDecoded = async (
+      sound: string,
+      variant: number,
+      raw: ArrayBuffer,
+      myEpoch = epoch,
+    ): Promise<void> => {
+      const key = `${sound}:${variant}`;
+      const audioBuffer = await cb.decode(raw);
+      if (myEpoch !== epoch) return;
+      const { pcm, channels } = extractInterleaved(audioBuffer);
+      const durationSecs = audioBuffer.duration;
+      const sampleRate = audioBuffer.sampleRate;
+      const bytes = pcm.byteLength;
+      if (bytes > MAX_SINGLE_BYTES) throw new Error("size limit");
+
+      // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
+      const bins = 96;
+      const frames = Math.floor(pcm.length / channels);
+      const peaks = new Array<number>(bins).fill(0);
+      if (frames > 0) {
+        const step = frames / bins;
+        for (let b = 0; b < bins; b += 1) {
+          const f0 = Math.floor(b * step);
+          const f1 = Math.max(f0 + 1, Math.min(frames, Math.floor((b + 1) * step)));
+          let maxAbs = 0;
+          for (let k = f0 * channels; k < f1 * channels; k += 1) {
+            const m = Math.abs(pcm[k]);
+            if (m > maxAbs) maxAbs = m;
+          }
+          peaks[b] = Math.min(255, Math.round(maxAbs * 255));
+        }
+      }
+
+      const ids = await stageAndCommit(
+        key,
+        sound,
+        variant,
+        bytes,
+        [{ sampleRate, channels, pcm }],
+        myEpoch,
+      );
+      if (ids === null) return;
+      const meta: ReadySampleMeta = {
+        sound,
+        variant,
+        id: ids[0],
+        durationSecs,
+        sampleRate,
+        channels,
+        bytes,
+      };
+      readyMeta.set(key, meta);
+      cb.notifyWorkersReady(meta);
+      cb.onStatus(sound, variant, "ready");
+      if (waveforms.size >= 64) {
+        const oldest = waveforms.keys().next().value;
+        if (oldest !== undefined) waveforms.delete(oldest);
+      }
+      waveforms.set(key, { peaks, durationSecs });
+      cb.onWaveform?.(sound, variant, peaks, durationSecs);
+    };
+
+    const ensureFontLoaded = async (
+      sound: string,
+      rawVariant: number,
+      files: readonly string[],
+      myEpoch = epoch,
+    ): Promise<void> => {
+      const variant = ((rawVariant % files.length) + files.length) % files.length;
+      const url = `${gmBase}/${files[variant]}.js`;
+      const key = beginLoad(sound, variant, url);
+      if (key === null) return;
+      try {
+        const rawBytes = await fetchCapped(url, MAX_FETCH_BYTES);
+        if (myEpoch !== epoch) return;
+        const rawZones = parseWebAudioFontZones(decoder.decode(rawBytes));
+
+        interface StagedZone {
+          keyLo: number;
+          keyHi: number;
+          baseDetune: number;
+          durationSecs: number;
+          loopStart: number;
+          loopEnd: number;
+          hasLoop: boolean;
+          sampleRate: number;
+          channels: number;
+          pcm: Float32Array;
+        }
+
+        const fin = (v: unknown): v is number => Number.isFinite(v);
+        const num = (v: unknown, fallback = 0) => (fin(v) ? v : fallback);
+        // Decode all soundfont zones concurrently so multi-zone GM instruments load in parallel.
+        const decodedZones = await Promise.all(
+          rawZones.map(async (z): Promise<StagedZone | null> => {
+            if (!fin(z.originalPitch) || !fin(z.keyRangeLow) || !fin(z.keyRangeHigh)) return null;
+            const coarse = num(z.coarseTune);
+            const fine = num(z.fineTune);
+            const zoneRate = Math.max(1, num(z.sampleRate, 44_100));
+            const loopStartRaw = num(z.loopStart);
+            const loopEndRaw = num(z.loopEnd);
+
+            let pcm: Float32Array;
+            let channels = 1;
+            let sampleRate = zoneRate;
+            let durationSecs = 0;
+
+            const rawStr =
+              typeof z.file === "string" ? z.file : typeof z.sample === "string" ? z.sample : null;
+            if (rawStr === null) return null;
+            try {
+              const b = decodeBase64Bytes(rawStr);
+              if (typeof z.file === "string") {
+                const buf = await cb.decode(b.buffer as ArrayBuffer);
+                ({ pcm, channels } = extractInterleaved(buf));
+                sampleRate = buf.sampleRate;
+                durationSecs = buf.duration;
+              } else {
+                const frames = b.byteLength >> 1;
+                const i16 = new Int16Array(b.buffer, b.byteOffset, frames);
+                pcm = new Float32Array(frames);
+                for (let f = 0; f < frames; f += 1) pcm[f] = i16[f] * (1 / 32_768);
+                durationSecs = frames / sampleRate;
+              }
+            } catch {
+              return null;
+            }
+            if (pcm.byteLength > MAX_SINGLE_BYTES) return null;
+
+            const hasLoop = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
+            return {
+              keyLo: z.keyRangeLow,
+              keyHi: z.keyRangeHigh,
+              baseDetune: z.originalPitch - 100 * coarse - fine,
+              durationSecs,
+              loopStart: hasLoop ? loopStartRaw / zoneRate : 0,
+              loopEnd: hasLoop ? loopEndRaw / zoneRate : 0,
+              hasLoop,
+              sampleRate,
+              channels,
+              pcm,
+            };
+          }),
+        );
+        if (myEpoch !== epoch) return;
+        const staged = decodedZones.filter((x): x is StagedZone => x !== null);
+        let totalBytes = 0;
+        for (const item of staged) totalBytes += item.pcm.byteLength;
+
+        if (staged.length === 0) throw new Error("bad soundfont zones");
+        if (totalBytes > MAX_RESIDENT_BYTES) throw new Error("size limit");
+
+        const ids = await stageAndCommit(key, sound, variant, totalBytes, staged, myEpoch);
+        if (ids === null) return;
+        const zones: FontZoneMeta[] = staged.map(
+          ({ sampleRate: _s, channels: _c, pcm: _p, ...meta }, i) => ({ id: ids[i], ...meta }),
+        );
+        const meta: ReadyFontMeta = { sound, variant, zones };
+        readyFonts.set(key, meta);
+        cb.notifyWorkersFontReady(meta);
+        cb.onStatus(sound, variant, "ready", `${zones.length} zones`);
+      } catch (error) {
+        if (myEpoch === epoch) markFailed(sound, variant, key, errText(error));
+      }
+    };
+
+    const ensureLoaded = async (sound: string, rawVariant: number): Promise<void> => {
+      const myEpoch = epoch;
+      if (sound.startsWith("gm_") && !catalog.has(sound)) {
+        await ensureGmFonts();
+        const files = gmFonts.get(sound);
+        if (files !== undefined && files.length > 0) {
+          await ensureFontLoaded(sound, rawVariant, files, myEpoch);
+          return;
+        }
+      }
+
+      let urls = catalog.get(sound);
+      if (urls === undefined) {
+        await ensureDefaults();
+        urls = catalog.get(sound);
+      }
+      if (urls === undefined || urls.length === 0) {
+        cb.notifyWorkersState(sound, rawVariant, "failed");
         return;
       }
-    }
-
-    let urls = this.catalog.get(sound);
-    if (urls === undefined) {
-      await this.ensureDefaults();
-      urls = this.catalog.get(sound);
-    }
-    if (urls === undefined || urls.length === 0) {
-      this.cb.notifyWorkersState(sound, rawVariant, "failed");
-      return;
-    }
-    const variant = ((rawVariant % urls.length) + urls.length) % urls.length;
-    const key = this.beginLoad(sound, variant, urls[variant]);
-    if (key === null) return;
-    try {
-      const bytes = await fetchCapped(urls[variant], MAX_FETCH_BYTES);
-      if (myEpoch === this.epoch) {
-        await this.installDecoded(sound, variant, bytes.buffer as ArrayBuffer, myEpoch);
-      }
-    } catch (error) {
-      if (myEpoch === this.epoch) this.markFailed(sound, variant, key, errText(error));
-    }
-  }
-
-  private async ensureFontLoaded(
-    sound: string,
-    rawVariant: number,
-    files: readonly string[],
-    myEpoch = this.epoch,
-  ): Promise<void> {
-    const variant = ((rawVariant % files.length) + files.length) % files.length;
-    const url = `${this.gmBase}/${files[variant]}.js`;
-    const key = this.beginLoad(sound, variant, url);
-    if (key === null) return;
-    try {
-      const rawBytes = await fetchCapped(url, MAX_FETCH_BYTES);
-      if (myEpoch !== this.epoch) return;
-      const rawZones = parseWebAudioFontZones(decoder.decode(rawBytes));
-
-      interface StagedZone {
-        keyLo: number;
-        keyHi: number;
-        baseDetune: number;
-        durationSecs: number;
-        loopStart: number;
-        loopEnd: number;
-        hasLoop: boolean;
-        sampleRate: number;
-        channels: number;
-        pcm: Float32Array;
-      }
-
-      const fin = (v: unknown): v is number => Number.isFinite(v);
-      const num = (v: unknown, fallback = 0) => (fin(v) ? v : fallback);
-      // Decode all soundfont zones concurrently so multi-zone GM instruments load in parallel.
-      const decodedZones = await Promise.all(
-        rawZones.map(async (z): Promise<StagedZone | null> => {
-          if (!fin(z.originalPitch) || !fin(z.keyRangeLow) || !fin(z.keyRangeHigh)) return null;
-          const coarse = num(z.coarseTune);
-          const fine = num(z.fineTune);
-          const zoneRate = Math.max(1, num(z.sampleRate, 44_100));
-          const loopStartRaw = num(z.loopStart);
-          const loopEndRaw = num(z.loopEnd);
-
-          let pcm: Float32Array;
-          let channels = 1;
-          let sampleRate = zoneRate;
-          let durationSecs = 0;
-
-          const rawStr =
-            typeof z.file === "string" ? z.file : typeof z.sample === "string" ? z.sample : null;
-          if (rawStr === null) return null;
-          try {
-            const b = decodeBase64Bytes(rawStr);
-            if (typeof z.file === "string") {
-              const buf = await this.cb.decode(b.buffer as ArrayBuffer);
-              ({ pcm, channels } = extractInterleaved(buf));
-              sampleRate = buf.sampleRate;
-              durationSecs = buf.duration;
-            } else {
-              const frames = b.byteLength >> 1;
-              const i16 = new Int16Array(b.buffer, b.byteOffset, frames);
-              pcm = new Float32Array(frames);
-              for (let f = 0; f < frames; f += 1) pcm[f] = i16[f] * (1 / 32_768);
-              durationSecs = frames / sampleRate;
-            }
-          } catch {
-            return null;
-          }
-          if (pcm.byteLength > MAX_SINGLE_BYTES) return null;
-
-          const hasLoop = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
-          return {
-            keyLo: z.keyRangeLow,
-            keyHi: z.keyRangeHigh,
-            baseDetune: z.originalPitch - 100 * coarse - fine,
-            durationSecs,
-            loopStart: hasLoop ? loopStartRaw / zoneRate : 0,
-            loopEnd: hasLoop ? loopEndRaw / zoneRate : 0,
-            hasLoop,
-            sampleRate,
-            channels,
-            pcm,
-          };
-        }),
-      );
-      if (myEpoch !== this.epoch) return;
-      const staged = decodedZones.filter((x): x is StagedZone => x !== null);
-      let totalBytes = 0;
-      for (const item of staged) totalBytes += item.pcm.byteLength;
-
-      if (staged.length === 0) throw new Error("bad soundfont zones");
-      if (totalBytes > MAX_RESIDENT_BYTES) throw new Error("size limit");
-
-      const ids = await this.stageAndCommit(key, sound, variant, totalBytes, staged, myEpoch);
-      if (ids === null) return;
-      const zones: FontZoneMeta[] = staged.map(
-        ({ sampleRate: _s, channels: _c, pcm: _p, ...meta }, i) => ({ id: ids[i], ...meta }),
-      );
-      const meta: ReadyFontMeta = { sound, variant, zones };
-      this.readyFonts.set(key, meta);
-      this.cb.notifyWorkersFontReady(meta);
-      this.cb.onStatus(sound, variant, "ready", `${zones.length} zones`);
-    } catch (error) {
-      if (myEpoch === this.epoch) this.markFailed(sound, variant, key, errText(error));
-    }
-  }
-
-  /** Loads default sample manifests + GM soundfont index and returns full catalog with variant counts. */
-  async getCatalog(): Promise<SampleCatalogEntry[]> {
-    await Promise.all([this.ensureDefaults(), this.ensureGmFonts()]);
-    const entries: SampleCatalogEntry[] = [];
-    for (const [name, count] of this.localNames) {
-      entries.push({ name, count, kind: "local" });
-    }
-    for (const [name, urls] of this.catalog) {
-      if (this.localNames.has(name)) continue;
-      entries.push({ name, count: urls.length, kind: "sample" });
-    }
-    for (const [name, files] of this.gmFonts) {
-      entries.push({ name, count: Math.max(1, files.length), kind: "gm" });
-    }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    return entries;
-  }
-
-  /** Re-emits cached waveform peaks if this sample:variant was already decoded. */
-  emitCachedWaveform(sound: string, variant: number): void {
-    const cached = this.waveforms.get(`${sound}:${variant}`);
-    if (cached !== undefined) {
-      this.cb.onWaveform?.(sound, variant, cached.peaks, cached.durationSecs);
-    }
-  }
-
-  /** Installs a local drag-and-drop audio file directly into the bank. */
-  async installLocalFile(sound: string, variant: number, bytes: ArrayBuffer): Promise<void> {
-    const clean =
-      sound
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "") || "local";
-    const v = Math.max(0, variant | 0);
-    await this.installDecoded(clean, v, bytes);
-    const prevCount = this.localNames.get(clean) ?? 0;
-    if (v + 1 > prevCount) this.localNames.set(clean, v + 1);
-  }
-
-  private async installDecoded(
-    sound: string,
-    variant: number,
-    raw: ArrayBuffer,
-    myEpoch = this.epoch,
-  ): Promise<void> {
-    const key = `${sound}:${variant}`;
-    const audioBuffer = await this.cb.decode(raw);
-    if (myEpoch !== this.epoch) return;
-    const { pcm, channels } = extractInterleaved(audioBuffer);
-    const durationSecs = audioBuffer.duration;
-    const sampleRate = audioBuffer.sampleRate;
-    const bytes = pcm.byteLength;
-    if (bytes > MAX_SINGLE_BYTES) throw new Error("size limit");
-
-    // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
-    const bins = 96;
-    const frames = Math.floor(pcm.length / channels);
-    const peaks = new Array<number>(bins).fill(0);
-    if (frames > 0) {
-      const step = frames / bins;
-      for (let b = 0; b < bins; b += 1) {
-        const f0 = Math.floor(b * step);
-        const f1 = Math.max(f0 + 1, Math.min(frames, Math.floor((b + 1) * step)));
-        let maxAbs = 0;
-        for (let k = f0 * channels; k < f1 * channels; k += 1) {
-          const m = Math.abs(pcm[k]);
-          if (m > maxAbs) maxAbs = m;
+      const variant = ((rawVariant % urls.length) + urls.length) % urls.length;
+      const key = beginLoad(sound, variant, urls[variant]);
+      if (key === null) return;
+      try {
+        const bytes = await fetchCapped(urls[variant], MAX_FETCH_BYTES);
+        if (myEpoch === epoch) {
+          await installDecoded(sound, variant, bytes.buffer as ArrayBuffer, myEpoch);
         }
-        peaks[b] = Math.min(255, Math.round(maxAbs * 255));
+      } catch (error) {
+        if (myEpoch === epoch) markFailed(sound, variant, key, errText(error));
       }
-    }
-
-    const ids = await this.stageAndCommit(
-      key,
-      sound,
-      variant,
-      bytes,
-      [{ sampleRate, channels, pcm }],
-      myEpoch,
-    );
-    if (ids === null) return;
-    const meta: ReadySampleMeta = {
-      sound,
-      variant,
-      id: ids[0],
-      durationSecs,
-      sampleRate,
-      channels,
-      bytes,
     };
-    this.readyMeta.set(key, meta);
-    this.cb.notifyWorkersReady(meta);
-    this.cb.onStatus(sound, variant, "ready");
-    if (this.waveforms.size >= 64) {
-      const oldest = this.waveforms.keys().next().value;
-      if (oldest !== undefined) this.waveforms.delete(oldest);
-    }
-    this.waveforms.set(key, { peaks, durationSecs });
-    this.cb.onWaveform?.(sound, variant, peaks, durationSecs);
-  }
 
-  clearAll(): void {
-    this.epoch += 1;
-    this.resident.clear();
-    this.readyMeta.clear();
-    this.readyFonts.clear();
-    this.waveforms.clear();
-    this.localNames.clear();
-    this.states.clear();
-    this.residentBytes = 0;
-    this.nextSlotId = 1;
-    this.freeSlotIds = [];
-    this.cb.clearWorkletSamples();
+    this.syncWorker = (): void => {
+      const batch: [string, number][] = [];
+      for (const [sound, urls] of catalog) batch.push([sound, urls.length]);
+      for (const [sound, files] of gmFonts) batch.push([sound, files.length]);
+      emitVariantsBatch(batch);
+      for (const meta of readyMeta.values()) cb.notifyWorkersReady(meta);
+      for (const font of readyFonts.values()) cb.notifyWorkersFontReady(font);
+    };
+
+    this.registerSpecs = async (specs: readonly SampleSpec[]): Promise<void> => {
+      for (const spec of specs) {
+        if (typeof spec.source === "string") {
+          const url = resolvePackShorthand(spec.source);
+          ingestFetched(url, await fetchManifest(url));
+        } else if (spec.source !== null && typeof spec.source === "object") {
+          ingestMap(spec.source as Record<string, unknown>, spec.baseUrl ?? "");
+        }
+      }
+    };
+
+    this.requestBatch = (items: readonly [string, number][]): void => {
+      for (const [sound, variant] of items) void ensureLoaded(sound, variant);
+    };
+
+    this.getCatalog = async (): Promise<SampleCatalogEntry[]> => {
+      await Promise.all([ensureDefaults(), ensureGmFonts()]);
+      const entries: SampleCatalogEntry[] = [];
+      for (const [name, count] of localNames) entries.push({ name, count, kind: "local" });
+      for (const [name, urls] of catalog) {
+        if (!localNames.has(name)) entries.push({ name, count: urls.length, kind: "sample" });
+      }
+      for (const [name, files] of gmFonts) {
+        entries.push({ name, count: Math.max(1, files.length), kind: "gm" });
+      }
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return entries;
+    };
+
+    this.emitCachedWaveform = (sound: string, variant: number): void => {
+      const cached = waveforms.get(`${sound}:${variant}`);
+      if (cached !== undefined) cb.onWaveform?.(sound, variant, cached.peaks, cached.durationSecs);
+    };
+
+    this.installLocalFile = async (
+      sound: string,
+      variant: number,
+      bytes: ArrayBuffer,
+    ): Promise<void> => {
+      const clean =
+        sound
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]/g, "") || "local";
+      const v = Math.max(0, variant | 0);
+      await installDecoded(clean, v, bytes);
+      const prevCount = localNames.get(clean) ?? 0;
+      if (v + 1 > prevCount) localNames.set(clean, v + 1);
+    };
+
+    this.clearAll = (): void => {
+      epoch += 1;
+      resident.clear();
+      readyMeta.clear();
+      readyFonts.clear();
+      waveforms.clear();
+      localNames.clear();
+      states.clear();
+      residentBytes = 0;
+      nextSlotId = 1;
+      freeSlotIds = [];
+      cb.clearWorkletSamples();
+    };
   }
 }

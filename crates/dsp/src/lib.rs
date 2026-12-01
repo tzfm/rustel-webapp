@@ -24,7 +24,7 @@ use rustel_web_wire::{
 static ALLOCATOR: TripwireAlloc = TripwireAlloc;
 
 pub const QUANTUM: usize = 128;
-pub const INBOX_RECORDS: usize = 128;
+pub const INBOX_RECORDS: usize = 64;
 pub const TELEMETRY_WORDS: usize = 8;
 
 pub const ACCEPTED: usize = 0;
@@ -36,7 +36,7 @@ pub const ROLE_CONFLICTS: usize = 5;
 pub const FLUSHED: usize = 6;
 pub const GENERATION: usize = 7;
 
-const RING_RECORDS: usize = 256;
+const RING_RECORDS: usize = 128;
 const DEFAULT_WEB_POLYPHONY: usize = 64;
 const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
@@ -65,6 +65,9 @@ pub struct DspLayout {
     pub out_r: *const f32,
     pub meters: *const f32,
     pub slot_mono: *const f32,
+    pub generation_offset: usize,
+    pub target_frame_offset: usize,
+    pub ui_visuals_offset: usize,
 }
 
 struct KWeightState {
@@ -796,6 +799,9 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
             out_r: ptr::null(),
             meters: ptr::null(),
             slot_mono: ptr::null(),
+            generation_offset: std::mem::offset_of!(WireEvent, generation),
+            target_frame_offset: std::mem::offset_of!(WireEvent, target_frame),
+            ui_visuals_offset: std::mem::offset_of!(WireEvent, ui_visuals),
         },
         baseline: Violations::capture(),
     });
@@ -1524,6 +1530,11 @@ mod tests {
         let mut event = canonical_event();
         copy(&event);
         assert_eq!(dsp_canonical_matches(), 1);
+        let raw = unsafe { std::slice::from_raw_parts(inbox.as_ptr(), layout.record_bytes) };
+        let read_u64 = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        assert_eq!(read_u64(layout.generation_offset), event.generation);
+        assert_eq!(read_u64(layout.target_frame_offset), event.target_frame);
+        assert_eq!(read_u64(layout.ui_visuals_offset), event.ui_visuals);
         event.cut = None;
         copy(&event);
         assert_eq!(dsp_canonical_matches(), 0);

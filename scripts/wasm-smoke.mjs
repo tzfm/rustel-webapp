@@ -19,7 +19,7 @@ const TURNS = 200;
 const DENSE_SECONDS = 12;
 const DENSE_RATES = [32, 64, 96, 128, 512];
 // Event records the glue stages for one render call, at most.
-const INBOX_RECORDS = 128;
+const INBOX_RECORDS = 64;
 // Words of the wire control block. The last one is the stop flag.
 const CONTROL_WORDS = 9;
 const PUBLISHED_WORDS = 8;
