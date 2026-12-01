@@ -2,11 +2,12 @@
 // zero-copy standby score holding (lazy transpiler on standby), and broadcast
 // helpers for samples, scales, sliders, lanes, and MIDI CC.
 
-import type { FromFrame, Reason, ToFrame, TraceEvent } from "../protocol.ts";
+import type { FromFrame, Reason, ToFrame } from "../protocol.ts";
 import { recoveryText } from "../protocol.ts";
 import {
   type Bridge,
   bridgeBytes,
+  errText,
   handOver,
   initMixerDefaults,
   isPlaying,
@@ -34,13 +35,13 @@ export interface Parts {
   onSampleSpecs: (specs: SampleSpec[]) => void;
   onSampleRequests: (items: [string, number][]) => void;
   onSliderBindings: (bindings: SliderBindings) => void;
-  onTraces: (events: TraceEvent[]) => void;
   onWorkerStarted: (postToOne: (msg: ToWorker) => void) => void;
 }
 
 export interface Opened {
   buffer: SharedArrayBuffer;
   bridge: Bridge;
+  mixerState: Int32Array;
   recordBytes: number;
   canonical: Uint8Array;
   post: (message: ToPlaying) => Promise<void>;
@@ -63,10 +64,6 @@ interface Slot {
   settled: Promise<void>;
   second: boolean;
   waiting: Map<string | number, Waiter>;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export async function openPair(parts: Parts): Promise<Opened> {
@@ -187,7 +184,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         break;
       }
       case "traces":
-        if (slot === active) parts.onTraces(data.events);
+        if (slot === active) send(data);
         break;
       case "sampleRequests":
         if (slot === active) parts.onSampleRequests(data.items);
@@ -239,7 +236,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         failed(slot, "trap", error);
       }
     } catch (error) {
-      failed(slot, "trap", errorText(error));
+      failed(slot, "trap", errText(error));
     }
   }
 
@@ -273,7 +270,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         if (text !== null) await hold(slot, text, transpiled);
         else slot.second = false;
       } catch (error) {
-        failed(slot, "death", errorText(error));
+        failed(slot, "death", errText(error));
       }
     })();
   }
@@ -324,7 +321,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
       .catch((error) => {
         fatalDead = true;
         clearInterval(watchTimer);
-        send({ type: "fatal", error: errorText(error) });
+        send({ type: "fatal", error: errText(error) });
       })
       .finally(() => {
         recovering = undefined;
@@ -349,7 +346,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
   const { recordBytes, canonical } = (await layout) as Extract<FromWorker, { type: "layout" }>;
   buffer = new SharedArrayBuffer(bridgeBytes(recordBytes));
   bridge = openBridge(buffer, recordBytes);
-  initMixerDefaults(bridge);
+  const mixerState = initMixerDefaults(bridge);
   setStop(bridge, true);
   handOver(bridge, 0, first.id);
   await ask(first, "ready", { type: "attach", buffer, standby: false, owner: first.id });
@@ -367,6 +364,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
   return {
     buffer,
     bridge,
+    mixerState,
     recordBytes,
     canonical,
     async post(message) {

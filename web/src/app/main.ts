@@ -1598,6 +1598,8 @@ function sendScore(): void {
   show(task, text);
 }
 
+const focusedText = (): string => (activeEditor() ?? theEditor()).text();
+
 async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<void> {
   if (exporting.get()) return;
   exporting.set(true);
@@ -1606,7 +1608,7 @@ async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<v
     const reply = await ask((id) => ({
       type: "exportWav",
       id,
-      text: theEditor().text(),
+      text: focusedText(),
       seconds,
     }));
     if (reply.type === "wavReady") {
@@ -1623,7 +1625,7 @@ async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<v
 }
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
-  const text = (activeEditor() ?? theEditor()).text();
+  const text = focusedText();
   const label = extractScoreTitle(text) ?? activeScene().name;
   const msg = await import("./studio-tools.ts")
     .then((m) => m.shareScore(text, label, asMarkdown))

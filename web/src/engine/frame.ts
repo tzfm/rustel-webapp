@@ -9,6 +9,7 @@ import {
   type Bridge,
   bitsFloat,
   controlGeneration,
+  errText,
   floatBits,
   isStopped,
   liveControlPush,
@@ -17,7 +18,6 @@ import {
   MAX_ORBITS,
   MIXER,
   MIXER_SEQ,
-  MIXER_WORDS,
   MX_LIMIT_CEILING,
   MX_LIMIT_FLAGS,
   MX_MASTER,
@@ -90,21 +90,6 @@ interface Session {
   sendStereoTap: boolean;
 }
 
-interface Scratch {
-  telemetry: Int32Array;
-  position: Int32Array;
-  orbitPeaks: Int32Array;
-  orbitOut: number[];
-  audioTap: Float32Array;
-  audioTapL: Float32Array;
-  audioTapR: Float32Array;
-  slotTapBufs: Float32Array[];
-  idleFrames: number;
-  slotMap: Record<number, Float32Array>;
-  tick: () => void;
-  payload: Telemetry;
-}
-
 interface Started {
   context: AudioContext;
   ready: Promise<Session>;
@@ -139,10 +124,6 @@ function send(message: FromFrame, transfer?: Transferable[]): void {
 }
 
 const fin = (v: unknown, fb = 1): number => (Number.isFinite(v) ? (v as number) : fb);
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function next<T extends { type: string }>(target: MessagePort, type: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -238,17 +219,10 @@ async function bringUp(context: AudioContext): Promise<Session> {
       transpiler: transpilerModule,
       sampleRate: context.sampleRate,
       send,
-      onSampleSpecs(specs) {
-        void samples.registerSpecs(specs);
-      },
-      onSampleRequests(items) {
-        samples.requestBatch(items);
-      },
+      onSampleSpecs: (specs) => void samples.registerSpecs(specs),
+      onSampleRequests: samples.requestBatch,
       onSliderBindings(bindings) {
         if (sessionRef !== undefined) sessionRef.sliderBindings = bindings;
-      },
-      onTraces(events) {
-        send({ type: "traces", events });
       },
       onWorkerStarted(postToOne) {
         const scales = getLoadedScalesJson();
@@ -263,7 +237,7 @@ async function bringUp(context: AudioContext): Promise<Session> {
   ]);
   pairRef = pair;
 
-  const { buffer, bridge, recordBytes, canonical } = pair;
+  const { buffer, bridge, mixerState, recordBytes, canonical } = pair;
   const options: WorkletOptions = { module: dspModule, buffer, recordBytes };
   const node = new AudioWorkletNode(context, "renderer", {
     numberOfInputs: 0,
@@ -294,12 +268,6 @@ async function bringUp(context: AudioContext): Promise<Session> {
   }
   node.connect(context.destination);
 
-  const mixerState = new Int32Array(MIXER_WORDS);
-  const one = floatBits(1.0);
-  mixerState[MX_MASTER] = one;
-  for (let i = 0; i < MAX_ORBITS; i += 1) mixerState[MX_ORBITS + i] = one;
-  mixerState[MX_LIMIT_CEILING] = floatBits(-1.0);
-
   const session: Session = {
     context,
     pair,
@@ -313,39 +281,8 @@ async function bringUp(context: AudioContext): Promise<Session> {
   };
   sessionRef = session;
 
-  const orbitOut = new Array<number>(MAX_ORBITS).fill(0);
-  const scratch: Scratch = {
-    telemetry: new Int32Array(TELEMETRY_WORDS),
-    position: new Int32Array(POSITION_WORDS),
-    orbitPeaks: new Int32Array(ORBIT_PEAKS_WORDS),
-    orbitOut,
-    audioTap: new Float32Array(TAP_SEND_SAMPLES),
-    audioTapL: new Float32Array(TAP_SEND_SAMPLES),
-    audioTapR: new Float32Array(TAP_SEND_SAMPLES),
-    slotTapBufs: Array.from({ length: SLOT_TAP_MAX }, () => new Float32Array(SLOT_TAP_FRAMES)),
-    idleFrames: 0,
-    slotMap: {},
-    tick: () => pump(session, scratch),
-    payload: {
-      type: "telemetry",
-      isolated: crossOriginIsolated,
-      orbitPeaks: orbitOut,
-      ahead: 0,
-      playing: false,
-      cycle: null,
-      sampleBytes: 0,
-      reverbBytes: 0,
-      dspLoad: -1,
-      dspPeakLoad: -1,
-      dspMemBytes: 0,
-      peakL: 0,
-      peakR: 0,
-      lufs: -120,
-      auditionPeak: 0,
-    } as Telemetry,
-  };
   readySession = session;
-  pump(session, scratch);
+  startPump(session);
   return session;
 }
 
@@ -384,7 +321,7 @@ function start(): Started {
     ready.catch((error) => {
       started = readySession = undefined;
       void context.close().catch(() => undefined);
-      send({ type: "fatal", error: errorText(error) });
+      send({ type: "fatal", error: errText(error) });
     });
     started = { context, ready };
   }
@@ -437,7 +374,7 @@ async function ensureScalesInstalled(session: Session): Promise<void> {
     const json = await loadScalesJson();
     session.pair.broadcast({ type: "installScales", json });
   } catch (error) {
-    send({ type: "scalesStatus", loaded: false, error: errorText(error) });
+    send({ type: "scalesStatus", loaded: false, error: errText(error) });
   }
 }
 
@@ -569,26 +506,25 @@ async function handle(message: ToFrame): Promise<void> {
         break;
       case "mixer":
       case "visuals": {
+        const mx = session.mixerState;
         if (message.type === "mixer") {
-          session.mixerState[MX_MASTER] = floatBits(fin(message.master));
+          mx[MX_MASTER] = floatBits(fin(message.master));
           const orbits = Array.isArray(message.orbits) ? message.orbits : [];
           for (let i = 0; i < MAX_ORBITS; i += 1) {
-            session.mixerState[MX_ORBITS + i] = floatBits(fin(orbits[i]));
+            mx[MX_ORBITS + i] = floatBits(fin(orbits[i]));
           }
-          if (message.limitFlags !== undefined) {
-            session.mixerState[MX_LIMIT_FLAGS] = message.limitFlags | 0;
-          }
+          if (message.limitFlags !== undefined) mx[MX_LIMIT_FLAGS] = message.limitFlags | 0;
           if (message.limitCeiling !== undefined) {
-            session.mixerState[MX_LIMIT_CEILING] = floatBits(fin(message.limitCeiling, -1));
+            mx[MX_LIMIT_CEILING] = floatBits(fin(message.limitCeiling, -1));
           }
         } else {
-          session.mixerState[MX_VISUAL_LO] = message.maskLo | 0;
-          session.mixerState[MX_VISUAL_HI] = message.maskHi | 0;
-          session.mixerState[MX_TAP_NEEDED] = message.tap ? 1 : 0;
+          mx[MX_VISUAL_LO] = message.maskLo | 0;
+          mx[MX_VISUAL_HI] = message.maskHi | 0;
+          mx[MX_TAP_NEEDED] = message.tap ? 1 : 0;
           session.sendAudioTap = message.tap;
           session.sendStereoTap = message.stereo === true;
         }
-        lockWrite(session.bridge.words, MIXER_SEQ, MIXER, session.mixerState);
+        lockWrite(session.bridge.words, MIXER_SEQ, MIXER, mx);
         done();
         break;
       }
@@ -619,7 +555,7 @@ async function handle(message: ToFrame): Promise<void> {
         break;
     }
   } catch (error) {
-    send({ type: "failed", id: message.id, error: errorText(error) });
+    send({ type: "failed", id: message.id, error: errText(error) });
   }
 }
 
@@ -628,96 +564,113 @@ function readSeq(words: Int32Array, seq: number, at: number, into: Int32Array): 
   return false;
 }
 
-function pump(session: Session, scratch: Scratch): void {
-  const w = session.bridge.words;
-  const words = scratch.telemetry;
-  if (readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) {
-    const p = scratch.payload;
-    const frame = (words[T_QUANTA] >>> 0) * QUANTUM;
-    const sr = session.context.sampleRate;
-    let playing = 0;
-    if (readSeq(w, POSITION_SEQ, POSITION, scratch.position)) {
-      playing = isStopped(session.bridge) ? 0 : scratch.position[P_PLAYING];
-      const covered = wordsValue(scratch.position, P_COVERED);
-      p.ahead = playing === 0 ? 0 : Math.max(0, covered - frame);
-      p.playing = playing !== 0;
-      const anchorSecond = wordsFloat64(scratch.position, P_SECOND);
-      const anchorCycle = wordsFloat64(scratch.position, P_CYCLE);
-      const anchorCps = wordsFloat64(scratch.position, P_CPS);
-      if (
-        playing !== 0 &&
-        sr > 0 &&
-        Number.isFinite(anchorSecond + anchorCycle + anchorCps) &&
-        anchorCps > 0
-      ) {
-        p.cycle = anchorCycle + Math.max(0, frame / sr - anchorSecond) * anchorCps;
-      } else {
-        p.cycle = null;
-      }
-    }
-    if (
-      Atomics.load(w, ORBIT_PEAKS_SEQ) !== 0 &&
-      readSeq(w, ORBIT_PEAKS_SEQ, ORBIT_PEAKS, scratch.orbitPeaks)
-    ) {
-      const op = scratch.orbitPeaks;
-      for (let i = 0; i < MAX_ORBITS; i += 1) scratch.orbitOut[i] = bitsFloat(op[i]);
-      p.sampleBytes = op[OP_SAMPLE_BYTES] >>> 0;
-      p.reverbBytes = op[OP_REVERB_BYTES] >>> 0;
-      p.dspLoad = bitsFloat(op[OP_DSP_LOAD]);
-      p.dspPeakLoad = bitsFloat(op[OP_DSP_PEAK_LOAD]);
-      p.dspMemBytes = op[OP_DSP_MEM_BYTES] >>> 0;
-      p.peakL = bitsFloat(op[OP_PEAK_L]);
-      p.peakR = bitsFloat(op[OP_PEAK_R]);
-      p.lufs = bitsFloat(op[OP_LUFS]);
-      p.auditionPeak = bitsFloat(op[OP_AUDITION_PEAK]);
-      p.limitGr = bitsFloat(op[OP_LIMIT_GR]);
-    }
-    const peak = bitsFloat(words[T_PEAK]);
-    const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
-    scratch.idleFrames = isIdle ? scratch.idleFrames + 1 : 0;
-    // When idle/silent, throttle telemetry posts from 60 Hz down to ~7.5 Hz to save CPU.
-    if (!isIdle || scratch.idleFrames <= 4 || (scratch.idleFrames & 7) === 0) {
-      p.audio = session.context.state;
-      p.sampleRate = sr;
-      p.frame = frame;
-      p.generation = words[T_GENERATION] >>> 0;
-      p.accepted = words[T_ACCEPTED] >>> 0;
-      p.stale = words[T_STALE] >>> 0;
-      p.refused = words[T_REFUSED] >>> 0;
-      p.late = words[T_LATE] >>> 0;
-      p.ringRefused = words[T_RING_REFUSED] >>> 0;
-      p.roleConflicts = words[T_ROLE_CONFLICTS] >>> 0;
-      p.flushed = words[T_FLUSHED] >>> 0;
-      p.peak = peak;
-      if (!isIdle && session.sendAudioTap && !document.hidden) {
-        const includeStereo = session.sendStereoTap;
-        tapReadLatestStereo(
-          session.bridge,
-          scratch.audioTap,
-          includeStereo ? scratch.audioTapL : undefined,
-          includeStereo ? scratch.audioTapR : undefined,
-        );
-        p.audioTap = scratch.audioTap;
-        p.audioTapL = includeStereo ? scratch.audioTapL : undefined;
-        p.audioTapR = includeStereo ? scratch.audioTapR : undefined;
-        for (const k in scratch.slotMap) delete scratch.slotMap[k];
-        let hasSlots = false;
-        for (let k = 0; k < SLOT_TAP_MAX; k += 1) {
-          const slotId = Atomics.load(w, SLOT_TAP_IDS + k);
-          if (slotId < 0) continue;
-          const buf = scratch.slotTapBufs[k];
-          slotTapReadLatest(session.bridge, k, buf);
-          scratch.slotMap[slotId] = buf;
-          hasSlots = true;
+function startPump(session: Session): void {
+  const words = new Int32Array(TELEMETRY_WORDS);
+  const position = new Int32Array(POSITION_WORDS);
+  const orbitPeaks = new Int32Array(ORBIT_PEAKS_WORDS);
+  const orbitOut = new Array<number>(MAX_ORBITS).fill(0);
+  const audioTap = new Float32Array(TAP_SEND_SAMPLES);
+  const audioTapL = new Float32Array(TAP_SEND_SAMPLES);
+  const audioTapR = new Float32Array(TAP_SEND_SAMPLES);
+  const slotTapBufs = Array.from({ length: SLOT_TAP_MAX }, () => new Float32Array(SLOT_TAP_FRAMES));
+  let idleFrames = 0;
+  const slotMap: Record<number, Float32Array> = {};
+  const p = {
+    type: "telemetry",
+    isolated: crossOriginIsolated,
+    orbitPeaks: orbitOut,
+    ahead: 0,
+  } as Telemetry;
+
+  const tick = (): void => {
+    const w = session.bridge.words;
+    if (readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) {
+      const frame = (words[T_QUANTA] >>> 0) * QUANTUM;
+      const sr = session.context.sampleRate;
+      let playing = 0;
+      if (readSeq(w, POSITION_SEQ, POSITION, position)) {
+        playing = isStopped(session.bridge) ? 0 : position[P_PLAYING];
+        const covered = wordsValue(position, P_COVERED);
+        p.ahead = playing === 0 ? 0 : Math.max(0, covered - frame);
+        p.playing = playing !== 0;
+        const anchorSecond = wordsFloat64(position, P_SECOND);
+        const anchorCycle = wordsFloat64(position, P_CYCLE);
+        const anchorCps = wordsFloat64(position, P_CPS);
+        if (
+          playing !== 0 &&
+          sr > 0 &&
+          Number.isFinite(anchorSecond + anchorCycle + anchorCps) &&
+          anchorCps > 0
+        ) {
+          p.cycle = anchorCycle + Math.max(0, frame / sr - anchorSecond) * anchorCps;
+        } else {
+          p.cycle = null;
         }
-        p.slotTaps = hasSlots ? scratch.slotMap : undefined;
-      } else {
-        p.audioTap = p.audioTapL = p.audioTapR = p.slotTaps = undefined;
       }
-      send(p);
+      if (
+        Atomics.load(w, ORBIT_PEAKS_SEQ) !== 0 &&
+        readSeq(w, ORBIT_PEAKS_SEQ, ORBIT_PEAKS, orbitPeaks)
+      ) {
+        for (let i = 0; i < MAX_ORBITS; i += 1) orbitOut[i] = bitsFloat(orbitPeaks[i]);
+        p.sampleBytes = orbitPeaks[OP_SAMPLE_BYTES] >>> 0;
+        p.reverbBytes = orbitPeaks[OP_REVERB_BYTES] >>> 0;
+        p.dspLoad = bitsFloat(orbitPeaks[OP_DSP_LOAD]);
+        p.dspPeakLoad = bitsFloat(orbitPeaks[OP_DSP_PEAK_LOAD]);
+        p.dspMemBytes = orbitPeaks[OP_DSP_MEM_BYTES] >>> 0;
+        p.peakL = bitsFloat(orbitPeaks[OP_PEAK_L]);
+        p.peakR = bitsFloat(orbitPeaks[OP_PEAK_R]);
+        p.lufs = bitsFloat(orbitPeaks[OP_LUFS]);
+        p.auditionPeak = bitsFloat(orbitPeaks[OP_AUDITION_PEAK]);
+        p.limitGr = bitsFloat(orbitPeaks[OP_LIMIT_GR]);
+      }
+      const peak = bitsFloat(words[T_PEAK]);
+      const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
+      idleFrames = isIdle ? idleFrames + 1 : 0;
+      // When idle/silent, throttle telemetry posts from 60 Hz down to ~7.5 Hz to save CPU.
+      if (!isIdle || idleFrames <= 4 || (idleFrames & 7) === 0) {
+        p.audio = session.context.state;
+        p.sampleRate = sr;
+        p.frame = frame;
+        p.generation = words[T_GENERATION] >>> 0;
+        p.accepted = words[T_ACCEPTED] >>> 0;
+        p.stale = words[T_STALE] >>> 0;
+        p.refused = words[T_REFUSED] >>> 0;
+        p.late = words[T_LATE] >>> 0;
+        p.ringRefused = words[T_RING_REFUSED] >>> 0;
+        p.roleConflicts = words[T_ROLE_CONFLICTS] >>> 0;
+        p.flushed = words[T_FLUSHED] >>> 0;
+        p.peak = peak;
+        if (!isIdle && session.sendAudioTap && !document.hidden) {
+          const includeStereo = session.sendStereoTap;
+          tapReadLatestStereo(
+            session.bridge,
+            audioTap,
+            includeStereo ? audioTapL : undefined,
+            includeStereo ? audioTapR : undefined,
+          );
+          p.audioTap = audioTap;
+          p.audioTapL = includeStereo ? audioTapL : undefined;
+          p.audioTapR = includeStereo ? audioTapR : undefined;
+          for (const k in slotMap) delete slotMap[k];
+          let hasSlots = false;
+          for (let k = 0; k < SLOT_TAP_MAX; k += 1) {
+            const slotId = Atomics.load(w, SLOT_TAP_IDS + k);
+            if (slotId < 0) continue;
+            const buf = slotTapBufs[k];
+            slotTapReadLatest(session.bridge, k, buf);
+            slotMap[slotId] = buf;
+            hasSlots = true;
+          }
+          p.slotTaps = hasSlots ? slotMap : undefined;
+        } else {
+          p.audioTap = p.audioTapL = p.audioTapR = p.slotTaps = undefined;
+        }
+        send(p);
+      }
     }
-  }
-  if (!halted && session.context.state !== "closed") requestAnimationFrame(scratch.tick);
+    if (!halted && session.context.state !== "closed") requestAnimationFrame(tick);
+  };
+  tick();
 }
 
 addEventListener("message", (event: MessageEvent<ToFrame>) => {

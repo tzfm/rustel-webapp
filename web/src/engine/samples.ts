@@ -5,6 +5,7 @@
 // AudioWorklet, and enforces a 24 MiB LRU resident memory ceiling.
 
 import type { SampleCatalogEntry } from "../protocol.ts";
+import { errText } from "./bridge.ts";
 import type { SampleSpec } from "./score/names.ts";
 
 /** Hard resident PCM memory ceiling across all loaded samples and soundfonts (24 MiB). */
@@ -105,7 +106,7 @@ const DEFAULT_PACKS: readonly string[] = [
   `${DOUGH}vcsl.json`,
 ];
 const decoder = new TextDecoder();
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const SIMPLE_REL_RE = /^[A-Za-z0-9_][A-Za-z0-9._/% -]*$/;
 
 /** Rejects non-HTTPS, credentials, localhost, and raw IP literals. */
 export function isAllowedSampleUrl(raw: string): boolean {
@@ -159,7 +160,7 @@ export function resolvePackShorthand(spec: string): string {
   if (!spec.startsWith("github:")) return spec;
   const [owner, repo, branch = "main", ...tail] = spec.slice(7).replace(/^\/+/, "").split("/");
   return owner && repo
-    ? `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${tail.join("/") || "strudel.json"}`
+    ? `${GH}${owner}/${repo}/${branch}/${tail.join("/") || "strudel.json"}`
     : spec;
 }
 
@@ -341,17 +342,35 @@ export class SampleManager {
       }
     };
 
-    const ingestMap = (map: Record<string, unknown>, fallbackBase: string): void => {
+    const ingestMap = (
+      map: Record<string, unknown>,
+      fallbackBase: string,
+      outBatch?: Map<string, number>,
+    ): void => {
       const base = typeof map._base === "string" ? map._base : fallbackBase;
-      const batch: [string, number][] = [];
+      const fastBase =
+        base !== "" && !base.includes("?") && !base.includes("#") && isAllowedSampleUrl(base)
+          ? base.endsWith("/")
+            ? base
+            : `${base}/`
+          : "";
+      const target = outBatch ?? new Map<string, number>();
       for (const [key, value] of Object.entries(map)) {
         if (key.startsWith("_")) continue;
         const list: string[] = [];
         const add = (item: unknown) => {
-          if (typeof item === "string") {
-            const u = joinUrl(base, item);
-            if (isAllowedSampleUrl(u)) list.push(u);
+          if (typeof item !== "string") return;
+          if (
+            fastBase !== "" &&
+            SIMPLE_REL_RE.test(item) &&
+            !item.includes("/.") &&
+            !item.includes("//")
+          ) {
+            list.push(fastBase + (item.includes(" ") ? item.replace(/ /g, "%20") : item));
+            return;
           }
+          const u = joinUrl(base, item);
+          if (isAllowedSampleUrl(u)) list.push(u);
         };
         if (typeof value === "string") {
           add(value);
@@ -362,22 +381,28 @@ export class SampleManager {
         }
         if (list.length > 0) {
           catalog.set(key, list);
-          batch.push([key, list.length]);
+          target.set(key, list.length);
         }
       }
-      emitVariantsBatch(batch);
+      if (outBatch === undefined) emitVariantsBatch([...target]);
     };
 
-    const ingestFetched = (url: string, json: Record<string, unknown> | null): void => {
-      if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1));
+    const ingestFetched = (
+      url: string,
+      json: Record<string, unknown> | null,
+      outBatch?: Map<string, number>,
+    ): void => {
+      if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1), outBatch);
     };
 
     const ensureDefaults = (): Promise<void> => {
       if (defaultsPromise === null) {
-        defaultsPromise = Promise.all(DEFAULT_PACKS.map((u) => fetchManifest(u))).then((maps) => {
+        defaultsPromise = Promise.all(DEFAULT_PACKS.map(fetchManifest)).then((maps) => {
+          const merged = new Map<string, number>();
           maps.forEach((m, i) => {
-            ingestFetched(DEFAULT_PACKS[i], m);
+            ingestFetched(DEFAULT_PACKS[i], m, merged);
           });
+          emitVariantsBatch([...merged]);
           if (fetchedManifests.size === 0) defaultsPromise = null;
         });
       }
@@ -538,9 +563,11 @@ export class SampleManager {
         for (let b = 0; b < bins; b += 1) {
           const f0 = Math.floor(b * step);
           const f1 = Math.max(f0 + 1, Math.min(frames, Math.floor((b + 1) * step)));
+          const stride = Math.max(1, (f1 - f0) >> 6) * channels;
           let maxAbs = 0;
-          for (let k = f0 * channels; k < f1 * channels; k += 1) {
-            const m = Math.abs(pcm[k]);
+          for (let k = f0 * channels; k < f1 * channels; k += stride) {
+            let m = Math.abs(pcm[k]);
+            if (channels === 2) m = Math.max(m, Math.abs(pcm[k + 1]));
             if (m > maxAbs) maxAbs = m;
           }
           peaks[b] = Math.min(255, Math.round(maxAbs * 255));

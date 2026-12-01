@@ -135,17 +135,15 @@ export function openBridge(buffer: SharedArrayBuffer, recordBytes: number): Brid
 }
 
 /** Initializes mixer defaults (master = 1.0, all orbits = 1.0) and clears slot tap IDs. */
-export function initMixerDefaults(bridge: Bridge): void {
+export function initMixerDefaults(bridge: Bridge): Int32Array {
   const defaults = new Int32Array(MIXER_WORDS);
   const one = floatBits(1.0);
   defaults[MX_MASTER] = one;
   for (let i = 0; i < MAX_ORBITS; i += 1) defaults[MX_ORBITS + i] = one;
-  defaults[MX_VISUAL_LO] = 0;
-  defaults[MX_VISUAL_HI] = 0;
-  defaults[MX_LIMIT_FLAGS] = 0;
   defaults[MX_LIMIT_CEILING] = floatBits(-1.0);
   lockWrite(bridge.words, MIXER_SEQ, MIXER, defaults);
   for (let i = 0; i < SLOT_TAP_MAX; i += 1) Atom.store(bridge.words, SLOT_TAP_IDS + i, -1);
+  return defaults;
 }
 
 export function setStop(bridge: Bridge, stopped: boolean): void {
@@ -392,3 +390,5 @@ export function slotTapReadLatest(bridge: Bridge, slotIdx: number, out: Float32A
     out.set(src.subarray(base, base + (frames - first)), first);
   }
 }
+
+export const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));

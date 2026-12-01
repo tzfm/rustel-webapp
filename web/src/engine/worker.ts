@@ -19,6 +19,7 @@ import {
   CONTROL_WORDS,
   countTurn,
   enter,
+  errText,
   isStopped,
   leave,
   lockWrite,
@@ -245,10 +246,6 @@ function send(message: FromWorker, transfer?: Transferable[]): void {
   }
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 async function policyHolds(): Promise<boolean> {
   try {
     await import(PROBE);
@@ -273,7 +270,7 @@ function refusal(): string | null {
     requireLockdown(scope);
     return null;
   } catch (error) {
-    return errorText(error);
+    return errText(error);
   }
 }
 
@@ -286,6 +283,10 @@ function writeScratchStr(
   text: string,
   target: Pick<EngineExports, "engine_scratch" | "memory"> = engine,
 ): number {
+  if (target === engine && text.length <= 256) {
+    const cap = text.length * 3;
+    return encoder.encodeInto(text, bytesAt(engine.engine_scratch(cap), cap)).written;
+  }
   const bytes = encoder.encode(text);
   const ptr = target.engine_scratch(bytes.length);
   new Uint8Array(target.memory.buffer, ptr, bytes.length).set(bytes);
@@ -639,7 +640,7 @@ function retryAudition(sound: string): void {
 function crash(error: unknown): void {
   stopTurns();
   phase = "dead";
-  send({ type: "fatal", error: errorText(error) });
+  send({ type: "fatal", error: errText(error) });
 }
 
 function runFast(message: ToWorker): boolean {
@@ -696,15 +697,23 @@ async function handle(message: ToWorker): Promise<void> {
     case "sampleVariantsBatch": {
       const entries = message.entries;
       for (let i = 0; i < entries.length; i += 1) {
-        const len = writeScratchStr(entries[i][0]);
-        engine.engine_set_sample_variants(len, entries[i][1]);
+        engine.engine_set_sample_variants(writeScratchStr(entries[i][0]), entries[i][1]);
       }
       break;
     }
     case "sampleReady": {
       const m = message.meta;
-      const len = writeScratchStr(m.sound);
-      engine.engine_register_sample(len, m.variant, m.id, m.durationSecs, 0, 0, 0, 0, 0);
+      engine.engine_register_sample(
+        writeScratchStr(m.sound),
+        m.variant,
+        m.id,
+        m.durationSecs,
+        0,
+        0,
+        0,
+        0,
+        0,
+      );
       retryAudition(m.sound);
       break;
     }
@@ -723,15 +732,13 @@ async function handle(message: ToWorker): Promise<void> {
           z.hasLoop ? 1 : 0,
         );
       }
-      const len = writeScratchStr(f.sound);
-      engine.engine_commit_font(len, f.variant);
+      engine.engine_commit_font(writeScratchStr(f.sound), f.variant);
       retryAudition(f.sound);
       break;
     }
     case "sampleState": {
-      const len = writeScratchStr(message.sound);
       const code = message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0;
-      engine.engine_set_sample_state(len, message.variant, code);
+      engine.engine_set_sample_state(writeScratchStr(message.sound), message.variant, code);
       break;
     }
     case "clearSamples":

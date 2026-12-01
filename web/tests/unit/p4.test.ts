@@ -746,6 +746,90 @@ describe("SampleManager waveform preview", () => {
     );
   });
 
+  test("fast-path manifest ingestion resolves relative URLs safely and rejects unsafe schemes/hosts", async () => {
+    const batches: [string, number][][] = [];
+    let largePeaks: number[] = [];
+    const sm = new SampleManager({
+      decode: async () =>
+        ({
+          length: 240_000,
+          numberOfChannels: 2,
+          sampleRate: 48_000,
+          duration: 5,
+          getChannelData: (ch: number) => {
+            const a = new Float32Array(240_000);
+            for (let i = 0; i < 240_000; i += 1) a[i] = Math.sin(i * 0.05) * (ch === 0 ? 0.4 : 0.9);
+            return a;
+          },
+        }) as unknown as AudioBuffer,
+      installToWorklet() {
+        return Promise.resolve(true);
+      },
+      evictFromWorklet() {},
+      clearWorkletSamples() {},
+      notifyWorkersVariantsBatch(entries) {
+        batches.push(entries);
+      },
+      notifyWorkersReady() {},
+      notifyWorkersFontReady() {},
+      notifyWorkersState() {},
+      onStatus() {},
+      onWaveform(_s, _v, p) {
+        largePeaks = p;
+      },
+    });
+    await sm.registerSpecs([
+      {
+        source: {
+          _base: "https://example.com/samples",
+          ok: [
+            "bd/kick01.wav",
+            "bd/kick 02.wav",
+            "bd/kick%2003.wav",
+            "https://cdn.example.com/hat.wav",
+          ],
+          blocked: [
+            "http://example.com/insecure.wav",
+            "https://localhost/local.wav",
+            "https://127.0.0.1/ip.wav",
+            "https://user:pass@example.com/cred.wav",
+            "//127.0.0.1/proto-rel.wav",
+          ],
+        },
+      },
+    ]);
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0], [["ok", 4]]);
+
+    const fetchedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: URL | RequestInfo) => {
+      fetchedUrls.push(String(input));
+      throw new Error("stubbed");
+    }) as typeof fetch;
+    try {
+      sm.requestBatch([
+        ["ok", 1],
+        ["ok", 2],
+      ]);
+      await Promise.resolve();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    assert.deepEqual(fetchedUrls, [
+      "https://example.com/samples/bd/kick%2002.wav",
+      "https://example.com/samples/bd/kick%2003.wav",
+    ]);
+
+    // Large stereo sample uses strided 96-bin scan and still captures right-channel peaks accurately.
+    await sm.installLocalFile("piano", 0, new ArrayBuffer(16));
+    assert.equal(largePeaks.length, 96);
+    assert.ok(
+      Math.max(...largePeaks) >= 220,
+      `expected >= 220 peak, got ${Math.max(...largePeaks)}`,
+    );
+  });
+
   test("lookupSignatureDoc derives signature from paramDocs when params array is omitted", () => {
     const refMap = new Map([
       [
