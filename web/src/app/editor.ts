@@ -506,7 +506,8 @@ export function createEditor(options: EditorOptions): Editor {
 
   const touchNative =
     typeof matchMedia === "function" &&
-    (matchMedia("(pointer: coarse)").matches || matchMedia("(hover: none)").matches);
+    (matchMedia("(pointer: coarse)").matches ||
+      (navigator.maxTouchPoints > 0 && matchMedia("(hover: none)").matches));
   const frame = mk("div", touchNative ? "ed-root ed-wrap ed-touch" : "ed-root ed-wrap");
   const viewport = mk("div", "ed-viewport");
   const scroller = mk("div", "ed-scroller");

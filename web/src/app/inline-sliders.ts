@@ -682,7 +682,8 @@ export class InlineSliderManager {
     slidersBar.replaceChildren();
     const touchOnly =
       typeof matchMedia === "function" &&
-      (matchMedia("(pointer: coarse)").matches || matchMedia("(hover: none)").matches);
+      (matchMedia("(pointer: coarse)").matches ||
+        (navigator.maxTouchPoints > 0 && matchMedia("(hover: none)").matches));
     slidersBar.hidden = sliders.length === 0 || (!touchOnly && window.innerWidth > 720);
     for (const w of sliders) {
       const min = w.min ?? 0;
