@@ -37,6 +37,7 @@ const FILL_SLICE_SECS: f64 = 0.05;
 const INITIAL_FILL_EVENT_CAP: usize = 96;
 const CATCHUP_FILL_EVENT_CAP: usize = 192;
 pub const SEND_BUDGET: usize = 1984;
+const PENDING_CAP: usize = RECORD_CAPACITY;
 const MAX_HELD_ACTIVE: usize = rustel_audio::MAX_ACTIVE_VOICES;
 const SAMPLE_VOICE_SECS: f64 = 0.3;
 const FIRST_REACH_SECS: f64 = 0.5;
@@ -94,6 +95,7 @@ struct Engine {
     generation: u64,
     generation_base: u64,
     pending: VecDeque<WireEvent>,
+    pending_dirty: bool,
     audition_pending: VecDeque<WireEvent>,
     audition_epoch: u64,
     audition_onset_id: u64,
@@ -102,6 +104,7 @@ struct Engine {
     catalog: SampleCatalog,
     needs_fill: bool,
     traces_enabled: bool,
+    events_scratch: Vec<Event>,
     trace_scratch: Vec<ScheduleTraceEvent>,
     trace_json: String,
     last_query_error: Option<String>,
@@ -271,6 +274,7 @@ impl Engine {
         self.scheduler.rebase_start_anchor(first_onset);
         self.anchor = (first_onset, 0.0);
         self.pending.clear();
+        self.pending_dirty = false;
         self.held.clear();
         self.last_query_error = None;
         self.state = PlaybackState::Playing {
@@ -296,6 +300,9 @@ impl Engine {
         let (second, cycle) = self.anchor;
         self.scheduler.rebase_anchor_from(second, cycle, edge);
         self.held.retain(|(onset, _)| *onset < takeover);
+        if !self.pending.is_empty() {
+            self.pending_dirty = true;
+        }
         let prev_covered = match self.state {
             PlaybackState::Playing { covered, .. } => covered,
             PlaybackState::Stopped => 0,
@@ -325,6 +332,7 @@ impl Engine {
         self.cps = cps;
         self.anchor = (second, cycle);
         self.pending.clear();
+        self.pending_dirty = false;
         if self.position[10] != 0 {
             let takeover = covered.max(frame.saturating_add(LEAD_FRAMES));
             let edge = onset_frame_edge(takeover, self.sample_rate);
@@ -342,7 +350,71 @@ impl Engine {
         i32::try_from(self.engine_generation()).unwrap_or(i32::MAX)
     }
 
-    fn fill(&mut self, frame: u64) {
+    fn prune_pending(&mut self) {
+        if !self.pending_dirty {
+            return;
+        }
+        self.pending_dirty = false;
+        if !self.pending.is_empty() {
+            let (generation, takeover) = (self.engine_generation(), self.state.takeover_frame());
+            self.pending
+                .retain(|event| event.generation == generation || event.target_frame < takeover);
+        }
+    }
+
+    fn prune_held(&mut self, frame: u64) {
+        if self.held.is_empty() {
+            return;
+        }
+        let mut active = 0usize;
+        self.held.retain(|(onset, end)| {
+            if *end <= frame {
+                return false;
+            }
+            if *onset <= frame {
+                active += 1;
+            }
+            true
+        });
+        if active > MAX_HELD_ACTIVE {
+            let mut excess = active - MAX_HELD_ACTIVE;
+            self.held.retain(|(onset, _)| {
+                if *onset <= frame && excess > 0 {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn drain_queued(&mut self, max_out: usize) -> usize {
+        if max_out == 0 {
+            return 0;
+        }
+        let mut written = 0usize;
+        while written < max_out {
+            let Some(event) = self.audition_pending.pop_front() else {
+                break;
+            };
+            self.records[written].write(event);
+            written += 1;
+        }
+        if !self.pending.is_empty() && written < max_out {
+            let room = SEND_BUDGET.saturating_sub(self.held.len());
+            let score_count = (max_out - written).min(room).min(self.pending.len());
+            for event in self.pending.drain(..score_count) {
+                self.held
+                    .push((event.target_frame, voice_end(&event, self.sample_rate)));
+                self.records[written].write(event);
+                written += 1;
+            }
+        }
+        written
+    }
+
+    fn fill_into(&mut self, frame: u64, written: &mut usize, max_out: usize) {
         let PlaybackState::Playing {
             takeover_frame,
             reach,
@@ -351,12 +423,16 @@ impl Engine {
         else {
             return;
         };
+        if self.pending.len() >= PENDING_CAP
+            || self.held.len().saturating_add(self.pending.len()) >= SEND_BUDGET
+        {
+            return;
+        }
         let now = frame as f64 / f64::from(self.sample_rate);
         let through = now + reach;
         if !self.needs_fill
             && reach >= HORIZON_SECS
-            && (self.queried_secs() >= through - REFILL_BATCH_SECS
-                || self.pending.len() >= SEND_BUDGET)
+            && self.queried_secs() >= through - REFILL_BATCH_SECS
         {
             return;
         }
@@ -364,13 +440,26 @@ impl Engine {
         self.clock.set(now);
         self.scheduler.set_horizon(reach);
         let max_slice_cycles = (FILL_SLICE_SECS * self.cps).max(0.001);
-        let event_cap = if self.queried_secs() < now + 0.15 {
+        let base_cap = if self.queried_secs() < now + 0.15 {
             INITIAL_FILL_EVENT_CAP
         } else {
             CATCHUP_FILL_EVENT_CAP
         };
+        let budget_room =
+            SEND_BUDGET.saturating_sub(self.held.len().saturating_add(self.pending.len()));
+        let pending_room = PENDING_CAP.saturating_sub(self.pending.len());
+        let direct_room = if self.pending.is_empty() {
+            max_out.saturating_sub(*written)
+        } else {
+            0
+        };
+        let event_cap = base_cap
+            .min(budget_room)
+            .min(pending_room.saturating_add(direct_room))
+            .max(1);
         let mut tick_status = TickStatus::HorizonFull;
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.events_scratch);
+        events.clear();
         let mut hit_cap = false;
         rustel_core::with_callback_host(&binding::host::HOST, || {
             loop {
@@ -382,7 +471,11 @@ impl Engine {
                     self.scheduler.tick(&self.clock)
                 };
                 let mut batch = self.scheduler.drain_through(&self.clock, through);
-                events.append(&mut batch);
+                if events.is_empty() && batch.capacity() >= events.capacity() {
+                    events = batch;
+                } else {
+                    events.append(&mut batch);
+                }
                 if tick_status != TickStatus::Filled || self.queried_secs() >= through - 1e-6 {
                     break;
                 }
@@ -447,7 +540,9 @@ impl Engine {
             covered: queried.max(takeover_frame),
             reach: next_reach,
         };
-        for event in events {
+        let mut reserved_overflow = false;
+        let mut iter = events.drain(..);
+        while let Some(event) = iter.next() {
             match audio_event(
                 &event,
                 self.sample_rate,
@@ -455,64 +550,36 @@ impl Engine {
                 self.generation_base,
                 &self.catalog,
             ) {
-                Ok(record) => self.pending.push_back(record),
+                Ok(record) => {
+                    if self.pending.is_empty()
+                        && *written < max_out
+                        && self.held.len() < SEND_BUDGET
+                    {
+                        self.held
+                            .push((record.target_frame, voice_end(&record, self.sample_rate)));
+                        self.records[*written].write(record);
+                        *written += 1;
+                    } else {
+                        if !reserved_overflow {
+                            reserved_overflow = true;
+                            let needed = 1 + iter.len();
+                            if self.pending.capacity() == 0 {
+                                self.pending.reserve_exact(PENDING_CAP.max(needed));
+                            } else if needed > self.pending.capacity() - self.pending.len() {
+                                self.pending.reserve_exact(needed);
+                            }
+                        }
+                        self.pending.push_back(record);
+                    }
+                }
                 Err(_) => self
                     .layout
                     .refused
                     .set(self.layout.refused.get().wrapping_add(1)),
             }
         }
-    }
-
-    fn write_records(&mut self, free: usize, frame: u64) -> usize {
-        if !self.pending.is_empty() {
-            let (generation, takeover) = (self.engine_generation(), self.state.takeover_frame());
-            self.pending
-                .retain(|event| event.generation == generation || event.target_frame < takeover);
-        }
-        if !self.held.is_empty() {
-            self.held.retain(|(_, end)| *end > frame);
-            let active = self
-                .held
-                .iter()
-                .filter(|(onset, _)| *onset <= frame)
-                .count();
-            if active > MAX_HELD_ACTIVE {
-                let mut excess = active - MAX_HELD_ACTIVE;
-                self.held.retain(|(onset, _)| {
-                    if *onset <= frame && excess > 0 {
-                        excess -= 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-        }
-        self.turned = frame;
-        let max_out = free.min(RECORD_CAPACITY);
-        if max_out == 0 {
-            return 0;
-        }
-        let mut written = 0usize;
-        while written < max_out {
-            let Some(event) = self.audition_pending.pop_front() else {
-                break;
-            };
-            self.records[written].write(event);
-            written += 1;
-        }
-        if !self.pending.is_empty() && written < max_out {
-            let room = SEND_BUDGET.saturating_sub(self.held.len());
-            let score_count = (max_out - written).min(room).min(self.pending.len());
-            for event in self.pending.drain(..score_count) {
-                self.held
-                    .push((event.target_frame, voice_end(&event, self.sample_rate)));
-                self.records[written].write(event);
-                written += 1;
-            }
-        }
-        written
+        drop(iter);
+        self.events_scratch = events;
     }
 
     fn publish(&mut self) {
@@ -598,6 +665,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         generation: 0,
         generation_base: 0,
         pending: VecDeque::new(),
+        pending_dirty: false,
         audition_pending: VecDeque::new(),
         audition_epoch: 1,
         audition_onset_id: 1 << 60,
@@ -606,6 +674,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         catalog: SampleCatalog::default(),
         needs_fill: true,
         traces_enabled: true,
+        events_scratch: Vec::new(),
         trace_scratch: Vec::with_capacity(64),
         trace_json: String::new(),
         last_query_error: None,
@@ -707,6 +776,7 @@ pub extern "C" fn engine_stop() {
     if let Some(engine) = engine() {
         engine.state = PlaybackState::Stopped;
         engine.pending.clear();
+        engine.pending_dirty = false;
         engine.audition_pending.clear();
         engine.held.clear();
         engine.trace_json.clear();
@@ -717,11 +787,16 @@ pub extern "C" fn engine_stop() {
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
     let Some(engine) = engine() else { return 0 };
+    let frame_u64 = whole_frame(frame);
     engine.trace_json.clear();
+    engine.prune_pending();
+    engine.prune_held(frame_u64);
+    engine.turned = frame_u64;
+    let max_out = (free_records as usize).min(RECORD_CAPACITY);
+    let mut written = engine.drain_queued(max_out);
     if engine.state.is_playing() {
-        engine.fill(whole_frame(frame));
+        engine.fill_into(frame_u64, &mut written, max_out);
     }
-    let written = engine.write_records(free_records as usize, whole_frame(frame));
     engine.publish();
     engine.refresh_position();
     written as u32
@@ -1262,5 +1337,56 @@ mod tests {
             });
         });
         assert_eq!(TABLE.with_borrow(|t| t.live()), before);
+    }
+
+    #[test]
+    fn direct_emit_skips_pending_on_normal_scores_and_bounds_pending_under_dense_load() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
+        engine_set_cps(1.0, 0.0);
+        let normal = b"c3 e3 g3 c4";
+        unsafe { ptr::copy_nonoverlapping(normal.as_ptr(), layout.text, normal.len()) };
+        assert_eq!(engine_set_pattern(normal.len() as u32, 0, 0, 0.0), 0);
+        engine_play(0.0);
+        let mut total_normal = 0u32;
+        for turn in 0..100u64 {
+            total_normal += engine_turn((turn * 480) as f64, RECORD_CAPACITY as u32);
+        }
+        assert!(total_normal >= 8);
+        assert_eq!(
+            engine().unwrap().pending.capacity(),
+            0,
+            "normal scores should write directly into records without allocating pending"
+        );
+
+        // Ultra-dense score (~2,048 events/sec) saturates SEND_BUDGET; pending must stay bounded.
+        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine re-init");
+        engine_set_cps(16.0, 0.0);
+        let dense = b"c3*128";
+        unsafe { ptr::copy_nonoverlapping(dense.as_ptr(), layout.text, dense.len()) };
+        assert_eq!(engine_set_pattern(dense.len() as u32, 0, 0, 0.0), 0);
+        engine_play(0.0);
+        let mut max_pending_len = 0usize;
+        let mut max_pending_cap = 0usize;
+        let mut total_dense = 0u32;
+        for turn in 0..200u64 {
+            total_dense += engine_turn((turn * 480) as f64, RECORD_CAPACITY as u32);
+            let eng = engine().unwrap();
+            max_pending_len = max_pending_len.max(eng.pending.len());
+            max_pending_cap = max_pending_cap.max(eng.pending.capacity());
+        }
+        assert!(
+            total_dense > 3500,
+            "expected >3500 dense events, got {total_dense}"
+        );
+        assert!(
+            max_pending_len <= PENDING_CAP,
+            "pending len grew unbounded: {max_pending_len} > {PENDING_CAP}"
+        );
+        assert!(
+            max_pending_cap <= PENDING_CAP,
+            "pending capacity exceeded PENDING_CAP: {max_pending_cap} > {PENDING_CAP}"
+        );
+        assert_eq!(layout.refused.get(), 0);
     }
 }
