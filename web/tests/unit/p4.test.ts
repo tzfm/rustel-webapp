@@ -25,6 +25,7 @@ import {
   paintDiagnosticSquiggles,
   suggestClosest,
 } from "../../src/app/lint.ts";
+import { computeLogSpectrum, LOG_SPEC_BINS, VisualEngine } from "../../src/app/visuals.ts";
 import { SampleManager } from "../../src/engine/samples.ts";
 import type { WidgetInfo } from "../../src/protocol.ts";
 
@@ -1014,5 +1015,250 @@ describe("SampleManager waveform preview", () => {
       ["piano\0A0,C4,Fs4", 3],
       ["bd", 2],
     ]);
+  });
+
+  test("computeLogSpectrum isolates 100Hz bass and 4kHz tones cleanly with Hann 512-pt FFT", () => {
+    const sr = 48_000;
+    const bassTap = new Float32Array(2048);
+    const highTap = new Float32Array(2048);
+    for (let i = 0; i < bassTap.length; i += 1) {
+      bassTap[i] = Math.sin((2 * Math.PI * 100 * i) / sr) * 0.8;
+      highTap[i] = Math.sin((2 * Math.PI * 4000 * i) / sr) * 0.8;
+    }
+    const bins = new Float32Array(LOG_SPEC_BINS);
+    assert.equal(computeLogSpectrum(bassTap, bins, 0), true);
+    let bassLowMax = 0;
+    let bassHighMax = 0;
+    for (let b = 0; b < 14; b += 1) bassLowMax = Math.max(bassLowMax, bins[b]);
+    for (let b = 32; b < LOG_SPEC_BINS; b += 1) bassHighMax = Math.max(bassHighMax, bins[b]);
+    assert.ok(bassLowMax > 0.7, `expected strong 100Hz bass bin (>0.7), got ${bassLowMax}`);
+    assert.ok(bassHighMax < 0.05, `expected low HF leakage (<0.05), got ${bassHighMax}`);
+
+    assert.equal(computeLogSpectrum(highTap, bins, 0), true);
+    let hiLowMax = 0;
+    let hiBandMax = 0;
+    for (let b = 0; b < 14; b += 1) hiLowMax = Math.max(hiLowMax, bins[b]);
+    for (let b = 34; b < 56; b += 1) hiBandMax = Math.max(hiBandMax, bins[b]);
+    assert.ok(hiBandMax > 0.7, `expected strong 4kHz bin (>0.7), got ${hiBandMax}`);
+    assert.ok(hiLowMax < 0.05, `expected low LF leakage (<0.05), got ${hiLowMax}`);
+
+    // Short zero-padded fallback (256 samples) + peak-hold decay on silence
+    const shortTap = highTap.subarray(0, 256);
+    assert.equal(computeLogSpectrum(shortTap, bins, 0), true);
+    const peakBefore = Math.max(...bins);
+    assert.ok(peakBefore > 0.6, `expected short-tap peak > 0.6, got ${peakBefore}`);
+    assert.equal(computeLogSpectrum(new Float32Array(512), bins, 0.9), true);
+    const peakAfter = Math.max(...bins);
+    assert.ok(
+      Math.abs(peakAfter - peakBefore * 0.9) < 1e-4,
+      `expected 0.9 peak-hold decay: before=${peakBefore} after=${peakAfter}`,
+    );
+  });
+
+  test("InlineVizManager renders 64 log-FFT bass bars and compacts rolling events cleanly", () => {
+    const mgr = new InlineVizManager();
+    mgr.setSpectrumStyle("bars");
+    const lines = [
+      's("sine")._spectrum()',
+      'note("c3 e3 g3")._pianoroll()',
+      's("bd sd")._punchcard()',
+      'note("a3 c4 e4")._pitchwheel()',
+      'note("c4")._wordfall()',
+    ];
+    const src = lines.join("\n");
+    let pos = 0;
+    const types = ["_spectrum", "_pianoroll", "_punchcard", "_pitchwheel", "_wordfall"];
+    mgr.setWidgets(
+      types.map((wt, i) => {
+        const start = pos;
+        const end = pos + lines[i].length;
+        pos = end + 1;
+        return {
+          id: `c${i}`,
+          widget_type: wt,
+          from: start,
+          to: end,
+          call_from: start,
+          call_to: end,
+          index: i,
+          visual_slot: i,
+          value: null,
+          min: null,
+          max: null,
+          step: null,
+          label: null,
+          options: null,
+        };
+      }),
+      src,
+    );
+
+    // Push 1,400 monotonic events across 5 slots, then advance past >600 expired events to trigger compaction
+    const sr = 48_000;
+    const batch = Array.from({ length: 1400 }, (_, i) => ({
+      f: i * 500,
+      d: 1800,
+      g: 0.9,
+      n: 48 + (i % 24),
+      s: i % 2 === 0 ? "bd" : "sd",
+      v: 1 << (i % 5),
+      vh: 0,
+    }));
+    mgr.pushTraces(batch);
+    const bassTap = new Float32Array(2048);
+    for (let i = 0; i < bassTap.length; i += 1) {
+      bassTap[i] = Math.sin((2 * Math.PI * 100 * i) / sr) * 0.8;
+    }
+    // Frame 500_000 -> keepFrom = 332_000 -> ~660 expired events -> triggers head compaction
+    mgr.updateFrame(500_000, sr, bassTap, undefined);
+
+    const specRects: { x: number; w: number; h: number }[] = [];
+    const paintedCounts = new Map<string, number>();
+    const makeMockCanvas = (id: string) => {
+      const ctx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: "",
+        textAlign: "left",
+        textBaseline: "top",
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        beginPath() {},
+        closePath() {},
+        clip() {},
+        moveTo() {},
+        lineTo() {},
+        arc() {},
+        rect(x: number, _y: number, w: number, h: number) {
+          if (id === "c0" && w < 50) specRects.push({ x, w, h });
+        },
+        fill() {
+          paintedCounts.set(id, (paintedCounts.get(id) ?? 0) + 1);
+        },
+        stroke() {},
+        fillRect() {},
+        strokeRect() {},
+        fillText() {
+          paintedCounts.set(id, (paintedCounts.get(id) ?? 0) + 1);
+        },
+      };
+      return {
+        clientWidth: 320,
+        clientHeight: 80,
+        width: 320,
+        height: 80,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+    };
+    const canvases = new Map(types.map((_, i) => [`c${i}`, makeMockCanvas(`c${i}`)]));
+    mgr.paintEditorOverlay({
+      ctx: makeMockCanvas("overlay").getContext("2d") as CanvasRenderingContext2D,
+      width: 900,
+      height: 500,
+      gutterW: 40,
+      ox: 40,
+      oy: 0,
+      padX: 10,
+      padY: 6,
+      charW: 9,
+      lineH: 22,
+      lineCount: lines.length,
+      lineStart: () => 0,
+      lineText: (l) => lines[l] ?? "",
+      lineForOffset: () => 0,
+      visualCol: (_l, c) => c,
+      blockCanvas: (id) => canvases.get(id) ?? null,
+    });
+    assert.equal(specRects.length, LOG_SPEC_BINS);
+    const lowMax = Math.max(...specRects.slice(0, 14).map((r) => r.h));
+    const highMax = Math.max(...specRects.slice(32).map((r) => r.h));
+    assert.ok(lowMax > 55, `expected strong 100Hz inline spectrum bar (>55px), got ${lowMax}`);
+    assert.ok(highMax <= 4, `expected quiet high bins for 100Hz sine (<=4px), got ${highMax}`);
+    for (let i = 0; i < types.length; i += 1) {
+      assert.ok((paintedCounts.get(`c${i}`) ?? 0) > 0, `expected widget c${i} to paint`);
+    }
+  });
+
+  test("VisualEngine preserves highlights and all event modes across lazy head compaction", () => {
+    const drawnTexts: string[] = [];
+    let fills = 0;
+    const ctx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+      textBaseline: "top",
+      setTransform() {},
+      clearRect() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      closePath() {},
+      rect() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      fill() {
+        fills += 1;
+      },
+      stroke() {},
+      fillRect() {},
+      fillText(t: string) {
+        drawnTexts.push(t);
+      },
+    };
+    const cv = {
+      clientWidth: 640,
+      clientHeight: 200,
+      width: 640,
+      height: 200,
+      getContext: () => ctx,
+    } as unknown as HTMLCanvasElement;
+    const origWin = globalThis.window;
+    (globalThis as unknown as { window: unknown }).window = { devicePixelRatio: 1 };
+    try {
+      const vis = new VisualEngine(cv);
+      const sr = 48_000;
+      const src = 's("bd sd").note("c3 e3 g3")';
+      vis.pushTraces(
+        Array.from({ length: 1400 }, (_, i) => ({
+          f: i * 500,
+          d: 2000,
+          g: 0.8,
+          n: 48 + (i % 12),
+          s: i % 2 === 0 ? "bd" : "sd",
+          x: [3, 8],
+        })),
+      );
+      // Advance past >600 expired events to trigger head compaction
+      const now = 500_000;
+      vis.setMode("pianoroll");
+      vis.render(now, sr);
+      vis.setMode("punchcard");
+      vis.render(now, sr);
+      vis.setMode("pitchwheel");
+      vis.render(now, sr);
+      vis.setMode("wordfall");
+      vis.render(now, sr);
+      vis.setMode("events");
+      vis.render(now, sr);
+      const hl = vis.activeHighlights(now, src);
+      assert.ok(hl.length > 0, "expected active highlights after compaction");
+      assert.equal(hl[0].from, 3);
+      assert.equal(hl[0].to, 8);
+      assert.ok(fills > 10, `expected batched fills across modes, got ${fills}`);
+      assert.ok(
+        drawnTexts.includes("bd") && drawnTexts.includes("sd"),
+        "expected punchcard/events sound labels after compaction",
+      );
+    } finally {
+      (globalThis as unknown as { window: unknown }).window = origWin;
+    }
   });
 });

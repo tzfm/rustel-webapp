@@ -26,7 +26,9 @@ export function hasVisualSlot(ev: TraceEvent, slot: number): boolean {
 }
 
 const MAX_EVENTS = 6144;
+const COMPACT_HEAD = 512;
 const FFT_N = 512;
+export const LOG_SPEC_BINS = 64;
 const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const MIDI_NOTE_NAMES: readonly string[] = Array.from(
   { length: 128 },
@@ -189,7 +191,7 @@ function colorFor(ev: TraceEvent, palette: readonly string[]): string {
 }
 
 // Precomputed Hann window, bit-reversal, twiddle, log-spectrum bins, and pitchwheel trig tables.
-const SPEC_BINS = 64;
+const SPEC_BINS = LOG_SPEC_BINS;
 const SPEC_MAX_BIN = FFT_N / 2 - 1;
 const SPEC_INV_NORM_SQ = 1 / (FFT_N * 0.25 * (FFT_N * 0.25));
 const HANN = new Float32Array(FFT_N);
@@ -198,6 +200,8 @@ const COS_TAB = new Float32Array(FFT_N / 2);
 const SIN_TAB = new Float32Array(FFT_N / 2);
 const SPEC_F0 = new Uint16Array(SPEC_BINS);
 const SPEC_F1 = new Uint16Array(SPEC_BINS);
+const SHARED_FFT_RE = new Float32Array(FFT_N);
+const SHARED_FFT_IM = new Float32Array(FFT_N);
 const PC_COS = new Float32Array(12);
 const PC_SIN = new Float32Array(12);
 for (let i = 0; i < FFT_N; i += 1) {
@@ -234,6 +238,80 @@ const EMPTY_HIGHLIGHTS: readonly HighlightSpan[] = [];
 const TWO_PI = Math.PI * 2;
 const HALF_PI = Math.PI * 0.5;
 const SPEC_DB_SCALE = 10 / 72;
+
+/** Computes a 64-bin Hann-windowed 512-point radix-2 log-frequency spectrum into `outBins` ([0..1]).
+ * Shared by both docked/backdrop `VisualEngine` and inline/stage `InlineVizManager` (`_spectrum`/`spectrum`). */
+export function computeLogSpectrum(
+  audioTap: Float32Array | undefined,
+  outBins: Float32Array,
+  holdDecay = 0,
+): boolean {
+  if (audioTap === undefined || audioTap.length < 64) return false;
+  const re = SHARED_FFT_RE;
+  const im = SHARED_FFT_IM;
+  let invNormSq = SPEC_INV_NORM_SQ;
+  if (audioTap.length >= FFT_N) {
+    const startIdx = audioTap.length - FFT_N;
+    for (let i = 0; i < FFT_N; i += 1) {
+      re[BITREV[i]] = audioTap[startIdx + i] * HANN[i];
+      im[i] = 0;
+    }
+  } else {
+    // Zero-padded fallback for short synthetic taps (< 512 samples)
+    const len = audioTap.length;
+    const invDenom = len > 1 ? TWO_PI / (len - 1) : 0;
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < len; i += 1) {
+      const w = 0.5 * (1 - Math.cos(invDenom * i));
+      re[BITREV[i]] = audioTap[i] * w;
+    }
+    const halfSum = len * 0.25;
+    invNormSq = 1 / (halfSum * halfSum);
+  }
+  // Iterative radix-2 Cooley-Tukey FFT
+  for (let size = 2; size <= FFT_N; size <<= 1) {
+    const half = size >> 1;
+    const step = FFT_N / size;
+    for (let i = 0; i < FFT_N; i += size) {
+      for (let j = 0; j < half; j += 1) {
+        const k = j * step;
+        const wr = COS_TAB[k];
+        const wi = SIN_TAB[k];
+        const u = i + j;
+        const v = u + half;
+        const tr = wr * re[v] - wi * im[v];
+        const ti = wr * im[v] + wi * re[v];
+        re[v] = re[u] - tr;
+        im[v] = im[u] - ti;
+        re[u] += tr;
+        im[u] += ti;
+      }
+    }
+  }
+  const hasHold = holdDecay > 0;
+  for (let b = 0; b < SPEC_BINS; b += 1) {
+    const f0 = SPEC_F0[b];
+    const f1 = SPEC_F1[b];
+    let magSq = 0;
+    for (let k = f0; k < f1; k += 1) {
+      const rk = re[k];
+      const ik = im[k];
+      const sq = rk * rk + ik * ik;
+      if (sq > magSq) magSq = sq;
+    }
+    const normSq = magSq * invNormSq;
+    const raw = normSq > 1e-12 ? Math.log10(normSq) * SPEC_DB_SCALE + 1 : 0;
+    const db = raw > 0 ? raw : 0;
+    if (hasHold) {
+      const prev = outBins[b] * holdDecay;
+      outBins[b] = db > prev ? db : prev;
+    } else {
+      outBins[b] = db;
+    }
+  }
+  return true;
+}
 const ACTIVE_BG_CACHE = new Map<string, string>();
 const HL_COLOR_CACHE = new Map<string, string>();
 
@@ -263,6 +341,7 @@ export class VisualEngine {
   private cachedH = 0;
   private mode: VisualMode = "pianoroll";
   private events: TraceEvent[] = [];
+  private eventsHead = 0;
   private eventColors: string[] = [];
   private eventColorIdx: number[] = [];
   private eventLane: number[] = [];
@@ -275,9 +354,8 @@ export class VisualEngine {
   private midiDirty = true;
   private cachedMinMidi = 48;
   private cachedMaxMidi = 84;
+  private readonly midiHist = new Uint16Array(128);
   private cps = 0.5;
-  private fftRe = new Float32Array(FFT_N);
-  private fftIm = new Float32Array(FFT_N);
   private spectrumHold = new Float32Array(SPEC_BINS);
   private scopeEnv = 0;
   private theme: VizTheme = readVizTheme();
@@ -291,7 +369,7 @@ export class VisualEngine {
   private lastSource = "";
   private byteMap: Int32Array<ArrayBuffer> | null = null;
   private readonly laneMap = new Map<string, number>();
-  private lanesDirty = true;
+  private lanesAssignedTo = 0;
   private readonly hlBufs: [HighlightSpan[], HighlightSpan[]] = [[], []];
   private hlFlip = 0;
   private readonly rollIdlePal: number[][] = Array.from({ length: 8 }, () => []);
@@ -299,6 +377,7 @@ export class VisualEngine {
   private readonly rollIdle = new Map<string, number[]>();
   private readonly rollActive = new Map<string, number[]>();
   private readonly rollEdges: number[] = [];
+  private readonly wordPal: number[][] = Array.from({ length: 8 }, () => []);
   private readonly wordBuckets = new Map<string, number[]>();
   private readonly spiralIdlePal: number[][] = Array.from({ length: 8 }, () => []);
   private readonly spiralActivePal: number[][] = Array.from({ length: 8 }, () => []);
@@ -364,7 +443,7 @@ export class VisualEngine {
   refreshTheme(): void {
     this.theme = readVizTheme();
     this.resetWaterfall();
-    for (let i = 0; i < this.events.length; i += 1) {
+    for (let i = this.eventsHead; i < this.events.length; i += 1) {
       this.eventColors[i] = colorFor(this.events[i], this.theme.palette);
     }
   }
@@ -381,16 +460,18 @@ export class VisualEngine {
 
   clear(): void {
     this.events.length = 0;
+    this.eventsHead = 0;
     this.eventColors.length = 0;
     this.eventColorIdx.length = 0;
     this.eventLane.length = 0;
     this.laneMap.clear();
-    this.lanesDirty = true;
+    this.lanesAssignedTo = 0;
     for (let i = 0; i < 8; i += 1) {
       this.rollIdlePal[i].length = 0;
       this.rollActivePal[i].length = 0;
       this.spiralIdlePal[i].length = 0;
       this.spiralActivePal[i].length = 0;
+      this.wordPal[i].length = 0;
     }
     this.rollIdle.clear();
     this.rollActive.clear();
@@ -406,6 +487,7 @@ export class VisualEngine {
     this.midiDirty = true;
     this.cachedMinMidi = 48;
     this.cachedMaxMidi = 84;
+    this.midiHist.fill(0);
     this.spectrumHold.fill(0);
     this.scopeEnv = 0;
     this.resetWaterfall();
@@ -415,8 +497,27 @@ export class VisualEngine {
     }
   }
 
+  private compactEvents(): void {
+    const head = this.eventsHead;
+    if (head === 0) return;
+    const len = this.events.length;
+    const keep = len - head;
+    for (let i = 0; i < keep; i += 1) {
+      const src = head + i;
+      this.events[i] = this.events[src];
+      this.eventColors[i] = this.eventColors[src];
+      this.eventColorIdx[i] = this.eventColorIdx[src];
+    }
+    this.events.length = keep;
+    this.eventColors.length = keep;
+    this.eventColorIdx.length = keep;
+    this.eventsHead = 0;
+    this.laneMap.clear();
+    this.lanesAssignedTo = 0;
+    this.eventLane.length = 0;
+  }
+
   pushTraces(batch: readonly TraceEvent[]): void {
-    let added = false;
     const pal = this.theme.palette;
     for (let i = 0; i < batch.length; i += 1) {
       const ev = batch[i];
@@ -431,37 +532,49 @@ export class VisualEngine {
         continue;
       }
       if (ev.x !== undefined && ev.x.length >= 2) this.locCount += 1;
-      if (this.events.length > 0 && ev.f < this.lastEventFrame) this.eventsMonotonic = false;
+      if (this.events.length > this.eventsHead && ev.f < this.lastEventFrame) {
+        this.eventsMonotonic = false;
+      }
       this.lastEventFrame = ev.f;
       if (ev.d > this.maxEventDur) this.maxEventDur = ev.d;
-      if (ev.n !== undefined && !this.midiDirty) {
-        if (ev.n - 3 < this.cachedMinMidi) this.cachedMinMidi = Math.floor(ev.n - 3);
-        if (ev.n + 3 > this.cachedMaxMidi) this.cachedMaxMidi = Math.ceil(ev.n + 3);
+      if (ev.n !== undefined) {
+        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+        this.midiHist[rn] += 1;
+        if (!this.midiDirty) {
+          if (rn - 3 < this.cachedMinMidi) this.cachedMinMidi = rn - 3;
+          if (rn + 3 > this.cachedMaxMidi) this.cachedMaxMidi = rn + 3;
+        }
       }
       this.events.push(ev);
       const ci = colorIdxFor(ev, pal.length);
       this.eventColorIdx.push(ci);
       this.eventColors.push(ci >= 0 ? pal[ci] : (ev.c as string));
-      added = true;
     }
-    if (this.events.length > MAX_EVENTS && this.lastNowFrame > 0) {
+    if (this.events.length - this.eventsHead > MAX_EVENTS && this.lastNowFrame > 0) {
       this.prune(this.lastNowFrame, this.lastSampleRate);
     }
-    if (this.events.length > MAX_EVENTS) {
-      // Compact evenly across the buffer instead of chopping the front so dense
+    if (this.events.length - this.eventsHead > MAX_EVENTS) {
+      // Compact evenly across the active window instead of chopping the front so dense
       // 2s-ahead scores never evict playhead & recent-history events before nowFrame.
       let write = 0;
       let nextLocs = 0;
       let mono = true;
       let prevF = 0;
       let maxD = 0;
+      this.midiHist.fill(0);
+      const start = this.eventsHead;
       const len = this.events.length;
-      const keepEvery = Math.ceil(len / (MAX_EVENTS * 0.75));
-      for (let i = 0; i < len; i += keepEvery) {
+      const activeLen = len - start;
+      const keepEvery = Math.ceil(activeLen / (MAX_EVENTS * 0.75));
+      for (let i = start; i < len; i += keepEvery) {
         const ev = this.events[i];
         if (write > 0 && ev.f < prevF) mono = false;
         prevF = ev.f;
         if (ev.d > maxD) maxD = ev.d;
+        if (ev.n !== undefined) {
+          const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+          this.midiHist[rn] += 1;
+        }
         this.events[write] = ev;
         this.eventColors[write] = this.eventColors[i];
         this.eventColorIdx[write] = this.eventColorIdx[i];
@@ -471,19 +584,22 @@ export class VisualEngine {
       this.events.length = write;
       this.eventColors.length = write;
       this.eventColorIdx.length = write;
+      this.eventsHead = 0;
       this.locCount = nextLocs;
       this.eventsMonotonic = mono;
       this.lastEventFrame = prevF;
       this.maxEventDur = maxD;
       this.midiDirty = true;
+      this.laneMap.clear();
+      this.lanesAssignedTo = 0;
+      this.eventLane.length = 0;
     }
-    if (added) this.lanesDirty = true;
   }
 
   private firstEventAtOrAfter(minFrame: number): number {
-    if (!this.eventsMonotonic) return 0;
+    if (!this.eventsMonotonic) return this.eventsHead;
     const evs = this.events;
-    let lo = 0;
+    let lo = this.eventsHead;
     let hi = evs.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -493,34 +609,68 @@ export class VisualEngine {
     return lo;
   }
 
+  private lastEventAtOrBefore(maxFrame: number): number {
+    const len = this.events.length;
+    if (!this.eventsMonotonic) return len - 1;
+    const evs = this.events;
+    let lo = this.eventsHead;
+    let hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (evs[mid].f <= maxFrame) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  }
+
   prune(nowFrame: number, sampleRate: number): void {
     this.lastNowFrame = nowFrame;
     this.lastSampleRate = sampleRate;
     const keepFrom = nowFrame - sampleRate * 3.5;
-    let drop = 0;
-    while (drop < this.events.length) {
-      const ev = this.events[drop];
+    const len = this.events.length;
+    let head = this.eventsHead;
+    while (head < len) {
+      const ev = this.events[head];
       if (ev.f + ev.d >= keepFrom) break;
       if (ev.x !== undefined && ev.x.length >= 2) this.locCount -= 1;
-      drop += 1;
-    }
-    if (drop > 0) {
-      this.events.splice(0, drop);
-      this.eventColors.splice(0, drop);
-      this.eventColorIdx.splice(0, drop);
-      this.lanesDirty = true;
-      this.midiDirty = true;
-      if (this.events.length === 0) {
-        this.eventsMonotonic = true;
-        this.lastEventFrame = 0;
-        this.maxEventDur = 0;
+      if (ev.n !== undefined) {
+        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+        const nextCount = this.midiHist[rn] > 0 ? this.midiHist[rn] - 1 : 0;
+        this.midiHist[rn] = nextCount;
+        if (
+          nextCount === 0 &&
+          !this.midiDirty &&
+          (rn - 3 <= this.cachedMinMidi || rn + 3 >= this.cachedMaxMidi)
+        ) {
+          this.midiDirty = true;
+        }
       }
+      head += 1;
     }
+    if (head === this.eventsHead) return;
+    if (head >= len) {
+      this.events.length = 0;
+      this.eventColors.length = 0;
+      this.eventColorIdx.length = 0;
+      this.eventLane.length = 0;
+      this.eventsHead = 0;
+      this.locCount = 0;
+      this.eventsMonotonic = true;
+      this.lastEventFrame = 0;
+      this.maxEventDur = 0;
+      this.midiDirty = true;
+      this.midiHist.fill(0);
+      this.laneMap.clear();
+      this.lanesAssignedTo = 0;
+      return;
+    }
+    this.eventsHead = head;
+    if (head >= COMPACT_HEAD) this.compactEvents();
   }
 
   /** Computes active editor highlight ranges at the current audio frame. */
   activeHighlights(nowFrame: number, sourceText: string): readonly HighlightSpan[] {
-    if (this.locCount <= 0 || this.events.length === 0 || sourceText.length === 0) {
+    if (this.locCount <= 0 || this.events.length <= this.eventsHead || sourceText.length === 0) {
       return EMPTY_HIGHLIGHTS;
     }
     if (sourceText !== this.lastSource) {
@@ -533,8 +683,11 @@ export class VisualEngine {
     this.hlFlip ^= 1;
     const spans = this.hlBufs[this.hlFlip];
     let outLen = 0;
-    for (let i = 0; i < this.events.length; i += 1) {
+    const lookback = this.maxEventDur > 2400 ? this.maxEventDur : 2400;
+    const startIdx = this.firstEventAtOrAfter(nowFrame - lookback);
+    for (let i = startIdx; i < this.events.length; i += 1) {
       const ev = this.events[i];
+      if (this.eventsMonotonic && ev.f > nowFrame) break;
       const locs = ev.x;
       if (locs === undefined || locs.length < 2) continue;
       if (nowFrame < ev.f || nowFrame > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
@@ -681,11 +834,17 @@ export class VisualEngine {
     if (this.midiDirty) {
       let minM = 48;
       let maxM = 84;
-      for (let i = 0; i < this.events.length; i += 1) {
-        const n = this.events[i].n;
-        if (n !== undefined) {
-          if (n - 3 < minM) minM = Math.floor(n - 3);
-          if (n + 3 > maxM) maxM = Math.ceil(n + 3);
+      const hist = this.midiHist;
+      for (let m = 0; m < 128; m += 1) {
+        if (hist[m] > 0) {
+          if (m - 3 < minM) minM = m - 3;
+          break;
+        }
+      }
+      for (let m = 127; m >= 0; m -= 1) {
+        if (hist[m] > 0) {
+          if (m + 3 > maxM) maxM = m + 3;
+          break;
         }
       }
       this.cachedMinMidi = minM;
@@ -770,10 +929,11 @@ export class VisualEngine {
 
     const lanes = this.laneMap;
     const evLanes = this.eventLane;
-    if (this.lanesDirty) {
-      lanes.clear();
-      evLanes.length = this.events.length;
-      for (let i = 0; i < this.events.length; i += 1) {
+    const evLen = this.events.length;
+    if (this.lanesAssignedTo < evLen) {
+      const start = this.lanesAssignedTo < this.eventsHead ? this.eventsHead : this.lanesAssignedTo;
+      if (evLanes.length < evLen) evLanes.length = evLen;
+      for (let i = start; i < evLen; i += 1) {
         const key = this.events[i].s ?? this.events[i].l ?? "note";
         let row = lanes.get(key);
         if (row === undefined) {
@@ -782,7 +942,7 @@ export class VisualEngine {
         }
         evLanes[i] = row;
       }
-      this.lanesDirty = false;
+      this.lanesAssignedTo = evLen;
     }
     const laneCount = Math.max(1, lanes.size);
     const rowH = Math.max(8, Math.min(26, (h - 12) / laneCount));
@@ -894,58 +1054,11 @@ export class VisualEngine {
     h: number,
     audioTap?: Float32Array,
   ): void {
-    if (audioTap === undefined || audioTap.length < FFT_N) return;
-    const re = this.fftRe;
-    const im = this.fftIm;
-    const startIdx = Math.max(0, audioTap.length - FFT_N);
-    for (let i = 0; i < FFT_N; i += 1) {
-      re[BITREV[i]] = audioTap[startIdx + i] * HANN[i];
-      im[i] = 0;
-    }
-    // Iterative radix-2 Cooley-Tukey FFT
-    for (let size = 2; size <= FFT_N; size <<= 1) {
-      const half = size >> 1;
-      const step = FFT_N / size;
-      for (let i = 0; i < FFT_N; i += size) {
-        for (let j = 0; j < half; j += 1) {
-          const k = j * step;
-          const wr = COS_TAB[k];
-          const wi = SIN_TAB[k];
-          const u = i + j;
-          const v = u + half;
-          const tr = wr * re[v] - wi * im[v];
-          const ti = wr * im[v] + wi * re[v];
-          re[v] = re[u] - tr;
-          im[v] = im[u] - ti;
-          re[u] += tr;
-          im[u] += ti;
-        }
-      }
-    }
-
+    const useBars = this.spectrumStyle === "bars" || typeof document === "undefined";
     const hold = this.spectrumHold;
-    for (let b = 0; b < SPEC_BINS; b += 1) {
-      const f0 = SPEC_F0[b];
-      const f1 = SPEC_F1[b];
-      let magSq = 0;
-      for (let k = f0; k < f1; k += 1) {
-        const rk = re[k];
-        const ik = im[k];
-        const sq = rk * rk + ik * ik;
-        if (sq > magSq) magSq = sq;
-      }
-      const normSq = magSq * SPEC_INV_NORM_SQ;
-      const raw = normSq > 1e-12 ? Math.log10(normSq) * SPEC_DB_SCALE + 1 : 0;
-      const db = raw > 0 ? raw : 0;
-      if (this.spectrumStyle === "bars" || typeof document === "undefined") {
-        const prev = hold[b] * 0.9;
-        hold[b] = db > prev ? db : prev;
-      } else {
-        hold[b] = db;
-      }
-    }
+    if (!computeLogSpectrum(audioTap, hold, useBars ? 0.9 : 0)) return;
 
-    if (this.spectrumStyle === "bars" || typeof document === "undefined") {
+    if (useBars) {
       const barW = w / SPEC_BINS;
       const drawW = Math.max(2, barW - 2);
       const barMaxH = h - 10;
@@ -1159,47 +1272,51 @@ export class VisualEngine {
       }
     }
 
-    const strokeBuckets = (
-      palBuckets: number[][],
-      extraBuckets: Map<string, number[]>,
-      width: number,
-      alpha: number,
-    ) => {
-      ctx.lineWidth = width;
-      ctx.globalAlpha = alpha;
-      const pal = this.theme.palette;
-      for (let p = 0; p < palBuckets.length; p += 1) {
-        const buf = palBuckets[p];
-        const len = buf.length;
-        if (len === 0) continue;
-        ctx.strokeStyle = pal[p];
-        ctx.beginPath();
-        for (let k = 0; k < len; k += 3) {
-          const r = buf[k];
-          const a0 = buf[k + 1];
-          ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
-          ctx.arc(cx, cy, r, a0, buf[k + 2]);
-        }
-        ctx.stroke();
-      }
-      if (extraBuckets.size === 0) return;
-      for (const [col, buf] of extraBuckets) {
-        const len = buf.length;
-        if (len === 0) continue;
-        ctx.strokeStyle = col;
-        ctx.beginPath();
-        for (let k = 0; k < len; k += 3) {
-          const r = buf[k];
-          const a0 = buf[k + 1];
-          ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
-          ctx.arc(cx, cy, r, a0, buf[k + 2]);
-        }
-        ctx.stroke();
-      }
-    };
-    if (hasInactive) strokeBuckets(idlePal, this.spiralInactive, 2.5, 0.35);
-    if (hasActive) strokeBuckets(activePal, this.spiralActive, 5, 0.95);
+    if (hasInactive) this.flushSpiralBuckets(ctx, cx, cy, idlePal, this.spiralInactive, 2.5, 0.35);
+    if (hasActive) this.flushSpiralBuckets(ctx, cx, cy, activePal, this.spiralActive, 5, 0.95);
     if (hasInactive || hasActive) ctx.globalAlpha = 1;
+  }
+
+  private flushSpiralBuckets(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    palBuckets: number[][],
+    extraBuckets: Map<string, number[]>,
+    width: number,
+    alpha: number,
+  ): void {
+    ctx.lineWidth = width;
+    ctx.globalAlpha = alpha;
+    const pal = this.theme.palette;
+    for (let p = 0; p < palBuckets.length; p += 1) {
+      const buf = palBuckets[p];
+      const len = buf.length;
+      if (len === 0) continue;
+      ctx.strokeStyle = pal[p];
+      ctx.beginPath();
+      for (let k = 0; k < len; k += 3) {
+        const r = buf[k];
+        const a0 = buf[k + 1];
+        ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
+        ctx.arc(cx, cy, r, a0, buf[k + 2]);
+      }
+      ctx.stroke();
+    }
+    if (extraBuckets.size === 0) return;
+    for (const [col, buf] of extraBuckets) {
+      const len = buf.length;
+      if (len === 0) continue;
+      ctx.strokeStyle = col;
+      ctx.beginPath();
+      for (let k = 0; k < len; k += 3) {
+        const r = buf[k];
+        const a0 = buf[k + 1];
+        ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
+        ctx.arc(cx, cy, r, a0, buf[k + 2]);
+      }
+      ctx.stroke();
+    }
   }
 
   private drawPitchwheel(
@@ -1220,8 +1337,11 @@ export class VisualEngine {
 
     let seenMask = 0;
     let activeCount = 0;
-    for (let i = 0; i < this.events.length; i += 1) {
+    const lookback = this.maxEventDur > 2400 ? this.maxEventDur : 2400;
+    const startIdx = this.firstEventAtOrAfter(nowFrame - lookback);
+    for (let i = startIdx; i < this.events.length; i += 1) {
       const ev = this.events[i];
+      if (this.eventsMonotonic && ev.f > nowFrame) break;
       if (ev.n === undefined) continue;
       if (nowFrame < ev.f || nowFrame > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
       const pc = ((Math.round(ev.n) % 12) + 12) % 12;
@@ -1306,23 +1426,35 @@ export class VisualEngine {
     const windowFrames = 3.5 * sr;
     const invWindow = 1 / windowFrames;
     const pxPerFrame = h * invWindow;
+    const palBuckets = this.wordPal;
+    for (let p = 0; p < palBuckets.length; p += 1) palBuckets[p].length = 0;
     const buckets = this.wordBuckets;
-    for (const buf of buckets.values()) buf.length = 0;
+    if (buckets.size > 0) {
+      for (const buf of buckets.values()) buf.length = 0;
+    }
 
     let any = false;
-    for (let i = 0; i < this.events.length; i += 1) {
+    const startIdx = this.firstEventAtOrAfter(nowFrame - windowFrames);
+    const colorIdx = this.eventColorIdx;
+    for (let i = startIdx; i < this.events.length; i += 1) {
       const ev = this.events[i];
+      if (this.eventsMonotonic && ev.f > nowFrame) break;
       const age = nowFrame - ev.f;
       if (age < 0 || age > windowFrames) continue;
       if (!ev.l && ev.n === undefined && !ev.s) continue;
-      const fill = this.eventColors[i];
-      let buf = buckets.get(fill);
-      if (buf === undefined) {
-        if (buckets.size >= 32) buckets.clear();
-        buf = [];
-        buckets.set(fill, buf);
+      const ci = colorIdx[i];
+      if (ci >= 0) {
+        palBuckets[ci].push(i);
+      } else {
+        const fill = this.eventColors[i];
+        let buf = buckets.get(fill);
+        if (buf === undefined) {
+          if (buckets.size >= 32) buckets.clear();
+          buf = [];
+          buckets.set(fill, buf);
+        }
+        buf.push(i);
       }
-      buf.push(i);
       any = true;
     }
     if (!any) return;
@@ -1331,28 +1463,67 @@ export class VisualEngine {
     ctx.textAlign = "center";
     const spanX = w - 80;
     let lastAlpha = -1;
-    for (const [fill, idxs] of buckets) {
-      const len = idxs.length;
-      if (len === 0) continue;
-      ctx.fillStyle = fill;
-      for (let k = 0; k < len; k += 1) {
-        const i = idxs[k];
-        const ev = this.events[i];
-        const age = nowFrame - ev.f;
-        const y = 18 + age * pxPerFrame;
-        const label = ev.l ?? (ev.n !== undefined ? midiNoteName(ev.n) : (ev.s ?? ""));
-        const laneHash = ev.n !== undefined ? (ev.n - 36) / 60 : (i * 0.6180339887) % 1;
-        const x = 40 + (laneHash < 0 ? 0 : laneHash > 1 ? 1 : laneHash) * spanX;
-        const alpha = Math.round(Math.max(0.1, 1 - age * invWindow) * 10) * 0.1;
-        if (alpha !== lastAlpha) {
-          lastAlpha = alpha;
-          ctx.globalAlpha = alpha;
-        }
-        ctx.fillText(label, x, y);
+    const pal = this.theme.palette;
+    for (let p = 0; p < palBuckets.length; p += 1) {
+      lastAlpha = this.flushWordGroup(
+        ctx,
+        pal[p],
+        palBuckets[p],
+        nowFrame,
+        pxPerFrame,
+        invWindow,
+        spanX,
+        lastAlpha,
+      );
+    }
+    if (buckets.size > 0) {
+      for (const [fill, idxs] of buckets) {
+        lastAlpha = this.flushWordGroup(
+          ctx,
+          fill,
+          idxs,
+          nowFrame,
+          pxPerFrame,
+          invWindow,
+          spanX,
+          lastAlpha,
+        );
       }
-      idxs.length = 0;
     }
     ctx.globalAlpha = 1;
+  }
+
+  private flushWordGroup(
+    ctx: CanvasRenderingContext2D,
+    fill: string,
+    idxs: number[],
+    nowFrame: number,
+    pxPerFrame: number,
+    invWindow: number,
+    spanX: number,
+    lastAlpha: number,
+  ): number {
+    const len = idxs.length;
+    if (len === 0) return lastAlpha;
+    ctx.fillStyle = fill;
+    let curAlpha = lastAlpha;
+    for (let k = 0; k < len; k += 1) {
+      const i = idxs[k];
+      const ev = this.events[i];
+      const age = nowFrame - ev.f;
+      const y = 18 + age * pxPerFrame;
+      const label = ev.l ?? (ev.n !== undefined ? midiNoteName(ev.n) : (ev.s ?? ""));
+      const laneHash = ev.n !== undefined ? (ev.n - 36) / 60 : (i * 0.6180339887) % 1;
+      const x = 40 + (laneHash < 0 ? 0 : laneHash > 1 ? 1 : laneHash) * spanX;
+      const alpha = Math.round(Math.max(0.1, 1 - age * invWindow) * 10) * 0.1;
+      if (alpha !== curAlpha) {
+        curAlpha = alpha;
+        ctx.globalAlpha = alpha;
+      }
+      ctx.fillText(label, x, y);
+    }
+    idxs.length = 0;
+    return curAlpha;
   }
 
   private drawVectorscope(
@@ -1472,7 +1643,8 @@ export class VisualEngine {
     let drawn = 0;
     let hasActive = false;
     let hasInactive = false;
-    for (let i = this.events.length - 1; i >= 0 && drawn < maxRows; i -= 1) {
+    const startIdx = this.lastEventAtOrBefore(cutoff);
+    for (let i = startIdx; i >= this.eventsHead && drawn < maxRows; i -= 1) {
       const ev = this.events[i];
       if (ev.f > cutoff) continue;
       const active = nowFrame >= ev.f && nowFrame <= ev.f + (ev.d > 2400 ? ev.d : 2400) ? 1 : 0;

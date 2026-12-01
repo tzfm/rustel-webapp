@@ -9,7 +9,7 @@
 import type { TraceEvent, WidgetInfo } from "../protocol.ts";
 import type { EditorBlockWidget, OverlayMetrics } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
-import { hasVisualSlot } from "./visuals.ts";
+import { computeLogSpectrum, hasVisualSlot, LOG_SPEC_BINS } from "./visuals.ts";
 
 export type InlineVizKind =
   | "scope"
@@ -75,13 +75,7 @@ function classifyVisualWidget(
 }
 
 const AUDIO_KINDS = new Set<InlineVizKind>(["scope", "tscope", "spectrum"]);
-const SPEC_BINS = 24;
-const SPEC_N = 64;
-const SPEC_COEFF = new Float32Array(SPEC_BINS);
-for (let b = 0; b < SPEC_BINS; b += 1) {
-  const freq = 1 + b * 1.25;
-  SPEC_COEFF[b] = 2 * Math.cos((2 * Math.PI * freq) / SPEC_N);
-}
+const COMPACT_HEAD = 512;
 const PC_COS = new Float32Array(12);
 const PC_SIN = new Float32Array(12);
 for (let pc = 0; pc < 12; pc += 1) {
@@ -310,20 +304,37 @@ export class InlineVizManager {
   private widgets: InlineWidgetEntry[] = [];
   private stageWidgets: InlineWidgetEntry[] = [];
   private events: TraceEvent[] = [];
+  private eventsHead = 0;
+  private eventsMonotonic = true;
+  private lastEventFrame = 0;
+  private maxEventDur = 0;
+  private seenSlotLo = 0;
+  private seenSlotHi = 0;
+  private midiDirty = true;
+  private cachedMinMidi = 48;
+  private cachedMaxMidi = 84;
+  private readonly midiHist = new Uint16Array(128);
   private colorCount = 0;
   private nowFrame = 0;
   private sampleRate = 48_000;
   private cps = 0.5;
+  private frameTick = 0;
   private masterTap: Float32Array | undefined;
   private slotTaps: Record<number, Float32Array> | undefined;
+  private specCacheTick = -1;
+  private specCacheTap: Float32Array | undefined;
+  private readonly specScratch = new Float32Array(LOG_SPEC_BINS);
+  private readonly specHolds = new Map<string, Float32Array>();
   private maskLo = 0;
   private maskHi = 0;
   private needsTap = false;
   private lineRightReserve:
     | ((line: number, lineForOffset: (off: number) => number) => number)
     | null = null;
-  private readonly filteredScratch: TraceEvent[] = [];
+  private readonly visibleIdxScratch: number[] = [];
   private readonly occupiedLines = new Set<number>();
+  private readonly defaultIdle: number[] = [];
+  private readonly defaultActive: number[] = [];
   private readonly idleBuckets = new Map<string, number[]>();
   private readonly activeBuckets = new Map<string, number[]>();
   private readonly canvasContexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
@@ -368,6 +379,7 @@ export class InlineVizManager {
     if (this.spectrumStyle === style) return;
     this.spectrumStyle = style;
     this.waterfallCache.clear();
+    this.specHolds.clear();
   }
 
   setScopeSamples(n: 512 | 1024 | 2048): void {
@@ -446,6 +458,9 @@ export class InlineVizManager {
     for (const id of this.waterfallCache.keys()) {
       if (!alive.has(id)) this.waterfallCache.delete(id);
     }
+    for (const id of this.specHolds.keys()) {
+      if (!alive.has(id)) this.specHolds.delete(id);
+    }
     this.canvasRo?.disconnect();
     this.canvasSizes = new WeakMap();
     this.widgets = nextInline;
@@ -518,6 +533,7 @@ export class InlineVizManager {
       if (!intact) {
         this.scopeEnv.delete(w.id);
         this.waterfallCache.delete(w.id);
+        this.specHolds.delete(w.id);
         changed = true;
         continue;
       }
@@ -559,7 +575,65 @@ export class InlineVizManager {
     if (Number.isFinite(cps) && cps > 0) this.cps = cps;
   }
 
+  private compactEvents(): void {
+    const head = this.eventsHead;
+    if (head === 0) return;
+    const evs = this.events;
+    const len = evs.length;
+    const keep = len - head;
+    let lo = 0;
+    let hi = 0;
+    for (let i = 0; i < keep; i += 1) {
+      const ev = evs[head + i];
+      evs[i] = ev;
+      if (ev.v !== undefined) lo |= ev.v;
+      if (ev.vh !== undefined) hi |= ev.vh;
+    }
+    evs.length = keep;
+    this.eventsHead = 0;
+    this.seenSlotLo = lo >>> 0;
+    this.seenSlotHi = hi >>> 0;
+  }
+
+  private firstEventAtOrAfter(minFrame: number): number {
+    if (!this.eventsMonotonic) return this.eventsHead;
+    const evs = this.events;
+    let lo = this.eventsHead;
+    let hi = evs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (evs[mid].f < minFrame) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private lastEventAtOrBefore(maxFrame: number): number {
+    const len = this.events.length;
+    if (!this.eventsMonotonic) return len - 1;
+    const evs = this.events;
+    let lo = this.eventsHead;
+    let hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (evs[mid].f <= maxFrame) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  }
+
+  private resolveFilterSlot(slot: number | null): number | null {
+    if (slot === null) return null;
+    const seen =
+      slot < 32
+        ? ((this.seenSlotLo >>> slot) & 1) !== 0
+        : ((this.seenSlotHi >>> (slot - 32)) & 1) !== 0;
+    // Fall back to all events when a slot had no directly tagged events (e.g. `all(...)._scope()`).
+    return seen ? slot : null;
+  }
+
   pushTraces(batch: readonly TraceEvent[]): void {
+    const evs = this.events;
     for (let i = 0; i < batch.length; i += 1) {
       const ev = batch[i];
       if (
@@ -573,31 +647,103 @@ export class InlineVizManager {
         continue;
       }
       if (ev.c && ev.c.length > 0) this.colorCount += 1;
-      this.events.push(ev);
-    }
-    if (this.events.length > 4096 && this.nowFrame > 0) {
-      const keepFrom = this.nowFrame - this.sampleRate * 3.5;
-      let drop = 0;
-      while (drop < this.events.length && this.events[drop].f + this.events[drop].d < keepFrom) {
-        const dropped = this.events[drop];
-        if (dropped.c && dropped.c.length > 0) this.colorCount -= 1;
-        drop += 1;
+      if (evs.length > this.eventsHead && ev.f < this.lastEventFrame) {
+        this.eventsMonotonic = false;
       }
-      if (drop > 0) this.events.splice(0, drop);
+      this.lastEventFrame = ev.f;
+      if (ev.d > this.maxEventDur) this.maxEventDur = ev.d;
+      if (ev.v !== undefined) this.seenSlotLo = (this.seenSlotLo | ev.v) >>> 0;
+      if (ev.vh !== undefined) this.seenSlotHi = (this.seenSlotHi | ev.vh) >>> 0;
+      if (ev.n !== undefined) {
+        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+        this.midiHist[rn] += 1;
+        if (!this.midiDirty) {
+          if (rn - 3 < this.cachedMinMidi) this.cachedMinMidi = rn - 3;
+          if (rn + 3 > this.cachedMaxMidi) this.cachedMaxMidi = rn + 3;
+        }
+      }
+      evs.push(ev);
     }
-    if (this.events.length > 4096) {
+    if (evs.length - this.eventsHead > 4096 && this.nowFrame > 0) {
+      this.pruneExpired(this.nowFrame, this.sampleRate);
+    }
+    if (evs.length - this.eventsHead > 4096) {
       let write = 0;
       let nextColors = 0;
-      const len = this.events.length;
-      const keepEvery = Math.ceil(len / 3072);
-      for (let i = 0; i < len; i += keepEvery) {
-        const ev = this.events[i];
+      let mono = true;
+      let prevF = 0;
+      let maxD = 0;
+      let lo = 0;
+      let hi = 0;
+      this.midiHist.fill(0);
+      const start = this.eventsHead;
+      const len = evs.length;
+      const keepEvery = Math.ceil((len - start) / 3072);
+      for (let i = start; i < len; i += keepEvery) {
+        const ev = evs[i];
+        if (write > 0 && ev.f < prevF) mono = false;
+        prevF = ev.f;
+        if (ev.d > maxD) maxD = ev.d;
+        if (ev.n !== undefined) {
+          const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+          this.midiHist[rn] += 1;
+        }
         if (ev.c && ev.c.length > 0) nextColors += 1;
-        this.events[write++] = ev;
+        if (ev.v !== undefined) lo |= ev.v;
+        if (ev.vh !== undefined) hi |= ev.vh;
+        evs[write++] = ev;
       }
-      this.events.length = write;
+      evs.length = write;
+      this.eventsHead = 0;
       this.colorCount = nextColors;
+      this.eventsMonotonic = mono;
+      this.lastEventFrame = prevF;
+      this.maxEventDur = maxD;
+      this.seenSlotLo = lo >>> 0;
+      this.seenSlotHi = hi >>> 0;
+      this.midiDirty = true;
     }
+  }
+
+  private pruneExpired(nowFrame: number, sampleRate: number): void {
+    const keepFrom = nowFrame - sampleRate * 3.5;
+    const evs = this.events;
+    const len = evs.length;
+    let head = this.eventsHead;
+    while (head < len) {
+      const ev = evs[head];
+      if (ev.f + ev.d >= keepFrom) break;
+      if (ev.c && ev.c.length > 0) this.colorCount -= 1;
+      if (ev.n !== undefined) {
+        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+        const nextCount = this.midiHist[rn] > 0 ? this.midiHist[rn] - 1 : 0;
+        this.midiHist[rn] = nextCount;
+        if (
+          nextCount === 0 &&
+          !this.midiDirty &&
+          (rn - 3 <= this.cachedMinMidi || rn + 3 >= this.cachedMaxMidi)
+        ) {
+          this.midiDirty = true;
+        }
+      }
+      head += 1;
+    }
+    if (head === this.eventsHead) return;
+    if (head >= len) {
+      evs.length = 0;
+      this.eventsHead = 0;
+      this.colorCount = 0;
+      this.eventsMonotonic = true;
+      this.lastEventFrame = 0;
+      this.maxEventDur = 0;
+      this.seenSlotLo = 0;
+      this.seenSlotHi = 0;
+      this.midiDirty = true;
+      this.midiHist.fill(0);
+      return;
+    }
+    this.eventsHead = head;
+    if (head >= COMPACT_HEAD) this.compactEvents();
   }
 
   updateFrame(
@@ -610,34 +756,36 @@ export class InlineVizManager {
     this.sampleRate = sampleRate;
     this.masterTap = masterTap;
     this.slotTaps = slotTaps;
-    const keepFrom = nowFrame - sampleRate * 3.5;
-    let drop = 0;
-    while (drop < this.events.length && this.events[drop].f + this.events[drop].d < keepFrom) {
-      const dropped = this.events[drop];
-      if (dropped.c && dropped.c.length > 0) this.colorCount -= 1;
-      drop += 1;
-    }
-    if (drop > 0) this.events.splice(0, drop);
+    this.frameTick += 1;
+    this.pruneExpired(nowFrame, sampleRate);
   }
 
   clear(): void {
     this.events.length = 0;
+    this.eventsHead = 0;
+    this.eventsMonotonic = true;
+    this.lastEventFrame = 0;
+    this.maxEventDur = 0;
+    this.seenSlotLo = 0;
+    this.seenSlotHi = 0;
+    this.midiDirty = true;
+    this.cachedMinMidi = 48;
+    this.cachedMaxMidi = 84;
+    this.midiHist.fill(0);
     this.colorCount = 0;
     this.masterTap = undefined;
     this.slotTaps = undefined;
+    this.specCacheTick = -1;
+    this.specCacheTap = undefined;
+    this.specScratch.fill(0);
+    this.specHolds.clear();
+    this.defaultIdle.length = 0;
+    this.defaultActive.length = 0;
+    this.idleBuckets.clear();
+    this.activeBuckets.clear();
+    this.visibleIdxScratch.length = 0;
     this.scopeEnv.clear();
     this.waterfallCache.clear();
-  }
-
-  private eventsForSlot(slot: number | null): readonly TraceEvent[] {
-    if (slot === null) return this.events;
-    const out = this.filteredScratch;
-    out.length = 0;
-    for (let i = 0; i < this.events.length; i += 1) {
-      if (hasVisualSlot(this.events[i], slot)) out.push(this.events[i]);
-    }
-    // Fall back to all events when a slot had no directly tagged events (e.g. `all(...)._scope()`).
-    return out.length > 0 ? out : this.events;
   }
 
   private tapForSlot(slot: number | null): Float32Array | undefined {
@@ -662,14 +810,21 @@ export class InlineVizManager {
     return out;
   }
 
-  private accentFor(entry: InlineWidgetEntry, evs: readonly TraceEvent[]): string {
+  private accentFor(entry: InlineWidgetEntry, filterSlot: number | null): string {
     const idx = entry.slot ?? 0;
     const pal = this.theme.palette;
     const fallback = pal[idx % pal.length];
     if (entry.accent) return this.normalizeColor(entry.accent, fallback);
-    for (let i = evs.length - 1; i >= 0; i -= 1) {
-      const c = evs[i].c;
-      if (c && c.length > 0) return this.normalizeColor(c, fallback);
+    if (this.colorCount <= 0) return fallback;
+    const evs = this.events;
+    const head = this.eventsHead;
+    for (let i = evs.length - 1; i >= head; i -= 1) {
+      const ev = evs[i];
+      const c = ev.c;
+      if (!c || c.length === 0) continue;
+      if (filterSlot === null || hasVisualSlot(ev, filterSlot)) {
+        return this.normalizeColor(c, fallback);
+      }
     }
     return fallback;
   }
@@ -680,6 +835,7 @@ export class InlineVizManager {
     if (this.widgets.length === 0) return;
     const { ctx, width, height, gutterW, ox, oy, padX, padY, charW, lineH, lineCount } = m;
     const occupiedLines = this.occupiedLines;
+    const rawDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
 
     for (let i = 0; i < this.widgets.length; i += 1) {
       const w = this.widgets[i];
@@ -706,7 +862,6 @@ export class InlineVizManager {
           this.canvasContexts.set(cv, got);
           c2d = got;
         }
-        const rawDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
         const dpr = Math.min(rawDpr, cw * ch > 500_000 ? 1.5 : 2);
         const pw = Math.round(cw * dpr);
         const ph = Math.round(ch * dpr);
@@ -758,22 +913,6 @@ export class InlineVizManager {
     }
   };
 
-  private accentForAudioSlot(entry: InlineWidgetEntry): string {
-    const slot = entry.slot;
-    const pal = this.theme.palette;
-    const defaultCol = pal[(slot ?? 0) % pal.length];
-    if (entry.accent) return this.normalizeColor(entry.accent, defaultCol);
-    if (this.colorCount <= 0) return defaultCol;
-    const evs = this.events;
-    for (let i = evs.length - 1; i >= 0; i -= 1) {
-      const ev = evs[i];
-      const c = ev.c;
-      if (!c || c.length === 0) continue;
-      if (slot === null || hasVisualSlot(ev, slot)) return this.normalizeColor(c, defaultCol);
-    }
-    return defaultCol;
-  }
-
   /** Renders all non-`_` global stage painters (e.g. `.pianoroll()`, `.scope()`, `.spiral()`)
    * at full canvas size behind the editor, matching Strudel and Rustel Studio `stage_pictures()`. */
   paintStage(canvas: HTMLCanvasElement): void {
@@ -823,8 +962,8 @@ export class InlineVizManager {
     fullStage = false,
   ): void {
     const isAudio = AUDIO_KINDS.has(entry.kind);
-    const evs = isAudio ? this.events : this.eventsForSlot(entry.slot);
-    const accent = isAudio ? this.accentForAudioSlot(entry) : this.accentFor(entry, evs);
+    const filterSlot = isAudio ? entry.slot : this.resolveFilterSlot(entry.slot);
+    const accent = this.accentFor(entry, filterSlot);
     const tap = isAudio ? this.tapForSlot(entry.slot) : undefined;
 
     ctx.save();
@@ -846,19 +985,19 @@ export class InlineVizManager {
         this.drawMiniSpectrum(ctx, ix, iy, iw, ih, tap, accent, entry.id);
         break;
       case "pianoroll":
-        this.drawMiniPianoroll(ctx, ix, iy, iw, ih, evs, accent, fullStage);
+        this.drawMiniPianoroll(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
         break;
       case "punchcard":
-        this.drawMiniPunchcard(ctx, ix, iy, iw, ih, evs, accent, fullStage);
+        this.drawMiniPunchcard(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
         break;
       case "spiral":
-        this.drawMiniSpiral(ctx, ix, iy, iw, ih, evs, accent, fullStage);
+        this.drawMiniSpiral(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
         break;
       case "pitchwheel":
-        this.drawMiniPitchwheel(ctx, ix, iy, iw, ih, evs, accent, fullStage);
+        this.drawMiniPitchwheel(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
         break;
       case "wordfall":
-        this.drawMiniWordfall(ctx, ix, iy, iw, ih, evs, accent, fullStage);
+        this.drawMiniWordfall(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
         break;
     }
     ctx.restore();
@@ -1008,39 +1147,40 @@ export class InlineVizManager {
     accent: string,
     widgetId: string,
   ): void {
-    if (!tap || tap.length < SPEC_N) return;
-    const invN = 2 / SPEC_N;
-    const startIdx = Math.max(0, tap.length - SPEC_N);
+    if (!tap || tap.length < 64) return;
+    if (this.specCacheTick !== this.frameTick || this.specCacheTap !== tap) {
+      if (!computeLogSpectrum(tap, this.specScratch, 0)) return;
+      this.specCacheTick = this.frameTick;
+      this.specCacheTap = tap;
+    }
+    const bins = this.specScratch;
 
     if (this.spectrumStyle === "bars" || typeof document === "undefined") {
-      const barW = w / SPEC_BINS;
-      const drawW = Math.max(1, barW - 1);
+      let hold = this.specHolds.get(widgetId);
+      if (hold === undefined) {
+        hold = new Float32Array(LOG_SPEC_BINS);
+        this.specHolds.set(widgetId, hold);
+      }
+      const barW = w / LOG_SPEC_BINS;
+      const drawW = Math.max(1, barW - (barW > 3 ? 1 : 0.4));
+      const maxH = h - 2;
       ctx.fillStyle = accent;
       ctx.globalAlpha = 0.88;
       ctx.beginPath();
-      for (let b = 0; b < SPEC_BINS; b += 1) {
-        const c = SPEC_COEFF[b];
-        let s1 = 0;
-        let s2 = 0;
-        for (let i = 0; i < SPEC_N; i += 1) {
-          const s0 = tap[startIdx + i] + c * s1 - s2;
-          s2 = s1;
-          s1 = s0;
-        }
-        const power = s1 * s1 + s2 * s2 - c * s1 * s2;
-        const amp = Math.sqrt(power > 0 ? power : 0) * invN;
-        const db = amp > 1e-5 ? 20 * Math.log10(amp) : -100;
-        const norm = Math.max(0, Math.min(1, (db + 56) / 52));
-        const bh = Math.max(1, norm * (h - 2));
+      for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
+        const db = bins[b];
+        const prev = hold[b] * 0.9;
+        const val = db > prev ? db : prev;
+        hold[b] = val;
+        const bh = Math.max(1, val * maxH);
         ctx.rect(x + b * barW + 0.5, y + h - bh, drawW, bh);
       }
       ctx.fill();
       return;
     }
 
-    // Rolling spectrogram waterfall (time scrolling left, log-frequency low->high bottom->top).
-    // Cap the offscreen backing texture (SPEC_BINS=24 -> 5px/bin at 120px tall) so full-viewport
-    // .spectrum() uses ~170 KB instead of 4 MB and shifts 22x fewer pixels per frame.
+    // Rolling spectrogram waterfall (time scrolling left, 64 log-frequency bins low->high bottom->top).
+    // Cap the offscreen backing texture at 360x120 so full-viewport .spectrum() stays compact (~170 KB).
     const wfW = Math.min(360, Math.max(16, Math.round(w)));
     const wfH = Math.min(120, Math.max(16, Math.round(h)));
     const stepPx = wfW < w * 0.5 ? 1 : 2;
@@ -1064,28 +1204,17 @@ export class InlineVizManager {
     const { canvas: wf, ctx: wCtx, strip } = surf;
     const writeX = surf.cursor;
     const drawCols = Math.min(stepPx, wfW - writeX);
-    const cellH = wfH / SPEC_BINS;
+    const cellH = wfH / LOG_SPEC_BINS;
     if (strip !== null && drawCols === stepPx) {
       const data = strip.data;
       data.fill(0);
       const rgbAccent = parseRgbTuple(accent);
       const rgbWarn = this.theme.rgbWarn;
       const rgbError = this.theme.rgbError;
-      for (let b = 0; b < SPEC_BINS; b += 1) {
-        const c = SPEC_COEFF[b];
-        let s1 = 0;
-        let s2 = 0;
-        for (let i = 0; i < SPEC_N; i += 1) {
-          const s0 = tap[startIdx + i] + c * s1 - s2;
-          s2 = s1;
-          s1 = s0;
-        }
-        const power = s1 * s1 + s2 * s2 - c * s1 * s2;
-        const amp = Math.sqrt(power > 0 ? power : 0) * invN;
-        const db = amp > 1e-5 ? 20 * Math.log10(amp) : -100;
-        const norm = Math.max(0, Math.min(1, (db + 58) / 52));
-        if (norm < 0.05) continue;
-        const rgb = norm > 0.8 ? rgbError : norm > 0.55 ? rgbWarn : rgbAccent;
+      for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
+        const norm = bins[b];
+        if (norm < 0.04) continue;
+        const rgb = norm > 0.78 ? rgbError : norm > 0.52 ? rgbWarn : rgbAccent;
         const alpha = Math.min(255, Math.round((0.14 + norm * 0.92) * 255));
         const y0 = Math.max(0, Math.floor(wfH - (b + 1) * cellH));
         const y1 = Math.min(wfH, Math.max(y0 + 1, Math.ceil(wfH - b * cellH)));
@@ -1103,21 +1232,10 @@ export class InlineVizManager {
       wCtx.putImageData(strip, writeX, 0);
     } else {
       wCtx.clearRect(writeX, 0, drawCols, wfH);
-      for (let b = 0; b < SPEC_BINS; b += 1) {
-        const c = SPEC_COEFF[b];
-        let s1 = 0;
-        let s2 = 0;
-        for (let i = 0; i < SPEC_N; i += 1) {
-          const s0 = tap[startIdx + i] + c * s1 - s2;
-          s2 = s1;
-          s1 = s0;
-        }
-        const power = s1 * s1 + s2 * s2 - c * s1 * s2;
-        const amp = Math.sqrt(power > 0 ? power : 0) * invN;
-        const db = amp > 1e-5 ? 20 * Math.log10(amp) : -100;
-        const norm = Math.max(0, Math.min(1, (db + 58) / 52));
-        if (norm < 0.05) continue;
-        wCtx.fillStyle = norm > 0.8 ? this.theme.error : norm > 0.55 ? this.theme.warn : accent;
+      for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
+        const norm = bins[b];
+        if (norm < 0.04) continue;
+        wCtx.fillStyle = norm > 0.78 ? this.theme.error : norm > 0.52 ? this.theme.warn : accent;
         wCtx.globalAlpha = Math.min(1, 0.14 + norm * 0.92);
         const cy = wfH - (b + 1) * cellH;
         wCtx.fillRect(writeX, cy, drawCols, Math.max(1, cellH + 0.5));
@@ -1134,11 +1252,25 @@ export class InlineVizManager {
 
   private flushRectBuckets(
     ctx: CanvasRenderingContext2D,
+    defaultBuf: number[],
+    accent: string,
     buckets: Map<string, number[]>,
     alpha: number,
     rectH: number,
   ): void {
     let alphaSet = false;
+    if (defaultBuf.length > 0) {
+      ctx.globalAlpha = alpha;
+      alphaSet = true;
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      for (let j = 0; j < defaultBuf.length; j += 3) {
+        ctx.rect(defaultBuf[j], defaultBuf[j + 1], defaultBuf[j + 2], rectH);
+      }
+      ctx.fill();
+      defaultBuf.length = 0;
+    }
+    if (buckets.size === 0) return;
     for (const [color, buf] of buckets) {
       const len = buf.length;
       if (len === 0) continue;
@@ -1158,6 +1290,8 @@ export class InlineVizManager {
 
   private flushArcBuckets(
     ctx: CanvasRenderingContext2D,
+    defaultBuf: number[],
+    accent: string,
     buckets: Map<string, number[]>,
     cx: number,
     cy: number,
@@ -1165,6 +1299,22 @@ export class InlineVizManager {
     lineWidth: number,
   ): void {
     let styled = false;
+    if (defaultBuf.length > 0) {
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = lineWidth;
+      styled = true;
+      ctx.strokeStyle = accent;
+      ctx.beginPath();
+      for (let j = 0; j < defaultBuf.length; j += 3) {
+        const er = defaultBuf[j];
+        const a0 = defaultBuf[j + 1];
+        ctx.moveTo(cx + Math.cos(a0) * er, cy + Math.sin(a0) * er);
+        ctx.arc(cx, cy, er, a0, defaultBuf[j + 2]);
+      }
+      ctx.stroke();
+      defaultBuf.length = 0;
+    }
+    if (buckets.size === 0) return;
     for (const [color, buf] of buckets) {
       const len = buf.length;
       if (len === 0) continue;
@@ -1186,29 +1336,74 @@ export class InlineVizManager {
     }
   }
 
+  private ensureGlobalMidiBounds(): void {
+    if (!this.midiDirty) return;
+    let minM = 48;
+    let maxM = 84;
+    const hist = this.midiHist;
+    for (let m = 0; m < 128; m += 1) {
+      if (hist[m] > 0) {
+        if (m - 3 < minM) minM = m - 3;
+        break;
+      }
+    }
+    for (let m = 127; m >= 0; m -= 1) {
+      if (hist[m] > 0) {
+        if (m + 3 > maxM) maxM = m + 3;
+        break;
+      }
+    }
+    this.cachedMinMidi = minM;
+    this.cachedMaxMidi = maxM;
+    this.midiDirty = false;
+  }
+
   private drawMiniPianoroll(
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
     w: number,
     h: number,
-    evs: readonly TraceEvent[],
+    filterSlot: number | null,
     accent: string,
     fullStage = false,
   ): void {
     const windowSecs = fullStage ? 4.5 : 3.0;
     const playheadX = x + w * 0.72;
     const pxPerFrame = w / (windowSecs * this.sampleRate);
+    const xMax = x + w;
+    const now = this.nowFrame;
+    const leftFrame = now - (playheadX - x) / pxPerFrame;
+    const rightFrame = now + (xMax - playheadX) / pxPerFrame;
+    const evs = this.events;
+    const startIdx = this.firstEventAtOrAfter(leftFrame - this.maxEventDur);
+    const minBarW = fullStage ? 4 : 2.5;
 
     let minM = 48;
     let maxM = 84;
-    for (let i = 0; i < evs.length; i += 1) {
-      const n = evs[i].n;
-      if (n !== undefined) {
-        if (n - 3 < minM) minM = Math.floor(n - 3);
-        if (n + 3 > maxM) maxM = Math.ceil(n + 3);
+    const vis = this.visibleIdxScratch;
+    vis.length = 0;
+    if (filterSlot === null) {
+      this.ensureGlobalMidiBounds();
+      minM = this.cachedMinMidi;
+      maxM = this.cachedMaxMidi;
+    } else {
+      for (let i = startIdx; i < evs.length; i += 1) {
+        const ev = evs[i];
+        if (this.eventsMonotonic && ev.f > rightFrame) break;
+        if (!hasVisualSlot(ev, filterSlot)) continue;
+        const bx = playheadX + (ev.f - now) * pxPerFrame;
+        const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
+        if (bx + bw < x || bx > xMax) continue;
+        vis.push(i);
+        const n = ev.n;
+        if (n !== undefined) {
+          if (n - 3 < minM) minM = Math.floor(n - 3);
+          if (n + 3 > maxM) maxM = Math.ceil(n + 3);
+        }
       }
     }
+
     const span = Math.max(12, maxM - minM);
     const padY = fullStage ? 18 : 0;
     const noteH = fullStage
@@ -1239,21 +1434,56 @@ export class InlineVizManager {
     ctx.stroke();
     ctx.globalAlpha = 1;
 
-    const xMax = x + w;
-    const now = this.nowFrame;
-    for (let i = 0; i < evs.length; i += 1) {
-      const ev = evs[i];
-      const bx = playheadX + (ev.f - now) * pxPerFrame;
-      const bw = Math.max(fullStage ? 4 : 2.5, ev.d * pxPerFrame);
-      if (bx + bw < x || bx > xMax) continue;
-      const midi = ev.n ?? 60;
-      const by = yBase - (midi - minM) * invSpan;
-      const active = now >= ev.f && now <= ev.f + ev.d;
-      const col = ev.c ? this.normalizeColor(ev.c, accent) : accent;
-      pushBucket3(active ? this.activeBuckets : this.idleBuckets, col, bx, by, bw);
+    const defIdle = this.defaultIdle;
+    const defAct = this.defaultActive;
+    defIdle.length = 0;
+    defAct.length = 0;
+    if (filterSlot === null) {
+      for (let i = startIdx; i < evs.length; i += 1) {
+        const ev = evs[i];
+        if (this.eventsMonotonic && ev.f > rightFrame) break;
+        const bx = playheadX + (ev.f - now) * pxPerFrame;
+        const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
+        if (bx + bw < x || bx > xMax) continue;
+        const midi = ev.n ?? 60;
+        const by = yBase - (midi - minM) * invSpan;
+        const active = now >= ev.f && now <= ev.f + ev.d;
+        if (!ev.c) {
+          (active ? defAct : defIdle).push(bx, by, bw);
+        } else {
+          pushBucket3(
+            active ? this.activeBuckets : this.idleBuckets,
+            this.normalizeColor(ev.c, accent),
+            bx,
+            by,
+            bw,
+          );
+        }
+      }
+    } else {
+      for (let k = 0; k < vis.length; k += 1) {
+        const ev = evs[vis[k]];
+        const bx = playheadX + (ev.f - now) * pxPerFrame;
+        const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
+        const midi = ev.n ?? 60;
+        const by = yBase - (midi - minM) * invSpan;
+        const active = now >= ev.f && now <= ev.f + ev.d;
+        if (!ev.c) {
+          (active ? defAct : defIdle).push(bx, by, bw);
+        } else {
+          pushBucket3(
+            active ? this.activeBuckets : this.idleBuckets,
+            this.normalizeColor(ev.c, accent),
+            bx,
+            by,
+            bw,
+          );
+        }
+      }
+      vis.length = 0;
     }
-    this.flushRectBuckets(ctx, this.idleBuckets, fullStage ? 0.44 : 0.55, noteH);
-    this.flushRectBuckets(ctx, this.activeBuckets, 1, noteH);
+    this.flushRectBuckets(ctx, defIdle, accent, this.idleBuckets, fullStage ? 0.44 : 0.55, noteH);
+    this.flushRectBuckets(ctx, defAct, accent, this.activeBuckets, 1, noteH);
   }
 
   private drawMiniPunchcard(
@@ -1262,13 +1492,20 @@ export class InlineVizManager {
     y: number,
     w: number,
     h: number,
-    evs: readonly TraceEvent[],
+    filterSlot: number | null,
     accent: string,
     fullStage = false,
   ): void {
     const windowSecs = fullStage ? 4.5 : 3.0;
     const playheadX = x + w * 0.72;
     const pxPerFrame = w / (windowSecs * this.sampleRate);
+    const xMax = x + w;
+    const now = this.nowFrame;
+    const leftFrame = now - (playheadX - x) / pxPerFrame;
+    const rightFrame = now + (xMax - playheadX) / pxPerFrame;
+    const evs = this.events;
+    const startIdx = this.firstEventAtOrAfter(leftFrame - this.maxEventDur);
+    const minBarW = fullStage ? 5 : 3;
 
     ctx.strokeStyle = this.theme.fg;
     ctx.globalAlpha = fullStage ? 0.42 : 0.35;
@@ -1282,14 +1519,24 @@ export class InlineVizManager {
     let minM = 48;
     let maxM = 84;
     let hasPitch = false;
-    for (let i = 0; i < evs.length; i += 1) {
-      const n = evs[i].n;
+    const vis = this.visibleIdxScratch;
+    vis.length = 0;
+    for (let i = startIdx; i < evs.length; i += 1) {
+      const ev = evs[i];
+      if (this.eventsMonotonic && ev.f > rightFrame) break;
+      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
+      const bx = playheadX + (ev.f - now) * pxPerFrame;
+      const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
+      if (bx + bw < x || bx > xMax) continue;
+      vis.push(i);
+      const n = ev.n;
       if (n !== undefined) {
         hasPitch = true;
         if (n - 2 < minM) minM = Math.floor(n - 2);
         if (n + 2 > maxM) maxM = Math.ceil(n + 2);
       }
     }
+
     const span = Math.max(12, maxM - minM);
     const invSpan = 1 / span;
     const padY = fullStage ? 18 : 0;
@@ -1297,24 +1544,36 @@ export class InlineVizManager {
       ? Math.max(8, Math.min(22, (h - padY * 2) / Math.max(6, span * 0.5)))
       : Math.max(3, Math.min(8, h * 0.28));
     const innerH = Math.max(1, h - padY * 2 - barH);
-    const xMax = x + w;
-    const now = this.nowFrame;
-    for (let i = 0; i < evs.length; i += 1) {
-      const ev = evs[i];
+    const defIdle = this.defaultIdle;
+    const defAct = this.defaultActive;
+    defIdle.length = 0;
+    defAct.length = 0;
+    for (let k = 0; k < vis.length; k += 1) {
+      const ev = evs[vis[k]];
       const bx = playheadX + (ev.f - now) * pxPerFrame;
-      const bw = Math.max(fullStage ? 5 : 3, ev.d * pxPerFrame);
-      if (bx + bw < x || bx > xMax) continue;
+      const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
       const normY =
         hasPitch && ev.n !== undefined
           ? 1 - (ev.n - minM) * invSpan
-          : ((i * 0.6180339887) % 1) * 0.78 + 0.11;
-      const by = y + padY + Math.max(0, Math.min(innerH, normY * innerH));
+          : ((ev.f * 0.0006180339887) % 1) * 0.78 + 0.11;
+      const clampedY = normY * innerH;
+      const by = y + padY + (clampedY < 0 ? 0 : clampedY > innerH ? innerH : clampedY);
       const active = now >= ev.f && now <= ev.f + ev.d;
-      const col = ev.c ? this.normalizeColor(ev.c, accent) : accent;
-      pushBucket3(active ? this.activeBuckets : this.idleBuckets, col, bx, by, bw);
+      if (!ev.c) {
+        (active ? defAct : defIdle).push(bx, by, bw);
+      } else {
+        pushBucket3(
+          active ? this.activeBuckets : this.idleBuckets,
+          this.normalizeColor(ev.c, accent),
+          bx,
+          by,
+          bw,
+        );
+      }
     }
-    this.flushRectBuckets(ctx, this.idleBuckets, fullStage ? 0.44 : 0.55, barH);
-    this.flushRectBuckets(ctx, this.activeBuckets, 1, barH);
+    vis.length = 0;
+    this.flushRectBuckets(ctx, defIdle, accent, this.idleBuckets, fullStage ? 0.44 : 0.55, barH);
+    this.flushRectBuckets(ctx, defAct, accent, this.activeBuckets, 1, barH);
   }
 
   private drawMiniSpiral(
@@ -1323,7 +1582,7 @@ export class InlineVizManager {
     y: number,
     w: number,
     h: number,
-    evs: readonly TraceEvent[],
+    filterSlot: number | null,
     accent: string,
     fullStage = false,
   ): void {
@@ -1332,7 +1591,8 @@ export class InlineVizManager {
     const r = Math.min(w, h) * (fullStage ? 0.44 : 0.42);
     const cycleFrames = this.sampleRate / Math.max(0.05, this.cps);
     const invCycle = 1 / cycleFrames;
-    const phase = (((this.nowFrame * invCycle) % 1) + 1) % 1;
+    const now = this.nowFrame;
+    const phase = (((now * invCycle) % 1) + 1) % 1;
     const hand = phase * Math.PI * 2 - Math.PI / 2;
 
     ctx.strokeStyle = this.theme.rule;
@@ -1349,22 +1609,48 @@ export class InlineVizManager {
     ctx.stroke();
     ctx.globalAlpha = 1;
 
-    const now = this.nowFrame;
     const tau = Math.PI * 2;
     const halfPi = Math.PI * 0.5;
-    for (let i = 0; i < evs.length; i += 1) {
+    const evs = this.events;
+    const startIdx = this.firstEventAtOrAfter(now - 2 * cycleFrames);
+    const maxFuture = now + cycleFrames;
+    const defIdle = this.defaultIdle;
+    const defAct = this.defaultActive;
+    defIdle.length = 0;
+    defAct.length = 0;
+    for (let i = startIdx; i < evs.length; i += 1) {
       const ev = evs[i];
+      if (this.eventsMonotonic && ev.f > maxFuture) break;
+      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
       const age = (now - ev.f) * invCycle;
       if (age < -1 || age > 2) continue;
       const er = r * Math.max(0.25, 1 - Math.max(0, age) * 0.35);
       const a0 = ((ev.f * invCycle) % 1) * tau - halfPi;
       const a1 = a0 + Math.min(Math.PI, Math.max(0.12, ev.d * invCycle * tau));
       const active = now >= ev.f && now <= ev.f + ev.d;
-      const col = ev.c ? this.normalizeColor(ev.c, accent) : accent;
-      pushBucket3(active ? this.activeBuckets : this.idleBuckets, col, er, a0, a1);
+      if (!ev.c) {
+        (active ? defAct : defIdle).push(er, a0, a1);
+      } else {
+        pushBucket3(
+          active ? this.activeBuckets : this.idleBuckets,
+          this.normalizeColor(ev.c, accent),
+          er,
+          a0,
+          a1,
+        );
+      }
     }
-    this.flushArcBuckets(ctx, this.idleBuckets, cx, cy, 0.5, fullStage ? 3.5 : 1.8);
-    this.flushArcBuckets(ctx, this.activeBuckets, cx, cy, 1, fullStage ? 6.0 : 2.8);
+    this.flushArcBuckets(
+      ctx,
+      defIdle,
+      accent,
+      this.idleBuckets,
+      cx,
+      cy,
+      0.5,
+      fullStage ? 3.5 : 1.8,
+    );
+    this.flushArcBuckets(ctx, defAct, accent, this.activeBuckets, cx, cy, 1, fullStage ? 6.0 : 2.8);
   }
 
   private drawMiniPitchwheel(
@@ -1373,18 +1659,24 @@ export class InlineVizManager {
     y: number,
     w: number,
     h: number,
-    evs: readonly TraceEvent[],
+    filterSlot: number | null,
     accent: string,
     fullStage = false,
   ): void {
     const cx = x + w * 0.5;
     const cy = y + h * 0.5;
-    const r = Math.min(w, h) * (fullStage ? 0.38 : 0.38);
+    const r = Math.min(w, h) * 0.38;
     let mask = 0;
-    for (let i = 0; i < evs.length; i += 1) {
+    const now = this.nowFrame;
+    const evs = this.events;
+    const lookback = this.maxEventDur > 2400 ? this.maxEventDur : 2400;
+    const startIdx = this.firstEventAtOrAfter(now - lookback);
+    for (let i = startIdx; i < evs.length; i += 1) {
       const ev = evs[i];
+      if (this.eventsMonotonic && ev.f > now) break;
       if (ev.n === undefined) continue;
-      if (this.nowFrame < ev.f || this.nowFrame > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
+      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
+      if (now < ev.f || now > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
       mask |= 1 << (((Math.round(ev.n) % 12) + 12) % 12);
     }
     ctx.strokeStyle = this.theme.rule;
@@ -1459,22 +1751,31 @@ export class InlineVizManager {
     y: number,
     w: number,
     h: number,
-    evs: readonly TraceEvent[],
+    filterSlot: number | null,
     accent: string,
     fullStage = false,
   ): void {
     const win = (fullStage ? 4.0 : 2.4) * this.sampleRate;
     const invWin = 1 / win;
+    const now = this.nowFrame;
+    const evs = this.events;
+    const head = this.eventsHead;
+    const endIdx = this.lastEventAtOrBefore(now);
     ctx.font = fullStage ? "14px ui-monospace, monospace" : "10px ui-monospace, monospace";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     let lastFill = "";
     let lastAlpha = -1;
     if (fullStage) {
-      for (let i = evs.length - 1; i >= 0; i -= 1) {
+      for (let i = endIdx; i >= head; i -= 1) {
         const ev = evs[i];
-        const age = this.nowFrame - ev.f;
-        if (age < 0 || age > win) continue;
+        const age = now - ev.f;
+        if (age > win) {
+          if (this.eventsMonotonic) break;
+          continue;
+        }
+        if (age < 0) continue;
+        if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
         let txt = ev.l;
         if (txt === undefined) {
           if (ev.n !== undefined) {
@@ -1502,17 +1803,22 @@ export class InlineVizManager {
         const normX =
           ev.n !== undefined
             ? Math.max(0.06, Math.min(0.9, (ev.n - 36) / 60))
-            : ((i * 0.6180339887) % 1) * 0.8 + 0.08;
+            : ((ev.f * 0.0006180339887) % 1) * 0.8 + 0.08;
         ctx.fillText(txt, x + normX * w, y + 18 + frac * (h - 36));
       }
       return;
     }
     let px = x + 4;
     const textY = y + h * 0.55;
-    for (let i = evs.length - 1; i >= 0 && px < x + w - 26; i -= 1) {
+    for (let i = endIdx; i >= head && px < x + w - 26; i -= 1) {
       const ev = evs[i];
-      const age = this.nowFrame - ev.f;
-      if (age < 0 || age > win) continue;
+      const age = now - ev.f;
+      if (age > win) {
+        if (this.eventsMonotonic) break;
+        continue;
+      }
+      if (age < 0) continue;
+      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
       let txt = ev.l;
       if (txt === undefined) {
         if (ev.n !== undefined) {
