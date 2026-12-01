@@ -66,7 +66,7 @@ import {
 } from "./bridge.ts";
 
 const INBOX_RECORDS = 64;
-const VOICES = 256;
+const VOICES = 192;
 const STAGE_SLOTS = 2048;
 const STAGE_MASK = STAGE_SLOTS - 1;
 const PEAK_WINDOW = 32;

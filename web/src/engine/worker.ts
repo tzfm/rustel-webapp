@@ -541,7 +541,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   eng.engine_play(0);
 
   const dsp = new Wasm.Instance(message.dsp, {}).exports as unknown as OfflineDspExports;
-  const dspAddr = dsp.dsp_init(sr, 256);
+  const dspAddr = dsp.dsp_init(sr, 192);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
   const dspInbox = df[1];

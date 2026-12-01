@@ -557,7 +557,6 @@ function startPump(session: Session): void {
   const audioTapR = new Float32Array(TAP_SEND_SAMPLES);
   const slotTapBufs = Array.from({ length: SLOT_TAP_MAX }, () => new Float32Array(SLOT_TAP_FRAMES));
   let idleFrames = 0;
-  const slotMap: Record<number, Float32Array> = {};
   const p = {
     type: "telemetry",
     isolated: crossOriginIsolated,
@@ -634,17 +633,16 @@ function startPump(session: Session): void {
           p.audioTap = audioTap;
           p.audioTapL = includeStereo ? audioTapL : undefined;
           p.audioTapR = includeStereo ? audioTapR : undefined;
-          for (const k in slotMap) delete slotMap[k];
-          let hasSlots = false;
+          let slotMap: Record<number, Float32Array> | undefined;
           for (let k = 0; k < SLOT_TAP_MAX; k += 1) {
             const slotId = Atomics.load(w, SLOT_TAP_IDS + k);
             if (slotId < 0) continue;
             const buf = slotTapBufs[k];
             slotTapReadLatest(session.bridge, k, buf);
+            slotMap ??= {};
             slotMap[slotId] = buf;
-            hasSlots = true;
           }
-          p.slotTaps = hasSlots ? slotMap : undefined;
+          p.slotTaps = slotMap;
         } else {
           p.audioTap = p.audioTapL = p.audioTapR = p.slotTaps = undefined;
         }

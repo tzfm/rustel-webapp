@@ -6,9 +6,12 @@ import {
   dbToTravel,
   formatGainDb,
   linearToDb,
+  MasterDockMeter,
+  renderOrbitChips,
   travelToDb,
 } from "../../src/app/meter.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
+import { createEditorMinimap } from "../../src/app/minimap.ts";
 import {
   extractAllKnobs,
   extractKnobsAtCaret,
@@ -454,4 +457,280 @@ test("extractAllKnobs preserves exact UTF-16 offsets and line numbers across mul
       { label: "room", context: undefined, line: 6, slice: "0.4", value: 0.4 },
     ],
   );
+});
+
+test("createEditorMinimap batches token fills by color and repaints dirty lines incrementally", () => {
+  const offscreenOps = {
+    beginPath: 0,
+    rect: 0,
+    fill: 0,
+    clearRects: [] as number[][],
+  };
+  let drawImages = 0;
+  const makeCtx = (isOffscreen: boolean) => ({
+    fillStyle: "",
+    globalAlpha: 1,
+    setTransform() {},
+    clearRect(x: number, y: number, w: number, h: number) {
+      if (isOffscreen) offscreenOps.clearRects.push([x, y, w, h]);
+    },
+    beginPath() {
+      if (isOffscreen) offscreenOps.beginPath += 1;
+    },
+    rect() {
+      if (isOffscreen) offscreenOps.rect += 1;
+    },
+    fill() {
+      if (isOffscreen) offscreenOps.fill += 1;
+    },
+    fillRect() {},
+    drawImage() {
+      if (!isOffscreen) drawImages += 1;
+    },
+  });
+  const listeners = new Map<string, Set<unknown>>();
+  const mainCanvas = {
+    width: 0,
+    height: 0,
+    clientWidth: 68,
+    clientHeight: 200,
+    getContext() {
+      return makeCtx(false);
+    },
+    addEventListener(type: string, fn: unknown) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: unknown) {
+      listeners.get(type)?.delete(fn);
+    },
+    getBoundingClientRect: () => ({ top: 0, height: 200 }),
+  };
+  const scroller = { scrollHeight: 400, clientHeight: 200 };
+  const lines = Array.from({ length: 10 }, () => ({
+    text: 's("bd sd") .lpf(900) .gain(0.8)',
+    tokens: [
+      { from: 0, to: 1, kind: "function" as const },
+      { from: 2, to: 9, kind: "string" as const },
+      { from: 11, to: 15, kind: "function" as const },
+      { from: 16, to: 19, kind: "number" as const },
+      { from: 21, to: 26, kind: "function" as const },
+      { from: 27, to: 30, kind: "number" as const },
+    ],
+  }));
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  (globalThis as unknown as { document: unknown }).document = {
+    createElement() {
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return makeCtx(true);
+        },
+      };
+    },
+  };
+  (globalThis as unknown as { window: unknown }).window = { devicePixelRatio: 1 };
+  try {
+    const mm = createEditorMinimap({
+      canvas: mainCanvas as unknown as HTMLCanvasElement,
+      scroller: scroller as unknown as HTMLElement,
+      getLines: () => lines,
+      getActiveLine: () => 2,
+      getErrorLine: () => -1,
+      getScrollTop: () => 0,
+      setScrollTop() {},
+      getColors: () => ({
+        fg: "#ccc",
+        vp: "#222",
+        err: "#f00",
+        accent: "#0ff",
+        toks: { function: "#5af", string: "#7d8", number: "#fa5" },
+      }),
+    });
+    mm.draw();
+    // 10 lines x 7 word runs = 70 token rects, batched into exactly 3 color fills (kw, str, num).
+    assert.equal(offscreenOps.fill, 3);
+    assert.equal(offscreenOps.beginPath, 3);
+    assert.equal(offscreenOps.rect, 70);
+    assert.equal(drawImages, 1);
+
+    // Clean redraw reuses cached bitmap with zero offscreen fills.
+    mm.draw();
+    assert.equal(offscreenOps.fill, 3);
+    assert.equal(drawImages, 2);
+
+    // Dirty single line only clears and repaints that line's strip (y = 3 * 3 = 9, h = 3).
+    offscreenOps.clearRects.length = 0;
+    mm.markLineDirty(3);
+    mm.draw();
+    assert.deepEqual(offscreenOps.clearRects, [[0, 9, 68, 3]]);
+    assert.equal(offscreenOps.fill, 6);
+    assert.equal(offscreenOps.rect, 77);
+
+    mm.destroy();
+    for (const set of listeners.values()) {
+      assert.equal(set.size, 0, "destroy() must detach all canvas listeners");
+    }
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = origDoc;
+    (globalThis as unknown as { window: unknown }).window = origWin;
+  }
+});
+
+test("MasterDockMeter paints batched L/R zones and renderOrbitChips updates active chips", () => {
+  const fills: { style: string; x: number; y: number; w: number; h: number }[] = [];
+  const meterCtx = {
+    fillStyle: "",
+    globalAlpha: 1,
+    setTransform() {},
+    fillRect(x: number, y: number, w: number, h: number) {
+      if (this.globalAlpha === 1) fills.push({ style: this.fillStyle, x, y, w, h });
+    },
+  };
+  const scopeCtx = {
+    strokeStyle: "",
+    lineWidth: 1,
+    lineJoin: "round",
+    lineCap: "round",
+    setTransform() {},
+    clearRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+  };
+  const makeFakeEl = (tag = "span") => {
+    const el: {
+      tagName: string;
+      className: string;
+      textContent: string;
+      dataset: Record<string, string>;
+      children: ReturnType<typeof makeFakeEl>[];
+      classList: { toggle: (c: string, force?: boolean) => void };
+      append: (...nodes: ReturnType<typeof makeFakeEl>[]) => void;
+      replaceChildren: () => void;
+      remove: () => void;
+      parent: ReturnType<typeof makeFakeEl> | null;
+      readonly firstElementChild: ReturnType<typeof makeFakeEl> | null;
+      readonly lastElementChild: ReturnType<typeof makeFakeEl> | null;
+      readonly nextElementSibling: ReturnType<typeof makeFakeEl> | null;
+    } = {
+      tagName: tag,
+      className: "",
+      textContent: "",
+      dataset: {},
+      children: [],
+      parent: null,
+      classList: { toggle() {} },
+      append(...nodes) {
+        for (const n of nodes) {
+          n.parent = el;
+          el.children.push(n);
+        }
+      },
+      replaceChildren() {
+        el.children.length = 0;
+      },
+      remove() {
+        if (!el.parent) return;
+        const idx = el.parent.children.indexOf(el);
+        if (idx >= 0) el.parent.children.splice(idx, 1);
+      },
+      get firstElementChild() {
+        return el.children[0] ?? null;
+      },
+      get lastElementChild() {
+        return el.children[el.children.length - 1] ?? null;
+      },
+      get nextElementSibling() {
+        if (!el.parent) return null;
+        const idx = el.parent.children.indexOf(el);
+        return idx >= 0 ? (el.parent.children[idx + 1] ?? null) : null;
+      },
+    };
+    return el;
+  };
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origGcs = globalThis.getComputedStyle;
+  (globalThis as unknown as { document: unknown }).document = {
+    documentElement: {},
+    createElement: (tag: string) => makeFakeEl(tag),
+  };
+  (globalThis as unknown as { window: unknown }).window = { devicePixelRatio: 1 };
+  (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = () => ({
+    getPropertyValue: () => "",
+  });
+  try {
+    const canvas = {
+      width: 0,
+      height: 0,
+      clientWidth: 184,
+      clientHeight: 14,
+      getContext: () => meterCtx,
+      addEventListener() {},
+      getBoundingClientRect: () => ({ left: 0, width: 184 }),
+    };
+    const scopeCanvas = {
+      width: 0,
+      height: 0,
+      clientWidth: 84,
+      clientHeight: 28,
+      getContext: () => scopeCtx,
+    };
+    const dbEl = makeFakeEl();
+    const pkEl = makeFakeEl();
+    const lufsEl = makeFakeEl();
+    let notifiedGain = -1;
+    const meter = new MasterDockMeter(
+      canvas as unknown as HTMLCanvasElement,
+      scopeCanvas as unknown as HTMLCanvasElement,
+      dbEl as unknown as HTMLElement,
+      pkEl as unknown as HTMLElement,
+      lufsEl as unknown as HTMLElement,
+      1.0,
+      (g) => {
+        notifiedGain = g;
+      },
+    );
+    fills.length = 0;
+    const tap = new Float32Array(128);
+    for (let i = 0; i < tap.length; i += 1) tap[i] = Math.sin(i * 0.2) * 0.5;
+    meter.update(0.8, 0.8, 0.25, -14.2, tap, true);
+    // Top L channel (y = 0, h = 6) and bottom R channel (y = 7, h = 7) both painted.
+    assert.ok(fills.some((f) => f.y === 0 && f.h === 6 && f.style === "#70d98b"));
+    assert.ok(fills.some((f) => f.y === 7 && f.h === 7 && f.style === "#70d98b"));
+    // High zone (-6..0 dB) only reached by L (0.8 ~= -1.9 dB), not R (0.25 ~= -12 dB).
+    assert.ok(fills.some((f) => f.y === 0 && f.h === 6 && f.style === "#ffca28"));
+    assert.ok(!fills.some((f) => f.y === 7 && f.h === 7 && f.style === "#ffca28"));
+    meter.toggleMute();
+    assert.equal(meter.getGain(), 0);
+    assert.equal(notifiedGain, 0);
+    assert.equal(dbEl.textContent, "MUTE");
+
+    const container = makeFakeEl("div");
+    renderOrbitChips(container as unknown as HTMLElement, [0, 0.9, 0, 0.1, 0, 0.0005]);
+    assert.equal(container.dataset.empty, "0");
+    assert.equal(container.children.length, 2);
+    assert.equal(container.children[0].firstElementChild?.textContent, "1");
+    assert.equal(container.children[0].dataset.lit, "4");
+    assert.equal(container.children[1].firstElementChild?.textContent, "3");
+    assert.equal(container.children[1].dataset.lit, "2");
+
+    renderOrbitChips(container as unknown as HTMLElement, [0, 0, 0, 0]);
+    assert.equal(container.dataset.empty, "1");
+    assert.equal(container.children.length, 0);
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = origDoc;
+    (globalThis as unknown as { window: unknown }).window = origWin;
+    (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = origGcs;
+  }
 });

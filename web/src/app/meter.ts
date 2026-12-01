@@ -105,6 +105,8 @@ export class MasterDockMeter {
   private lastClip = false;
   private lastLufsText = "";
   private lastReadoutMs = 0;
+  private readonly zoneBounds = [0, 0, 0, 0];
+  private readonly zoneCols = ["", "", "", ""];
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -348,26 +350,37 @@ export class MasterDockMeter {
     ctx.fillRect(xZero, 0, w - xZero, h);
     ctx.globalAlpha = 1;
 
-    // Stereo L (top) and R (bottom) active level bars
-    const drawChannel = (db: number, y: number, chH: number) => {
-      const end = Math.round(w * dbToTravel(db));
-      if (end <= 0) return;
-      const seg = (x0: number, x1: number, col: string) => {
-        const to = Math.min(end, x1);
-        if (to > x0) {
-          ctx.fillStyle = col;
-          ctx.fillRect(x0, y, to - x0, chH);
-        }
-      };
-      seg(0, xMid, p.low);
-      seg(xMid, xHigh, p.mid);
-      seg(xHigh, xZero, p.high);
-      seg(xZero, w, p.peak);
-    };
-
+    // Stereo L (top) and R (bottom) active level bars batched per zone color (zero closures)
     const half = Math.max(1, Math.floor((h - 1) / 2));
-    drawChannel(this.dispL, 0, half);
-    drawChannel(this.dispR, half + 1, h - half - 1);
+    const endL = Math.round(w * dbToTravel(this.dispL));
+    const endR = Math.round(w * dbToTravel(this.dispR));
+    if (endL > 0 || endR > 0) {
+      const yR = half + 1;
+      const hR = h - yR;
+      const bounds = this.zoneBounds;
+      bounds[0] = xMid;
+      bounds[1] = xHigh;
+      bounds[2] = xZero;
+      bounds[3] = w;
+      const cols = this.zoneCols;
+      cols[0] = p.low;
+      cols[1] = p.mid;
+      cols[2] = p.high;
+      cols[3] = p.peak;
+      let x0 = 0;
+      for (let z = 0; z < 4; z += 1) {
+        const x1 = bounds[z];
+        const toL = endL < x1 ? endL : x1;
+        const toR = endR < x1 ? endR : x1;
+        if (toL > x0 || toR > x0) {
+          ctx.fillStyle = cols[z];
+          if (toL > x0) ctx.fillRect(x0, 0, toL - x0, half);
+          if (toR > x0) ctx.fillRect(x0, yR, toR - x0, hR);
+        }
+        if (endL <= x1 && endR <= x1) break;
+        x0 = x1;
+      }
+    }
 
     // 1.2 s Peak hold tick
     if (this.holdDb > FLOOR_DB + 0.5) {
@@ -451,6 +464,8 @@ const orbitIdxScratch = new Int32Array(4);
 const orbitPeakScratch = new Float32Array(4);
 // Calibrated Studio dB thresholds for the 4-LED orbit micro-meter (-48/-24/-12/-3 dB).
 const ORBIT_DB_THRESHOLDS = [-48, -24, -12, -3] as const;
+const LIT_KEYS = ["0", "1", "2", "3", "4"] as const;
+const ORBIT_LABELS = Array.from({ length: 16 }, (_, i) => String(i));
 
 function makeOrbitChip(): HTMLSpanElement {
   const chip = document.createElement("span");
@@ -508,9 +523,9 @@ export function renderOrbitChips(
     const el = container.children[idx] as HTMLElement;
     const idxEl = el.firstElementChild as HTMLElement;
     const segsEl = idxEl.nextElementSibling as HTMLElement;
-    const label = String(orbit);
+    const label = ORBIT_LABELS[orbit] ?? String(orbit);
     if (idxEl.textContent !== label) idxEl.textContent = label;
-    const key = `${lit}`;
+    const key = LIT_KEYS[lit];
     if (el.dataset.lit !== key) {
       el.dataset.lit = key;
       for (let s = 0; s < 4; s += 1) {

@@ -46,20 +46,22 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   let hover = false;
   let dragging = false;
   let grabOffset = 0;
+  const colorBuckets = new Map<string, number[]>();
+  const layoutOut = new Float64Array(6);
 
-  const paintLine = (
-    c: CanvasRenderingContext2D,
+  const collectLine = (
     line: { text: string; tokens: LineToken[] } | undefined,
     i: number,
     maxX: number,
     fg: string,
     toks: Record<string, string>,
-    lastCol: string,
-  ): string => {
-    if (!line) return lastCol;
+  ): void => {
+    if (!line) return;
     const y = i * LINE_H;
     const { tokens, text } = line;
     let col = 0;
+    let lastCol = "";
+    let lastBuf: number[] | undefined;
     for (let t = 0; t < tokens.length; t += 1) {
       const tok = tokens[t];
       let s = tok.from;
@@ -82,13 +84,30 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
         const fill = (tok.kind !== null && toks[tok.kind]) || fg;
         if (fill !== lastCol) {
           lastCol = fill;
-          c.fillStyle = fill;
+          lastBuf = colorBuckets.get(fill);
+          if (lastBuf === undefined) {
+            lastBuf = [];
+            colorBuckets.set(fill, lastBuf);
+          }
         }
-        c.fillRect(x, y, rw, BAR_H);
+        (lastBuf as number[]).push(x, y, rw);
       }
       if (PAD_X + col * CHAR_W >= maxX) break;
     }
-    return lastCol;
+  };
+
+  const flushBuckets = (c: CanvasRenderingContext2D): void => {
+    for (const [fill, buf] of colorBuckets) {
+      const len = buf.length;
+      if (len === 0) continue;
+      c.fillStyle = fill;
+      c.beginPath();
+      for (let k = 0; k < len; k += 3) {
+        c.rect(buf[k], buf[k + 1], buf[k + 2], BAR_H);
+      }
+      c.fill();
+      buf.length = 0;
+    }
   };
 
   const ensureBitmap = (
@@ -123,11 +142,11 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
       c.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     c.globalAlpha = 0.88;
-    let lastCol = "";
     if (rebuild) {
       for (let i = 0; i < total; i += 1) {
-        lastCol = paintLine(c, lines[i], i, maxX, fg, toks, lastCol);
+        collectLine(lines[i], i, maxX, fg, toks);
       }
+      flushBuckets(c);
       codeDirty = false;
       codeW = w;
       codeDpr = dpr;
@@ -136,15 +155,16 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
       for (const ln of dirtyLines) {
         if (ln >= 0 && ln < total) {
           c.clearRect(0, ln * LINE_H, w, LINE_H);
-          lastCol = paintLine(c, lines[ln], ln, maxX, fg, toks, lastCol);
+          collectLine(lines[ln], ln, maxX, fg, toks);
         }
       }
+      flushBuckets(c);
     }
     dirtyLines.clear();
     return codeCanvas;
   };
 
-  const layout = (h: number): [number, number, number, number, number, number] => {
+  const computeLayout = (h: number): Float64Array => {
     const totalCodeH = Math.min(Math.max(1, host.getLines().length), MAX_LINES) * LINE_H;
     const mapH = Math.min(h, totalCodeH);
     const sh = Math.max(1, scroller.scrollHeight);
@@ -154,7 +174,13 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     const srcY = totalCodeH > h ? frac * (totalCodeH - h) : 0;
     const thumbH = maxScroll <= 0 ? mapH : Math.max(24, Math.min(mapH, (vh / sh) * mapH));
     const thumbRange = Math.max(0, mapH - thumbH);
-    return [mapH, srcY, frac * thumbRange, thumbH, thumbRange, maxScroll];
+    layoutOut[0] = mapH;
+    layoutOut[1] = srcY;
+    layoutOut[2] = frac * thumbRange;
+    layoutOut[3] = thumbH;
+    layoutOut[4] = thumbRange;
+    layoutOut[5] = maxScroll;
+    return layoutOut;
   };
 
   const draw = (): void => {
@@ -172,7 +198,11 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     ctx.clearRect(0, 0, w, h);
 
     const { fg, vp, err, accent, toks } = host.getColors();
-    const [mapH, srcY, thumbY, thumbH] = layout(h);
+    const lay = computeLayout(h);
+    const mapH = lay[0];
+    const srcY = lay[1];
+    const thumbY = lay[2];
+    const thumbH = lay[3];
     const bitmap = ensureBitmap(w, dpr, fg, toks);
     if (bitmap !== null && mapH > 0) {
       ctx.drawImage(bitmap, 0, srcY * dpr, w * dpr, mapH * dpr, 0, 0, w, mapH);
@@ -212,7 +242,9 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   const scrollTo = (clientY: number) => {
     const rect = canvas.getBoundingClientRect();
     if (rect.height <= 0) return;
-    const [, , , , thumbRange, maxScroll] = layout(rect.height);
+    const lay = computeLayout(rect.height);
+    const thumbRange = lay[4];
+    const maxScroll = lay[5];
     if (maxScroll <= 0 || thumbRange <= 0) return;
     const clamped = Math.max(0, Math.min(thumbRange, clientY - rect.top - grabOffset));
     host.setScrollTop((clamped / thumbRange) * maxScroll);
@@ -232,7 +264,9 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const localY = e.clientY - rect.top;
-    const [, , thumbY, thumbH] = layout(rect.height);
+    const lay = computeLayout(rect.height);
+    const thumbY = lay[2];
+    const thumbH = lay[3];
     if (localY >= thumbY && localY <= thumbY + thumbH) {
       grabOffset = localY - thumbY;
     } else {
@@ -275,6 +309,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     markAllDirty() {
       codeDirty = true;
       dirtyLines.clear();
+      colorBuckets.clear();
     },
     markLineDirty(ln: number) {
       dirtyLines.add(ln);
@@ -296,6 +331,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
       }
       codeDirty = true;
       dirtyLines.clear();
+      colorBuckets.clear();
     },
   };
 }

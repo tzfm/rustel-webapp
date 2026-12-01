@@ -1202,7 +1202,16 @@ pub extern "C" fn dsp_sample_begin(
     if let Some(old) = dsp.live.clear_sample(SampleId(id)) {
         dsp.sample_bytes = dsp.sample_bytes.saturating_sub(old.pcm_bytes());
     }
+    // Reserve an Arc<[f32]>-sized slot below `pcm` before allocating `pcm`, then drop it.
+    // On `dsp_sample_commit`, `DecodedSample::from_parts` converts `Vec<f32>` -> `Arc<[f32]>`:
+    // placing `Arc` into the lower hole and freeing `pcm` at the heap top prevents dlmalloc
+    // from trapping uncoalescable staging holes between consecutively loaded samples.
+    let pcm_bytes = (total_samples as usize).saturating_mul(size_of::<f32>());
+    let guard_bytes = pcm_bytes.saturating_add(size_of::<usize>() * 2 + 256);
+    let mut guard = Vec::<u8>::with_capacity(guard_bytes);
+    let _ = std::hint::black_box(guard.as_mut_ptr());
     let mut pcm = vec![0.0_f32; total_samples as usize];
+    drop(guard);
     let ptr = pcm.as_mut_ptr();
     dsp.staging = Some(StagingSample {
         id,
@@ -1661,5 +1670,40 @@ mod tests {
         assert!(padded[1].abs() < 1e-6);
         assert!((padded[2] - 0.5).abs() < 1e-6);
         assert!(padded[3..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn ascending_samples_commit_cleanly_with_192_voice_pool() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { dsp_init(48_000, 192).as_ref() }.expect("the renderer starts");
+        assert!(layout.record_bytes > 0);
+        let sizes: [(u32, u32); 4] = [(1, 2048), (2, 8192), (3, 32_768), (4, 65_536)];
+        let mut expected_bytes = 0u32;
+        for (slot, floats) in sizes {
+            let ptr = dsp_sample_begin(slot, 48_000, 2, floats);
+            assert!(!ptr.is_null(), "slot {slot} begin failed");
+            unsafe {
+                let buf = std::slice::from_raw_parts_mut(ptr, floats as usize);
+                buf[0] = 0.25;
+                buf[floats as usize - 1] = -0.25;
+            }
+            expected_bytes += floats * 4;
+            assert_eq!(dsp_sample_commit(slot), expected_bytes as i32);
+            assert_eq!(dsp_sample_bytes(), expected_bytes);
+        }
+        // Evict slot 2 and reload a larger stereo sample into the same slot.
+        let after_clear = dsp_sample_clear(2);
+        expected_bytes -= 8192 * 4;
+        assert_eq!(after_clear, expected_bytes);
+        let reload_floats = 98_304u32;
+        let ptr = dsp_sample_begin(2, 48_000, 2, reload_floats);
+        assert!(!ptr.is_null());
+        expected_bytes += reload_floats * 4;
+        assert_eq!(dsp_sample_commit(2), expected_bytes as i32);
+        assert_eq!(dsp_sample_bytes(), expected_bytes);
+
+        let before_allocs = dsp_allocations();
+        dsp_render(0.0, 0);
+        assert_eq!(dsp_allocations(), before_allocs);
     }
 }
