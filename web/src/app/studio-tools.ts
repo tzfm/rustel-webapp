@@ -20,6 +20,7 @@ import {
   computeCompletions,
   lookupSignatureDoc,
   resolveDocTarget,
+  resolveHoverTarget,
 } from "./complete.ts";
 import { convertByteRangesToUtf16, HighlightTracker, refreshHighlightTheme } from "./highlights.ts";
 import type { HydraEngine, HydraPresetId } from "./hydra.ts";
@@ -67,6 +68,7 @@ export {
   paintDiagnosticSquiggles,
   refreshHighlightTheme,
   resolveDocTarget,
+  resolveHoverTarget,
   StudioMenuBar,
   VisualEngine,
 };
@@ -2187,7 +2189,10 @@ export class StudioTools {
 
   onCursorChanged(): void {
     if (this.isPanelActive("knobs")) {
-      this.renderKnobs(false);
+      clearTimeout(this.knobsDebounce);
+      this.knobsDebounce = setTimeout(() => {
+        if (this.isPanelActive("knobs")) this.renderKnobs(false);
+      }, 50);
     }
     if (this.isPanelActive("outline")) {
       const caret = this.host.getCaret();
@@ -4079,12 +4084,12 @@ export class StudioTools {
       );
       addRow(
         "Scope window",
-        "2048 (~42ms) matches Strudel; shorter zooms into single cycles",
+        "1024 (~21ms) matches Strudel; 512 zooms closer, 2048 shows more cycles",
         makeSeg<512 | 1024 | 2048>(
           [
-            [2048, "2048"],
-            [1024, "1024"],
             [512, "512"],
+            [1024, "1024"],
+            [2048, "2048"],
           ],
           () => this.host.getPrefs().scopeSamples,
           (v) => this.host.onUpdatePrefs({ scopeSamples: v }),

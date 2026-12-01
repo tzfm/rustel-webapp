@@ -95,10 +95,15 @@ interface RawFontZone {
   sample?: string;
 }
 
-const DOUGH = "https://raw.githubusercontent.com/felixroos/dough-samples/main/";
-const DEFAULT_PACKS: readonly string[] = "tidal-drum-machines dirt-samples uzu-drumkit piano vcsl"
-  .split(" ")
-  .map((n) => `${DOUGH}${n}.json`);
+const GH = "https://raw.githubusercontent.com/";
+const DOUGH = `${GH}felixroos/dough-samples/main/`;
+const DEFAULT_PACKS: readonly string[] = [
+  `${GH}tidalcycles/Dirt-Samples/master/strudel.json`,
+  `${DOUGH}tidal-drum-machines.json`,
+  `${GH}tidalcycles/uzu-drumkit/main/strudel.json`,
+  `${DOUGH}piano.json`,
+  `${DOUGH}vcsl.json`,
+];
 const decoder = new TextDecoder();
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -345,8 +350,8 @@ export class SampleManager {
     }
   }
 
-  private async loadManifestUrl(url: string): Promise<void> {
-    if (!isAllowedSampleUrl(url) || this.fetchedManifests.has(url)) return;
+  private async fetchManifest(url: string): Promise<Record<string, unknown> | null> {
+    if (!isAllowedSampleUrl(url) || this.fetchedManifests.has(url)) return null;
     this.fetchedManifests.add(url);
     try {
       const json = JSON.parse(decoder.decode(await fetchCapped(url, MAX_MANIFEST_BYTES))) as Record<
@@ -354,11 +359,19 @@ export class SampleManager {
         unknown
       >;
       if (!json || typeof json !== "object") throw 0;
-      const fallbackBase = url.slice(0, url.lastIndexOf("/") + 1);
-      this.ingestMap(json, fallbackBase);
+      return json;
     } catch {
       this.fetchedManifests.delete(url);
+      return null;
     }
+  }
+
+  private ingestFetched(url: string, json: Record<string, unknown> | null): void {
+    if (json !== null) this.ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1));
+  }
+
+  private async loadManifestUrl(url: string): Promise<void> {
+    this.ingestFetched(url, await this.fetchManifest(url));
   }
 
   private ingestMap(map: Record<string, unknown>, fallbackBase: string): void {
@@ -390,11 +403,14 @@ export class SampleManager {
 
   private ensureDefaults(): Promise<void> {
     if (this.defaultsPromise === null) {
-      this.defaultsPromise = Promise.all(
-        DEFAULT_PACKS.map((url) => this.loadManifestUrl(url)),
-      ).then(() => {
-        if (this.fetchedManifests.size === 0) this.defaultsPromise = null;
-      });
+      this.defaultsPromise = Promise.all(DEFAULT_PACKS.map((u) => this.fetchManifest(u))).then(
+        (maps) => {
+          maps.forEach((m, i) => {
+            this.ingestFetched(DEFAULT_PACKS[i], m);
+          });
+          if (this.fetchedManifests.size === 0) this.defaultsPromise = null;
+        },
+      );
     }
     return this.defaultsPromise;
   }

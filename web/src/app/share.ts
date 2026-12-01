@@ -88,7 +88,7 @@ const DEFAULT_PREFS: UserPrefs = {
   masterMuted: false,
   intellisense: true,
   spectrumStyle: "spectrogram",
-  scopeSamples: 2048,
+  scopeSamples: 1024,
   limiterOn: false,
   limiterCeilingDb: -1.0,
   limiterChar: "clean",

@@ -7,6 +7,7 @@ import {
   fuzzyScore,
   lookupSignatureDoc,
   resolveDocTarget,
+  resolveHoverTarget,
 } from "../../src/app/complete.ts";
 import {
   formatSliderValue,
@@ -716,6 +717,46 @@ describe("SampleManager waveform preview", () => {
       lookupSignatureDoc('s("saw").lpf(800)', 14, refMap),
       "lpf(freq) — Low-pass filter cutoff in Hz.",
     );
+
+    // Mouse hover over function name shows floating info tooltip; comment hover stays quiet
+    const src = '// lpf comment\ns("saw").lpf(800)';
+    const lpfAt = src.indexOf(".lpf") + 2;
+    const hoverHit = resolveHoverTarget(src, lpfAt, 0, 0, 0, [], refMap);
+    assert.equal(hoverHit.tip?.severity, "info");
+    assert.equal(hoverHit.tip?.badge, "lpf(freq)");
+    assert.equal(hoverHit.tip?.message, "Low-pass filter cutoff in Hz.");
+    assert.equal(resolveHoverTarget(src, 4, 0, 0, 0, [], refMap).tip, null);
+
+    // Selecting text treats the selection as hover for function tooltips and diagnostics
+    const selStart = src.indexOf(".lpf");
+    const selEnd = src.indexOf("(800)");
+    const selHit = resolveHoverTarget(src, null, selEnd, selStart, selEnd, [], refMap);
+    assert.equal(selHit.tip?.severity, "info");
+    assert.equal(selHit.tip?.badge, "lpf(freq)");
+    assert.equal(selHit.tip?.offset, selStart);
+
+    // Diagnostic overlapping selection wins over info doc tip
+    const diagHit = resolveHoverTarget(
+      src,
+      null,
+      selEnd,
+      selStart,
+      selEnd,
+      [
+        {
+          severity: "warning",
+          message: "Cutoff out of range",
+          line: 2,
+          column: 10,
+          from: selStart + 1,
+          to: selEnd,
+          source: "lint",
+        },
+      ],
+      refMap,
+    );
+    assert.equal(diagHit.tip?.severity, "warning");
+    assert.equal(diagHit.tip?.message, "Cutoff out of range");
   });
 
   test("InlineVizManager caps full-canvas waterfall texture and backdrop DPR on HiDPI viewports", () => {

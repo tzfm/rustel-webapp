@@ -430,15 +430,16 @@ export class MasterDockMeter {
       const a = Math.abs(audioTap[start + i]);
       if (a > peak) peak = a;
     }
-    const gain = peak > 0.002 ? Math.min(10.0, 0.86 / peak) : 1.0;
+    const gain = peak > 0.002 ? Math.min(10.0, 0.78 / peak) : 1.0;
     const scaleX = w / (span - 1);
-    const scaleY = h * 0.45;
+    const scaleY = h * 0.44;
     ctx.strokeStyle = p.accent;
-    ctx.lineWidth = 1.25;
+    ctx.lineWidth = 1.4;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
     ctx.beginPath();
     for (let i = 0; i < span; i += 1) {
-      const s = audioTap[start + i] * gain;
-      const y = mid - (s < -1 ? -1 : s > 1 ? 1 : s) * scaleY;
+      const y = mid - audioTap[start + i] * gain * scaleY;
       if (i === 0) ctx.moveTo(0, y);
       else ctx.lineTo(i * scaleX, y);
     }

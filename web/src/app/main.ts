@@ -48,12 +48,12 @@ import type {
   LintCatalog,
   LintDiagnostic,
   lintScore as LintScoreFn,
-  lookupSignatureDoc as LookupSignatureDocFn,
   MenuState,
   MidiBridge,
   MidiDeviceInfo,
   MidiState,
   paintDiagnosticSquiggles as PaintSquigglesFn,
+  resolveHoverTarget as ResolveHoverTargetFn,
   SheetId,
   SidePanelId,
   StudioMenuBar,
@@ -187,6 +187,7 @@ const secondaryEditors = new Map<number, Editor>();
 let pianoChordSnippet: string | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let saveDirtyAt = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let bannerTimer: ReturnType<typeof setTimeout> | undefined;
 let showUnlockBanner = false;
@@ -503,7 +504,9 @@ let inlineSlidersInstance: InlineSliderManager | null = null;
 let lintScoreFn: typeof LintScoreFn | null = null;
 let paintSquigglesFn: typeof PaintSquigglesFn | null = null;
 let computeCompletionsFn: typeof ComputeCompletionsFn | null = null;
-let lookupDocFn: typeof LookupSignatureDocFn | null = null;
+let resolveHoverFn: typeof ResolveHoverTargetFn | null = null;
+let curSelStart = 0;
+let curSelEnd = 0;
 let intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
 let activeDiagnostics: LintDiagnostic[] = [];
 let lintTimer: ReturnType<typeof setTimeout> | undefined;
@@ -563,27 +566,19 @@ function scheduleLint(delayMs = 260): void {
   lintTimer = setTimeout(runLintNow, delayMs);
 }
 
-function hoverDiagnosticAt(offset: number | null): void {
-  if (editor === undefined) return;
-  let match: LintDiagnostic | null = null;
-  if (offset !== null) {
-    for (const d of activeDiagnostics) {
-      if (offset >= d.from && offset <= Math.max(d.to, d.from + 1)) {
-        if (!match || (d.severity === "error" && match.severity !== "error")) match = d;
-      }
-    }
-  }
-  editor.setHoverTip(
-    match && { offset: match.from, message: match.message, severity: match.severity },
+function syncHoverAndDoc(hoverOffset: number | null): void {
+  if (editor === undefined || resolveHoverFn === null) return;
+  const { tip, docHint } = resolveHoverFn(
+    editor.text(),
+    hoverOffset,
+    editor.caret(),
+    curSelStart,
+    curSelEnd,
+    activeDiagnostics,
+    intelCatalog?.complete.refByName ?? null,
   );
-  if (match) editor.setDocHint(`${match.severity}: ${match.message}`);
-  else updateDocHint(offset);
-}
-
-function updateDocHint(offset: number | null): void {
-  if (editor === undefined || lookupDocFn === null || intelCatalog === null) return;
-  const at = offset ?? editor.caret();
-  editor.setDocHint(lookupDocFn(editor.text(), at, intelCatalog.complete.refByName));
+  editor.setHoverTip(tip);
+  editor.setDocHint(docHint);
 }
 
 function buildMenuState(): MenuState {
@@ -621,7 +616,7 @@ function ensureTools(): Promise<StudioTools> {
           lintScore: lintFn,
           paintDiagnosticSquiggles: squiggleFn,
           computeCompletions: compFn,
-          lookupSignatureDoc: docFn,
+          resolveHoverTarget: hoverFn,
         },
       ]) => {
         highlightTracker = new HighlightCls();
@@ -633,7 +628,7 @@ function ensureTools(): Promise<StudioTools> {
         lintScoreFn = lintFn;
         paintSquigglesFn = squiggleFn;
         computeCompletionsFn = compFn;
-        lookupDocFn = docFn;
+        resolveHoverFn = hoverFn;
         visualsInstance = new VisCls(vizCanvas);
         visualsInstance.setMode(vizMode);
         visualsInstance.setCps(currentCps.get());
@@ -873,7 +868,7 @@ function ensureTools(): Promise<StudioTools> {
         toolsInstance.ensureIntelligenceCatalog((cat) => {
           intelCatalog = cat;
           scheduleLint(0);
-          updateDocHint(null);
+          syncHoverAndDoc(null);
         });
         scheduleLint(0);
         syncVisualConfig();
@@ -969,6 +964,7 @@ async function initWorkstation(): Promise<void> {
       }
       const prev = set.scenes.find((s) => s.id === primarySceneId);
       if (prev && editor !== undefined) prev.text = editor.text();
+      flushSet();
       primarySceneId = sceneId;
       const next = set.scenes.find((s) => s.id === sceneId);
       if (next) loadSceneIntoEditor(next, next.id === playingSceneId);
@@ -1015,15 +1011,7 @@ async function initWorkstation(): Promise<void> {
           if (wasDirty !== (scene.text !== scene.savedText)) {
             workstationInstance?.refreshLabels();
           }
-          clearTimeout(saveTimer);
-          saveTimer = setTimeout(() => {
-            if (prefs.autoSave) {
-              scene.savedText = scene.text;
-              syncSceneNameFromTitle(scene);
-              workstationInstance?.refreshLabels();
-            }
-            saveStoredSet(set);
-          }, 600);
+          scheduleAutoSave();
         },
         onDropInsert(offset, rawPayload) {
           applyDropInsert(secondary, offset, rawPayload);
@@ -1038,7 +1026,11 @@ async function initWorkstation(): Promise<void> {
           : null,
       );
       return () => {
-        if (secondaryEditors.get(sceneId) === secondary) secondaryEditors.delete(sceneId);
+        if (secondaryEditors.get(sceneId) === secondary) {
+          scene.text = secondary.text();
+          flushSet();
+          secondaryEditors.delete(sceneId);
+        }
         secondary.destroy?.();
         wrap.remove();
       };
@@ -1127,7 +1119,7 @@ function switchScene(id: number, fromDock = false): void {
   } else if (!fromDock) {
     workstationInstance.focusScene(target.id);
   }
-  saveStoredSet(set);
+  flushSet();
   renderSceneTabs(false);
   toolsInstance?.onEditorChanged();
 }
@@ -1483,6 +1475,7 @@ async function runScore(type: "set" | "play", text: string): Promise<number> {
   cur.text = text;
   cur.savedText = text;
   syncSceneNameFromTitle(cur);
+  saveStoredSet(set);
   const gen = handleDone(await ask((id) => ({ type, id, text })), text);
   playingSceneId = targetId;
   workstationInstance?.syncPrimary();
@@ -1491,7 +1484,6 @@ async function runScore(type: "set" | "play", text: string): Promise<number> {
     void ensureTools();
     pushMixerToEngine();
   }
-  saveStoredSet(set);
   renderSceneTabs();
   if (prefs.evalFlash) editor?.flashEval();
   scheduleLint(0);
@@ -1667,6 +1659,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   const hasAny = (...keys: (keyof UserPrefs)[]) => keys.some((k) => patch[k] !== undefined);
   Object.assign(prefs, patch);
   savePrefs(prefs);
+  if (patch.autoSave === true) flushSet(true);
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
   if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) {
     if (editor !== undefined) applyEditorPrefs(editor);
@@ -2067,15 +2060,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       if (wasDirty !== isDirty) renderSceneTabs();
       toolsInstance?.onEditorChanged();
       scheduleLint();
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => {
-        if (prefs.autoSave) {
-          owner.savedText = owner.text;
-          syncSceneNameFromTitle(owner);
-          renderSceneTabs();
-        }
-        saveStoredSet(set);
-      }, 600);
+      scheduleAutoSave();
       if (
         !inlineSlidersInstance?.isRewriting() &&
         prefs.autoEvaluate &&
@@ -2096,14 +2081,17 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       if (primarySceneId === playingSceneId) {
         if (pendingHighlightGen?.sceneId === primarySceneId) pendingHighlightGen = null;
         highlightTracker?.onEdit(from, to, insertLen);
-        if (inlineVizInstance?.onEdit(from, to, insertLen, txt)) {
-          created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
-          syncVizVisibility();
-        }
+      }
+      if (
+        (playingSceneId === null || primarySceneId === playingSceneId) &&
+        inlineVizInstance?.onEdit(from, to, insertLen, txt)
+      ) {
+        created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
+        syncVizVisibility();
       }
     },
     onHover(offset) {
-      hoverDiagnosticAt(offset);
+      syncHoverAndDoc(offset);
     },
     onStepSlider(dir, fine) {
       return inlineSlidersInstance?.stepAtCaret(created.caret(), dir, fine) ?? false;
@@ -2111,10 +2099,12 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     onDropInsert(offset, rawPayload) {
       applyDropInsert(editor, offset, rawPayload);
     },
-    onCursor(line, col, offset) {
+    onCursor(line, col, _offset, selStart, selEnd) {
       cursorPos.textContent = `${line},${col}`;
+      curSelStart = selStart;
+      curSelEnd = selEnd;
       toolsInstance?.onCursorChanged();
-      updateDocHint(offset);
+      syncHoverAndDoc(null);
     },
     onVimStatus(st) {
       vimToggleBtn.hidden = !st.enabled;
@@ -2205,7 +2195,10 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   return created;
 });
 editorHost.addEventListener("focusin", () => void ensureTools(), { once: true });
-const flushSet = (): void => {
+const flushSet = (refreshUi = false): void => {
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  saveDirtyAt = 0;
   if (!setLoaded) return;
   if (editor !== undefined) {
     const pScene = set.scenes.find((s) => s.id === primarySceneId);
@@ -2216,10 +2209,23 @@ const flushSet = (): void => {
     if (sScene) sScene.text = sec.text();
   }
   if (prefs.autoSave) {
-    for (const s of set.scenes) s.savedText = s.text;
+    for (const s of set.scenes) {
+      s.savedText = s.text;
+      syncSceneNameFromTitle(s);
+    }
   }
   saveStoredSet(set);
+  if (refreshUi) renderSceneTabs();
 };
+const scheduleAutoSave = (): void => {
+  const now = performance.now();
+  if (saveDirtyAt === 0) saveDirtyAt = now;
+  clearTimeout(saveTimer);
+  const wait = now - saveDirtyAt >= 1200 ? 0 : 250;
+  saveTimer = setTimeout(() => flushSet(true), wait);
+};
+window.addEventListener("beforeunload", () => flushSet());
+window.addEventListener("blur", () => flushSet(true));
 window.addEventListener("pagehide", () => {
   flushSet();
   midiInstance?.panic();

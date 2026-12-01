@@ -60,7 +60,7 @@ export interface EditorOptions {
   onStop(): void;
   onChange?(text: string): void;
   onEdit?(from: number, to: number, insertLen: number): void;
-  onCursor?(line: number, col: number, offset: number): void;
+  onCursor?(line: number, col: number, offset: number, selStart: number, selEnd: number): void;
   onHover?(offset: number | null): void;
   onStepSlider?(dir: 1 | -1, fine: boolean): boolean;
   onVimStatus?(status: VimStatus): void;
@@ -93,7 +93,8 @@ export interface EditorInlineWidget {
 export interface EditorHoverTip {
   offset: number;
   message: string;
-  severity: "error" | "warning";
+  severity: "error" | "warning" | "info";
+  badge?: string;
 }
 
 export interface OverlayMetrics {
@@ -197,10 +198,16 @@ const SHEET_CSS = `:host{display:block;position:relative}
 .ed-gutter-line,.ed-line{height:1.45em;line-height:1.45em;contain:layout style}
 .ed-wrap .ed-line{height:auto;min-height:1.45em}
 .ed-gutter-line.ed-active-line{color:var(--editor-fg);font-weight:600}
+.ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,0.035))}
 .ed-gutter-line.ed-err-line{color:var(--editor-error);font-weight:700}
-.ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px;box-sizing:border-box;cursor:text;user-select:none}
+.ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;box-sizing:border-box;cursor:text;user-select:none}
 .ed-wrap .ed-stage{flex:1 1 0;min-width:0}
 .ed-hl{position:absolute;top:0;left:0;pointer-events:none;z-index:1}
+@keyframes ed-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
+.ed-caret{display:none;position:absolute;top:0;left:0;width:2px;background:var(--editor-fg);pointer-events:none;z-index:4;will-change:transform}
+.ed-root.ed-focused .ed-caret{display:block;animation:ed-blink 1.06s step-end infinite}
+.ed-root.ed-focused .ed-caret.ed-caret-solid{animation:none;opacity:1}
+.ed-root.ed-focused .ed-caret.ed-caret-block{animation:none;opacity:0.48}
 .ed-code{position:relative;z-index:2;white-space:pre;pointer-events:none;min-height:calc(6 * 1.45em)}
 .ed-wrap .ed-code{white-space:pre-wrap;overflow-wrap:anywhere}
 .ed-viz-slot,.ed-gutter-pad{height:60px;margin:2px 0 4px;box-sizing:border-box}
@@ -215,8 +222,10 @@ const SHEET_CSS = `:host{display:block;position:relative}
 .ed-ac.ed-ac-open,.ed-tip.ed-tip-open{display:block}
 .ed-tip{z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface,#181b22);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:0.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;pointer-events:none}
 .ed-tip.ed-tip-warn{border-color:var(--warn,#ffca28)}
+.ed-tip.ed-tip-info{border-color:var(--accent,#55d6e8)}
 .ed-tip-badge{font-weight:700;margin-right:6px;color:var(--editor-error)}
 .ed-tip.ed-tip-warn .ed-tip-badge{color:var(--warn,#ffca28)}
+.ed-tip.ed-tip-info .ed-tip-badge{color:var(--accent,#55d6e8)}
 .ed-input{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;pointer-events:none}
 .tok-comment{color:var(--tok-comment)}.tok-string{color:var(--tok-string)}.tok-number{color:var(--tok-number)}.tok-punctuation,.tok-structure{color:var(--tok-punctuation)}.tok-keyword{color:var(--tok-keyword)}.tok-function{color:var(--tok-function)}.tok-name{color:var(--tok-name)}
 .ed-match,.ed-mismatch{border-radius:2px}
@@ -224,7 +233,7 @@ const SHEET_CSS = `:host{display:block;position:relative}
 .ed-mismatch{background:var(--editor-mismatch)}
 .score-error{background:var(--editor-error-bg);text-decoration:underline wavy var(--editor-error);text-underline-offset:3px}
 .score-error-tick{display:inline-block;height:1.2em;vertical-align:text-bottom;border-left:2px solid var(--editor-error)}
-.ed-bar{display:none;align-items:center;justify-content:space-between;gap:0.75rem;padding:2px 10px;font-size:0.75rem;background:var(--surface,var(--editor-gutter-bg));color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}
+.ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;pointer-events:none;align-items:center;justify-content:space-between;gap:0.75rem;padding:2px 10px;font-size:0.75rem;background:var(--surface,var(--editor-gutter-bg));color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}
 .ed-bar.ed-bar-open{display:flex}
 .ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:0.86}
 .ed-vim-badge{font-weight:700;color:var(--editor-fg)}
@@ -487,9 +496,11 @@ export function createEditor(options: EditorOptions): Editor {
   const gutters = mk("div", "ed-gutters");
   const stage = mk("div", "ed-stage");
   const hlCanvas = mk("canvas", "ed-hl");
+  const caretEl = mk("div", "ed-caret");
   const minimapCanvas = mk("canvas", "ed-minimap");
   const codeEl = mk("div", "ed-code");
-  for (const e of [gutters, hlCanvas, minimapCanvas]) e.setAttribute("aria-hidden", "true");
+  for (const e of [gutters, hlCanvas, caretEl, minimapCanvas])
+    e.setAttribute("aria-hidden", "true");
   const input = mk("textarea", "ed-input ed-content");
   input.setAttribute("aria-label", options.label);
   input.spellcheck = false;
@@ -503,16 +514,17 @@ export function createEditor(options: EditorOptions): Editor {
   const tipMsg = mk("span");
   tipEl.append(tipBadge, tipMsg);
   let hlCss = "";
+  let caretCss = "";
   let acCss = "";
   let tipCss = "";
   let wrapCss = "";
-  const syncDynSheet = () => dynSheet.replaceSync(hlCss + acCss + tipCss + wrapCss);
+  const syncDynSheet = () => dynSheet.replaceSync(hlCss + caretCss + acCss + tipCss + wrapCss);
   const bar = mk("div", "ed-bar");
   const barLeft = mk("span", "ed-vim-badge");
   const barRight = mk("span");
   bar.append(barLeft, barRight);
 
-  stage.append(hlCanvas, codeEl);
+  stage.append(hlCanvas, codeEl, caretEl);
   inner.append(gutters, stage);
   scroller.append(inner);
   viewport.append(scroller, input, minimapCanvas);
@@ -539,10 +551,12 @@ export function createEditor(options: EditorOptions): Editor {
   let scratchRange: Range | null = null;
   let lastSelStart = 0;
   let lastSelEnd = 0;
+  let lastSelDir: string | null = null;
+  let lastTipKey = "";
   let lastCoalesceKey = "";
   let lastCoalesceAt = 0;
-  let caretVisible = true;
-  let caretTimer: ReturnType<typeof setInterval> | undefined;
+  let caretBlinkTimer: ReturnType<typeof setTimeout> | undefined;
+  let hadSelDrawn = false;
   let errorMark: { line: number; col: number } | null = null;
   let highlights: readonly HighlightSpan[] = [];
   let overlayPainter: ((m: OverlayMetrics) => void) | null = null;
@@ -577,6 +591,7 @@ export function createEditor(options: EditorOptions): Editor {
   function rememberSel(): void {
     lastSelStart = input.selectionStart;
     lastSelEnd = input.selectionEnd;
+    lastSelDir = input.selectionDirection;
   }
 
   function pushUndo(prev: Snapshot, coalesceKey = ""): void {
@@ -1279,18 +1294,31 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function resetCaretBlink(): void {
-    caretVisible = true;
-    clearInterval(caretTimer);
+    clearTimeout(caretBlinkTimer);
     if (frame.classList.contains("ed-focused")) {
-      caretTimer = setInterval(() => {
-        if (!frame.classList.contains("ed-focused") || !frame.isConnected) {
-          clearInterval(caretTimer);
-          caretTimer = undefined;
-          return;
-        }
-        caretVisible = !caretVisible;
-        if (!document.hidden) drawOverlay(false);
+      caretEl.classList.add("ed-caret-solid");
+      caretBlinkTimer = setTimeout(() => {
+        caretEl.classList.remove("ed-caret-solid");
       }, 530);
+    } else {
+      caretEl.classList.remove("ed-caret-solid");
+    }
+  }
+
+  function updateCaretLayer(): void {
+    if (!isFocused()) return;
+    const { charW, lineH } = measureMetrics();
+    const showVimBlock = (vim?.isEnabled() ?? vimWanted) && (vim?.mode() ?? "normal") !== "insert";
+    const caret = activeCaret();
+    const ln = findLineIndex(lineStarts, caret);
+    const col = caret - (lineStarts[ln] ?? 0);
+    const [cx, cy] = caretStagePos(ln, col, undefined, true);
+    caretEl.classList.toggle("ed-caret-block", showVimBlock);
+    const wCss = showVimBlock ? `;width:${Math.max(Math.round(charW), 7)}px` : "";
+    const nextCss = `.ed-caret{transform:translate3d(${Math.round(cx)}px,${Math.round(cy + 1)}px,0);height:${Math.max(4, Math.round(lineH - 2))}px${wCss}}`;
+    if (nextCss !== caretCss) {
+      caretCss = nextCss;
+      syncDynSheet();
     }
   }
 
@@ -1319,11 +1347,7 @@ export function createEditor(options: EditorOptions): Editor {
     cachedScrollTop = scroller.scrollTop;
   }
 
-  function invalidateMetrics(): void {
-    cachedMetrics = null;
-    tileLayoutDirty = true;
-    cachedVpW = Math.min(viewport.clientWidth, 4096);
-    cachedVpH = Math.min(viewport.clientHeight, 4096);
+  function syncScrollCache(): void {
     cachedScrollerW = scroller.clientWidth;
     cachedScrollerH = scroller.clientHeight;
     cachedScrollTop = scroller.scrollTop;
@@ -1331,6 +1355,14 @@ export function createEditor(options: EditorOptions): Editor {
     cachedScrollH = 0;
     cachedMinimapW = 0;
     cachedMinimapH = 0;
+  }
+
+  function invalidateMetrics(): void {
+    cachedMetrics = null;
+    tileLayoutDirty = true;
+    cachedVpW = Math.min(viewport.clientWidth, 4096);
+    cachedVpH = Math.min(viewport.clientHeight, 4096);
+    syncScrollCache();
     cachedGutterW = gutters.offsetWidth;
     readThemeColors();
     refreshLineTops();
@@ -1446,12 +1478,13 @@ export function createEditor(options: EditorOptions): Editor {
     const bottom = top + lineH;
     if (cachedScrollerH <= 0) cachedScrollerH = scroller.clientHeight;
     const viewH = cachedScrollerH;
+    const bottomPad = 24;
     if (viewH > 0) {
       if (top < cachedScrollTop + 2) {
         scroller.scrollTop = Math.max(0, top - 4);
         cachedScrollTop = scroller.scrollTop;
-      } else if (bottom > cachedScrollTop + viewH - 2) {
-        scroller.scrollTop = Math.max(0, bottom - viewH + 4);
+      } else if (bottom > cachedScrollTop + viewH - bottomPad) {
+        scroller.scrollTop = Math.max(0, bottom - viewH + bottomPad + 4);
         cachedScrollTop = scroller.scrollTop;
       }
     }
@@ -1475,10 +1508,14 @@ export function createEditor(options: EditorOptions): Editor {
     }
   }
 
-  function moveGutterClass(prev: number, next: number, cls: string): number {
+  function moveGutterClass(prev: number, next: number, cls: string, syncLine = false): number {
     if (prev === next) return prev;
     gutterLines[prev]?.classList.remove(cls);
     gutterLines[next]?.classList.add(cls);
+    if (syncLine) {
+      cached[prev]?.el.classList.remove(cls);
+      cached[next]?.el.classList.add(cls);
+    }
     return next;
   }
 
@@ -1702,12 +1739,14 @@ export function createEditor(options: EditorOptions): Editor {
     }
     if (lastActiveLine >= lines.length) lastActiveLine = -1;
     if (lastErrorLine >= lines.length) lastErrorLine = -1;
-    lastActiveLine = moveGutterClass(lastActiveLine, activeLine, "ed-active-line");
+    lastActiveLine = moveGutterClass(lastActiveLine, activeLine, "ed-active-line", true);
+    cached[activeLine]?.el.classList.add("ed-active-line");
     lastErrorLine = moveGutterClass(
       lastErrorLine,
       errorMark !== null ? errorMark.line : -1,
       "ed-err-line",
     );
+    updateCaretLayer();
     drawOverlay(true);
   }
 
@@ -1724,12 +1763,34 @@ export function createEditor(options: EditorOptions): Editor {
       prevBracket?.matched !== activeBracket?.matched ||
       (activeBracket !== null && focused !== lastBracketFocused);
     const activeLine = findLineIndex(lineStarts, caret);
-    options.onCursor?.(activeLine + 1, caret - lineStarts[activeLine] + 1, caret);
-    lastActiveLine = moveGutterClass(lastActiveLine, activeLine, "ed-active-line");
+    options.onCursor?.(
+      activeLine + 1,
+      caret - lineStarts[activeLine] + 1,
+      caret,
+      input.selectionStart,
+      input.selectionEnd,
+    );
+    lastActiveLine = moveGutterClass(lastActiveLine, activeLine, "ed-active-line", true);
     if (bracketChanged) {
       applyBracketDecorations(focused);
     }
-    drawOverlay(false);
+    updateCaretLayer();
+    const hasSel = input.selectionEnd > input.selectionStart;
+    if (hasSel || hadSelDrawn || tileLayoutDirty) {
+      drawOverlay(false);
+    }
+  }
+
+  function syncCursorIfMoved(ensureVisible = true): void {
+    if (
+      input.selectionStart === lastSelStart &&
+      input.selectionEnd === lastSelEnd &&
+      input.selectionDirection === lastSelDir
+    ) {
+      return;
+    }
+    updateCursorVisuals();
+    if (ensureVisible) ensureCaretVisible();
   }
 
   function drawOverlay(redrawMinimap = false, forceTile = false): void {
@@ -1737,19 +1798,12 @@ export function createEditor(options: EditorOptions): Editor {
     syncOverlayTile(forceTile);
     const w = tileW;
     const h = tileH;
-    const focused = isFocused();
     const selStart = input.selectionStart;
     const selEnd = input.selectionEnd;
     const hasSel = selEnd > selStart;
-    const showVimBlock =
-      (vim?.isEnabled() ?? vimWanted) && (vim?.mode() ?? "normal") !== "insert" && focused;
-    const showCaret = focused && (showVimBlock || caretVisible);
+    hadSelDrawn = hasSel;
     const hasDraw =
-      highlights.length > 0 ||
-      hasSel ||
-      showCaret ||
-      dropCaretOffset !== null ||
-      overlayPainter !== null;
+      highlights.length > 0 || hasSel || dropCaretOffset !== null || overlayPainter !== null;
     if (w > 0 && h > 0 && hlCtx !== null && (hasDraw || overlayHasContent)) {
       prepCanvas(hlCanvas, hlCtx, w, h);
       if (hasDraw) {
@@ -1765,7 +1819,7 @@ export function createEditor(options: EditorOptions): Editor {
           if (right > left && y + rh >= 0 && y <= h) hlCtx.fillRect(left, y, right - left, rh);
         };
 
-        // Selection highlight rectangles (wrapped-line aware)
+        // Selection highlight rectangles + CodeMirror-style visible occurrence matches
         if (hasSel) {
           if (cachedSelColor === "") readThemeColors();
           hlCtx.fillStyle = cachedSelColor;
@@ -1790,6 +1844,50 @@ export function createEditor(options: EditorOptions): Editor {
               const x1 =
                 ox + colToStageX(ln, c1, false) + (ln < eLn ? Math.max(charW * 0.6, 5) : 0);
               fillClip(x0, x1, 2, topY, lineH);
+            }
+          }
+          // Subtle whole-word occurrence highlights across visible lines (like CodeMirror highlightSelectionMatches)
+          const selLen = selEnd - selStart;
+          if (sLn === eLn && selLen >= 2 && selLen <= 40) {
+            const selWord = docText.slice(selStart, selEnd);
+            if (/^[\w$]+$/.test(selWord)) {
+              hlCtx.globalAlpha = 0.45;
+              const firstVis = Math.max(0, findLineIndex(lineTops, Math.max(0, tileY - lineH)));
+              for (let ln = firstVis; ln < cached.length; ln += 1) {
+                const topY = lineTopOf(ln) + oy;
+                if (topY > h) break;
+                if (topY + (lineRows[ln] ?? 1) * lineH < 0) continue;
+                const row = cached[ln].text;
+                const ls = lineStarts[ln];
+                let from = 0;
+                while (from <= row.length - selLen) {
+                  const at = row.indexOf(selWord, from);
+                  if (at < 0) break;
+                  from = at + selLen;
+                  if (
+                    ls + at === selStart ||
+                    (at > 0 && /[\w$]/.test(row[at - 1])) ||
+                    (at + selLen < row.length && /[\w$]/.test(row[at + selLen]))
+                  ) {
+                    continue;
+                  }
+                  if ((lineRows[ln] ?? 1) > 1) {
+                    const rs = spanStageRects(ln, at, at + selLen, stageRect);
+                    for (let k = 0; k < rs.length; k += 4) {
+                      fillClip(ox + rs[k], ox + rs[k] + rs[k + 2], 2, oy + rs[k + 1], rs[k + 3]);
+                    }
+                  } else {
+                    fillClip(
+                      ox + colToStageX(ln, at, true),
+                      ox + colToStageX(ln, at + selLen, false),
+                      2,
+                      topY,
+                      lineH,
+                    );
+                  }
+                }
+              }
+              hlCtx.globalAlpha = 1;
             }
           }
         }
@@ -1834,27 +1932,6 @@ export function createEditor(options: EditorOptions): Editor {
                 topY + 1,
                 lineH - 2,
               );
-            }
-          }
-        }
-
-        // Caret (Vim block or crisp 2px vertical bar)
-        if (showCaret) {
-          const caret = activeCaret();
-          const ln = findLineIndex(lineStarts, caret);
-          const col = caret - (lineStarts[ln] ?? 0);
-          const [cx, cy] = caretStagePos(ln, col, stageRect, true);
-          const x = ox + cx;
-          const y = cy + oy + 1;
-          if (x + charW >= 0 && x <= w && y + lineH >= 0 && y <= h) {
-            if (cachedFg === "") readThemeColors();
-            hlCtx.fillStyle = cachedFg;
-            if (showVimBlock) {
-              hlCtx.globalAlpha = 0.48;
-              hlCtx.fillRect(x, y, Math.max(charW, 7), lineH - 2);
-              hlCtx.globalAlpha = 1;
-            } else {
-              hlCtx.fillRect(Math.round(x), y, 2, lineH - 2);
             }
           }
         }
@@ -2184,11 +2261,11 @@ export function createEditor(options: EditorOptions): Editor {
     const off = Math.max(0, Math.min(anchorOffset, docText.length));
     const ln = findLineIndex(lineStarts, off);
     const col = off - (lineStarts[ln] ?? 0);
-    const vpW = viewport.clientWidth || 400;
-    const vpH = viewport.clientHeight || 260;
+    const vpW = cachedVpW > 0 ? cachedVpW : viewport.clientWidth || 400;
+    const vpH = cachedVpH > 0 ? cachedVpH : viewport.clientHeight || 260;
     const [sx, sy] = caretStagePos(ln, col);
-    const rawX = cachedGutterW - scroller.scrollLeft + sx;
-    const topY = sy - scroller.scrollTop;
+    const rawX = cachedGutterW - cachedScrollLeft + sx;
+    const topY = sy - cachedScrollTop;
     const x = Math.max(4, Math.min(vpW - estW - 8, Math.round(rawX)));
     const belowY = topY + lineH + 2;
     const aboveY = topY - estH - 4;
@@ -2210,18 +2287,27 @@ export function createEditor(options: EditorOptions): Editor {
 
   function setHoverTip(tip: EditorHoverTip | null): void {
     if (tip === null) {
+      if (lastTipKey === "") return;
+      lastTipKey = "";
       tipEl.classList.remove("ed-tip-open");
       return;
     }
+    const badge =
+      tip.badge ??
+      (tip.severity === "error" ? "✕ error " : tip.severity === "warning" ? "⚠ warning " : "");
+    const key = `${tip.severity}|${tip.offset}|${badge}|${tip.message}`;
+    if (key === lastTipKey) return;
+    lastTipKey = key;
     const [x, y] = placeFloat(
       tip.offset,
-      Math.min(440, Math.max(180, tip.message.length * 7.5 + 88)),
-      34,
+      Math.min(440, Math.max(180, (badge.length + tip.message.length) * 7.5 + 36)),
+      36,
       true,
     );
-    tipBadge.textContent = tip.severity === "error" ? "✕ error " : "⚠ warning ";
+    tipBadge.textContent = badge;
     tipMsg.textContent = tip.message;
     tipEl.classList.toggle("ed-tip-warn", tip.severity === "warning");
+    tipEl.classList.toggle("ed-tip-info", tip.severity === "info");
     tipCss = `.ed-tip{left:${x}px;top:${y}px}`;
     syncDynSheet();
     tipEl.classList.add("ed-tip-open");
@@ -2440,12 +2526,49 @@ export function createEditor(options: EditorOptions): Editor {
       openAutocomplete();
       return;
     }
-    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+    if (event.altKey && !mod && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       const dir = event.key === "ArrowUp" ? 1 : -1;
       if (options.onStepSlider?.(dir, event.shiftKey)) {
         event.preventDefault();
         return;
       }
+      // CodeMirror-style moveLineUp/Down (Alt+Up/Down) and copyLineUp/Down (Shift+Alt+Up/Down)
+      event.preventDefault();
+      const s = input.selectionStart;
+      const e = input.selectionEnd;
+      const startLn = findLineIndex(lineStarts, s);
+      const endLn = findLineIndex(lineStarts, e > s && docText[e - 1] === "\n" ? e - 1 : e);
+      const lines = docText.split("\n");
+      const block = lines.slice(startLn, endLn + 1).join("\n");
+      const endOff = lineStarts[endLn] + (lines[endLn]?.length ?? 0);
+      const spliceSel = (from: number, to: number, next: string, shift: number) => {
+        pushUndo({ text: docText, start: s, end: e });
+        docText = docText.slice(0, from) + next + docText.slice(to);
+        input.value = docText;
+        input.setSelectionRange(s + shift, e + shift);
+        finishEdit(from, to, next.length);
+      };
+      if (event.shiftKey) {
+        const insAt = dir > 0 ? lineStarts[startLn] : endOff;
+        spliceSel(
+          insAt,
+          insAt,
+          dir > 0 ? `${block}\n` : `\n${block}`,
+          dir > 0 ? 0 : block.length + 1,
+        );
+      } else if (dir > 0 && startLn > 0) {
+        const above = lines[startLn - 1];
+        spliceSel(lineStarts[startLn - 1], endOff, `${block}\n${above}`, -(above.length + 1));
+      } else if (dir < 0 && endLn + 1 < lines.length) {
+        const below = lines[endLn + 1];
+        spliceSel(
+          lineStarts[startLn],
+          endOff + 1 + below.length,
+          `${below}\n${block}`,
+          below.length + 1,
+        );
+      }
+      return;
     }
 
     // Vim mode intercepts before normal editing keys
@@ -2555,6 +2678,54 @@ export function createEditor(options: EditorOptions): Editor {
     }
     escapeArmed = false;
 
+    // CodeMirror closeBrackets: auto-close pairs, wrap selections, skip-over closers, & pair backspace.
+    if (!mod && !event.altKey && event.isTrusted) {
+      const s = input.selectionStart;
+      const e = input.selectionEnd;
+      const OPENS = "([{\"'`";
+      const CLOSES = ")]}\"'`";
+      const k0 = event.key;
+      const oi = k0.length === 1 ? OPENS.indexOf(k0) : -1;
+      if (k0 === "Backspace" && s === e && s > 0 && s < docText.length) {
+        const pi = OPENS.indexOf(docText[s - 1]);
+        if (pi >= 0 && docText[s] === CLOSES[pi]) {
+          event.preventDefault();
+          replaceRange(s - 1, s + 1, "", s - 1);
+          return;
+        }
+      } else if (s < e && oi >= 0) {
+        event.preventDefault();
+        const wrapped = k0 + docText.slice(s, e) + CLOSES[oi];
+        pushUndo({ text: docText, start: s, end: e });
+        docText = docText.slice(0, s) + wrapped + docText.slice(e);
+        input.value = docText;
+        input.setSelectionRange(s + 1, e + 1);
+        closeAutocomplete();
+        finishEdit(s, e, wrapped.length);
+        return;
+      } else if (s === e && k0.length === 1) {
+        const nextCh = docText[s] ?? "";
+        if (CLOSES.includes(k0) && nextCh === k0) {
+          event.preventDefault();
+          input.setSelectionRange(s + 1, s + 1);
+          updateCursorVisuals();
+          return;
+        }
+        if (oi >= 0 && (nextCh === "" || /[\s)\]},;:]/.test(nextCh))) {
+          const prevCh = s > 0 ? docText[s - 1] : "";
+          if (oi < 3 || (prevCh !== k0 && !/[\w$\\]/.test(prevCh))) {
+            event.preventDefault();
+            replaceRange(s, s, k0 + CLOSES[oi], s + 1);
+            return;
+          }
+        }
+      }
+    }
+
+    // Schedule immediate post-keydown cursor redraw for navigation keys & OS key-repeat
+    // so holding or rapidly tapping arrows never waits for keyup.
+    if (/^(Arrow|Home|End|Page)/.test(event.key)) scheduleNavSync();
+
     // Handle synthetic keyboard events dispatched by browser tests cleanly
     if (!event.isTrusted) {
       if (event.key === "End" && (event.ctrlKey || event.metaKey)) {
@@ -2597,7 +2768,7 @@ export function createEditor(options: EditorOptions): Editor {
     if (e.button !== 0) return;
     e.preventDefault();
     closeAutocomplete();
-    setHoverTip(null);
+    if (e.detail < 2 && !e.shiftKey) setHoverTip(null);
     const off = offsetFromPoint(e.clientX, e.clientY);
     if (e.detail >= 3) {
       const ln = findLineIndex(lineStarts, off);
@@ -2660,13 +2831,27 @@ export function createEditor(options: EditorOptions): Editor {
   stage.addEventListener("pointercancel", endStagePointer);
   stage.addEventListener("pointerleave", () => {
     clearTimeout(hoverTimer);
-    setHoverTip(null);
+    if (input.selectionStart === input.selectionEnd) setHoverTip(null);
     options.onHover?.(null);
   });
   stage.addEventListener("click", (e) => {
     if ((e.target as HTMLElement | null)?.closest(".ed-inline-slot")) return;
     input.focus({ preventScroll: true });
   });
+
+  let navSyncRaf = 0;
+  function scheduleNavSync(): void {
+    if (navSyncRaf !== 0) return;
+    navSyncRaf = requestAnimationFrame(() => {
+      navSyncRaf = 0;
+      if (!destroyed && isFocused()) syncCursorIfMoved(true);
+    });
+  }
+  const onSelChange = () => {
+    if (!destroyed && isFocused()) syncCursorIfMoved(true);
+  };
+  input.addEventListener("selectionchange", onSelChange);
+  document.addEventListener("selectionchange", onSelChange);
 
   input.addEventListener("compositionstart", () => {
     composing = true;
@@ -2676,24 +2861,24 @@ export function createEditor(options: EditorOptions): Editor {
     ensureCaretVisible();
   });
   input.addEventListener("keyup", () => {
-    const moved = input.selectionStart !== lastSelStart || input.selectionEnd !== lastSelEnd;
-    updateCursorVisuals();
-    if (moved) ensureCaretVisible();
+    syncCursorIfMoved(true);
   });
   input.addEventListener("click", () => {
     closeAutocomplete();
     updateCursorVisuals();
   });
-  input.addEventListener("select", updateCursorVisuals);
+  input.addEventListener("select", () => {
+    syncCursorIfMoved(false);
+  });
   input.addEventListener("focus", () => {
     frame.classList.add("ed-focused");
     updateCursorVisuals();
   });
   input.addEventListener("blur", () => {
     frame.classList.remove("ed-focused");
-    clearInterval(caretTimer);
-    caretTimer = undefined;
-    caretVisible = false;
+    clearTimeout(caretBlinkTimer);
+    caretBlinkTimer = undefined;
+    caretEl.classList.remove("ed-caret-solid");
     closeAutocomplete();
     setHoverTip(null);
     updateCursorVisuals();
@@ -2719,7 +2904,31 @@ export function createEditor(options: EditorOptions): Editor {
   );
   if (typeof ResizeObserver !== "undefined") {
     ro = new ResizeObserver(() => {
-      invalidateMetrics();
+      const vpW = Math.min(viewport.clientWidth, 4096);
+      const vpH = Math.min(viewport.clientHeight, 4096);
+      const gw = gutters.offsetWidth;
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (
+        vpW === cachedVpW &&
+        vpH === cachedVpH &&
+        gw === cachedGutterW &&
+        sw === cachedStageW &&
+        sh === cachedStageH
+      ) {
+        return;
+      }
+      const widthChanged = vpW !== cachedVpW || gw !== cachedGutterW;
+      cachedVpW = vpW;
+      cachedVpH = vpH;
+      cachedGutterW = gw;
+      syncScrollCache();
+      tileLayoutDirty = true;
+      if (widthChanged) {
+        cachedMetrics = null;
+        refreshLineTops();
+      }
+      updateCaretLayer();
       drawOverlay(true);
     });
     ro.observe(viewport);
@@ -2785,6 +2994,7 @@ export function createEditor(options: EditorOptions): Editor {
         tileLayoutDirty = true;
         cachedScrollH = 0;
       }
+      updateCaretLayer();
       drawOverlay(true);
     },
     setInlineWidgets(widgets) {
@@ -2796,6 +3006,7 @@ export function createEditor(options: EditorOptions): Editor {
         tileLayoutDirty = true;
         cachedScrollH = 0;
         if (wordWrap) refreshLineTops();
+        updateCaretLayer();
         drawOverlay(false);
       }
     },
@@ -2815,11 +3026,13 @@ export function createEditor(options: EditorOptions): Editor {
       }
       if (!enabled) {
         syncBar();
+        updateCaretLayer();
         drawOverlay();
         options.onVimStatus?.(VIM_OFF);
         return;
       }
       syncBar();
+      updateCaretLayer();
       drawOverlay();
       options.onVimStatus?.(getVimStatus());
       if (vimLoading === null) {
@@ -2829,6 +3042,7 @@ export function createEditor(options: EditorOptions): Editor {
             const ctrl = new VC(() => {
               const st = ctrl.status();
               syncBar();
+              updateCaretLayer();
               drawOverlay();
               options.onVimStatus?.(st);
             });
@@ -2911,12 +3125,14 @@ export function createEditor(options: EditorOptions): Editor {
     setLineNumbers(show) {
       frame.classList.toggle("ed-no-gutter", !show);
       invalidateMetrics();
+      updateCaretLayer();
       drawOverlay(true);
     },
     setMinimap(show) {
       minimapEnabled = show;
       frame.classList.toggle("ed-has-minimap", show);
       invalidateMetrics();
+      updateCaretLayer();
       if (show) {
         minimapCodeDirty = true;
         minimapDirtyLines.clear();
@@ -2942,13 +3158,16 @@ export function createEditor(options: EditorOptions): Editor {
         cachedScrollLeft = 0;
       }
       invalidateMetrics();
+      updateCaretLayer();
       drawOverlay(true);
     },
     undo: doUndo,
     redo: doRedo,
     destroy() {
       destroyed = true;
-      clearInterval(caretTimer);
+      cancelAnimationFrame(navSyncRaf);
+      document.removeEventListener("selectionchange", onSelChange);
+      clearTimeout(caretBlinkTimer);
       clearTimeout(flashTimer);
       clearTimeout(hoverTimer);
       ro?.disconnect();

@@ -232,7 +232,7 @@ function readInlineTheme(): InlineTheme {
 }
 
 const SCOPE_FIT_MOST = 12.0;
-const SCOPE_FIT_HEADROOM = 0.88;
+const SCOPE_FIT_HEADROOM = 0.78;
 const SCOPE_FIT_FLOOR = 0.002;
 const SCOPE_LOG_FLOOR_DB = -60.0;
 
@@ -292,7 +292,7 @@ function parseWidgetOptions(raw: unknown): ParsedWidgetOpts {
     align: alignOpt ?? true,
     trigger: Math.max(-1.0, Math.min(1.0, trigRaw ?? 0.0)),
     log: logOpt ?? false,
-    thickness: Math.max(0.6, Math.min(6.0, thickRaw ?? 1.5)),
+    thickness: Math.max(0.6, Math.min(6.0, thickRaw ?? 2.0)),
   };
 }
 
@@ -349,7 +349,7 @@ export class InlineVizManager {
   private readonly waterfallCache = new Map<string, WaterfallSurface>();
   private theme: InlineTheme = readInlineTheme();
   private spectrumStyle: "spectrogram" | "bars" = "spectrogram";
-  private scopeSamples: 512 | 1024 | 2048 = 2048;
+  private scopeSamples: 512 | 1024 | 2048 = 1024;
 
   destroy(): void {
     this.canvasRo?.disconnect();
@@ -906,21 +906,28 @@ export class InlineVizManager {
       return;
     }
     let trigger = 0;
+    const targetLen = Math.min(this.scopeSamples, tap.length);
     if (entry.align) {
+      // Strudel / Rustel Studio falling zero-crossing trigger across up to half the ring
+      // so bass fundamentals down to ~47 Hz phase-lock cleanly while preserving full window length.
       const thresh = -entry.trigger;
-      const maxSearch = Math.min(256, Math.floor(tap.length * 0.25));
+      const slack = tap.length - targetLen;
+      const maxSearch = Math.min(
+        tap.length >> 1,
+        slack > 64 ? slack : Math.min(512, tap.length >> 1),
+      );
       for (let i = 1; i < maxSearch; i += 1) {
-        if (tap[i - 1] <= thresh && tap[i] > thresh) {
+        if (tap[i - 1] > thresh && tap[i] <= thresh) {
           trigger = i;
           break;
         }
       }
     }
-    const len = Math.min(this.scopeSamples, tap.length - trigger);
+    const len = Math.min(targetLen, tap.length - trigger);
     if (len < 2) return;
 
     // Auto-fit scaling matching Rustel Studio (`fit` on by default when no explicit `scale` is given)
-    // with fast attack and smooth release so quiet voices fill the scope cleanly while plucks still breathe.
+    // with generous headroom so peaks curve smoothly without flat-top square clipping.
     let peak = 0;
     for (let i = 0; i < len; i += 1) {
       const a = Math.abs(tap[trigger + i]);
@@ -939,54 +946,27 @@ export class InlineVizManager {
 
     ctx.strokeStyle = accent;
     ctx.globalAlpha = fullStage ? 0.9 : 0.96;
-    ctx.lineWidth = fullStage ? Math.max(2, entry.thickness * 1.25) : entry.thickness;
+    ctx.lineWidth = fullStage ? Math.max(2.5, entry.thickness * 1.25) : entry.thickness;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
     ctx.beginPath();
-    const scaleY = h * 0.46;
-    const minY = y + 1;
-    const maxY = y + h - 1;
-    const maxCols = Math.max(2, Math.floor(w));
-    if (len > maxCols * 2 && !entry.log) {
-      // Per-pixel-column min/max envelope decimation preserves every waveform peak while cutting vertices.
-      const step = len / maxCols;
-      const scaleX = w / (maxCols - 1);
-      for (let c = 0; c < maxCols; c += 1) {
-        const s0 = trigger + Math.floor(c * step);
-        const s1 = Math.min(trigger + len, trigger + Math.floor((c + 1) * step));
-        let lo = tap[s0];
-        let hi = lo;
-        for (let k = s0 + 1; k < s1; k += 1) {
-          const v = tap[k];
-          if (v < lo) lo = v;
-          if (v > hi) hi = v;
+    const scaleY = h * (fullStage ? 0.42 : 0.44);
+    const scaleX = w / (len - 1);
+    for (let i = 0; i < len; i += 1) {
+      let s = tap[trigger + i] * gain;
+      if (entry.log) {
+        const mag = Math.min(1, Math.abs(s));
+        if (mag > 0) {
+          const frac = 1 - Math.max(0, Math.min(1, (20 * Math.log10(mag)) / SCOPE_LOG_FLOOR_DB));
+          s = s < 0 ? -frac : frac;
+        } else {
+          s = 0;
         }
-        const px = x + c * scaleX;
-        const rHi = mid - hi * gain * scaleY;
-        const yHi = rHi < minY ? minY : rHi > maxY ? maxY : rHi;
-        const rLo = mid - lo * gain * scaleY;
-        const yLo = rLo < minY ? minY : rLo > maxY ? maxY : rLo;
-        if (c === 0) ctx.moveTo(px, yHi);
-        else ctx.lineTo(px, yHi);
-        if (yLo !== yHi) ctx.lineTo(px, yLo);
       }
-    } else {
-      const scaleX = w / (len - 1);
-      for (let i = 0; i < len; i += 1) {
-        let s = tap[trigger + i] * gain;
-        if (entry.log) {
-          const mag = Math.min(1, Math.abs(s));
-          if (mag > 0) {
-            const frac = 1 - Math.max(0, Math.min(1, (20 * Math.log10(mag)) / SCOPE_LOG_FLOOR_DB));
-            s = s < 0 ? -frac : frac;
-          } else {
-            s = 0;
-          }
-        }
-        const px = x + i * scaleX;
-        const rawY = mid - s * scaleY;
-        const py = rawY < minY ? minY : rawY > maxY ? maxY : rawY;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
+      const px = x + i * scaleX;
+      const py = mid - s * scaleY;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
     }
     ctx.stroke();
   }

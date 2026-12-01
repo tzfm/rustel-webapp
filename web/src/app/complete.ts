@@ -9,6 +9,8 @@
 // - Live signature & description lookup for caret enclosing call or hovered identifier.
 
 import type { RefItem, TheoryChord, TheoryScale } from "./browser.ts";
+import type { EditorHoverTip } from "./editor.ts";
+import type { LintDiagnostic } from "./lint.ts";
 
 export type CompletionKind = "fn" | "sound" | "bank" | "scale" | "chord" | "color" | "local";
 
@@ -868,6 +870,13 @@ export function resolveDocTarget(
   return null;
 }
 
+function formatRefSignature(item: RefItem): string {
+  if (item.valueOnly) return item.name;
+  const names = item.params ?? item.paramDocs?.map((p) => p.name);
+  const params = names?.length ? `(${names.join(", ")})` : "()";
+  return `${item.name}${params}`;
+}
+
 /** Looks up signature/doc text for the identifier at `offset` or its enclosing call. */
 export function lookupSignatureDoc(
   text: string,
@@ -876,8 +885,154 @@ export function lookupSignatureDoc(
 ): string | null {
   const item = resolveDocTarget(text, offset, refByName);
   if (item === null) return null;
-  if (item.valueOnly) return `${item.name} — ${item.summary}`;
-  const names = item.params ?? item.paramDocs?.map((p) => p.name);
-  const params = names?.length ? `(${names.join(", ")})` : "()";
-  return `${item.name}${params} — ${item.summary}`;
+  return `${formatRefSignature(item)} — ${item.summary}`;
+}
+
+/** Checks if `offset` sits inside a JS comment or string literal (skipping non-code hovers). */
+function isNonCodeAt(text: string, offset: number): boolean {
+  const limit = Math.min(offset, text.length);
+  let quote = 0;
+  for (let i = 0; i < limit; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === 92) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote || (ch === 10 && quote !== 96)) quote = 0;
+      continue;
+    }
+    if (ch === 47) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = text.indexOf("\n", i + 2);
+        if (nl < 0 || limit <= nl) return true;
+        i = nl;
+        continue;
+      }
+      if (next === 42) {
+        const end = text.indexOf("*/", i + 2);
+        if (end < 0 || limit < end + 2) return true;
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === 34 || ch === 39 || ch === 96) quote = ch;
+  }
+  return quote !== 0;
+}
+
+function directWordDocAt(
+  text: string,
+  offset: number,
+  refByName: ReadonlyMap<string, RefItem>,
+): { item: RefItem; start: number } | null {
+  if (offset < 0 || offset > text.length) return null;
+  let a = offset;
+  let b = offset;
+  while (a > 0 && isWordCode(text.charCodeAt(a - 1))) a -= 1;
+  while (b < text.length && isWordCode(text.charCodeAt(b))) b += 1;
+  if (b <= a || isDigitCode(text.charCodeAt(a)) || isNonCodeAt(text, a)) return null;
+  const hit = lookupRefEntry(text.slice(a, b), refByName);
+  return hit !== null ? { item: hit, start: a } : null;
+}
+
+function selectedDocTarget(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  refByName: ReadonlyMap<string, RefItem>,
+): { item: RefItem; start: number } | null {
+  if (selEnd <= selStart) return null;
+  const raw = text.slice(selStart, selEnd);
+  if (raw.length > 80 || raw.includes("\n")) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  // Match direct function name, `.method`, `method(`, or `method(...)`
+  const leadStrip = trimmed.startsWith(".") ? trimmed.slice(1) : trimmed;
+  const parenAt = leadStrip.indexOf("(");
+  const ident = (parenAt >= 0 ? leadStrip.slice(0, parenAt) : leadStrip).trim();
+  if (ident.length > 0 && /^[A-Za-z_$][\w$]*$/.test(ident)) {
+    const direct = lookupRefEntry(ident, refByName);
+    if (direct !== null) return { item: direct, start: selStart };
+  }
+  // Fallback: selection starts/ends inside a function identifier or its arguments
+  const atStart = directWordDocAt(text, selStart, refByName);
+  if (atStart !== null) return atStart;
+  const atEnd = directWordDocAt(text, Math.max(selStart, selEnd - 1), refByName);
+  if (atEnd !== null) return atEnd;
+  if (!isNonCodeAt(text, selStart)) {
+    const enclosing = resolveDocTarget(text, selEnd, refByName);
+    if (enclosing !== null) return { item: enclosing, start: selStart };
+  }
+  return null;
+}
+
+/** Resolves unified hover + text-selection tooltip & bottom doc hint for diagnostics and functions. */
+export function resolveHoverTarget(
+  text: string,
+  hoverOffset: number | null,
+  caret: number,
+  selStart: number,
+  selEnd: number,
+  diagnostics: readonly LintDiagnostic[],
+  refByName: ReadonlyMap<string, RefItem> | null,
+): { tip: EditorHoverTip | null; docHint: string | null } {
+  const diagAt = (a: number, b: number): LintDiagnostic | null => {
+    let best: LintDiagnostic | null = null;
+    for (let i = 0; i < diagnostics.length; i += 1) {
+      const d = diagnostics[i];
+      const dTo = Math.max(d.to, d.from + 1);
+      if (b >= d.from && a <= dTo) {
+        if (!best || (d.severity === "error" && best.severity !== "error")) best = d;
+      }
+    }
+    return best;
+  };
+
+  if (hoverOffset !== null) {
+    const d = diagAt(hoverOffset, hoverOffset);
+    if (d !== null) {
+      return {
+        tip: { offset: d.from, message: d.message, severity: d.severity },
+        docHint: `${d.severity}: ${d.message}`,
+      };
+    }
+    if (refByName !== null) {
+      const hit = directWordDocAt(text, hoverOffset, refByName);
+      if (hit !== null) {
+        const sig = formatRefSignature(hit.item);
+        return {
+          tip: { offset: hit.start, badge: sig, message: hit.item.summary, severity: "info" },
+          docHint: `${sig} — ${hit.item.summary}`,
+        };
+      }
+    }
+  }
+
+  // Treat active text selection as hover for diagnostics and function tooltips.
+  if (selEnd > selStart) {
+    const d = diagAt(selStart, selEnd);
+    if (d !== null) {
+      return {
+        tip: { offset: d.from, message: d.message, severity: d.severity },
+        docHint: `${d.severity}: ${d.message}`,
+      };
+    }
+    if (refByName !== null) {
+      const hit = selectedDocTarget(text, selStart, selEnd, refByName);
+      if (hit !== null) {
+        const sig = formatRefSignature(hit.item);
+        return {
+          tip: { offset: hit.start, badge: sig, message: hit.item.summary, severity: "info" },
+          docHint: `${sig} — ${hit.item.summary}`,
+        };
+      }
+    }
+  }
+
+  return {
+    tip: null,
+    docHint: refByName !== null ? lookupSignatureDoc(text, caret, refByName) : null,
+  };
 }

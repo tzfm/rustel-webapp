@@ -268,7 +268,7 @@ export class VisualEngine {
   private scopeEnv = 0;
   private theme: VizTheme = readVizTheme();
   private spectrumStyle: "spectrogram" | "bars" = "spectrogram";
-  private scopeSamples: 512 | 1024 | 2048 = 2048;
+  private scopeSamples: 512 | 1024 | 2048 = 1024;
   private waterfallCanvas: HTMLCanvasElement | null = null;
   private waterfallCtx: CanvasRenderingContext2D | null = null;
   private waterfallStrip: ImageData | null = null;
@@ -701,16 +701,22 @@ export class VisualEngine {
     ctx.stroke();
 
     if (audioTap === undefined || audioTap.length < 4) return;
-    // Rising zero-crossing trigger for stable waveform lock
+    // Strudel / Rustel Studio falling zero-crossing trigger across up to half the ring.
+    const targetLen = Math.min(this.scopeSamples, audioTap.length);
+    const slack = audioTap.length - targetLen;
+    const searchMax = Math.min(
+      audioTap.length >> 1,
+      slack > 64 ? slack : Math.min(512, audioTap.length >> 1),
+    );
     let trigger = 0;
-    const searchMax = Math.min(256, Math.floor(audioTap.length * 0.25));
     for (let i = 1; i < searchMax; i += 1) {
-      if (audioTap[i - 1] <= 0 && audioTap[i] > 0) {
+      if (audioTap[i - 1] > 0 && audioTap[i] <= 0) {
         trigger = i;
         break;
       }
     }
-    const drawLen = Math.min(this.scopeSamples, audioTap.length - trigger);
+    const drawLen = Math.min(targetLen, audioTap.length - trigger);
+    if (drawLen < 2) return;
     let peak = 0;
     for (let i = 0; i < drawLen; i += 1) {
       const a = Math.abs(audioTap[trigger + i]);
@@ -718,46 +724,23 @@ export class VisualEngine {
     }
     this.scopeEnv = peak > this.scopeEnv ? peak : this.scopeEnv * 0.94;
     if (this.scopeEnv < 0.001) this.scopeEnv = 0;
-    const gain = peak > 0.002 ? Math.min(12.0, 0.86 / Math.max(this.scopeEnv, 0.002)) : 1.0;
-    const scaleY = h * 0.45 * gain;
-    const maxY = h - 1;
+    const gain = peak > 0.002 ? Math.min(12.0, 0.78 / Math.max(this.scopeEnv, 0.002)) : 1.0;
+    const scaleY = h * 0.44 * gain;
+    const scaleX = w / (drawLen - 1);
+    ctx.save();
     ctx.strokeStyle = this.theme.accent;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
     ctx.beginPath();
-    const maxCols = Math.max(2, Math.floor(w));
-    if (drawLen > maxCols * 2) {
-      const step = drawLen / maxCols;
-      const scaleX = w / (maxCols - 1);
-      for (let c = 0; c < maxCols; c += 1) {
-        const s0 = trigger + Math.floor(c * step);
-        const s1 = Math.min(trigger + drawLen, trigger + Math.floor((c + 1) * step));
-        let lo = audioTap[s0];
-        let hi = lo;
-        for (let k = s0 + 1; k < s1; k += 1) {
-          const v = audioTap[k];
-          if (v < lo) lo = v;
-          if (v > hi) hi = v;
-        }
-        const x = c * scaleX;
-        const rHi = mid - hi * scaleY;
-        const yHi = rHi < 1 ? 1 : rHi > maxY ? maxY : rHi;
-        const rLo = mid - lo * scaleY;
-        const yLo = rLo < 1 ? 1 : rLo > maxY ? maxY : rLo;
-        if (c === 0) ctx.moveTo(x, yHi);
-        else ctx.lineTo(x, yHi);
-        if (yLo !== yHi) ctx.lineTo(x, yLo);
-      }
-    } else {
-      const scaleX = w / Math.max(1, drawLen - 1);
-      for (let i = 0; i < drawLen; i += 1) {
-        const x = i * scaleX;
-        const rawY = mid - audioTap[trigger + i] * scaleY;
-        const y = rawY < 1 ? 1 : rawY > maxY ? maxY : rawY;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
+    for (let i = 0; i < drawLen; i += 1) {
+      const x = i * scaleX;
+      const y = mid - audioTap[trigger + i] * scaleY;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     }
     ctx.stroke();
+    ctx.restore();
   }
 
   private drawSpectrum(
