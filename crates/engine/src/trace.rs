@@ -154,7 +154,12 @@ pub fn encode_turn_traces(
     if !cps.is_finite() || cps <= 0.0 || (traces.is_empty() && events.is_empty()) {
         return;
     }
-    let count = traces.len().min(MAX_TRACE_PER_TURN);
+    let total = traces.len();
+    let any_event_extra = events.iter().any(|e| {
+        e.log_line.is_some()
+            || matches!(&e.value, Value::Object(map) if map.contains_key("midiport"))
+    });
+    let count = total.min(MAX_TRACE_PER_TURN);
     let est = count * 96 + 2;
     if out.capacity() < est {
         out.reserve(est - out.capacity());
@@ -162,15 +167,52 @@ pub fn encode_turn_traces(
     out.push('[');
     let sr = f64::from(sample_rate);
     let inv_cps = 1.0 / cps;
-    let any_event_extra = events.iter().any(|e| {
-        e.log_line.is_some()
-            || matches!(&e.value, Value::Object(map) if map.contains_key("midiport"))
-    });
+    let sampling = total > MAX_TRACE_PER_TURN;
     let mut ev_cursor = 0usize;
-    for (written, trace) in traces.iter().take(MAX_TRACE_PER_TURN).enumerate() {
+    let mut written = 0usize;
+    // Bresenham accumulator emits `MAX_TRACE_PER_TURN` evenly across `[0..total)` when dense
+    // so tail lanes/timestamps are never starved, while always preserving MIDI & log traces.
+    let mut stride_acc = if sampling { total } else { 0 };
+    for trace in traces {
+        let matched = if any_event_extra {
+            if let Some(ev) = events.get(ev_cursor)
+                && ev.onset_id == trace.onset_id
+            {
+                ev_cursor += 1;
+                Some(ev)
+            } else if let Some(rel) = events[ev_cursor..]
+                .iter()
+                .position(|e| e.onset_id == trace.onset_id)
+            {
+                let pos = ev_cursor + rel;
+                ev_cursor = pos + 1;
+                Some(&events[pos])
+            } else if let Some(pos) = events[..ev_cursor]
+                .iter()
+                .position(|e| e.onset_id == trace.onset_id)
+            {
+                ev_cursor = pos + 1;
+                Some(&events[pos])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_log = matched.is_some_and(|ev| ev.log_line.is_some());
+        let midi = matched.and_then(|ev| extract_midi(&ev.value));
+        let must_keep = has_log || midi.is_some();
+        if sampling && !must_keep {
+            stride_acc += MAX_TRACE_PER_TURN;
+            if stride_acc < total {
+                continue;
+            }
+            stride_acc -= total;
+        }
         if written > 0 {
             out.push(',');
         }
+        written += 1;
         let frame = onset_frame_at(trace.target_time, sample_rate);
         let dur_secs = (trace.duration.to_f64() * inv_cps).max(0.01);
         let dur_frames = (dur_secs * sr).round() as u64;
@@ -237,53 +279,40 @@ pub fn encode_turn_traces(
             out.push_str(",\"edo\":");
             push_u64(out, u64::from(scale.edo));
         }
-        if any_event_extra {
-            let matched = if let Some(ev) = events.get(ev_cursor)
-                && ev.onset_id == trace.onset_id
-            {
-                ev_cursor += 1;
-                Some(ev)
-            } else if let Some(pos) = events.iter().position(|e| e.onset_id == trace.onset_id) {
-                ev_cursor = pos + 1;
-                Some(&events[pos])
-            } else {
-                None
-            };
-            if let Some(ev) = matched {
-                if let Some(log) = &ev.log_line {
-                    out.push_str(",\"log\":");
-                    push_json_str(out, log);
-                }
-                if let Some(midi) = extract_midi(&ev.value) {
-                    out.push_str(",\"m\":{\"ch\":");
-                    push_u64(out, u64::from(midi.channel));
-                    out.push_str(",\"v\":");
-                    push_fixed(out, f64::from(midi.velocity), 1000, 3);
-                    if let Some(port) = midi.port {
-                        out.push_str(",\"p\":");
-                        match port {
-                            MidiPort::Str(text) => push_json_str(out, text),
-                            MidiPort::Int(num) => {
-                                out.push('"');
-                                push_i64(out, num);
-                                out.push('"');
-                            }
+        if let Some(ev) = matched {
+            if let Some(log) = &ev.log_line {
+                out.push_str(",\"log\":");
+                push_json_str(out, log);
+            }
+            if let Some(midi) = midi {
+                out.push_str(",\"m\":{\"ch\":");
+                push_u64(out, u64::from(midi.channel));
+                out.push_str(",\"v\":");
+                push_fixed(out, f64::from(midi.velocity), 1000, 3);
+                if let Some(port) = midi.port {
+                    out.push_str(",\"p\":");
+                    match port {
+                        MidiPort::Str(text) => push_json_str(out, text),
+                        MidiPort::Int(num) => {
+                            out.push('"');
+                            push_i64(out, num);
+                            out.push('"');
                         }
                     }
-                    if let Some(note) = midi.note {
-                        out.push_str(",\"n\":");
-                        push_fixed(out, f64::from(note), 100, 2);
-                    }
-                    if let Some(ccn) = midi.ccn {
-                        out.push_str(",\"ccn\":");
-                        push_u64(out, u64::from(ccn));
-                    }
-                    if let Some(ccv) = midi.ccv {
-                        out.push_str(",\"ccv\":");
-                        push_fixed(out, f64::from(ccv), 10_000, 4);
-                    }
-                    out.push('}');
                 }
+                if let Some(note) = midi.note {
+                    out.push_str(",\"n\":");
+                    push_fixed(out, f64::from(note), 100, 2);
+                }
+                if let Some(ccn) = midi.ccn {
+                    out.push_str(",\"ccn\":");
+                    push_u64(out, u64::from(ccn));
+                }
+                if let Some(ccv) = midi.ccv {
+                    out.push_str(",\"ccv\":");
+                    push_fixed(out, f64::from(ccv), 10_000, 4);
+                }
+                out.push('}');
             }
         }
         out.push('}');
@@ -354,5 +383,79 @@ mod tests {
         out.push('|');
         push_i64(&mut out, 0);
         assert_eq!(out, "60.25|-0.125|0.0004|-42|0");
+    }
+
+    #[test]
+    fn dense_turns_stride_sample_evenly_and_preserve_midi_and_logs() {
+        use rustel_fraction::Fraction;
+        use std::sync::Arc;
+
+        let zero = Fraction::new(0, 1);
+        let dur = Fraction::new(1, 16);
+        let mut traces = Vec::with_capacity(300);
+        let mut events = Vec::with_capacity(300);
+        for i in 0..300u64 {
+            let t = i as f64 * 0.001;
+            traces.push(ScheduleTraceEvent {
+                onset_id: i + 1,
+                generation: 1,
+                whole_begin: zero,
+                whole_end: dur,
+                part_begin: zero,
+                part_end: dur,
+                duration: dur,
+                target_time: t,
+                value_show: None,
+                color: None,
+                label: None,
+                active_label: None,
+                scale: None,
+                frequency_hz: Some(440.0),
+                gain: None,
+                sample: None,
+                lane: Some((i % 6) as u32),
+                sound: Some(if i < 200 { "sawtooth" } else { "hh" }.into()),
+                ui_visuals: 0,
+                context: Vec::new(),
+            });
+            let mut map = OrderedMap::new();
+            if i == 240 {
+                map.insert("midiport".into(), Value::Str("IAC".into()));
+                map.insert("note".into(), Value::F64(64.0));
+            }
+            events.push(Event {
+                onset_id: i + 1,
+                generation: 1,
+                whole_begin: zero,
+                whole_end: dur,
+                duration: dur,
+                target_time: t,
+                cps: None,
+                value: Value::Object(map),
+                live_controls: [0; 4],
+                ui_visuals: 0,
+                log_line: (i == 285).then(|| Arc::<str>::from("tail log line")),
+            });
+        }
+
+        let mut json = String::new();
+        encode_turn_traces(&traces, &events, 48_000, 0.5, 0, &mut json);
+        assert!(json.starts_with('[') && json.ends_with(']'));
+        // Tail lane (`hh` at index >= 200) must be represented, not truncated past index 127.
+        assert!(json.contains("\"s\":\"hh\""), "tail lane was starved");
+        // MIDI at index 240 and log at index 285 must ALWAYS be preserved.
+        assert!(
+            json.contains("\"p\":\"IAC\""),
+            "MIDI trace past cap was dropped"
+        );
+        assert!(
+            json.contains("\"log\":\"tail log line\""),
+            "log trace past cap was dropped"
+        );
+        let obj_count = json.matches("\"f\":").count();
+        assert!(
+            (MAX_TRACE_PER_TURN..=MAX_TRACE_PER_TURN + 2).contains(&obj_count),
+            "expected ~{MAX_TRACE_PER_TURN} sampled traces, got {obj_count}"
+        );
     }
 }

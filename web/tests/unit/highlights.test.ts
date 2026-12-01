@@ -87,4 +87,24 @@ describe("HighlightTracker", () => {
       ],
     );
   });
+
+  test("retains active playhead highlights across dense 5000-event bursts and out-of-order arrivals", () => {
+    const tracker = new HighlightTracker();
+    const score = 's("bd*16 hh*16 sd*16 cp*16")';
+    tracker.setGeneration(1, score);
+    const burst = [];
+    for (let i = 0; i < 5000; i += 1) {
+      burst.push({ f: i * 40, d: 2400, g: 1, x: [3 + (i % 18), 5 + (i % 18)] });
+    }
+    tracker.push(burst);
+    // Early playhead frames (previously wiped out by front-chopping splice!) must remain active.
+    assert.ok(tracker.active(1000, 48_000).length > 0, "early playhead highlights dropped");
+    assert.ok(tracker.active(96_000, 48_000).length > 0, "mid-window highlights dropped");
+    assert.ok(tracker.active(195_000, 48_000).length > 0, "late-window highlights dropped");
+
+    // Out-of-order trace arrival must cleanly fall back and still light up.
+    tracker.push([{ f: 500, d: 4800, g: 1, c: "lime", x: [3, 5] }]);
+    const ooo = tracker.active(600, 48_000);
+    assert.ok(ooo.some((s) => s.from === 3 && s.to === 5));
+  });
 });

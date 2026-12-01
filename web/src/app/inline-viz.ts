@@ -310,6 +310,7 @@ export class InlineVizManager {
   private widgets: InlineWidgetEntry[] = [];
   private stageWidgets: InlineWidgetEntry[] = [];
   private events: TraceEvent[] = [];
+  private colorCount = 0;
   private nowFrame = 0;
   private sampleRate = 48_000;
   private cps = 0.5;
@@ -571,25 +572,31 @@ export class InlineVizManager {
       ) {
         continue;
       }
+      if (ev.c && ev.c.length > 0) this.colorCount += 1;
       this.events.push(ev);
     }
     if (this.events.length > 4096 && this.nowFrame > 0) {
       const keepFrom = this.nowFrame - this.sampleRate * 3.5;
       let drop = 0;
       while (drop < this.events.length && this.events[drop].f + this.events[drop].d < keepFrom) {
+        const dropped = this.events[drop];
+        if (dropped.c && dropped.c.length > 0) this.colorCount -= 1;
         drop += 1;
       }
       if (drop > 0) this.events.splice(0, drop);
     }
     if (this.events.length > 4096) {
       let write = 0;
+      let nextColors = 0;
       const len = this.events.length;
       const keepEvery = Math.ceil(len / 3072);
-      for (let i = 0; i < len; i += 1) {
-        if (i % keepEvery !== 0) continue;
-        this.events[write++] = this.events[i];
+      for (let i = 0; i < len; i += keepEvery) {
+        const ev = this.events[i];
+        if (ev.c && ev.c.length > 0) nextColors += 1;
+        this.events[write++] = ev;
       }
       this.events.length = write;
+      this.colorCount = nextColors;
     }
   }
 
@@ -606,6 +613,8 @@ export class InlineVizManager {
     const keepFrom = nowFrame - sampleRate * 3.5;
     let drop = 0;
     while (drop < this.events.length && this.events[drop].f + this.events[drop].d < keepFrom) {
+      const dropped = this.events[drop];
+      if (dropped.c && dropped.c.length > 0) this.colorCount -= 1;
       drop += 1;
     }
     if (drop > 0) this.events.splice(0, drop);
@@ -613,6 +622,7 @@ export class InlineVizManager {
 
   clear(): void {
     this.events.length = 0;
+    this.colorCount = 0;
     this.masterTap = undefined;
     this.slotTaps = undefined;
     this.scopeEnv.clear();
@@ -753,6 +763,7 @@ export class InlineVizManager {
     const pal = this.theme.palette;
     const defaultCol = pal[(slot ?? 0) % pal.length];
     if (entry.accent) return this.normalizeColor(entry.accent, defaultCol);
+    if (this.colorCount <= 0) return defaultCol;
     const evs = this.events;
     for (let i = evs.length - 1; i >= 0; i -= 1) {
       const ev = evs[i];

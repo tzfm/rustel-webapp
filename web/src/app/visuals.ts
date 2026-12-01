@@ -170,18 +170,22 @@ function readVizTheme(): VizTheme {
   };
 }
 
-function colorFor(ev: TraceEvent, palette: readonly string[]): string {
-  if (ev.c) return ev.c;
+function colorIdxFor(ev: TraceEvent, palLen: number): number {
+  if (ev.c) return -1;
   if (ev.n !== undefined) {
-    const pc = ((Math.round(ev.n) % 12) + 12) % 12;
-    return palette[pc % palette.length];
+    return (((Math.round(ev.n) % 12) + 12) % 12) % palLen;
   }
   if (ev.s) {
     let h = 0;
     for (let i = 0; i < ev.s.length; i += 1) h = (h * 31 + ev.s.charCodeAt(i)) | 0;
-    return palette[Math.abs(h) % palette.length];
+    return Math.abs(h) % palLen;
   }
-  return palette[0];
+  return 0;
+}
+
+function colorFor(ev: TraceEvent, palette: readonly string[]): string {
+  const idx = colorIdxFor(ev, palette.length);
+  return idx >= 0 ? palette[idx] : (ev.c as string);
 }
 
 // Precomputed Hann window, bit-reversal, twiddle, log-spectrum bins, and pitchwheel trig tables.
@@ -260,9 +264,17 @@ export class VisualEngine {
   private mode: VisualMode = "pianoroll";
   private events: TraceEvent[] = [];
   private eventColors: string[] = [];
+  private eventColorIdx: number[] = [];
+  private eventLane: number[] = [];
   private locCount = 0;
   private lastNowFrame = 0;
   private lastSampleRate = 48_000;
+  private eventsMonotonic = true;
+  private lastEventFrame = 0;
+  private maxEventDur = 0;
+  private midiDirty = true;
+  private cachedMinMidi = 48;
+  private cachedMaxMidi = 84;
   private cps = 0.5;
   private fftRe = new Float32Array(FFT_N);
   private fftIm = new Float32Array(FFT_N);
@@ -282,10 +294,14 @@ export class VisualEngine {
   private lanesDirty = true;
   private readonly hlBufs: [HighlightSpan[], HighlightSpan[]] = [[], []];
   private hlFlip = 0;
+  private readonly rollIdlePal: number[][] = Array.from({ length: 8 }, () => []);
+  private readonly rollActivePal: number[][] = Array.from({ length: 8 }, () => []);
   private readonly rollIdle = new Map<string, number[]>();
   private readonly rollActive = new Map<string, number[]>();
   private readonly rollEdges: number[] = [];
   private readonly wordBuckets = new Map<string, number[]>();
+  private readonly spiralIdlePal: number[][] = Array.from({ length: 8 }, () => []);
+  private readonly spiralActivePal: number[][] = Array.from({ length: 8 }, () => []);
   private readonly spiralInactive = new Map<string, number[]>();
   private readonly spiralActive = new Map<string, number[]>();
   private readonly eventRowIdx = new Int32Array(64);
@@ -366,8 +382,16 @@ export class VisualEngine {
   clear(): void {
     this.events.length = 0;
     this.eventColors.length = 0;
+    this.eventColorIdx.length = 0;
+    this.eventLane.length = 0;
     this.laneMap.clear();
     this.lanesDirty = true;
+    for (let i = 0; i < 8; i += 1) {
+      this.rollIdlePal[i].length = 0;
+      this.rollActivePal[i].length = 0;
+      this.spiralIdlePal[i].length = 0;
+      this.spiralActivePal[i].length = 0;
+    }
     this.rollIdle.clear();
     this.rollActive.clear();
     this.rollEdges.length = 0;
@@ -376,6 +400,12 @@ export class VisualEngine {
     this.spiralActive.clear();
     this.locCount = 0;
     this.lastNowFrame = 0;
+    this.eventsMonotonic = true;
+    this.lastEventFrame = 0;
+    this.maxEventDur = 0;
+    this.midiDirty = true;
+    this.cachedMinMidi = 48;
+    this.cachedMaxMidi = 84;
     this.spectrumHold.fill(0);
     this.scopeEnv = 0;
     this.resetWaterfall();
@@ -401,8 +431,17 @@ export class VisualEngine {
         continue;
       }
       if (ev.x !== undefined && ev.x.length >= 2) this.locCount += 1;
+      if (this.events.length > 0 && ev.f < this.lastEventFrame) this.eventsMonotonic = false;
+      this.lastEventFrame = ev.f;
+      if (ev.d > this.maxEventDur) this.maxEventDur = ev.d;
+      if (ev.n !== undefined && !this.midiDirty) {
+        if (ev.n - 3 < this.cachedMinMidi) this.cachedMinMidi = Math.floor(ev.n - 3);
+        if (ev.n + 3 > this.cachedMaxMidi) this.cachedMaxMidi = Math.ceil(ev.n + 3);
+      }
       this.events.push(ev);
-      this.eventColors.push(colorFor(ev, pal));
+      const ci = colorIdxFor(ev, pal.length);
+      this.eventColorIdx.push(ci);
+      this.eventColors.push(ci >= 0 ? pal[ci] : (ev.c as string));
       added = true;
     }
     if (this.events.length > MAX_EVENTS && this.lastNowFrame > 0) {
@@ -413,21 +452,45 @@ export class VisualEngine {
       // 2s-ahead scores never evict playhead & recent-history events before nowFrame.
       let write = 0;
       let nextLocs = 0;
+      let mono = true;
+      let prevF = 0;
+      let maxD = 0;
       const len = this.events.length;
       const keepEvery = Math.ceil(len / (MAX_EVENTS * 0.75));
-      for (let i = 0; i < len; i += 1) {
-        if (i % keepEvery !== 0) continue;
+      for (let i = 0; i < len; i += keepEvery) {
         const ev = this.events[i];
+        if (write > 0 && ev.f < prevF) mono = false;
+        prevF = ev.f;
+        if (ev.d > maxD) maxD = ev.d;
         this.events[write] = ev;
         this.eventColors[write] = this.eventColors[i];
+        this.eventColorIdx[write] = this.eventColorIdx[i];
         if (ev.x !== undefined && ev.x.length >= 2) nextLocs += 1;
         write += 1;
       }
       this.events.length = write;
       this.eventColors.length = write;
+      this.eventColorIdx.length = write;
       this.locCount = nextLocs;
+      this.eventsMonotonic = mono;
+      this.lastEventFrame = prevF;
+      this.maxEventDur = maxD;
+      this.midiDirty = true;
     }
     if (added) this.lanesDirty = true;
+  }
+
+  private firstEventAtOrAfter(minFrame: number): number {
+    if (!this.eventsMonotonic) return 0;
+    const evs = this.events;
+    let lo = 0;
+    let hi = evs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (evs[mid].f < minFrame) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   prune(nowFrame: number, sampleRate: number): void {
@@ -444,7 +507,14 @@ export class VisualEngine {
     if (drop > 0) {
       this.events.splice(0, drop);
       this.eventColors.splice(0, drop);
+      this.eventColorIdx.splice(0, drop);
       this.lanesDirty = true;
+      this.midiDirty = true;
+      if (this.events.length === 0) {
+        this.eventsMonotonic = true;
+        this.lastEventFrame = 0;
+        this.maxEventDur = 0;
+      }
     }
   }
 
@@ -554,12 +624,31 @@ export class VisualEngine {
 
   private flushRectBuckets(
     ctx: CanvasRenderingContext2D,
-    buckets: Map<string, number[]>,
+    palBuckets: number[][],
+    extraBuckets: Map<string, number[]>,
     alpha: number,
     rectH: number,
   ): void {
     let styled = false;
-    for (const [col, buf] of buckets) {
+    const pal = this.theme.palette;
+    for (let p = 0; p < palBuckets.length; p += 1) {
+      const buf = palBuckets[p];
+      const len = buf.length;
+      if (len === 0) continue;
+      if (!styled) {
+        ctx.globalAlpha = alpha;
+        styled = true;
+      }
+      ctx.fillStyle = pal[p];
+      ctx.beginPath();
+      for (let k = 0; k < len; k += 3) {
+        ctx.rect(buf[k], buf[k + 1], buf[k + 2], rectH);
+      }
+      ctx.fill();
+      buf.length = 0;
+    }
+    if (extraBuckets.size === 0) return;
+    for (const [col, buf] of extraBuckets) {
       const len = buf.length;
       if (len === 0) continue;
       if (!styled) {
@@ -586,16 +675,25 @@ export class VisualEngine {
     const windowSecs = 4.0;
     const playheadX = w * 0.72;
     const pxPerFrame = w / (windowSecs * sr);
+    const leftFrame = nowFrame - playheadX / pxPerFrame;
+    const rightFrame = nowFrame + (w - playheadX) / pxPerFrame;
 
-    let minMidi = 48;
-    let maxMidi = 84;
-    for (let i = 0; i < this.events.length; i += 1) {
-      const n = this.events[i].n;
-      if (n !== undefined) {
-        if (n - 3 < minMidi) minMidi = Math.floor(n - 3);
-        if (n + 3 > maxMidi) maxMidi = Math.ceil(n + 3);
+    if (this.midiDirty) {
+      let minM = 48;
+      let maxM = 84;
+      for (let i = 0; i < this.events.length; i += 1) {
+        const n = this.events[i].n;
+        if (n !== undefined) {
+          if (n - 3 < minM) minM = Math.floor(n - 3);
+          if (n + 3 > maxM) maxM = Math.ceil(n + 3);
+        }
       }
+      this.cachedMinMidi = minM;
+      this.cachedMaxMidi = maxM;
+      this.midiDirty = false;
     }
+    const minMidi = this.cachedMinMidi;
+    const maxMidi = this.cachedMaxMidi;
     const span = Math.max(12, maxMidi - minMidi);
     const invSpan = (h - 14) / span;
 
@@ -623,19 +721,29 @@ export class VisualEngine {
     const yBase = h - 7 - noteH * 0.5;
     const edges = this.rollEdges;
     edges.length = 0;
-    for (let i = 0; i < this.events.length; i += 1) {
+    const startIdx = this.firstEventAtOrAfter(leftFrame - this.maxEventDur);
+    const idlePal = this.rollIdlePal;
+    const activePal = this.rollActivePal;
+    const colorIdx = this.eventColorIdx;
+    for (let i = startIdx; i < this.events.length; i += 1) {
       const ev = this.events[i];
+      if (this.eventsMonotonic && ev.f > rightFrame) break;
       const x = playheadX + (ev.f - nowFrame) * pxPerFrame;
       const bw = Math.max(3, ev.d * pxPerFrame);
       if (x + bw < 0 || x > w) continue;
       const midi = ev.n ?? 60;
       const y = yBase - (midi - minMidi) * invSpan;
       const active = nowFrame >= ev.f && nowFrame <= ev.f + ev.d;
-      pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+      const ci = colorIdx[i];
+      if (ci >= 0) {
+        (active ? activePal : idlePal)[ci].push(x, y, bw);
+      } else {
+        pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+      }
       if (active) edges.push(x, y, bw < 3 ? bw : 3);
     }
-    this.flushRectBuckets(ctx, this.rollIdle, 0.42, noteH);
-    this.flushRectBuckets(ctx, this.rollActive, 0.95, noteH);
+    this.flushRectBuckets(ctx, idlePal, this.rollIdle, 0.42, noteH);
+    this.flushRectBuckets(ctx, activePal, this.rollActive, 0.95, noteH);
     if (edges.length > 0) {
       ctx.fillStyle = this.theme.fg;
       ctx.globalAlpha = 0.3;
@@ -661,11 +769,18 @@ export class VisualEngine {
     const pxPerFrame = w / (windowSecs * sr);
 
     const lanes = this.laneMap;
+    const evLanes = this.eventLane;
     if (this.lanesDirty) {
       lanes.clear();
+      evLanes.length = this.events.length;
       for (let i = 0; i < this.events.length; i += 1) {
         const key = this.events[i].s ?? this.events[i].l ?? "note";
-        if (!lanes.has(key)) lanes.set(key, lanes.size);
+        let row = lanes.get(key);
+        if (row === undefined) {
+          row = lanes.size;
+          lanes.set(key, row);
+        }
+        evLanes[i] = row;
       }
       this.lanesDirty = false;
     }
@@ -690,19 +805,29 @@ export class VisualEngine {
     }
 
     const rectH = Math.max(4, rowH - 4);
-    for (let i = 0; i < this.events.length; i += 1) {
+    const leftFrame = nowFrame - playheadX / pxPerFrame;
+    const rightFrame = nowFrame + (w - playheadX) / pxPerFrame;
+    const startIdx = this.firstEventAtOrAfter(leftFrame - this.maxEventDur);
+    const idlePal = this.rollIdlePal;
+    const activePal = this.rollActivePal;
+    const colorIdx = this.eventColorIdx;
+    for (let i = startIdx; i < this.events.length; i += 1) {
       const ev = this.events[i];
+      if (this.eventsMonotonic && ev.f > rightFrame) break;
       const x = playheadX + (ev.f - nowFrame) * pxPerFrame;
       const bw = Math.max(4, ev.d * pxPerFrame);
       if (x + bw < 0 || x > w) continue;
-      const key = ev.s ?? ev.l ?? "note";
-      const row = lanes.get(key) ?? 0;
-      const y = 6 + row * rowH + 2;
+      const y = 6 + evLanes[i] * rowH + 2;
       const active = nowFrame >= ev.f && nowFrame <= ev.f + ev.d;
-      pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+      const ci = colorIdx[i];
+      if (ci >= 0) {
+        (active ? activePal : idlePal)[ci].push(x, y, bw);
+      } else {
+        pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+      }
     }
-    this.flushRectBuckets(ctx, this.rollIdle, 0.45, rectH);
-    this.flushRectBuckets(ctx, this.rollActive, 0.95, rectH);
+    this.flushRectBuckets(ctx, idlePal, this.rollIdle, 0.45, rectH);
+    this.flushRectBuckets(ctx, activePal, this.rollActive, 0.95, rectH);
     ctx.globalAlpha = 1;
   }
 
@@ -987,13 +1112,28 @@ export class VisualEngine {
     ctx.stroke();
     ctx.globalAlpha = 1;
 
-    for (const buf of this.spiralInactive.values()) buf.length = 0;
-    for (const buf of this.spiralActive.values()) buf.length = 0;
+    const idlePal = this.spiralIdlePal;
+    const activePal = this.spiralActivePal;
+    for (let p = 0; p < 8; p += 1) {
+      idlePal[p].length = 0;
+      activePal[p].length = 0;
+    }
+    if (this.spiralInactive.size > 0) {
+      for (const buf of this.spiralInactive.values()) buf.length = 0;
+    }
+    if (this.spiralActive.size > 0) {
+      for (const buf of this.spiralActive.values()) buf.length = 0;
+    }
 
     let hasInactive = false;
     let hasActive = false;
-    for (let i = 0; i < this.events.length; i += 1) {
+    const cycleFrames = 1 / invCycle;
+    const startIdx = this.firstEventAtOrAfter(nowFrame - 3 * cycleFrames);
+    const maxFutureFrame = nowFrame + cycleFrames;
+    const colorIdx = this.eventColorIdx;
+    for (let i = startIdx; i < this.events.length; i += 1) {
       const ev = this.events[i];
+      if (this.eventsMonotonic && ev.f > maxFutureFrame) break;
       const ageCycles = (nowFrame - ev.f) * invCycle;
       if (ageCycles < -1 || ageCycles > 3) continue;
       const shrink = 1 - (ageCycles > 0 ? ageCycles : 0) * 0.25;
@@ -1002,22 +1142,48 @@ export class VisualEngine {
       const sweep = ev.d * invCycle * TWO_PI;
       const a1 = a0 + (sweep > Math.PI * 1.5 ? Math.PI * 1.5 : sweep < 0.08 ? 0.08 : sweep);
       const active = nowFrame >= ev.f && nowFrame <= ev.f + ev.d;
-      const col = this.eventColors[i];
-      const map = active ? this.spiralActive : this.spiralInactive;
       if (active) hasActive = true;
       else hasInactive = true;
-      let buf = map.get(col);
-      if (buf === undefined) {
-        buf = [];
-        map.set(col, buf);
+      const ci = colorIdx[i];
+      if (ci >= 0) {
+        (active ? activePal : idlePal)[ci].push(r, a0, a1);
+      } else {
+        const col = this.eventColors[i];
+        const map = active ? this.spiralActive : this.spiralInactive;
+        let buf = map.get(col);
+        if (buf === undefined) {
+          buf = [];
+          map.set(col, buf);
+        }
+        buf.push(r, a0, a1);
       }
-      buf.push(r, a0, a1);
     }
 
-    const strokeBuckets = (buckets: Map<string, number[]>, width: number, alpha: number) => {
+    const strokeBuckets = (
+      palBuckets: number[][],
+      extraBuckets: Map<string, number[]>,
+      width: number,
+      alpha: number,
+    ) => {
       ctx.lineWidth = width;
       ctx.globalAlpha = alpha;
-      for (const [col, buf] of buckets) {
+      const pal = this.theme.palette;
+      for (let p = 0; p < palBuckets.length; p += 1) {
+        const buf = palBuckets[p];
+        const len = buf.length;
+        if (len === 0) continue;
+        ctx.strokeStyle = pal[p];
+        ctx.beginPath();
+        for (let k = 0; k < len; k += 3) {
+          const r = buf[k];
+          const a0 = buf[k + 1];
+          ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
+          ctx.arc(cx, cy, r, a0, buf[k + 2]);
+        }
+        ctx.stroke();
+      }
+      if (extraBuckets.size === 0) return;
+      for (const [col, buf] of extraBuckets) {
         const len = buf.length;
         if (len === 0) continue;
         ctx.strokeStyle = col;
@@ -1025,15 +1191,14 @@ export class VisualEngine {
         for (let k = 0; k < len; k += 3) {
           const r = buf[k];
           const a0 = buf[k + 1];
-          const a1 = buf[k + 2];
           ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
-          ctx.arc(cx, cy, r, a0, a1);
+          ctx.arc(cx, cy, r, a0, buf[k + 2]);
         }
         ctx.stroke();
       }
     };
-    if (hasInactive) strokeBuckets(this.spiralInactive, 2.5, 0.35);
-    if (hasActive) strokeBuckets(this.spiralActive, 5, 0.95);
+    if (hasInactive) strokeBuckets(idlePal, this.spiralInactive, 2.5, 0.35);
+    if (hasActive) strokeBuckets(activePal, this.spiralActive, 5, 0.95);
     if (hasInactive || hasActive) ctx.globalAlpha = 1;
   }
 
