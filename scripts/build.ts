@@ -576,6 +576,10 @@ export async function bundle(options: Options): Promise<void> {
   });
   writeFileSync(join(app, "tools.css"), minToolsCss.code);
   copyFileSync(join(root, "web/app/icon.svg"), join(app, "icon.svg"));
+  copyFileSync(join(root, "web/app/icon-192.png"), join(app, "icon-192.png"));
+  copyFileSync(join(root, "web/app/icon-512.png"), join(app, "icon-512.png"));
+  copyFileSync(join(root, "web/app/manifest.webmanifest"), join(app, "manifest.webmanifest"));
+  copyFileSync(join(root, "web/app/sw.js"), join(app, "sw.js"));
   copyFileSync(join(root, "web/app/examples.json"), join(app, "examples.json"));
   copyFileSync(join(root, "web/engine/frame.html"), join(engine, "frame.html"));
   const minFrameCss = await transform(readFileSync(join(root, "web/engine/frame.css"), "utf8"), {

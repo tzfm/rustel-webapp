@@ -6,6 +6,7 @@
 // single constructed CSSStyleSheet adopted by the open shadow root, so the app
 // page's `style-src 'self'` CSP sees zero violations.
 
+import type { MinimapController } from "./minimap.ts";
 import {
   findPlainStringStarts,
   type LineToken,
@@ -15,6 +16,8 @@ import {
   tokenizeLine,
 } from "./tokens.ts";
 import type { VimBuffer, VimController, VimStatus } from "./vim.ts";
+
+const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 
 function hasPairAt(text: string, idx: number): boolean {
   return (
@@ -62,6 +65,7 @@ export interface EditorOptions {
   onEdit?(from: number, to: number, insertLen: number): void;
   onCursor?(line: number, col: number, offset: number, selStart: number, selEnd: number): void;
   onHover?(offset: number | null): void;
+  onTipClick?(tip: EditorHoverTip): void;
   onStepSlider?(dir: 1 | -1, fine: boolean): boolean;
   onVimStatus?(status: VimStatus): void;
   onCommand?(cmd: string): string | null;
@@ -95,6 +99,7 @@ export interface EditorHoverTip {
   message: string;
   severity: "error" | "warning" | "info";
   badge?: string;
+  docName?: string;
 }
 
 export interface OverlayMetrics {
@@ -149,7 +154,7 @@ export interface Editor {
   closeAutocomplete?(): void;
   setAutoSuggest(on: boolean): void;
   refreshTheme(): void;
-  flashEval(): void;
+  flashEval(anim?: string): void;
   setLineNumbers(show: boolean): void;
   setMinimap(show: boolean): void;
   setWordWrap(on: boolean): void;
@@ -176,72 +181,82 @@ interface CachedLine {
 
 const MAX_UNDO = 128;
 
-const DEFAULT_COMPLETIONS =
-  "s note sound n stack cat scale chord fast slow jux every lpf hpf gain slider".split(" ");
-
 const SHEET_CSS = `:host{display:block;position:relative}
-.ed-root{position:relative;display:flex;flex-direction:column;color:var(--editor-fg);background:var(--editor-bg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;min-height:100%;height:100%;box-sizing:border-box}
+.ed-root{position:relative;display:flex;flex-direction:column;color:var(--editor-fg);background:var(--editor-bg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;min-height:100%;height:100%}
+.ed-root,.ed-gutters,.ed-stage,.ed-viz-slot,.ed-gutter-pad,.ed-inline-slot{box-sizing:border-box}
+.ed-hl,.ed-caret,.ed-code,.ed-viz-canvas,.ed-slider-cv,.ed-input,.ed-bar,.ed-viewport::after{pointer-events:none}
+.ed-minimap,.ed-gutters,.ed-stage,.ed-inline-slot{user-select:none}
 .ed-root.ed-focused{outline:none}
-.ed-root.ed-eval-flash{box-shadow:inset 0 0 0 1px var(--ok)}
+@keyframes ed-f{0%{opacity:.34}to{opacity:0}}
+@keyframes ed-fc{0%{filter:invert(10%) brightness(1.18)}to{filter:none}}
+@keyframes ed-sw{0%{opacity:.36;transform:translateX(-100%)}to{opacity:0;transform:translateX(100%)}}
+@keyframes ed-br{0%{opacity:1;transform:scaleX(0)}60%{opacity:1;transform:scaleX(1)}to{opacity:0;transform:scaleX(1)}}
+.ed-viewport::after{content:"";position:absolute;inset:0;z-index:8;opacity:0}
+.ef-flash .ed-viewport::after{background:var(--editor-fg);animation:ed-f .22s ease-out}
+.ef-flash .ed-code{animation:ed-fc .22s ease-out}
+.ef-sweep .ed-viewport::after{background:linear-gradient(95deg,transparent 12%,var(--accent),var(--editor-fg),transparent 88%);animation:ed-sw .34s cubic-bezier(.2,.8,.2,1)}
+.ef-pulse .ed-viewport::after{background:var(--accent);box-shadow:inset 0 0 0 3px var(--accent),inset 0 0 34px var(--accent);animation:ed-f .3s ease-out}
+.ef-bar .ed-viewport::after{bottom:auto;height:3px;background:var(--accent);box-shadow:0 0 12px var(--accent);animation:ed-br .3s ease-out}
 .ed-root.ed-no-gutter .ed-gutters{display:none}
-.ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none;user-select:none}
+.ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none}
 .ed-root.ed-has-minimap .ed-minimap{display:block}
 .ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}
-.ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;font-size:var(--editor-font-size,0.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}
+.ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}
 .ed-scroller::-webkit-scrollbar{width:8px;height:8px}
 .ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:transparent}
 .ed-scroller::-webkit-scrollbar-thumb{background:var(--rule);border:2px solid transparent;background-clip:content-box}
 .ed-scroller::-webkit-scrollbar-thumb:hover{background:var(--muted)}
 .ed-inner{display:flex;align-items:stretch;min-width:100%;width:max-content;min-height:100%}
 .ed-wrap .ed-inner{width:100%;min-width:0}
-.ed-gutters{position:sticky;left:0;z-index:3;flex:0 0 auto;min-width:2.3rem;padding:6px 8px 6px 6px;text-align:right;user-select:none;cursor:default;background:var(--editor-gutter-bg);color:var(--editor-gutter-fg);box-sizing:border-box}
+.ed-gutters{position:sticky;left:0;z-index:3;flex:0 0 auto;min-width:2.3rem;padding:6px 8px 6px 6px;text-align:right;cursor:default;background:var(--editor-gutter-bg);color:var(--editor-gutter-fg)}
 .ed-gutter-line,.ed-line{height:1.45em;line-height:1.45em;contain:layout style}
 .ed-wrap .ed-line{height:auto;min-height:1.45em}
 .ed-gutter-line.ed-active-line{color:var(--editor-fg);font-weight:600}
-.ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,0.035))}
+.ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,.035))}
 .ed-gutter-line.ed-err-line{color:var(--editor-error);font-weight:700}
-.ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;box-sizing:border-box;cursor:text;user-select:none}
+.ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}
 .ed-wrap .ed-stage{flex:1 1 0;min-width:0}
-.ed-hl{position:absolute;top:0;left:0;pointer-events:none;z-index:1}
-@keyframes ed-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
-.ed-caret{display:none;position:absolute;top:0;left:0;width:2px;background:var(--editor-fg);pointer-events:none;z-index:4;will-change:transform}
+.ed-hl{position:absolute;top:0;left:0;z-index:1}
+@keyframes ed-blink{0%,49%{opacity:1}50%,to{opacity:0}}
+.ed-caret{display:none;position:absolute;top:0;left:0;width:2px;background:var(--editor-fg);z-index:4;will-change:transform}
 .ed-root.ed-focused .ed-caret{display:block;animation:ed-blink 1.06s step-end infinite}
 .ed-root.ed-focused .ed-caret.ed-caret-solid{animation:none;opacity:1}
-.ed-root.ed-focused .ed-caret.ed-caret-block{animation:none;opacity:0.48}
-.ed-code{position:relative;z-index:2;white-space:pre;pointer-events:none;min-height:calc(6 * 1.45em)}
+.ed-root.ed-focused .ed-caret.ed-caret-block{animation:none;opacity:.48}
+.ed-code{position:relative;z-index:2;white-space:pre;min-height:calc(6 * 1.45em)}
 .ed-wrap .ed-code{white-space:pre-wrap;overflow-wrap:anywhere}
-.ed-viz-slot,.ed-gutter-pad{height:60px;margin:2px 0 4px;box-sizing:border-box}
+.ed-viz-slot,.ed-gutter-pad{height:60px;margin:2px 0 4px}
 .is-pianoroll,.is-punchcard{height:76px}
 .is-spiral,.is-pitchwheel{height:96px}
 .is-wordfall{height:44px}
-.ed-viz-canvas{display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%;pointer-events:none}
-.ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-0.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;box-sizing:border-box;background:var(--meter-track,#242833);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;user-select:none;outline:none}
+.ed-viz-canvas{display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}
+.ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track,#242833);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:none}
 .ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}
-.ed-slider-cv{display:block;width:100%;height:100%;pointer-events:none}
+.ed-slider-cv{display:block;width:100%;height:100%}
 .ed-ac,.ed-tip{display:none;position:absolute;left:10px;top:24px}
 .ed-ac.ed-ac-open,.ed-tip.ed-tip-open{display:block}
-.ed-tip{z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface,#181b22);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:0.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;pointer-events:none}
+.ed-tip{z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface,#181b22);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}
+.ed-tip:hover{border-color:var(--editor-fg)}
 .ed-tip.ed-tip-warn{border-color:var(--warn,#ffca28)}
 .ed-tip.ed-tip-info{border-color:var(--accent,#55d6e8)}
 .ed-tip-badge{font-weight:700;margin-right:6px;color:var(--editor-error)}
 .ed-tip.ed-tip-warn .ed-tip-badge{color:var(--warn,#ffca28)}
 .ed-tip.ed-tip-info .ed-tip-badge{color:var(--accent,#55d6e8)}
-.ed-input{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;pointer-events:none}
+.ed-input{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0}
 .tok-comment{color:var(--tok-comment)}.tok-string{color:var(--tok-string)}.tok-number{color:var(--tok-number)}.tok-punctuation,.tok-structure{color:var(--tok-punctuation)}.tok-keyword{color:var(--tok-keyword)}.tok-function{color:var(--tok-function)}.tok-name{color:var(--tok-name)}
 .ed-match,.ed-mismatch{border-radius:2px}
 .ed-match{background:var(--editor-match)}
 .ed-mismatch{background:var(--editor-mismatch)}
 .score-error{background:var(--editor-error-bg);text-decoration:underline wavy var(--editor-error);text-underline-offset:3px}
 .score-error-tick{display:inline-block;height:1.2em;vertical-align:text-bottom;border-left:2px solid var(--editor-error)}
-.ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;pointer-events:none;align-items:center;justify-content:space-between;gap:0.75rem;padding:2px 10px;font-size:0.75rem;background:var(--surface,var(--editor-gutter-bg));color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}
+.ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;align-items:center;justify-content:space-between;gap:.75rem;padding:2px 10px;font-size:.75rem;background:var(--surface,var(--editor-gutter-bg));color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}
 .ed-bar.ed-bar-open{display:flex}
-.ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:0.86}
+.ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}
 .ed-vim-badge{font-weight:700;color:var(--editor-fg)}
-.ed-ac{z-index:10;max-height:13rem;min-width:13rem;max-width:24rem;overflow:auto;background:var(--surface,var(--editor-gutter-bg));border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,0.34);font-size:0.8125rem}
+.ed-ac{z-index:10;max-height:13rem;min-width:13rem;max-width:24rem;overflow:auto;background:var(--surface,var(--editor-gutter-bg));border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}
 .ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}
 .ed-ac-item.ed-ac-sel{background:var(--focus);color:var(--accent-fg,#fff)}
-.ed-ac-detail{font-size:0.72rem;opacity:0.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:13rem}
-.ed-ac-item.ed-ac-sel .ed-ac-detail{opacity:0.92}`;
+.ed-ac-detail{font-size:.72rem;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:13rem}
+.ed-ac-item.ed-ac-sel .ed-ac-detail{opacity:.92}`;
 
 let sharedSheet: CSSStyleSheet | undefined;
 function getSheet(): CSSStyleSheet {
@@ -432,23 +447,15 @@ function renderLineNode(
   if (inlineSlots !== undefined && inlineSlots.length > 0) {
     el.removeAttribute("aria-hidden");
     const n = inlineSlots.length;
-    const expectedChildren = n * 2 + 1;
-    let canPatchInPlace = el.childNodes.length === expectedChildren;
+    const isSeg = (nd: Node | undefined): nd is HTMLSpanElement =>
+      nd instanceof HTMLSpanElement && nd.classList.contains("ed-seg");
+    let canPatchInPlace = el.childNodes.length === n * 2 + 1 && isSeg(el.childNodes[n * 2]);
     if (canPatchInPlace) {
       for (let i = 0; i < n; i += 1) {
-        const seg = el.childNodes[i * 2];
-        if (
-          !(seg instanceof HTMLSpanElement) ||
-          !seg.classList.contains("ed-seg") ||
-          el.childNodes[i * 2 + 1] !== inlineSlots[i].widget.el
-        ) {
+        if (!isSeg(el.childNodes[i * 2]) || el.childNodes[i * 2 + 1] !== inlineSlots[i].widget.el) {
           canPatchInPlace = false;
           break;
         }
-      }
-      const tail = el.childNodes[n * 2];
-      if (!(tail instanceof HTMLSpanElement) || !tail.classList.contains("ed-seg")) {
-        canPatchInPlace = false;
       }
     }
 
@@ -553,6 +560,7 @@ export function createEditor(options: EditorOptions): Editor {
   let lastSelEnd = 0;
   let lastSelDir: string | null = null;
   let lastTipKey = "";
+  let activeTip: EditorHoverTip | null = null;
   let lastCoalesceKey = "";
   let lastCoalesceAt = 0;
   let caretBlinkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -568,7 +576,6 @@ export function createEditor(options: EditorOptions): Editor {
   let activeBracket: { a: number; b: number; matched: boolean } | null = null;
   let tabFocusMode = false;
   let escapeArmed = false;
-  let completions: readonly string[] = options.completions ?? DEFAULT_COMPLETIONS;
   let acMatches: EditorCompletionItem[] = [];
   let acIndex = 0;
   let acPrefixStart = 0;
@@ -723,6 +730,7 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function finishEdit(from: number, to: number, insertLen: number, scroll = true): void {
+    clearHover();
     rememberSel();
     errorMark = null;
     if (from !== to || insertLen > 0) {
@@ -770,37 +778,33 @@ export function createEditor(options: EditorOptions): Editor {
     return v;
   }
 
-  function applySnapshot(snap: Snapshot): void {
+  function stepHistory(src: Snapshot[], dst: Snapshot[]): void {
+    const snap = src.pop();
+    if (snap === undefined) return;
+    dst.push({ text: docText, start: input.selectionStart, end: input.selectionEnd });
     const prev = docText;
     docText = snap.text;
     input.value = docText;
-    const s = Math.max(0, Math.min(snap.start, docText.length));
-    const e = Math.max(s, Math.min(snap.end, docText.length));
-    input.setSelectionRange(s, e);
+    const s = clamp(snap.start, 0, docText.length);
+    input.setSelectionRange(s, clamp(snap.end, s, docText.length));
     lastCoalesceKey = "";
     emitDiffEdit(prev, docText, true);
   }
+  const doUndo = () => stepHistory(undoStack, redoStack);
+  const doRedo = () => stepHistory(redoStack, undoStack);
 
-  function doUndo(): void {
-    const prev = undoStack.pop();
-    if (prev === undefined) return;
-    redoStack.push({ text: docText, start: input.selectionStart, end: input.selectionEnd });
-    applySnapshot(prev);
-  }
-
-  function doRedo(): void {
-    const next = redoStack.pop();
-    if (next === undefined) return;
-    undoStack.push({ text: docText, start: input.selectionStart, end: input.selectionEnd });
-    applySnapshot(next);
-  }
-
-  function replaceRange(from: number, to: number, insert: string, nextCaret: number): void {
+  function replaceRange(
+    from: number,
+    to: number,
+    insert: string,
+    nextA: number,
+    nextB = nextA,
+  ): void {
     pushUndo({ text: docText, start: input.selectionStart, end: input.selectionEnd });
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
-    const clamped = Math.max(0, Math.min(nextCaret, docText.length));
-    input.setSelectionRange(clamped, clamped);
+    const a = clamp(nextA, 0, docText.length);
+    input.setSelectionRange(a, clamp(nextB, a, docText.length));
     closeAutocomplete();
     finishEdit(from, to, insert.length);
   }
@@ -849,7 +853,6 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   const hlCtx = hlCanvas.getContext("2d");
-  const minimapCtx = minimapCanvas.getContext("2d");
   const MAX_TILE = 3072;
   const TILE_STEP = 256;
   let cachedMetrics: { charW: number; lineH: number; padX: number; padY: number } | null = null;
@@ -859,9 +862,6 @@ export function createEditor(options: EditorOptions): Editor {
   let cachedScrollerH = 0;
   let cachedScrollTop = 0;
   let cachedScrollLeft = 0;
-  let cachedScrollH = 0;
-  let cachedMinimapW = 0;
-  let cachedMinimapH = 0;
   let cachedGutterW = 0;
   let tileX = 0;
   let tileY = 0;
@@ -877,15 +877,8 @@ export function createEditor(options: EditorOptions): Editor {
   let dropCaretOffset: number | null = null;
   let cachedAccent = "";
   let cachedTokColors: Record<string, string> = {};
-  let minimapCodeCanvas: HTMLCanvasElement | null = null;
-  let minimapCodeCtx: CanvasRenderingContext2D | null = null;
-  let minimapCodeDirty = true;
-  const minimapDirtyLines = new Set<number>();
-  let minimapCodeW = 0;
-  let minimapCodeDpr = 0;
-  let minimapCodeLines = 0;
-  let minimapHover = false;
-  let minimapGrabOffset = 0;
+  let minimapCtrl: MinimapController | null = null;
+  let minimapLoading: Promise<void> | null = null;
   let lastActiveLine = -1;
   let lastErrorLine = -1;
   let bracketLinesRendered: number[] = [];
@@ -968,26 +961,10 @@ export function createEditor(options: EditorOptions): Editor {
     }
     const capW = Math.min(MAX_TILE, Math.max(vw + TILE_STEP * 2, 768));
     const capH = Math.min(MAX_TILE, Math.max(vh + TILE_STEP * 2, 768));
-    const nx =
-      sw <= capW
-        ? 0
-        : Math.max(
-            0,
-            Math.min(
-              sw - capW,
-              Math.floor((scroller.scrollLeft - TILE_STEP) / TILE_STEP) * TILE_STEP,
-            ),
-          );
-    const ny =
-      sh <= capH
-        ? 0
-        : Math.max(
-            0,
-            Math.min(
-              sh - capH,
-              Math.floor((scroller.scrollTop - TILE_STEP) / TILE_STEP) * TILE_STEP,
-            ),
-          );
+    const snap = (pos: number, size: number, cap: number) =>
+      size <= cap ? 0 : clamp(Math.floor((pos - TILE_STEP) / TILE_STEP) * TILE_STEP, 0, size - cap);
+    const nx = snap(scroller.scrollLeft, sw, capW);
+    const ny = snap(scroller.scrollTop, sh, capH);
     const nw = Math.min(capW, sw - nx);
     const nh = Math.min(capH, sh - ny);
     if (nx !== tileX || ny !== tileY || nw !== tileW || nh !== tileH) {
@@ -1005,27 +982,26 @@ export function createEditor(options: EditorOptions): Editor {
 
   function readThemeColors(): void {
     const cs = getComputedStyle(frame);
+    const css = (v: string, fb: string) => cs.getPropertyValue(v).trim() || fb;
     cachedFg = cs.color || "#58a6ff";
-    cachedVpColor = cs.getPropertyValue("--minimap-vp").trim() || "rgba(85,214,232,0.16)";
-    cachedGutterFg = cs.getPropertyValue("--editor-gutter-fg").trim() || "#5b6371";
-    cachedErrColor = cs.getPropertyValue("--editor-error").trim() || "#ff6b6b";
-    cachedAccent = cs.getPropertyValue("--accent").trim() || "#55d6e8";
-    cachedSelColor = cs.getPropertyValue("--editor-selection").trim() || "rgba(88,166,255,0.28)";
-    const tok = (v: string, fb: string) => cs.getPropertyValue(v).trim() || fb;
-    const punc = tok("--tok-punctuation", "#d986ff");
+    cachedVpColor = css("--minimap-vp", "rgba(85,214,232,0.16)");
+    cachedGutterFg = css("--editor-gutter-fg", "#5b6371");
+    cachedErrColor = css("--editor-error", "#ff6b6b");
+    cachedAccent = css("--accent", "#55d6e8");
+    cachedSelColor = css("--editor-selection", "rgba(88,166,255,0.28)");
+    const punc = css("--tok-punctuation", "#d986ff");
     cachedTokColors = {
-      comment: tok("--tok-comment", cachedGutterFg),
-      string: tok("--tok-string", "#70d98b"),
-      number: tok("--tok-number", "#ffca28"),
+      comment: css("--tok-comment", cachedGutterFg),
+      string: css("--tok-string", "#70d98b"),
+      number: css("--tok-number", "#ffca28"),
       punctuation: punc,
       structure: punc,
-      keyword: tok("--tok-keyword", "#d986ff"),
-      function: tok("--tok-function", "#7491d2"),
-      name: tok("--tok-name", "#70d98b"),
+      keyword: css("--tok-keyword", "#d986ff"),
+      function: css("--tok-function", "#7491d2"),
+      name: css("--tok-name", "#70d98b"),
       "": cachedFg,
     };
-    minimapCodeDirty = true;
-    minimapDirtyLines.clear();
+    minimapCtrl?.markAllDirty();
   }
 
   function refreshLineTops(): void {
@@ -1352,9 +1328,6 @@ export function createEditor(options: EditorOptions): Editor {
     cachedScrollerH = scroller.clientHeight;
     cachedScrollTop = scroller.scrollTop;
     cachedScrollLeft = scroller.scrollLeft;
-    cachedScrollH = 0;
-    cachedMinimapW = 0;
-    cachedMinimapH = 0;
   }
 
   function invalidateMetrics(): void {
@@ -1630,19 +1603,12 @@ export function createEditor(options: EditorOptions): Editor {
     const wasForceRetokenize = forceRetokenize;
     cached = nextCache;
     forceRetokenize = false;
-    if (
-      !wasForceRetokenize &&
-      !minimapCodeDirty &&
-      minimapCodeCanvas !== null &&
-      prevLen === lines.length &&
-      dirtyLines.length <= 32
-    ) {
-      for (let d = 0; d < dirtyLines.length; d += 1) {
-        minimapDirtyLines.add(dirtyLines[d]);
+    if (minimapCtrl !== null) {
+      if (!wasForceRetokenize && prevLen === lines.length && dirtyLines.length <= 32) {
+        for (let d = 0; d < dirtyLines.length; d += 1) minimapCtrl.markLineDirty(dirtyLines[d]);
+      } else {
+        minimapCtrl.markAllDirty();
       }
-    } else {
-      minimapCodeDirty = true;
-      minimapDirtyLines.clear();
     }
     bracketLinesRendered = [];
 
@@ -1714,7 +1680,6 @@ export function createEditor(options: EditorOptions): Editor {
         }
         if (rowsChanged) {
           tileLayoutDirty = true;
-          cachedScrollH = 0;
           refreshLineTops();
         } else if (touchedWrapped) {
           clearWrapCaches();
@@ -1724,12 +1689,10 @@ export function createEditor(options: EditorOptions): Editor {
         }
       } else {
         tileLayoutDirty = true;
-        cachedScrollH = 0;
         refreshLineTops();
       }
     } else if (prevLen !== lines.length || blocksChanged || !wordWrap) {
       tileLayoutDirty = true;
-      cachedScrollH = 0;
     }
     const digits = String(lines.length).length;
     if (digits !== lastGutterDigits) {
@@ -1763,13 +1726,15 @@ export function createEditor(options: EditorOptions): Editor {
       prevBracket?.matched !== activeBracket?.matched ||
       (activeBracket !== null && focused !== lastBracketFocused);
     const activeLine = findLineIndex(lineStarts, caret);
-    options.onCursor?.(
-      activeLine + 1,
-      caret - lineStarts[activeLine] + 1,
-      caret,
-      input.selectionStart,
-      input.selectionEnd,
-    );
+    if (!stageSelecting) {
+      options.onCursor?.(
+        activeLine + 1,
+        caret - lineStarts[activeLine] + 1,
+        caret,
+        input.selectionStart,
+        input.selectionEnd,
+      );
+    }
     lastActiveLine = moveGutterClass(lastActiveLine, activeLine, "ed-active-line", true);
     if (bracketChanged) {
       applyBracketDecorations(focused);
@@ -1818,6 +1783,35 @@ export function createEditor(options: EditorOptions): Editor {
           const right = Math.min(w, Math.max(x0 + minW, x1));
           if (right > left && y + rh >= 0 && y <= h) hlCtx.fillRect(left, y, right - left, rh);
         };
+        const paintSpan = (
+          ln: number,
+          c0: number,
+          c1: number,
+          minW: number,
+          insetY = 0,
+          tail = 0,
+        ) => {
+          if ((lineRows[ln] ?? 1) > 1 && c1 > c0) {
+            const rs = spanStageRects(ln, c0, c1, stageRect);
+            for (let k = 0; k < rs.length; k += 4) {
+              fillClip(
+                ox + rs[k],
+                ox + rs[k] + rs[k + 2] + (k + 4 >= rs.length ? tail : 0),
+                minW,
+                oy + rs[k + 1] + insetY,
+                rs[k + 3] - insetY * 2,
+              );
+            }
+          } else {
+            fillClip(
+              ox + colToStageX(ln, c0, true),
+              ox + colToStageX(ln, c1, false) + tail,
+              minW,
+              lineTopOf(ln) + oy + insetY,
+              lineH - insetY * 2,
+            );
+          }
+        };
 
         // Selection highlight rectangles + CodeMirror-style visible occurrence matches
         if (hasSel) {
@@ -1825,26 +1819,20 @@ export function createEditor(options: EditorOptions): Editor {
           hlCtx.fillStyle = cachedSelColor;
           const sLn = findLineIndex(lineStarts, selStart);
           const eLn = findLineIndex(lineStarts, Math.min(selEnd, docText.length));
+          const nlTail = Math.max(charW * 0.6, 5);
           for (let ln = sLn; ln <= eLn; ln += 1) {
             const topY = lineTopOf(ln) + oy;
-            const lnH = (lineRows[ln] ?? 1) * lineH;
-            if (topY + lnH < 0 || topY > h) continue;
+            if (topY + (lineRows[ln] ?? 1) * lineH < 0 || topY > h) continue;
             const ls = lineStarts[ln];
             const lineLen = cached[ln]?.text.length ?? 0;
-            const c0 = ln === sLn ? selStart - ls : 0;
-            const c1 = ln === eLn ? Math.min(lineLen, selEnd - ls) : lineLen;
-            if ((lineRows[ln] ?? 1) > 1 && c1 > c0) {
-              const rs = spanStageRects(ln, c0, c1, stageRect);
-              for (let k = 0; k < rs.length; k += 4) {
-                const extra = ln < eLn && k + 4 >= rs.length ? Math.max(charW * 0.6, 5) : 0;
-                fillClip(ox + rs[k], ox + rs[k] + rs[k + 2] + extra, 2, oy + rs[k + 1], rs[k + 3]);
-              }
-            } else {
-              const x0 = ox + colToStageX(ln, c0, true);
-              const x1 =
-                ox + colToStageX(ln, c1, false) + (ln < eLn ? Math.max(charW * 0.6, 5) : 0);
-              fillClip(x0, x1, 2, topY, lineH);
-            }
+            paintSpan(
+              ln,
+              ln === sLn ? selStart - ls : 0,
+              ln === eLn ? Math.min(lineLen, selEnd - ls) : lineLen,
+              2,
+              0,
+              ln < eLn ? nlTail : 0,
+            );
           }
           // Subtle whole-word occurrence highlights across visible lines (like CodeMirror highlightSelectionMatches)
           const selLen = selEnd - selStart;
@@ -1871,20 +1859,7 @@ export function createEditor(options: EditorOptions): Editor {
                   ) {
                     continue;
                   }
-                  if ((lineRows[ln] ?? 1) > 1) {
-                    const rs = spanStageRects(ln, at, at + selLen, stageRect);
-                    for (let k = 0; k < rs.length; k += 4) {
-                      fillClip(ox + rs[k], ox + rs[k] + rs[k + 2], 2, oy + rs[k + 1], rs[k + 3]);
-                    }
-                  } else {
-                    fillClip(
-                      ox + colToStageX(ln, at, true),
-                      ox + colToStageX(ln, at + selLen, false),
-                      2,
-                      topY,
-                      lineH,
-                    );
-                  }
+                  paintSpan(ln, at, at + selLen, 2);
                 }
               }
               hlCtx.globalAlpha = 1;
@@ -1906,33 +1881,12 @@ export function createEditor(options: EditorOptions): Editor {
           }
           for (let ln = startLine; ln <= endLine; ln += 1) {
             const topY = lineTopOf(ln) + oy;
-            const lnH = (lineRows[ln] ?? 1) * lineH;
-            if (topY + lnH < 0 || topY > h) continue;
+            if (topY + (lineRows[ln] ?? 1) * lineH < 0 || topY > h) continue;
             const ls = lineStarts[ln];
             const lineLen = cached[ln]?.text.length ?? 0;
             const c0 = ln === startLine ? span.from - ls : 0;
             const c1 = ln === endLine ? Math.min(lineLen, span.to - ls) : lineLen;
-            if (c1 <= c0) continue;
-            if ((lineRows[ln] ?? 1) > 1) {
-              const rs = spanStageRects(ln, c0, c1, stageRect);
-              for (let k = 0; k < rs.length; k += 4) {
-                fillClip(
-                  ox + rs[k],
-                  ox + rs[k] + rs[k + 2],
-                  charW * 0.6,
-                  oy + rs[k + 1] + 1,
-                  rs[k + 3] - 2,
-                );
-              }
-            } else {
-              fillClip(
-                ox + colToStageX(ln, c0, true),
-                ox + colToStageX(ln, c1, false),
-                charW * 0.6,
-                topY + 1,
-                lineH - 2,
-              );
-            }
+            if (c1 > c0) paintSpan(ln, c0, c1, charW * 0.6, 1);
           }
         }
 
@@ -1969,257 +1923,43 @@ export function createEditor(options: EditorOptions): Editor {
         overlayHasContent = false;
       }
     }
-    if (redrawMinimap && minimapEnabled) drawMinimap();
+    if (redrawMinimap && minimapEnabled) minimapCtrl?.draw();
   }
 
-  const MINIMAP_LINE_H = 3;
-  const MINIMAP_BAR_H = 2;
-  const MINIMAP_CHAR_W = 1.25;
-  const MINIMAP_PAD_X = 4;
-  const MINIMAP_MAX_LINES = 4000;
-
-  function paintMinimapLine(
-    c: CanvasRenderingContext2D,
-    i: number,
-    maxX: number,
-    lastCol: string,
-  ): string {
-    const line = cached[i];
-    if (!line) return lastCol;
-    const y = i * MINIMAP_LINE_H;
-    const tokens = line.tokens;
-    const text = line.text;
-    let col = 0;
-    for (let t = 0; t < tokens.length; t += 1) {
-      const tok = tokens[t];
-      let s = tok.from;
-      const e = tok.to;
-      // Split token runs on whitespace so miniature code shows real token rhythm & indent.
-      while (s < e) {
-        while (s < e && text.charCodeAt(s) <= 32) {
-          col += text.charCodeAt(s) === 9 ? 2 - (col % 2) : 1;
-          s += 1;
-        }
-        const runStart = s;
-        const colStart = col;
-        while (s < e && text.charCodeAt(s) > 32) {
-          col += 1;
-          s += 1;
-        }
-        if (s <= runStart) break;
-        const x = MINIMAP_PAD_X + colStart * MINIMAP_CHAR_W;
-        if (x >= maxX) break;
-        const rw = Math.min(maxX - x, Math.max(1.2, (col - colStart) * MINIMAP_CHAR_W));
-        const fill = (tok.kind !== null && cachedTokColors[tok.kind]) || cachedFg;
-        if (fill !== lastCol) {
-          lastCol = fill;
-          c.fillStyle = fill;
-        }
-        c.fillRect(x, y, rw, MINIMAP_BAR_H);
-      }
-      if (MINIMAP_PAD_X + col * MINIMAP_CHAR_W >= maxX) break;
-    }
-    return lastCol;
+  function ensureMinimapLoaded(): void {
+    if (minimapCtrl !== null || minimapLoading !== null) return;
+    minimapLoading = import("./studio-tools.ts")
+      .then(({ createEditorMinimap }) => {
+        minimapLoading = null;
+        if (destroyed || !minimapEnabled) return;
+        minimapCtrl = createEditorMinimap({
+          canvas: minimapCanvas,
+          scroller,
+          getLines: () => cached,
+          getActiveLine: () => findLineIndex(lineStarts, activeCaret()),
+          getErrorLine: () => (errorMark !== null ? errorMark.line : -1),
+          getScrollTop: () => cachedScrollTop,
+          setScrollTop(top) {
+            scroller.scrollTop = top;
+            cachedScrollTop = scroller.scrollTop;
+          },
+          getColors() {
+            if (cachedFg === "") readThemeColors();
+            return {
+              fg: cachedFg,
+              vp: cachedVpColor,
+              err: cachedErrColor,
+              accent: cachedAccent,
+              toks: cachedTokColors,
+            };
+          },
+        });
+        minimapCtrl.draw();
+      })
+      .catch(() => {
+        minimapLoading = null;
+      });
   }
-
-  function ensureMinimapCodeBitmap(w: number, dpr: number): HTMLCanvasElement | null {
-    const total = Math.min(Math.max(1, cached.length), MINIMAP_MAX_LINES);
-    const needRebuild =
-      minimapCodeDirty ||
-      minimapCodeCanvas === null ||
-      minimapCodeCtx === null ||
-      minimapCodeW !== w ||
-      minimapCodeDpr !== dpr ||
-      minimapCodeLines !== total;
-    const maxX = w - 3;
-    if (!needRebuild) {
-      if (minimapDirtyLines.size === 0 || minimapCodeCtx === null) return minimapCodeCanvas;
-      const c = minimapCodeCtx;
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
-      c.globalAlpha = 0.88;
-      let lastCol = "";
-      for (const ln of minimapDirtyLines) {
-        if (ln < 0 || ln >= total) continue;
-        c.clearRect(0, ln * MINIMAP_LINE_H, w, MINIMAP_LINE_H);
-        lastCol = paintMinimapLine(c, ln, maxX, lastCol);
-      }
-      minimapDirtyLines.clear();
-      return minimapCodeCanvas;
-    }
-    if (minimapCodeCanvas === null) {
-      minimapCodeCanvas = document.createElement("canvas");
-      minimapCodeCtx = minimapCodeCanvas.getContext("2d");
-    }
-    const cv = minimapCodeCanvas;
-    const c = minimapCodeCtx;
-    if (c === null) return null;
-    const codeH = Math.max(MINIMAP_LINE_H, total * MINIMAP_LINE_H);
-    const pw = Math.max(1, Math.round(w * dpr));
-    const ph = Math.max(1, Math.round(codeH * dpr));
-    if (cv.width !== pw || cv.height !== ph) {
-      cv.width = pw;
-      cv.height = ph;
-    }
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, w, codeH);
-    c.globalAlpha = 0.88;
-    let lastCol = "";
-    for (let i = 0; i < total; i += 1) {
-      lastCol = paintMinimapLine(c, i, maxX, lastCol);
-    }
-    minimapCodeDirty = false;
-    minimapDirtyLines.clear();
-    minimapCodeW = w;
-    minimapCodeDpr = dpr;
-    minimapCodeLines = total;
-    return cv;
-  }
-
-  function minimapLayout(h: number): {
-    totalCodeH: number;
-    mapH: number;
-    maxScroll: number;
-    scrollFrac: number;
-    srcY: number;
-    thumbY: number;
-    thumbH: number;
-    thumbRange: number;
-  } {
-    const total = Math.min(Math.max(1, cached.length), MINIMAP_MAX_LINES);
-    const totalCodeH = total * MINIMAP_LINE_H;
-    const mapH = Math.min(h, totalCodeH);
-    if (cachedScrollH <= 0) cachedScrollH = scroller.scrollHeight;
-    if (cachedScrollerH <= 0) cachedScrollerH = scroller.clientHeight;
-    const sh = Math.max(1, cachedScrollH);
-    const vh = Math.max(1, cachedScrollerH);
-    const maxScroll = Math.max(0, sh - vh);
-    const scrollFrac = maxScroll > 0 ? Math.max(0, Math.min(1, cachedScrollTop / maxScroll)) : 0;
-    const srcY = totalCodeH > h ? scrollFrac * (totalCodeH - h) : 0;
-    const thumbH = maxScroll <= 0 ? mapH : Math.max(24, Math.min(mapH, (vh / sh) * mapH));
-    const thumbRange = Math.max(0, mapH - thumbH);
-    const thumbY = scrollFrac * thumbRange;
-    return { totalCodeH, mapH, maxScroll, scrollFrac, srcY, thumbY, thumbH, thumbRange };
-  }
-
-  function drawMinimap(): void {
-    if (cachedMinimapW <= 0) cachedMinimapW = minimapCanvas.clientWidth || 68;
-    if (cachedMinimapH <= 0) cachedMinimapH = minimapCanvas.clientHeight;
-    const w = cachedMinimapW;
-    const h = cachedMinimapH;
-    if (w <= 0 || h <= 0) return;
-    if (cachedFg === "") readThemeColors();
-    const ctx = minimapCtx;
-    if (ctx === null) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    prepCanvas(minimapCanvas, ctx, w, h);
-
-    const { mapH, srcY, thumbY, thumbH } = minimapLayout(h);
-    const bitmap = ensureMinimapCodeBitmap(w, dpr);
-    if (bitmap !== null && mapH > 0) {
-      ctx.drawImage(bitmap, 0, srcY * dpr, w * dpr, mapH * dpr, 0, 0, w, mapH);
-    }
-
-    // Active cursor line indicator
-    const curLine = findLineIndex(lineStarts, activeCaret());
-    const curY = curLine * MINIMAP_LINE_H - srcY;
-    if (curY >= -MINIMAP_LINE_H && curY < h) {
-      ctx.fillStyle = cachedAccent;
-      ctx.globalAlpha = 0.28;
-      ctx.fillRect(0, curY, w, MINIMAP_LINE_H);
-      ctx.globalAlpha = 0.9;
-      ctx.fillRect(0, curY, 2, MINIMAP_LINE_H);
-    }
-
-    // Error line stripe
-    if (errorMark !== null) {
-      const errY = errorMark.line * MINIMAP_LINE_H - srcY;
-      if (errY >= -MINIMAP_LINE_H && errY < h) {
-        ctx.fillStyle = cachedErrColor;
-        ctx.globalAlpha = 0.55;
-        ctx.fillRect(0, errY, w, Math.max(3, MINIMAP_LINE_H));
-      }
-    }
-
-    // VS Code viewport slider thumb (subtle at rest, brightens on hover & drag)
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = cachedVpColor;
-    ctx.fillRect(0, thumbY, w, thumbH);
-    if (minimapDragging || minimapHover) {
-      ctx.fillStyle = cachedFg;
-      ctx.globalAlpha = minimapDragging ? 0.14 : 0.08;
-      ctx.fillRect(0, thumbY, w, thumbH);
-      ctx.globalAlpha = minimapDragging ? 0.45 : 0.24;
-      ctx.fillRect(0, thumbY, w, 1);
-      ctx.fillRect(0, thumbY + thumbH - 1, w, 1);
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  let minimapDragging = false;
-  const scrollMinimapTo = (clientY: number) => {
-    const rect = minimapCanvas.getBoundingClientRect();
-    if (rect.height <= 0) return;
-    const { thumbRange, maxScroll } = minimapLayout(rect.height);
-    if (maxScroll <= 0 || thumbRange <= 0) return;
-    const localY = clientY - rect.top;
-    const nextThumbY = Math.max(0, Math.min(thumbRange, localY - minimapGrabOffset));
-    scroller.scrollTop = (nextThumbY / thumbRange) * maxScroll;
-    cachedScrollTop = scroller.scrollTop;
-    drawMinimap();
-  };
-  minimapCanvas.addEventListener("pointerenter", () => {
-    minimapHover = true;
-    if (minimapEnabled) drawMinimap();
-  });
-  minimapCanvas.addEventListener("pointerleave", () => {
-    minimapHover = false;
-    if (minimapEnabled && !minimapDragging) drawMinimap();
-  });
-  minimapCanvas.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    const rect = minimapCanvas.getBoundingClientRect();
-    const localY = e.clientY - rect.top;
-    const { thumbY, thumbH } = minimapLayout(rect.height);
-    // VS Code behavior: grabbing inside the slider preserves grab offset (zero jump);
-    // clicking outside centers the slider on the click point and starts immediate smooth drag.
-    if (localY >= thumbY && localY <= thumbY + thumbH) {
-      minimapGrabOffset = localY - thumbY;
-    } else {
-      minimapGrabOffset = thumbH * 0.5;
-      scrollMinimapTo(e.clientY);
-    }
-    minimapDragging = true;
-    try {
-      minimapCanvas.setPointerCapture(e.pointerId);
-    } catch {}
-    drawMinimap();
-  });
-  minimapCanvas.addEventListener("pointermove", (e) => {
-    if (minimapDragging) scrollMinimapTo(e.clientY);
-  });
-  const endMinimapDrag = (e: PointerEvent) => {
-    if (!minimapDragging) return;
-    minimapDragging = false;
-    try {
-      if (minimapCanvas.hasPointerCapture(e.pointerId)) {
-        minimapCanvas.releasePointerCapture(e.pointerId);
-      }
-    } catch {}
-    if (minimapEnabled) drawMinimap();
-  };
-  minimapCanvas.addEventListener("pointerup", endMinimapDrag);
-  minimapCanvas.addEventListener("pointercancel", endMinimapDrag);
-  minimapCanvas.addEventListener(
-    "wheel",
-    (e) => {
-      if (scroller.scrollHeight <= scroller.clientHeight) return;
-      e.preventDefault();
-      scroller.scrollTop += e.deltaY;
-      if (minimapEnabled) drawMinimap();
-    },
-    { passive: false },
-  );
 
   // Exact-caret Drag-and-Drop for Browser Sounds/Scales/Chords/Docs
   const INSERT_MIME = "application/x-rustel-insert";
@@ -2244,11 +1984,10 @@ export function createEditor(options: EditorOptions): Editor {
     if (!e.dataTransfer?.types.includes(INSERT_MIME)) return;
     e.preventDefault();
     e.stopPropagation();
-    const raw = e.dataTransfer.getData(INSERT_MIME);
     const at = dropCaretOffset ?? offsetFromPoint(e.clientX, e.clientY);
     dropCaretOffset = null;
     drawOverlay(false);
-    options.onDropInsert?.(at, raw);
+    options.onDropInsert?.(at, e.dataTransfer.getData(INSERT_MIME));
   });
 
   function placeFloat(
@@ -2258,34 +1997,23 @@ export function createEditor(options: EditorOptions): Editor {
     preferAbove: boolean,
   ): [number, number] {
     const { lineH } = measureMetrics();
-    const off = Math.max(0, Math.min(anchorOffset, docText.length));
+    const off = clamp(anchorOffset, 0, docText.length);
     const ln = findLineIndex(lineStarts, off);
-    const col = off - (lineStarts[ln] ?? 0);
-    const vpW = cachedVpW > 0 ? cachedVpW : viewport.clientWidth || 400;
-    const vpH = cachedVpH > 0 ? cachedVpH : viewport.clientHeight || 260;
-    const [sx, sy] = caretStagePos(ln, col);
-    const rawX = cachedGutterW - cachedScrollLeft + sx;
+    const vpW = cachedVpW || viewport.clientWidth || 400;
+    const vpH = cachedVpH || viewport.clientHeight || 260;
+    const [sx, sy] = caretStagePos(ln, off - (lineStarts[ln] ?? 0));
     const topY = sy - cachedScrollTop;
-    const x = Math.max(4, Math.min(vpW - estW - 8, Math.round(rawX)));
     const belowY = topY + lineH + 2;
     const aboveY = topY - estH - 4;
     const useAbove = preferAbove ? aboveY >= 4 : belowY + estH > vpH - 4 && aboveY > 4;
-    const y = Math.max(4, Math.min(vpH - estH - 4, Math.round(useAbove ? aboveY : belowY)));
-    return [x, y];
-  }
-
-  function positionAutocomplete(anchorOffset: number): void {
-    const [x, y] = placeFloat(
-      anchorOffset,
-      240,
-      Math.min(208, Math.max(32, acMatches.length * 24 + 8)),
-      false,
-    );
-    acCss = `.ed-ac{left:${x}px;top:${y}px}`;
-    syncDynSheet();
+    return [
+      clamp(Math.round(cachedGutterW - cachedScrollLeft + sx), 4, vpW - estW - 8),
+      clamp(Math.round(useAbove ? aboveY : belowY), 4, vpH - estH - 4),
+    ];
   }
 
   function setHoverTip(tip: EditorHoverTip | null): void {
+    activeTip = tip;
     if (tip === null) {
       if (lastTipKey === "") return;
       lastTipKey = "";
@@ -2300,18 +2028,39 @@ export function createEditor(options: EditorOptions): Editor {
     lastTipKey = key;
     const [x, y] = placeFloat(
       tip.offset,
-      Math.min(440, Math.max(180, (badge.length + tip.message.length) * 7.5 + 36)),
+      clamp((badge.length + tip.message.length) * 7.5 + 36, 180, 440),
       36,
       true,
     );
     tipBadge.textContent = badge;
     tipMsg.textContent = tip.message;
+    tipEl.title = tip.docName ? "Click to open docs" : "Click to view problems";
     tipEl.classList.toggle("ed-tip-warn", tip.severity === "warning");
     tipEl.classList.toggle("ed-tip-info", tip.severity === "info");
     tipCss = `.ed-tip{left:${x}px;top:${y}px}`;
     syncDynSheet();
     tipEl.classList.add("ed-tip-open");
   }
+  const clearHover = () => {
+    clearTimeout(hoverTimer);
+    setHoverTip(null);
+  };
+  tipEl.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  tipEl.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const cur = activeTip;
+    clearHover();
+    if (cur !== null) options.onTipClick?.(cur);
+  });
+  tipEl.addEventListener("pointerleave", (e) => {
+    if (e.relatedTarget instanceof Node && stage.contains(e.relatedTarget)) return;
+    clearTimeout(hoverTimer);
+    if (input.selectionStart === input.selectionEnd) setHoverTip(null);
+  });
 
   function closeAutocomplete(): void {
     acMatches = [];
@@ -2321,42 +2070,21 @@ export function createEditor(options: EditorOptions): Editor {
 
   function openAutocomplete(): void {
     const caret = input.selectionStart;
-    if (caret !== input.selectionEnd) {
+    const provided =
+      caret === input.selectionEnd && completionProvider !== null
+        ? completionProvider(docText, caret)
+        : null;
+    if (provided === null || provided.items.length === 0) {
       closeAutocomplete();
       return;
     }
-    const provided = completionProvider?.(docText, caret) ?? null;
-    if (provided !== null) {
-      if (provided.items.length === 0) {
-        closeAutocomplete();
-        return;
-      }
-      acPrefixStart = provided.replaceFrom;
-      acPrefixEnd = provided.replaceTo;
-      acMatches = [...provided.items];
-    } else {
-      let start = caret;
-      while (start > 0 && /[\w$]/.test(docText[start - 1])) start -= 1;
-      const prefix = docText.slice(start, caret);
-      if (prefix.length < 1 && docText[caret - 1] !== ".") {
-        closeAutocomplete();
-        return;
-      }
-      const low = prefix.toLowerCase();
-      const matches = completions
-        .filter((w) => w.toLowerCase().startsWith(low) && w !== prefix)
-        .slice(0, 12)
-        .map((w): EditorCompletionItem => ({ label: w, insert: w }));
-      if (matches.length === 0) {
-        closeAutocomplete();
-        return;
-      }
-      acPrefixStart = start;
-      acPrefixEnd = caret;
-      acMatches = matches;
-    }
+    acPrefixStart = provided.replaceFrom;
+    acPrefixEnd = provided.replaceTo;
+    acMatches = [...provided.items];
     acIndex = 0;
-    positionAutocomplete(acPrefixStart);
+    const [x, y] = placeFloat(acPrefixStart, 240, clamp(acMatches.length * 24 + 8, 32, 208), false);
+    acCss = `.ed-ac{left:${x}px;top:${y}px}`;
+    syncDynSheet();
     renderAutocomplete();
   }
 
@@ -2381,21 +2109,22 @@ export function createEditor(options: EditorOptions): Editor {
     acEl.classList.add("ed-ac-open");
     const sel = acEl.children[acIndex] as HTMLElement | undefined;
     if (sel !== undefined) {
-      const top = sel.offsetTop;
-      const bot = top + sel.offsetHeight;
-      if (top < acEl.scrollTop) acEl.scrollTop = top;
-      else if (bot > acEl.scrollTop + acEl.clientHeight) acEl.scrollTop = bot - acEl.clientHeight;
+      if (sel.offsetTop < acEl.scrollTop) acEl.scrollTop = sel.offsetTop;
+      else if (sel.offsetTop + sel.offsetHeight > acEl.scrollTop + acEl.clientHeight) {
+        acEl.scrollTop = sel.offsetTop + sel.offsetHeight - acEl.clientHeight;
+      }
     }
   }
 
   function acceptAutocomplete(index: number): void {
     const entry = acMatches[index];
     if (entry === undefined) return;
-    const nextCaret = Math.max(
+    replaceRange(
       acPrefixStart,
-      acPrefixStart + entry.insert.length - (entry.cursorBack ?? 0),
+      acPrefixEnd,
+      entry.insert,
+      Math.max(acPrefixStart, acPrefixStart + entry.insert.length - (entry.cursorBack ?? 0)),
     );
-    replaceRange(acPrefixStart, acPrefixEnd, entry.insert, nextCaret);
   }
 
   function mapBlock(fn: (lines: string[]) => string[], preserveCaret: boolean): void {
@@ -2406,10 +2135,14 @@ export function createEditor(options: EditorOptions): Editor {
     const from = lineStarts[l0];
     const to = lineStarts[l1] + (cached[l1]?.text.length ?? 0);
     const next = fn(docText.slice(from, to).split("\n")).join("\n");
-    const caret = preserveCaret
-      ? Math.max(from, Math.min(s + next.length - (to - from), from + next.length))
-      : from + next.length;
-    replaceRange(from, to, next, caret);
+    replaceRange(
+      from,
+      to,
+      next,
+      preserveCaret
+        ? clamp(s + next.length - (to - from), from, from + next.length)
+        : from + next.length,
+    );
   }
 
   function toggleLineComment(): void {
@@ -2428,27 +2161,16 @@ export function createEditor(options: EditorOptions): Editor {
       return;
     }
     mapBlock(
-      (slice) =>
-        slice.map((line) =>
-          !outdent
-            ? `  ${line}`
-            : line.startsWith("  ")
-              ? line.slice(2)
-              : line.startsWith("\t") || line.startsWith(" ")
-                ? line.slice(1)
-                : line,
-        ),
+      (slice) => slice.map((l) => (outdent ? l.replace(/^ {1,2}|^\t/, "") : `  ${l}`)),
       false,
     );
   }
 
   input.addEventListener("beforeinput", (e) => {
-    if (e.inputType === "historyUndo") {
+    if (e.inputType === "historyUndo" || e.inputType === "historyRedo") {
       e.preventDefault();
-      doUndo();
-    } else if (e.inputType === "historyRedo") {
-      e.preventDefault();
-      doRedo();
+      if (e.inputType === "historyUndo") doUndo();
+      else doRedo();
     }
   });
 
@@ -2461,16 +2183,16 @@ export function createEditor(options: EditorOptions): Editor {
     if ((autoSuggest || acMatches.length > 0) && input.selectionStart === input.selectionEnd) {
       const c = input.selectionStart;
       const before = docText.slice(Math.max(0, c - 48), c);
-      const shouldOpen =
-        autoSuggest &&
-        docText.length > prev.length &&
-        (/(?:^|[^0-9.])\.$/.test(before) ||
-          /(?:^|[^0-9.])\.[A-Za-z_$][\w$]*$/.test(before) ||
-          /(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*$/.test(
-            before,
-          ) ||
-          /(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]+$/.test(before));
-      if (shouldOpen || acMatches.length > 0) {
+      if (
+        acMatches.length > 0 ||
+        (autoSuggest &&
+          docText.length > prev.length &&
+          (/(?:^|[^0-9.])\.(?:[A-Za-z_$][\w$]*)?$/.test(before) ||
+            /(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*$/.test(
+              before,
+            ) ||
+            /(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]+$/.test(before)))
+      ) {
         openAutocomplete();
       }
     } else if (acMatches.length > 0) {
@@ -2480,26 +2202,22 @@ export function createEditor(options: EditorOptions): Editor {
 
   input.addEventListener("keydown", (event) => {
     if (composing || event.isComposing || event.keyCode === 229) return;
-    // Autocomplete navigation
+    const key = event.key;
+    if (!/^(Shift|Control|Alt|Meta)$/.test(key)) clearHover();
     if (acMatches.length > 0) {
-      if (event.key === "ArrowDown") {
+      const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+      if (step !== 0) {
         event.preventDefault();
-        acIndex = (acIndex + 1) % acMatches.length;
+        acIndex = (acIndex + step + acMatches.length) % acMatches.length;
         renderAutocomplete();
         return;
       }
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        acIndex = (acIndex - 1 + acMatches.length) % acMatches.length;
-        renderAutocomplete();
-        return;
-      }
-      if (event.key === "Enter" || event.key === "Tab") {
+      if (key === "Enter" || key === "Tab") {
         event.preventDefault();
         acceptAutocomplete(acIndex);
         return;
       }
-      if (event.key === "Escape") {
+      if (key === "Escape") {
         event.preventDefault();
         closeAutocomplete();
         return;
@@ -2508,121 +2226,99 @@ export function createEditor(options: EditorOptions): Editor {
 
     // Play / Stop shortcuts always active (Ctrl, Cmd, or Alt like Strudel)
     const mod = event.ctrlKey || event.metaKey;
-    if ((mod || event.altKey) && event.key === "Enter") {
+    const alt = event.altKey;
+    const shift = event.shiftKey;
+    const code = event.code;
+    if ((mod || alt) && key === "Enter") {
       event.preventDefault();
       options.onPlay();
       return;
     }
-    if ((mod || event.altKey) && (event.key === "." || event.code === "Period")) {
+    if ((mod || alt) && (key === "." || code === "Period")) {
       event.preventDefault();
       options.onStop();
       return;
     }
     if (
-      ((event.ctrlKey || event.altKey) && (event.key === " " || event.code === "Space")) ||
-      (mod && !event.altKey && !event.shiftKey && event.code === "KeyI")
+      ((event.ctrlKey || alt) && (key === " " || code === "Space")) ||
+      (mod && !alt && !shift && code === "KeyI")
     ) {
       event.preventDefault();
       openAutocomplete();
       return;
     }
-    if (event.altKey && !mod && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-      const dir = event.key === "ArrowUp" ? 1 : -1;
-      if (options.onStepSlider?.(dir, event.shiftKey)) {
+    if (alt && !mod && (key === "ArrowUp" || key === "ArrowDown")) {
+      const dir = key === "ArrowUp" ? 1 : -1;
+      if (options.onStepSlider?.(dir, shift)) {
         event.preventDefault();
         return;
       }
-      // CodeMirror-style moveLineUp/Down (Alt+Up/Down) and copyLineUp/Down (Shift+Alt+Up/Down)
       event.preventDefault();
       const s = input.selectionStart;
       const e = input.selectionEnd;
-      const startLn = findLineIndex(lineStarts, s);
-      const endLn = findLineIndex(lineStarts, e > s && docText[e - 1] === "\n" ? e - 1 : e);
+      const sLn = findLineIndex(lineStarts, s);
+      const eLn = findLineIndex(lineStarts, e > s && docText[e - 1] === "\n" ? e - 1 : e);
       const lines = docText.split("\n");
-      const block = lines.slice(startLn, endLn + 1).join("\n");
-      const endOff = lineStarts[endLn] + (lines[endLn]?.length ?? 0);
-      const spliceSel = (from: number, to: number, next: string, shift: number) => {
-        pushUndo({ text: docText, start: s, end: e });
-        docText = docText.slice(0, from) + next + docText.slice(to);
-        input.value = docText;
-        input.setSelectionRange(s + shift, e + shift);
-        finishEdit(from, to, next.length);
-      };
-      if (event.shiftKey) {
-        const insAt = dir > 0 ? lineStarts[startLn] : endOff;
-        spliceSel(
-          insAt,
-          insAt,
-          dir > 0 ? `${block}\n` : `\n${block}`,
-          dir > 0 ? 0 : block.length + 1,
-        );
-      } else if (dir > 0 && startLn > 0) {
-        const above = lines[startLn - 1];
-        spliceSel(lineStarts[startLn - 1], endOff, `${block}\n${above}`, -(above.length + 1));
-      } else if (dir < 0 && endLn + 1 < lines.length) {
-        const below = lines[endLn + 1];
-        spliceSel(
-          lineStarts[startLn],
-          endOff + 1 + below.length,
-          `${below}\n${block}`,
-          below.length + 1,
-        );
+      const block = lines.slice(sLn, eLn + 1).join("\n");
+      const endOff = lineStarts[eLn] + (lines[eLn]?.length ?? 0);
+      if (shift) {
+        const at = dir > 0 ? lineStarts[sLn] : endOff;
+        const d = dir > 0 ? 0 : block.length + 1;
+        replaceRange(at, at, dir > 0 ? `${block}\n` : `\n${block}`, s + d, e + d);
+      } else if (dir > 0 && sLn > 0) {
+        const up = lines[sLn - 1];
+        const d = -(up.length + 1);
+        replaceRange(lineStarts[sLn - 1], endOff, `${block}\n${up}`, s + d, e + d);
+      } else if (dir < 0 && eLn + 1 < lines.length) {
+        const dn = lines[eLn + 1];
+        const d = dn.length + 1;
+        replaceRange(lineStarts[sLn], endOff + 1 + dn.length, `${dn}\n${block}`, s + d, e + d);
       }
       return;
     }
 
-    // Vim mode intercepts before normal editing keys
     if (vim?.handleKeyDown(event, vimBuf)) return;
 
-    // Standard editing shortcuts
-    const low = event.key.toLowerCase();
-    if (mod && !event.altKey && (low === "z" || event.code === "KeyZ")) {
+    const low = key.toLowerCase();
+    if (mod && !alt && (low === "z" || code === "KeyZ")) {
       event.preventDefault();
-      if (event.shiftKey) doRedo();
+      if (shift) doRedo();
       else doUndo();
       return;
     }
-    if (mod && !event.shiftKey && !event.altKey && (low === "y" || event.code === "KeyY")) {
+    if (mod && !shift && !alt && (low === "y" || code === "KeyY")) {
       event.preventDefault();
       doRedo();
       return;
     }
-    if (
-      mod &&
-      !event.altKey &&
-      (event.key === "/" || event.code === "Slash" || (!event.shiftKey && event.code === "Digit7"))
-    ) {
+    if (mod && !alt && (key === "/" || code === "Slash" || (!shift && code === "Digit7"))) {
       event.preventDefault();
       toggleLineComment();
       return;
     }
-    if (
-      (event.ctrlKey && event.key === "m") ||
-      (event.altKey && event.shiftKey && event.code === "KeyM")
-    ) {
+    if ((event.ctrlKey && key === "m") || (alt && shift && code === "KeyM")) {
       event.preventDefault();
       tabFocusMode = !tabFocusMode;
       return;
     }
-    if (event.key === "Escape") {
+    if (key === "Escape") {
       escapeArmed = true;
       closeAutocomplete();
       return;
     }
-    if (event.key === "Tab") {
+    if (key === "Tab") {
       if (escapeArmed || tabFocusMode) {
         escapeArmed = false;
         return;
       }
       event.preventDefault();
-      indentSelection(event.shiftKey);
+      indentSelection(shift);
       return;
     }
-    // Rustel Studio newline auto-indent: carry leading spaces/tabs; clear whitespace-only line on bare Enter.
-    if (event.key === "Enter" && !mod && !event.altKey && !event.shiftKey) {
+    const s = input.selectionStart;
+    const e = input.selectionEnd;
+    if (key === "Enter" && !mod && !alt && !shift) {
       event.preventDefault();
-      const s = input.selectionStart;
-      const e = input.selectionEnd;
       const ln = findLineIndex(lineStarts, s);
       const ls = lineStarts[ln] ?? 0;
       const row = cached[ln]?.text ?? "";
@@ -2631,62 +2327,43 @@ export function createEditor(options: EditorOptions): Editor {
       } else {
         const head = s === e ? s : activeCaret();
         const hLn = findLineIndex(lineStarts, head);
-        const hLs = lineStarts[hLn] ?? 0;
         const hRow = cached[hLn]?.text ?? "";
-        const indent = /^[ \t]*/.exec(hRow.slice(0, Math.max(0, head - hLs)))?.[0] ?? "";
-        const ins = `\n${indent}`;
+        const ins = `\n${/^[ \t]*/.exec(hRow.slice(0, Math.max(0, head - (lineStarts[hLn] ?? 0))))?.[0] ?? ""}`;
         replaceRange(s, e, ins, s + ins.length);
       }
       return;
     }
-    // Atomic navigation & whole-call Backspace/Delete around Rustel Studio inline slider pills.
-    if (
-      inlineWidgets.length > 0 &&
-      !mod &&
-      !event.altKey &&
-      input.selectionStart === input.selectionEnd
-    ) {
-      const c = input.selectionStart;
-      if (!event.shiftKey && (event.key === "Backspace" || event.key === "Delete")) {
-        const back = event.key === "Backspace";
-        const hit = inlineWidgets.find(
-          (w) => w.deleteEndOffset !== undefined && (back ? w.endOffset === c : w.offset === c),
-        );
-        if (hit !== undefined && hit.deleteEndOffset !== undefined) {
-          event.preventDefault();
-          replaceRange(hit.offset, hit.deleteEndOffset, "", hit.offset);
-          return;
-        }
-      }
-      if (!event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-        const left = event.key === "ArrowLeft";
+    if (inlineWidgets.length > 0 && !mod && !alt && !shift && s === e) {
+      const isDel = key === "Backspace" || key === "Delete";
+      const isArr = key === "ArrowLeft" || key === "ArrowRight";
+      if (isDel || isArr) {
+        const back = key === "Backspace" || key === "ArrowLeft";
         const hit = inlineWidgets.find(
           (w) =>
-            w.endOffset !== undefined &&
-            w.endOffset > w.offset &&
-            (left ? w.endOffset === c : w.offset === c),
+            (isDel ? w.deleteEndOffset !== undefined : (w.endOffset ?? 0) > w.offset) &&
+            (back ? w.endOffset === s : w.offset === s),
         );
-        if (hit !== undefined && hit.endOffset !== undefined) {
+        if (hit !== undefined) {
           event.preventDefault();
-          const dst = left ? hit.offset : hit.endOffset;
-          input.setSelectionRange(dst, dst);
-          updateCursorVisuals();
-          ensureCaretVisible();
+          if (isDel && hit.deleteEndOffset !== undefined) {
+            replaceRange(hit.offset, hit.deleteEndOffset, "", hit.offset);
+          } else if (hit.endOffset !== undefined) {
+            const dst = back ? hit.offset : hit.endOffset;
+            input.setSelectionRange(dst, dst);
+            updateCursorVisuals();
+            ensureCaretVisible();
+          }
           return;
         }
       }
     }
     escapeArmed = false;
 
-    // CodeMirror closeBrackets: auto-close pairs, wrap selections, skip-over closers, & pair backspace.
-    if (!mod && !event.altKey && event.isTrusted) {
-      const s = input.selectionStart;
-      const e = input.selectionEnd;
+    if (!mod && !alt && event.isTrusted) {
       const OPENS = "([{\"'`";
       const CLOSES = ")]}\"'`";
-      const k0 = event.key;
-      const oi = k0.length === 1 ? OPENS.indexOf(k0) : -1;
-      if (k0 === "Backspace" && s === e && s > 0 && s < docText.length) {
+      const oi = key.length === 1 ? OPENS.indexOf(key) : -1;
+      if (key === "Backspace" && s === e && s > 0 && s < docText.length) {
         const pi = OPENS.indexOf(docText[s - 1]);
         if (pi >= 0 && docText[s] === CLOSES[pi]) {
           event.preventDefault();
@@ -2695,105 +2372,114 @@ export function createEditor(options: EditorOptions): Editor {
         }
       } else if (s < e && oi >= 0) {
         event.preventDefault();
-        const wrapped = k0 + docText.slice(s, e) + CLOSES[oi];
-        pushUndo({ text: docText, start: s, end: e });
-        docText = docText.slice(0, s) + wrapped + docText.slice(e);
-        input.value = docText;
-        input.setSelectionRange(s + 1, e + 1);
-        closeAutocomplete();
-        finishEdit(s, e, wrapped.length);
+        replaceRange(s, e, key + docText.slice(s, e) + CLOSES[oi], s + 1, e + 1);
         return;
-      } else if (s === e && k0.length === 1) {
+      } else if (s === e && key.length === 1) {
         const nextCh = docText[s] ?? "";
-        if (CLOSES.includes(k0) && nextCh === k0) {
+        if (CLOSES.includes(key) && nextCh === key) {
           event.preventDefault();
           input.setSelectionRange(s + 1, s + 1);
           updateCursorVisuals();
           return;
         }
-        if (oi >= 0 && (nextCh === "" || /[\s)\]},;:]/.test(nextCh))) {
-          const prevCh = s > 0 ? docText[s - 1] : "";
-          if (oi < 3 || (prevCh !== k0 && !/[\w$\\]/.test(prevCh))) {
-            event.preventDefault();
-            replaceRange(s, s, k0 + CLOSES[oi], s + 1);
-            return;
-          }
+        if (
+          oi >= 0 &&
+          (nextCh === "" || /[\s)\]},;:]/.test(nextCh)) &&
+          (oi < 3 || s === 0 || (docText[s - 1] !== key && !/[\w$\\]/.test(docText[s - 1])))
+        ) {
+          event.preventDefault();
+          replaceRange(s, s, key + CLOSES[oi], s + 1);
+          return;
         }
       }
     }
 
-    // Schedule immediate post-keydown cursor redraw for navigation keys & OS key-repeat
-    // so holding or rapidly tapping arrows never waits for keyup.
-    if (/^(Arrow|Home|End|Page)/.test(event.key)) scheduleNavSync();
+    if (/^(Arrow|Home|End|Page)/.test(key)) scheduleNavSync();
 
-    // Handle synthetic keyboard events dispatched by browser tests cleanly
     if (!event.isTrusted) {
-      if (event.key === "End" && (event.ctrlKey || event.metaKey)) {
+      if (key === "End" && mod) {
         event.preventDefault();
         input.setSelectionRange(docText.length, docText.length);
         updateCursorVisuals();
-        return;
-      }
-      if (event.key === "Backspace") {
+      } else if (key === "Backspace") {
         event.preventDefault();
-        const s = input.selectionStart;
-        const e = input.selectionEnd;
         if (s !== e) replaceRange(s, e, "", s);
         else if (s > 0) replaceRange(s - 1, s, "", s - 1);
       }
     }
   });
 
-  // Pointer selection, double/triple-click, inline-widget passthrough, & hover lookup on stage
+  // Pointer selection, double/triple-click (+ word/line drag), inline-widget passthrough, & hover lookup
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let stageSelecting = false;
-  let stageAnchor = 0;
+  let stageSelectMode: 0 | 1 | 2 = 0;
+  let stageAnchorA = 0;
+  let stageAnchorB = 0;
+  let lastDownTime = 0;
+  let lastDownX = 0;
+  let lastDownY = 0;
+  let clickCount = 0;
 
-  function wordBoundsAt(off: number): [number, number] {
-    const len = docText.length;
-    const at = Math.max(0, Math.min(off, len));
-    const isWord = (c: string | undefined) => c !== undefined && /[\w$]/.test(c);
-    let a = at;
-    let b = at;
-    if (isWord(docText[a]) || (a > 0 && isWord(docText[a - 1]))) {
-      while (a > 0 && isWord(docText[a - 1])) a -= 1;
-      while (b < len && isWord(docText[b])) b += 1;
-      return [a, b];
+  function unitBoundsAt(off: number, mode: 1 | 2): [number, number] {
+    if (mode === 2) {
+      const ln = findLineIndex(lineStarts, off);
+      const a = lineStarts[ln] ?? 0;
+      return [a, a + (cached[ln]?.text.length ?? 0)];
     }
-    return [a, Math.min(len, a + 1)];
+    const len = docText.length;
+    if (len === 0) return [0, 0];
+    let at = clamp(off, 0, len);
+    const cls = (c: string | undefined) =>
+      c === undefined || c === "\n" ? 0 : /[\w$]/.test(c) ? 1 : /[ \t]/.test(c) ? 2 : 3;
+    let k = cls(docText[at]);
+    if (k === 0 && at > 0 && cls(docText[at - 1]) !== 0) k = cls(docText[--at]);
+    if (k === 0) return [at, at];
+    if (k === 3 && /[()[\]{}"'`.,;:]/.test(docText[at])) return [at, at + 1];
+    let a = at;
+    let b = at + 1;
+    while (a > 0 && cls(docText[a - 1]) === k) a -= 1;
+    while (b < len && cls(docText[b]) === k) b += 1;
+    return [a, b];
   }
 
   stage.addEventListener("pointerdown", (e) => {
-    if ((e.target as HTMLElement | null)?.closest(".ed-inline-slot")) return;
-    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest(".ed-inline-slot") || e.button !== 0) return;
     e.preventDefault();
     closeAutocomplete();
-    if (e.detail < 2 && !e.shiftKey) setHoverTip(null);
+    clearHover();
+    clickCount =
+      !e.shiftKey &&
+      e.timeStamp - lastDownTime < 450 &&
+      Math.abs(e.clientX - lastDownX) < 8 &&
+      Math.abs(e.clientY - lastDownY) < 8
+        ? (clickCount % 3) + 1
+        : 1;
+    lastDownTime = e.timeStamp;
+    lastDownX = e.clientX;
+    lastDownY = e.clientY;
     const off = offsetFromPoint(e.clientX, e.clientY);
-    if (e.detail >= 3) {
-      const ln = findLineIndex(lineStarts, off);
-      const a = lineStarts[ln] ?? 0;
-      const b = a + (cached[ln]?.text.length ?? 0);
-      input.setSelectionRange(a, b);
-      stageAnchor = a;
-    } else if (e.detail === 2) {
-      const [a, b] = wordBoundsAt(off);
-      input.setSelectionRange(a, b);
-      stageAnchor = a;
-    } else if (e.shiftKey) {
-      const anchor =
-        input.selectionDirection === "backward" ? input.selectionEnd : input.selectionStart;
-      stageAnchor = anchor;
-      if (off < anchor) input.setSelectionRange(off, anchor, "backward");
-      else input.setSelectionRange(anchor, off, "forward");
+    if (clickCount >= 2) {
+      stageSelectMode = clickCount === 3 ? 2 : 1;
+      [stageAnchorA, stageAnchorB] = unitBoundsAt(off, stageSelectMode);
+      input.setSelectionRange(stageAnchorA, stageAnchorB);
     } else {
-      stageAnchor = off;
-      input.setSelectionRange(off, off);
-      stageSelecting = true;
-      try {
-        stage.setPointerCapture(e.pointerId);
-      } catch {}
+      stageSelectMode = 0;
+      const anchor = e.shiftKey
+        ? input.selectionDirection === "backward"
+          ? input.selectionEnd
+          : input.selectionStart
+        : off;
+      stageAnchorA = stageAnchorB = anchor;
+      input.setSelectionRange(
+        Math.min(anchor, off),
+        Math.max(anchor, off),
+        off < anchor ? "backward" : "forward",
+      );
     }
+    stageSelecting = true;
+    try {
+      stage.setPointerCapture(e.pointerId);
+    } catch {}
     input.focus({ preventScroll: true });
     updateCursorVisuals();
   });
@@ -2804,32 +2490,34 @@ export function createEditor(options: EditorOptions): Editor {
       if (e.clientY < vr.top + 16) scroller.scrollTop = Math.max(0, scroller.scrollTop - 22);
       else if (e.clientY > vr.bottom - 16) scroller.scrollTop += 22;
       const cur = offsetFromPoint(e.clientX, e.clientY);
-      if (cur < stageAnchor) input.setSelectionRange(cur, stageAnchor, "backward");
-      else input.setSelectionRange(stageAnchor, cur, "forward");
+      const [a, b] = stageSelectMode ? unitBoundsAt(cur, stageSelectMode) : [cur, cur];
+      input.setSelectionRange(
+        Math.min(stageAnchorA, a),
+        Math.max(stageAnchorB, b),
+        a < stageAnchorA ? "backward" : "forward",
+      );
       updateCursorVisuals();
       return;
     }
-    if ((e.target as HTMLElement | null)?.closest(".ed-inline-slot")) return;
-    if (options.onHover !== undefined) {
-      clearTimeout(hoverTimer);
-      const cx = e.clientX;
-      const cy = e.clientY;
-      hoverTimer = setTimeout(() => {
-        options.onHover?.(offsetFromPoint(cx, cy));
-      }, 90);
-    }
+    if ((e.target as HTMLElement | null)?.closest(".ed-inline-slot") || !options.onHover) return;
+    clearTimeout(hoverTimer);
+    const { clientX: cx, clientY: cy } = e;
+    hoverTimer = setTimeout(() => {
+      if (!stageSelecting) options.onHover?.(offsetFromPoint(cx, cy));
+    }, 240);
   });
 
   const endStagePointer = (e: PointerEvent) => {
     if (stageSelecting) {
       stageSelecting = false;
       if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
-      rememberSel();
+      updateCursorVisuals();
     }
   };
   stage.addEventListener("pointerup", endStagePointer);
   stage.addEventListener("pointercancel", endStagePointer);
-  stage.addEventListener("pointerleave", () => {
+  stage.addEventListener("pointerleave", (e) => {
+    if (e.relatedTarget instanceof Node && tipEl.contains(e.relatedTarget)) return;
     clearTimeout(hoverTimer);
     if (input.selectionStart === input.selectionEnd) setHoverTip(null);
     options.onHover?.(null);
@@ -2880,7 +2568,7 @@ export function createEditor(options: EditorOptions): Editor {
     caretBlinkTimer = undefined;
     caretEl.classList.remove("ed-caret-solid");
     closeAutocomplete();
-    setHoverTip(null);
+    clearHover();
     updateCursorVisuals();
   });
 
@@ -2890,13 +2578,13 @@ export function createEditor(options: EditorOptions): Editor {
     () => {
       cachedScrollTop = scroller.scrollTop;
       cachedScrollLeft = scroller.scrollLeft;
-      setHoverTip(null);
+      clearHover();
       if (needsTileShift()) drawOverlay(false, true);
       if (minimapEnabled && !scrollRaf) {
         scrollRaf = true;
         requestAnimationFrame(() => {
           scrollRaf = false;
-          drawMinimap();
+          minimapCtrl?.draw();
         });
       }
     },
@@ -2936,6 +2624,11 @@ export function createEditor(options: EditorOptions): Editor {
     ro.observe(stage);
   }
 
+  const dropMinimapBitmap = () => {
+    minimapCtrl?.destroy();
+    minimapCtrl = null;
+  };
+
   syncDOM();
 
   return {
@@ -2969,17 +2662,17 @@ export function createEditor(options: EditorOptions): Editor {
       syncDOM();
     },
     setHighlights(spans, forceRedraw = false) {
-      if (!forceRedraw && spans.length === highlights.length) {
-        let same = true;
-        for (let i = 0; i < spans.length; i += 1) {
-          const a = spans[i];
-          const b = highlights[i];
-          if (a.from !== b.from || a.to !== b.to || a.color !== b.color) {
-            same = false;
-            break;
-          }
-        }
-        if (same) return;
+      if (
+        !forceRedraw &&
+        spans.length === highlights.length &&
+        spans.every(
+          (a, i) =>
+            a.from === highlights[i].from &&
+            a.to === highlights[i].to &&
+            a.color === highlights[i].color,
+        )
+      ) {
+        return;
       }
       highlights = spans;
       drawOverlay(false);
@@ -2990,10 +2683,7 @@ export function createEditor(options: EditorOptions): Editor {
     },
     setBlockWidgets(widgets) {
       blockWidgets = widgets;
-      if (syncBlockSlots()) {
-        tileLayoutDirty = true;
-        cachedScrollH = 0;
-      }
+      if (syncBlockSlots()) tileLayoutDirty = true;
       updateCaretLayer();
       drawOverlay(true);
     },
@@ -3004,7 +2694,6 @@ export function createEditor(options: EditorOptions): Editor {
       const changed = rerenderTouchedInlineLines(prevLines, isFocused());
       if (changed > 0) {
         tileLayoutDirty = true;
-        cachedScrollH = 0;
         if (wordWrap) refreshLineTops();
         updateCaretLayer();
         drawOverlay(false);
@@ -3055,9 +2744,7 @@ export function createEditor(options: EditorOptions): Editor {
       }
     },
     vimStatus: getVimStatus,
-    setCompletions(words) {
-      completions = words;
-    },
+    setCompletions() {},
     setCompletionProvider(provider) {
       completionProvider = provider;
     },
@@ -3117,10 +2804,14 @@ export function createEditor(options: EditorOptions): Editor {
       readThemeColors();
       drawOverlay(true);
     },
-    flashEval() {
-      frame.classList.add("ed-eval-flash");
+    flashEval(anim = "flash") {
+      frame.classList.remove("ef-flash", "ef-sweep", "ef-pulse", "ef-bar");
       clearTimeout(flashTimer);
-      flashTimer = setTimeout(() => frame.classList.remove("ed-eval-flash"), 180);
+      if (anim === "off") return;
+      void frame.offsetWidth;
+      const cls = `ef-${anim}`;
+      frame.classList.add(cls);
+      flashTimer = setTimeout(() => frame.classList.remove(cls), 360);
     },
     setLineNumbers(show) {
       frame.classList.toggle("ed-no-gutter", !show);
@@ -3134,18 +2825,11 @@ export function createEditor(options: EditorOptions): Editor {
       invalidateMetrics();
       updateCaretLayer();
       if (show) {
-        minimapCodeDirty = true;
-        minimapDirtyLines.clear();
-        drawMinimap();
+        ensureMinimapLoaded();
+        minimapCtrl?.markAllDirty();
+        minimapCtrl?.draw();
       } else {
-        if (minimapCodeCanvas !== null) {
-          minimapCodeCanvas.width = 0;
-          minimapCodeCanvas.height = 0;
-          minimapCodeCanvas = null;
-          minimapCodeCtx = null;
-        }
-        minimapCodeDirty = true;
-        minimapDirtyLines.clear();
+        dropMinimapBitmap();
         drawOverlay();
       }
     },
@@ -3153,10 +2837,7 @@ export function createEditor(options: EditorOptions): Editor {
       if (wordWrap === on) return;
       wordWrap = on;
       frame.classList.toggle("ed-wrap", on);
-      if (on) {
-        scroller.scrollLeft = 0;
-        cachedScrollLeft = 0;
-      }
+      if (on) scroller.scrollLeft = cachedScrollLeft = 0;
       invalidateMetrics();
       updateCaretLayer();
       drawOverlay(true);
@@ -3171,12 +2852,7 @@ export function createEditor(options: EditorOptions): Editor {
       clearTimeout(flashTimer);
       clearTimeout(hoverTimer);
       ro?.disconnect();
-      if (minimapCodeCanvas !== null) {
-        minimapCodeCanvas.width = 0;
-        minimapCodeCanvas.height = 0;
-        minimapCodeCanvas = null;
-        minimapCodeCtx = null;
-      }
+      dropMinimapBitmap();
     },
   };
 }

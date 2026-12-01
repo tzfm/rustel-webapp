@@ -27,6 +27,10 @@ const LAZY = new Set([
   "app/examples.json",
   "app/reference.json",
   "app/theory.json",
+  "app/manifest.webmanifest",
+  "app/sw.js",
+  "app/icon-192.png",
+  "app/icon-512.png",
   "engine/scales.json.gz",
   "engine/gm-fonts.json",
 ]);

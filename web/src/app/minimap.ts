@@ -1,0 +1,301 @@
+// Lazy-loaded VS Code-style incremental canvas minimap for the shadow-DOM editor.
+// Bundled into studio-tools.js (0 first-load bytes when minimap is off).
+
+import type { LineToken } from "./tokens.ts";
+
+export interface MinimapHost {
+  canvas: HTMLCanvasElement;
+  scroller: HTMLElement;
+  getLines(): readonly { text: string; tokens: LineToken[] }[];
+  getActiveLine(): number;
+  getErrorLine(): number;
+  getScrollTop(): number;
+  setScrollTop(top: number): void;
+  getColors(): {
+    fg: string;
+    vp: string;
+    err: string;
+    accent: string;
+    toks: Record<string, string>;
+  };
+}
+
+export interface MinimapController {
+  markAllDirty(): void;
+  markLineDirty(ln: number): void;
+  draw(): void;
+  destroy(): void;
+}
+
+const LINE_H = 3;
+const BAR_H = 2;
+const CHAR_W = 1.25;
+const PAD_X = 4;
+const MAX_LINES = 4000;
+
+export function createEditorMinimap(host: MinimapHost): MinimapController {
+  const { canvas, scroller } = host;
+  const ctx = canvas.getContext("2d");
+  let codeCanvas: HTMLCanvasElement | null = null;
+  let codeCtx: CanvasRenderingContext2D | null = null;
+  let codeDirty = true;
+  const dirtyLines = new Set<number>();
+  let codeW = 0;
+  let codeDpr = 0;
+  let codeLines = 0;
+  let hover = false;
+  let dragging = false;
+  let grabOffset = 0;
+
+  const paintLine = (
+    c: CanvasRenderingContext2D,
+    line: { text: string; tokens: LineToken[] } | undefined,
+    i: number,
+    maxX: number,
+    fg: string,
+    toks: Record<string, string>,
+    lastCol: string,
+  ): string => {
+    if (!line) return lastCol;
+    const y = i * LINE_H;
+    const { tokens, text } = line;
+    let col = 0;
+    for (let t = 0; t < tokens.length; t += 1) {
+      const tok = tokens[t];
+      let s = tok.from;
+      const e = tok.to;
+      while (s < e) {
+        while (s < e && text.charCodeAt(s) <= 32) {
+          col += text.charCodeAt(s) === 9 ? 2 - (col % 2) : 1;
+          s += 1;
+        }
+        const runStart = s;
+        const colStart = col;
+        while (s < e && text.charCodeAt(s) > 32) {
+          col += 1;
+          s += 1;
+        }
+        if (s <= runStart) break;
+        const x = PAD_X + colStart * CHAR_W;
+        if (x >= maxX) break;
+        const rw = Math.min(maxX - x, Math.max(1.2, (col - colStart) * CHAR_W));
+        const fill = (tok.kind !== null && toks[tok.kind]) || fg;
+        if (fill !== lastCol) {
+          lastCol = fill;
+          c.fillStyle = fill;
+        }
+        c.fillRect(x, y, rw, BAR_H);
+      }
+      if (PAD_X + col * CHAR_W >= maxX) break;
+    }
+    return lastCol;
+  };
+
+  const ensureBitmap = (
+    w: number,
+    dpr: number,
+    fg: string,
+    toks: Record<string, string>,
+  ): HTMLCanvasElement | null => {
+    const lines = host.getLines();
+    const total = Math.min(Math.max(1, lines.length), MAX_LINES);
+    const rebuild =
+      codeDirty || !codeCanvas || !codeCtx || codeW !== w || codeDpr !== dpr || codeLines !== total;
+    if (!rebuild && dirtyLines.size === 0) return codeCanvas;
+    if (codeCanvas === null) {
+      codeCanvas = document.createElement("canvas");
+      codeCtx = codeCanvas.getContext("2d");
+    }
+    const c = codeCtx;
+    if (c === null) return null;
+    const maxX = w - 3;
+    if (rebuild) {
+      const codeH = total * LINE_H;
+      const pw = Math.max(1, Math.round(w * dpr));
+      const ph = Math.max(1, Math.round(codeH * dpr));
+      if (codeCanvas.width !== pw || codeCanvas.height !== ph) {
+        codeCanvas.width = pw;
+        codeCanvas.height = ph;
+      }
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, w, codeH);
+    } else {
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    c.globalAlpha = 0.88;
+    let lastCol = "";
+    if (rebuild) {
+      for (let i = 0; i < total; i += 1) {
+        lastCol = paintLine(c, lines[i], i, maxX, fg, toks, lastCol);
+      }
+      codeDirty = false;
+      codeW = w;
+      codeDpr = dpr;
+      codeLines = total;
+    } else {
+      for (const ln of dirtyLines) {
+        if (ln >= 0 && ln < total) {
+          c.clearRect(0, ln * LINE_H, w, LINE_H);
+          lastCol = paintLine(c, lines[ln], ln, maxX, fg, toks, lastCol);
+        }
+      }
+    }
+    dirtyLines.clear();
+    return codeCanvas;
+  };
+
+  const layout = (h: number): [number, number, number, number, number, number] => {
+    const totalCodeH = Math.min(Math.max(1, host.getLines().length), MAX_LINES) * LINE_H;
+    const mapH = Math.min(h, totalCodeH);
+    const sh = Math.max(1, scroller.scrollHeight);
+    const vh = Math.max(1, scroller.clientHeight);
+    const maxScroll = Math.max(0, sh - vh);
+    const frac = maxScroll > 0 ? Math.max(0, Math.min(1, host.getScrollTop() / maxScroll)) : 0;
+    const srcY = totalCodeH > h ? frac * (totalCodeH - h) : 0;
+    const thumbH = maxScroll <= 0 ? mapH : Math.max(24, Math.min(mapH, (vh / sh) * mapH));
+    const thumbRange = Math.max(0, mapH - thumbH);
+    return [mapH, srcY, frac * thumbRange, thumbH, thumbRange, maxScroll];
+  };
+
+  const draw = (): void => {
+    const w = canvas.clientWidth || 68;
+    const h = canvas.clientHeight;
+    if (w <= 0 || h <= 0 || ctx === null) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const { fg, vp, err, accent, toks } = host.getColors();
+    const [mapH, srcY, thumbY, thumbH] = layout(h);
+    const bitmap = ensureBitmap(w, dpr, fg, toks);
+    if (bitmap !== null && mapH > 0) {
+      ctx.drawImage(bitmap, 0, srcY * dpr, w * dpr, mapH * dpr, 0, 0, w, mapH);
+    }
+
+    const curY = host.getActiveLine() * LINE_H - srcY;
+    if (curY >= -LINE_H && curY < h) {
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = 0.28;
+      ctx.fillRect(0, curY, w, LINE_H);
+      ctx.globalAlpha = 0.9;
+      ctx.fillRect(0, curY, 2, LINE_H);
+    }
+    const errLn = host.getErrorLine();
+    if (errLn >= 0) {
+      const errY = errLn * LINE_H - srcY;
+      if (errY >= -LINE_H && errY < h) {
+        ctx.fillStyle = err;
+        ctx.globalAlpha = 0.55;
+        ctx.fillRect(0, errY, w, 3);
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = vp;
+    ctx.fillRect(0, thumbY, w, thumbH);
+    if (dragging || hover) {
+      ctx.fillStyle = fg;
+      ctx.globalAlpha = dragging ? 0.14 : 0.08;
+      ctx.fillRect(0, thumbY, w, thumbH);
+      ctx.globalAlpha = dragging ? 0.45 : 0.24;
+      ctx.fillRect(0, thumbY, w, 1);
+      ctx.fillRect(0, thumbY + thumbH - 1, w, 1);
+    }
+    ctx.globalAlpha = 1;
+  };
+
+  const scrollTo = (clientY: number) => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const [, , , , thumbRange, maxScroll] = layout(rect.height);
+    if (maxScroll <= 0 || thumbRange <= 0) return;
+    const clamped = Math.max(0, Math.min(thumbRange, clientY - rect.top - grabOffset));
+    host.setScrollTop((clamped / thumbRange) * maxScroll);
+    draw();
+  };
+
+  const onEnter = () => {
+    hover = true;
+    draw();
+  };
+  const onLeave = () => {
+    hover = false;
+    if (!dragging) draw();
+  };
+  const onDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const localY = e.clientY - rect.top;
+    const [, , thumbY, thumbH] = layout(rect.height);
+    if (localY >= thumbY && localY <= thumbY + thumbH) {
+      grabOffset = localY - thumbY;
+    } else {
+      grabOffset = thumbH * 0.5;
+      scrollTo(e.clientY);
+    }
+    dragging = true;
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {}
+    draw();
+  };
+  const onMove = (e: PointerEvent) => {
+    if (dragging) scrollTo(e.clientY);
+  };
+  const onEnd = (e: PointerEvent) => {
+    if (!dragging) return;
+    dragging = false;
+    try {
+      if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    } catch {}
+    draw();
+  };
+  const onWheel = (e: WheelEvent) => {
+    if (scroller.scrollHeight <= scroller.clientHeight) return;
+    e.preventDefault();
+    host.setScrollTop(scroller.scrollTop + e.deltaY);
+    draw();
+  };
+
+  canvas.addEventListener("pointerenter", onEnter);
+  canvas.addEventListener("pointerleave", onLeave);
+  canvas.addEventListener("pointerdown", onDown);
+  canvas.addEventListener("pointermove", onMove);
+  canvas.addEventListener("pointerup", onEnd);
+  canvas.addEventListener("pointercancel", onEnd);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+
+  return {
+    markAllDirty() {
+      codeDirty = true;
+      dirtyLines.clear();
+    },
+    markLineDirty(ln: number) {
+      dirtyLines.add(ln);
+    },
+    draw,
+    destroy() {
+      canvas.removeEventListener("pointerenter", onEnter);
+      canvas.removeEventListener("pointerleave", onLeave);
+      canvas.removeEventListener("pointerdown", onDown);
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerup", onEnd);
+      canvas.removeEventListener("pointercancel", onEnd);
+      canvas.removeEventListener("wheel", onWheel);
+      if (codeCanvas !== null) {
+        codeCanvas.width = 0;
+        codeCanvas.height = 0;
+        codeCanvas = null;
+        codeCtx = null;
+      }
+      codeDirty = true;
+      dirtyLines.clear();
+    },
+  };
+}

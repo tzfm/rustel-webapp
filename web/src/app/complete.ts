@@ -111,6 +111,44 @@ function isSoundCharCode(c: number): boolean {
   );
 }
 
+function isMiniModifierAt(raw: string, atomStart: number): boolean {
+  let depth = 0;
+  for (let i = 0; i < atomStart; i += 1) {
+    const c = raw.charCodeAt(i);
+    if (c === 40) depth += 1;
+    else if (c === 41 && depth > 0) depth -= 1;
+  }
+  if (depth > 0) return true;
+  if (atomStart <= 0) return false;
+  const prev = raw.charCodeAt(atomStart - 1);
+  // Suppress sound/chord/bank/color completion after mini-notation modifiers: : * / ! @ ? % .
+  return (
+    prev === 58 ||
+    prev === 42 ||
+    prev === 47 ||
+    prev === 33 ||
+    prev === 64 ||
+    prev === 63 ||
+    prev === 37 ||
+    prev === 46
+  );
+}
+
+function isChordAtomSepCode(c: number): boolean {
+  return (
+    isAtomSepCode(c) ||
+    c === 58 ||
+    c === 42 ||
+    c === 47 ||
+    c === 33 ||
+    c === 64 ||
+    c === 63 ||
+    c === 37 ||
+    c === 40 ||
+    c === 41
+  );
+}
+
 type CaretLexContext = "comment" | { role: StringRole; strStart: number; strText: string } | null;
 
 /** Determines whether `caret` lies inside a comment or a quoted string argument of a known call. */
@@ -508,9 +546,12 @@ export function computeCompletions(
       }
       while (atomStart < raw.length && isSpaceCode(raw.charCodeAt(atomStart))) atomStart += 1;
       const token = raw.slice(atomStart);
+      if (/[*/!@?%]/.test(token)) return null;
       const colon = token.indexOf(":");
       const tonicPrefix = colon >= 0 ? token.slice(0, colon + 1) : "";
-      const scaleQuery = (colon >= 0 ? token.slice(colon + 1) : token).toLowerCase();
+      const scaleQuery = (colon >= 0 ? token.slice(colon + 1) : token)
+        .replaceAll(":", " ")
+        .toLowerCase();
       const replaceFrom = strCtx.strStart + atomStart + tonicPrefix.length;
 
       const { lowered, masks } = getLowered(catalog.scales, (sc) => sc.name);
@@ -524,7 +565,7 @@ export function computeCompletions(
         if (s > 0 && canEnterTopK(top, maxItems, s, sc.name, true)) {
           insertTopK(top, maxItems, s, sc.name, true, {
             label: sc.name,
-            insert: sc.name,
+            insert: sc.name.replaceAll(" ", ":"),
             kind: "scale",
             detail: sc.aliases?.length ? sc.aliases.join(", ") : `${sc.semis.length} notes`,
           });
@@ -535,7 +576,8 @@ export function computeCompletions(
 
     if (strCtx.role === "chord") {
       let atomStart = raw.length;
-      while (atomStart > 0 && !isAtomSepCode(raw.charCodeAt(atomStart - 1))) atomStart -= 1;
+      while (atomStart > 0 && !isChordAtomSepCode(raw.charCodeAt(atomStart - 1))) atomStart -= 1;
+      if (isMiniModifierAt(raw, atomStart)) return null;
       const token = raw.slice(atomStart);
       const rootMatch = ROOT_RE.exec(token);
       const root = rootMatch ? rootMatch[1] : "";
@@ -569,6 +611,7 @@ export function computeCompletions(
     // Sound / Bank / Color atom before caret
     let atomStart = raw.length;
     while (atomStart > 0 && isSoundCharCode(raw.charCodeAt(atomStart - 1))) atomStart -= 1;
+    if (isMiniModifierAt(raw, atomStart)) return null;
     const prefix = raw.slice(atomStart).toLowerCase();
     const replaceFrom = strCtx.strStart + atomStart;
     const qMask = charMask(prefix);
@@ -945,27 +988,17 @@ function selectedDocTarget(
 ): { item: RefItem; start: number } | null {
   if (selEnd <= selStart) return null;
   const raw = text.slice(selStart, selEnd);
-  if (raw.length > 80 || raw.includes("\n")) return null;
+  if (raw.length > 36 || raw.includes("\n")) return null;
   const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  // Match direct function name, `.method`, `method(`, or `method(...)`
+  if (trimmed.length === 0 || /\s/.test(trimmed)) return null;
+  // Only show a floating selection tooltip for an explicit symbol lookup (`lpf`, `.gain`, `note()`),
+  // never when selecting arbitrary arguments or chunks of code to edit/delete.
   const leadStrip = trimmed.startsWith(".") ? trimmed.slice(1) : trimmed;
-  const parenAt = leadStrip.indexOf("(");
-  const ident = (parenAt >= 0 ? leadStrip.slice(0, parenAt) : leadStrip).trim();
-  if (ident.length > 0 && /^[A-Za-z_$][\w$]*$/.test(ident)) {
-    const direct = lookupRefEntry(ident, refByName);
-    if (direct !== null) return { item: direct, start: selStart };
-  }
-  // Fallback: selection starts/ends inside a function identifier or its arguments
-  const atStart = directWordDocAt(text, selStart, refByName);
-  if (atStart !== null) return atStart;
-  const atEnd = directWordDocAt(text, Math.max(selStart, selEnd - 1), refByName);
-  if (atEnd !== null) return atEnd;
-  if (!isNonCodeAt(text, selStart)) {
-    const enclosing = resolveDocTarget(text, selEnd, refByName);
-    if (enclosing !== null) return { item: enclosing, start: selStart };
-  }
-  return null;
+  const clean = leadStrip.endsWith("()") ? leadStrip.slice(0, -2) : leadStrip;
+  if (!/^[A-Za-z_$][\w$]*$/.test(clean)) return null;
+  if (isNonCodeAt(text, selStart)) return null;
+  const direct = lookupRefEntry(clean, refByName);
+  return direct !== null ? { item: direct, start: selStart } : null;
 }
 
 /** Resolves unified hover + text-selection tooltip & bottom doc hint for diagnostics and functions. */
@@ -1003,15 +1036,25 @@ export function resolveHoverTarget(
       if (hit !== null) {
         const sig = formatRefSignature(hit.item);
         return {
-          tip: { offset: hit.start, badge: sig, message: hit.item.summary, severity: "info" },
+          tip: {
+            offset: hit.start,
+            badge: sig,
+            message: hit.item.summary,
+            severity: "info",
+            docName: hit.item.name,
+          },
           docHint: `${sig} — ${hit.item.summary}`,
         };
       }
     }
   }
 
-  // Treat active text selection as hover for diagnostics and function tooltips.
-  if (selEnd > selStart) {
+  // Treat a focused single-symbol or single-line diagnostic selection as hover.
+  if (
+    selEnd > selStart &&
+    selEnd - selStart <= 64 &&
+    !text.slice(selStart, selEnd).includes("\n")
+  ) {
     const d = diagAt(selStart, selEnd);
     if (d !== null) {
       return {
@@ -1024,7 +1067,13 @@ export function resolveHoverTarget(
       if (hit !== null) {
         const sig = formatRefSignature(hit.item);
         return {
-          tip: { offset: hit.start, badge: sig, message: hit.item.summary, severity: "info" },
+          tip: {
+            offset: hit.start,
+            badge: sig,
+            message: hit.item.summary,
+            severity: "info",
+            docName: hit.item.name,
+          },
           docHint: `${sig} — ${hit.item.summary}`,
         };
       }

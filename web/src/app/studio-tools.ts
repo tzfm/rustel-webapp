@@ -35,7 +35,8 @@ import {
 } from "./lint.ts";
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
-import type { LimiterCharacter, SpectrumStyle, ThemeId, UserPrefs } from "./share.ts";
+import { createEditorMinimap } from "./minimap.ts";
+import type { EvalAnim, LimiterCharacter, SpectrumStyle, ThemeId, UserPrefs } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
@@ -57,6 +58,7 @@ export {
   computeCompletions,
   computeSmartInsertion,
   convertByteRangesToUtf16,
+  createEditorMinimap,
   decodeScoreHash,
   encodeScoreHash,
   HighlightTracker,
@@ -1785,6 +1787,22 @@ export class StudioTools {
     return true;
   }
 
+  /** Opens the Docs detail view directly for `name` (never toggles closed if already open). */
+  async openDocByName(name: string): Promise<void> {
+    const cat = await this.ensureIntelligenceCatalogAsync();
+    const target =
+      cat.complete.refByName.get(name) ?? cat.complete.refByName.get(name.toLowerCase()) ?? null;
+    this.browser.openDoc(target, name);
+    if (this.detachedHosts.has("reference")) {
+      this.browser.mount(this.hostForSide("reference"));
+    } else if (this.sidePanel !== "reference") {
+      this.sidePanel = "reference";
+      this.sideEl.hidden = false;
+      if (!this.detachedHosts.has("outline")) this.outlineItems = [];
+      this.renderSide();
+    }
+  }
+
   /** Updates the diagnostics list shown in the Problems panel. */
   setDiagnostics(diags: readonly LintDiagnostic[]): void {
     this.diagnostics = diags;
@@ -2799,12 +2817,12 @@ export class StudioTools {
 
     if (strip.kind === "limiter") {
       // Gain reduction fills TOP-DOWN (0..12 dB GR, matching rustel-studio's REDUCTION_FULL_DB)
-      isMuted = prefs.limiterBypass;
+      isMuted = !(prefs.limiterOn && !prefs.limiterBypass);
       const gr = isMuted ? 0 : this.limitGrDb;
       litCells = Math.min(cells, Math.round((gr / 12) * cells));
       const ceilFrac = Math.max(0, Math.min(1, (prefs.limiterCeilingDb + 24) / 24));
       fy = Math.max(1, Math.min(h - 4, Math.round((1 - ceilFrac) * (h - 3))));
-      dbText = isMuted ? "byp" : gr > 0.1 ? `-${gr.toFixed(1)}` : prefs.limiterCeilingDb.toFixed(1);
+      dbText = isMuted ? "off" : gr > 0.1 ? `-${gr.toFixed(1)}` : prefs.limiterCeilingDb.toFixed(1);
     } else if (strip.kind === "master") {
       isMuted = prefs.masterMuted;
       const db = peak > 1e-6 ? 20 * Math.log10(peak) : -120;
@@ -2858,7 +2876,7 @@ export class StudioTools {
         }
         ctx.fillRect(barX, y, barW, cellH);
       }
-      ctx.fillStyle = prefs.limiterBypass ? muted : faderCol;
+      ctx.fillStyle = isMuted ? muted : faderCol;
       ctx.fillRect(1, fy, w - 2, 3);
       return;
     }
@@ -2921,30 +2939,11 @@ export class StudioTools {
     const top = document.createElement("div");
     top.className = "panel-row";
 
-    const limToggleBtn = document.createElement("button");
-    limToggleBtn.type = "button";
-    limToggleBtn.className = prefs.limiterOn ? "tui-act is-accent" : "tui-act";
-    limToggleBtn.textContent = prefs.limiterOn ? "[remove limiter]" : "[+ add limiter]";
-    limToggleBtn.addEventListener("click", () => {
-      this.host.onUpdatePrefs({ limiterOn: !this.host.getPrefs().limiterOn });
-      this.renderMixer();
-    });
-
-    const resetBtn = document.createElement("button");
-    resetBtn.type = "button";
-    resetBtn.className = "tui-act";
-    resetBtn.textContent = "[reset 0dB]";
-    resetBtn.addEventListener("click", () => {
-      master = 1.0;
-      this.host.onUpdatePrefs({ masterMuted: false, limiterCeilingDb: -1.0, limiterBypass: false });
-      emitMaster();
-      this.renderMixer();
-    });
-
     const hint = document.createElement("span");
     hint.className = "panel-muted";
-    hint.textContent = "master & limiter faders · orbit meters (set orbit levels with .gain())";
-    top.append(limToggleBtn, resetBtn, hint);
+    hint.textContent =
+      "master & limiter faders (dbl-click to reset) · orbit meters (set orbit levels with .gain())";
+    top.append(hint);
 
     const desk = document.createElement("div");
     desk.className = "mixer-desk";
@@ -3053,8 +3052,9 @@ export class StudioTools {
       desk.append(col);
     }
 
-    // 2. LIMIT strip (optional real master brickwall limiter with top-down GR meter)
-    if (prefs.limiterOn) {
+    // 2. LIMIT strip (always visible master brickwall limiter with top-down GR meter)
+    {
+      const limActive = prefs.limiterOn && !prefs.limiterBypass;
       const col = document.createElement("div");
       col.className = "mixer-col is-limiter";
       const lbl = document.createElement("span");
@@ -3069,14 +3069,11 @@ export class StudioTools {
       cv.setAttribute("aria-label", "Limiter ceiling dB");
       cv.setAttribute("aria-valuemin", "-24");
       cv.setAttribute("aria-valuemax", "0");
-      cv.setAttribute(
-        "aria-valuenow",
-        prefs.limiterBypass ? "byp" : prefs.limiterCeilingDb.toFixed(1),
-      );
+      cv.setAttribute("aria-valuenow", limActive ? prefs.limiterCeilingDb.toFixed(1) : "off");
       cv.title = "Drag vertically for limiter ceiling (-24..0 dB) · double-click for -1.0 dB";
       const dbEl = document.createElement("span");
       dbEl.className = "mixer-db";
-      dbEl.textContent = prefs.limiterBypass ? "byp" : prefs.limiterCeilingDb.toFixed(1);
+      dbEl.textContent = limActive ? prefs.limiterCeilingDb.toFixed(1) : "off";
 
       let dragging = false;
       const setCeilingFromY = (clientY: number) => {
@@ -3122,35 +3119,38 @@ export class StudioTools {
 
       const chars: readonly LimiterCharacter[] = ["clean", "punch", "warm", "hard"];
       const ms = document.createElement("div");
-      ms.className = "mixer-ms";
-      const cBtn = document.createElement("button");
-      cBtn.type = "button";
-      cBtn.className = "ms-btn is-wide";
-      cBtn.textContent = prefs.limiterChar;
-      cBtn.title = "Cycle limiter character (clean / punch / warm / hard)";
-      cBtn.setAttribute("aria-label", "Cycle limiter character");
-      cBtn.addEventListener("click", () => {
-        const cur = this.host.getPrefs().limiterChar;
-        const next = chars[(chars.indexOf(cur) + 1) % chars.length];
-        this.host.onUpdatePrefs({ limiterChar: next });
-        cBtn.textContent = next;
+      ms.className = "mixer-ms is-lim-ctrls";
+      const cSel = document.createElement("select");
+      cSel.className = "mixer-sel";
+      cSel.title = "Limiter character (clean / punch / warm / hard)";
+      cSel.setAttribute("aria-label", "Limiter character");
+      for (const ch of chars) {
+        const opt = document.createElement("option");
+        opt.value = ch;
+        opt.textContent = ch;
+        cSel.append(opt);
+      }
+      cSel.value = prefs.limiterChar;
+      cSel.addEventListener("change", () => {
+        this.host.onUpdatePrefs({ limiterChar: cSel.value as LimiterCharacter });
       });
       const bBtn = document.createElement("button");
       bBtn.type = "button";
-      bBtn.className = prefs.limiterBypass ? "ms-btn is-mute" : "ms-btn";
-      bBtn.textContent = prefs.limiterBypass ? "byp" : "on";
-      bBtn.title = "Bypass limiter";
-      bBtn.setAttribute("aria-label", "Bypass limiter");
-      bBtn.setAttribute("aria-pressed", String(prefs.limiterBypass));
+      bBtn.className = limActive ? "ms-btn is-on" : "ms-btn";
+      bBtn.textContent = limActive ? "ON" : "OFF";
+      bBtn.title = "Toggle master limiter on / off";
+      bBtn.setAttribute("aria-label", "Toggle master limiter");
+      bBtn.setAttribute("aria-pressed", String(limActive));
       bBtn.addEventListener("click", () => {
-        const next = !this.host.getPrefs().limiterBypass;
-        this.host.onUpdatePrefs({ limiterBypass: next });
-        bBtn.className = next ? "ms-btn is-mute" : "ms-btn";
-        bBtn.textContent = next ? "byp" : "on";
-        bBtn.setAttribute("aria-pressed", String(next));
+        const cur = this.host.getPrefs();
+        const nextOn = !(cur.limiterOn && !cur.limiterBypass);
+        this.host.onUpdatePrefs({ limiterOn: nextOn, limiterBypass: false });
+        bBtn.className = nextOn ? "ms-btn is-on" : "ms-btn";
+        bBtn.textContent = nextOn ? "ON" : "OFF";
+        bBtn.setAttribute("aria-pressed", String(nextOn));
         this.drawAllMixerStrips();
       });
-      ms.append(cBtn, bBtn);
+      ms.append(cSel, bBtn);
       col.append(lbl, cv, dbEl, ms);
       this.mixerStrips.push({
         canvas: cv,
@@ -3159,7 +3159,7 @@ export class StudioTools {
         h: 82,
         lastLit: -1,
         lastFy: -1,
-        lastMuted: prefs.limiterBypass,
+        lastMuted: !limActive,
         lastDbText: dbEl.textContent,
         dbEl,
         kind: "limiter",
@@ -3636,7 +3636,7 @@ export class StudioTools {
     });
 
     const box = document.createElement("div");
-    box.className = sheet === "settings" ? "sheet-box is-wide" : "sheet-box";
+    box.className = sheet === "settings" || sheet === "help" ? "sheet-box is-wide" : "sheet-box";
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
     box.setAttribute("aria-labelledby", "sheet-title");
@@ -3699,6 +3699,8 @@ export class StudioTools {
         ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],
         ["Ctrl+,", "Open Settings"],
         ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
+        ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
+        ["Double / Triple click", "Select word / line (drag extends)"],
         ["Ctrl+D / Alt+D", "Look up function documentation under caret"],
         ["Ctrl+B / Alt+R", "Toggle Browser / Reference"],
         ["Ctrl+Shift+K / Alt+K", "Toggle Knobs panel"],
@@ -4063,11 +4065,18 @@ export class StudioTools {
         ),
       );
       addRow(
-        "Evaluation flash",
-        "Flash editor frame when a score evaluates",
-        makeToggle(
-          () => this.host.getPrefs().evalFlash,
-          (v) => this.host.onUpdatePrefs({ evalFlash: v }),
+        "Eval animation",
+        "Visual feedback when a score evaluates (Flash matches Strudel)",
+        makeSeg<EvalAnim>(
+          [
+            ["flash", "flash"],
+            ["sweep", "sweep"],
+            ["pulse", "pulse"],
+            ["bar", "bar"],
+            ["off", "off"],
+          ],
+          () => this.host.getPrefs().evalAnim,
+          (v) => this.host.onUpdatePrefs({ evalAnim: v }),
         ),
       );
       addRow(
@@ -4152,6 +4161,78 @@ export class StudioTools {
     backdrop.append(box);
     this.modalHost.append(backdrop);
     if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
+  }
+}
+
+let shareHashSeq = 0;
+let lastHashText = "";
+let lastHashVal = "";
+let lastHashPushMs = 0;
+
+export function syncScoreUrl(text: string, getCurrentText: () => string): void {
+  if (text.length > 24_000 || performance.now() - lastHashPushMs < 350) return;
+  const seq = ++shareHashSeq;
+  void encodeScoreHash(text)
+    .then((hash) => {
+      if (seq !== shareHashSeq || getCurrentText() !== text) return;
+      lastHashText = text;
+      lastHashVal = hash;
+      if (hash.length <= 16_000 && location.hash !== hash) {
+        try {
+          history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+          lastHashPushMs = performance.now();
+        } catch {}
+      }
+    })
+    .catch(() => {});
+}
+
+export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
+  try {
+    const hash =
+      text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
+    lastHashText = text;
+    lastHashVal = hash;
+    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
+    const payload = asMarkdown
+      ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
+      : url;
+    try {
+      history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+      lastHashPushMs = performance.now();
+    } catch {}
+    const copied = await copyTextReliable(payload);
+    return copied
+      ? asMarkdown
+        ? "Markdown link copied"
+        : "Share URL copied"
+      : "Share URL updated in address bar";
+  } catch {
+    return "Could not build share URL";
+  }
+}
+
+export async function copyTextReliable(payload: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(payload);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback when async user-activation expires.
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = payload;
+    ta.className = "sr-only";
+    ta.setAttribute("readonly", "");
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
   }
 }
 

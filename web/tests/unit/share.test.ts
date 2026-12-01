@@ -58,11 +58,18 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
 
     store.set(
       "rustel.prefs.v2",
-      JSON.stringify({ masterGain: Number.NaN, limiterCeilingDb: -999 }),
+      JSON.stringify({ masterGain: Number.NaN, limiterCeilingDb: -999, evalFlash: false }),
     );
     const nanFallback = loadPrefs();
     assert.equal(nanFallback.masterGain, 1.0);
     assert.equal(nanFallback.limiterCeilingDb, -24);
+    assert.equal(nanFallback.evalAnim, "off");
+
+    store.set("rustel.prefs.v2", JSON.stringify({ evalAnim: "sweep" }));
+    assert.equal(loadPrefs().evalAnim, "sweep");
+
+    store.set("rustel.prefs.v2", JSON.stringify({ evalAnim: "bogus" }));
+    assert.equal(loadPrefs().evalAnim, "flash");
   } finally {
     if (orig) Object.defineProperty(globalThis, "localStorage", orig);
     else delete (globalThis as { localStorage?: unknown }).localStorage;

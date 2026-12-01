@@ -1505,29 +1505,61 @@
 
 .mixer-ms {
   display: flex;
-  gap: 3px;
+  align-items: center;
+  gap: 4px;
 }
 
 .ms-btn {
-  padding: 0 3px;
-  font-size: 11px;
-  color: var(--muted);
+  padding: 1px 5px;
+  font-size: 10.5px;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  cursor: pointer;
 }
 
 .ms-btn:hover {
-  color: var(--fg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ms-btn.is-on {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: var(--accent-fg);
+  font-weight: 700;
 }
 
 .ms-btn.is-mute {
   background: var(--error);
+  border-color: var(--error);
   color: var(--accent-fg);
   font-weight: 700;
 }
 
 .ms-btn.is-solo {
   background: var(--warn);
+  border-color: var(--warn);
   color: var(--accent-fg);
   font-weight: 700;
+}
+
+.mixer-sel {
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 1px 3px;
+  cursor: pointer;
+}
+
+.mixer-sel:hover,
+.mixer-sel:focus-visible {
+  border-color: var(--accent);
+  outline: none;
 }
 
 /* ── Terminal ASCII Memory Table (matches memory.rs) ─────────────────────── */
@@ -1631,16 +1663,26 @@
 .help-grid {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 4px 12px;
+  gap: 6px 16px;
   align-items: baseline;
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .help-key {
+  font-family: inherit;
+  font-size: 11.5px;
   color: var(--warn);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 6px;
   white-space: nowrap;
+  justify-self: start;
 }
 
 .help-desc {
+  font-size: 12px;
   color: var(--fg);
 }
 
@@ -2394,9 +2436,10 @@
 }
 
 .mixer-col.is-limiter {
-  flex: 0 0 72px;
+  flex: 0 0 auto;
+  min-width: 96px;
   border-right: 1px solid var(--rule);
-  padding-right: 8px;
+  padding-right: 10px;
 }
 
 .mixer-col.is-limiter .mixer-lbl {

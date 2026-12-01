@@ -54,6 +54,12 @@ const engineHeaders = fillHeaders(spec.engine, appOrigin, engineOrigin);
 const workerHeaders = fillHeaders(spec.engineWorker, appOrigin, engineOrigin);
 
 stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
+  { src: "^/sw\\.js$", headers: { ...appHeaders, "Cache-Control": "no-cache" }, continue: true },
+  {
+    src: "^/manifest\\.webmanifest$",
+    headers: { ...appHeaders, "Content-Type": "application/manifest+json; charset=utf-8" },
+    continue: true,
+  },
   { src: "^/(.*)$", headers: appHeaders, continue: true },
 ]);
 

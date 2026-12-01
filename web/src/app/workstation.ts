@@ -583,5 +583,14 @@ export class Workstation {
 }
 
 export function createWorkstation(host: WorkstationHost): Workstation {
+  if (
+    typeof navigator !== "undefined" &&
+    "serviceWorker" in navigator &&
+    (location.protocol === "https:" ||
+      location.hostname === "localhost" ||
+      location.hostname === "127.0.0.1")
+  ) {
+    navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+  }
   return new Workstation(host);
 }

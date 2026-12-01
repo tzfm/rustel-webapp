@@ -26,6 +26,7 @@ export type ThemeId =
   | "system";
 export type SpectrumStyle = "spectrogram" | "bars";
 export type LimiterCharacter = "clean" | "punch" | "warm" | "hard";
+export type EvalAnim = "flash" | "sweep" | "pulse" | "bar" | "off";
 
 export interface UserPrefs {
   theme: ThemeId;
@@ -55,7 +56,7 @@ export interface UserPrefs {
   syncNameFromTitle: boolean;
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
-  evalFlash: boolean;
+  evalAnim: EvalAnim;
 }
 
 export interface SceneItem {
@@ -100,7 +101,7 @@ const DEFAULT_PREFS: UserPrefs = {
   syncNameFromTitle: true,
   highlights: true,
   highlightFadeMs: 90,
-  evalFlash: true,
+  evalAnim: "flash",
 };
 
 // ── Score Metadata & Scene Name Sync (matches rustel-studio/src/metadata.rs + scenes.rs) ──
@@ -277,13 +278,14 @@ export function loadStoredSet(fallbackText: string): StoredSet {
   };
 }
 
-export function saveStoredSet(set: StoredSet): void {
+export function saveStoredSet(set: StoredSet): boolean {
   try {
     localStorage.setItem(STORAGE_SCENES, JSON.stringify(set));
     const active = set.scenes.find((s) => s.id === set.activeId);
     if (active) localStorage.setItem(STORAGE_SCORE, active.text);
+    return true;
   } catch {
-    // Ignore storage errors.
+    return false;
   }
 }
 
@@ -291,7 +293,12 @@ export function loadPrefs(): UserPrefs {
   try {
     const raw = localStorage.getItem(STORAGE_PREFS);
     if (!raw) return { ...DEFAULT_PREFS };
-    const prefs = { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<UserPrefs>) };
+    const parsed = JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean };
+    const prefs = { ...DEFAULT_PREFS, ...parsed };
+    if (parsed.evalAnim === undefined && parsed.evalFlash === false) prefs.evalAnim = "off";
+    if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
+      prefs.evalAnim = "flash";
+    }
     prefs.masterGain = Number.isFinite(prefs.masterGain)
       ? Math.max(0, Math.min(2, prefs.masterGain))
       : 1;

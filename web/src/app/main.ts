@@ -183,6 +183,7 @@ let set: StoredSet = {
 let playingSceneId: number | null = null;
 let primarySceneId = 1;
 let setLoaded = false;
+let setDirty = false;
 const secondaryEditors = new Map<number, Editor>();
 let pianoChordSnippet: string | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -809,9 +810,11 @@ function ensureTools(): Promise<StudioTools> {
               if (ed === undefined) return;
               clearStaleHash();
               ed.setText(code);
-              activeScene().text = code;
-              syncSceneNameFromTitle(activeScene());
-              saveStoredSet(set);
+              const cur = activeScene();
+              cur.text = code;
+              cur.savedText = code;
+              syncSceneNameFromTitle(cur);
+              setDirty = !saveStoredSet(set);
               renderSceneTabs();
               show(play(code), code);
             },
@@ -849,7 +852,7 @@ function ensureTools(): Promise<StudioTools> {
             },
             onRenameScene(name) {
               activeScene().name = name;
-              saveStoredSet(set);
+              setDirty = !saveStoredSet(set);
               renderSceneTabs();
               showToast(`Renamed to "${name}"`);
             },
@@ -966,6 +969,7 @@ async function initWorkstation(): Promise<void> {
       if (prev && editor !== undefined) prev.text = editor.text();
       flushSet();
       primarySceneId = sceneId;
+      if (playingSceneId === null) set.activeId = sceneId;
       const next = set.scenes.find((s) => s.id === sceneId);
       if (next) loadSceneIntoEditor(next, next.id === playingSceneId);
       syncVizVisibility();
@@ -1005,6 +1009,7 @@ async function initWorkstation(): Promise<void> {
           clearStaleHash();
           const wasDirty = scene.text !== scene.savedText;
           scene.text = text;
+          setDirty = true;
           if (scene.id === primarySceneId && editor && editor.text() !== text) {
             editor.setText(text);
           }
@@ -1012,6 +1017,7 @@ async function initWorkstation(): Promise<void> {
             workstationInstance?.refreshLabels();
           }
           scheduleAutoSave();
+          scheduleAutoEval(scene.id);
         },
         onDropInsert(offset, rawPayload) {
           applyDropInsert(secondary, offset, rawPayload);
@@ -1064,6 +1070,7 @@ async function initWorkstation(): Promise<void> {
     getVisualsTabLabel: (tabId) => toolsInstance?.getVisualsTabLabel(tabId) ?? "visuals",
   });
   await workstationInstance.restored;
+  workstationInstance.focusScene(set.activeId);
 }
 
 async function openSheet(sheet: SheetId, focusField?: "theme"): Promise<void> {
@@ -1114,6 +1121,7 @@ function switchScene(id: number, fromDock = false): void {
   const prevEd = activeEditor();
   if (prevEd !== undefined) activeScene().text = prevEd.text();
   set.activeId = target.id;
+  setDirty = true;
   if (workstationInstance === null) {
     loadSceneIntoEditor(target, target.id === playingSceneId);
   } else if (!fromDock) {
@@ -1133,7 +1141,7 @@ function createScene(name?: string, text = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("
   set.scenes.push(scene);
   set.activeId = id;
   if (workstationInstance === null) loadSceneIntoEditor(scene);
-  saveStoredSet(set);
+  setDirty = !saveStoredSet(set);
   renderSceneTabs(true);
   toolsInstance?.onEditorChanged();
   activeEditor()?.focus();
@@ -1148,6 +1156,7 @@ function closeScene(id: number): void {
   if (set.scenes.length <= 1) return;
   const idx = set.scenes.findIndex((s) => s.id === id);
   if (idx < 0) return;
+  flushSet();
   set.scenes.splice(idx, 1);
   sceneMiniLocations.delete(id);
   if (set.activeId === id) {
@@ -1155,7 +1164,7 @@ function closeScene(id: number): void {
     set.activeId = next.id;
     loadSceneIntoEditor(next, next.id === playingSceneId);
   }
-  saveStoredSet(set);
+  setDirty = !saveStoredSet(set);
   renderSceneTabs(true);
   toolsInstance?.onEditorChanged();
 }
@@ -1454,7 +1463,29 @@ function handleDone(reply: FromFrame, evaluatedText?: string): number {
 
 function clearStaleHash(): void {
   if (location.hash.length > 1) {
-    history.replaceState(null, "", location.pathname + location.search);
+    try {
+      history.replaceState(null, "", location.pathname + location.search);
+    } catch {}
+  }
+}
+
+function syncShareHash(text: string): void {
+  void import("./studio-tools.ts").then((m) =>
+    m.syncScoreUrl(text, () => activeEditor()?.text() ?? ""),
+  );
+}
+
+function scheduleAutoEval(ownerId: number): void {
+  if (
+    !inlineSlidersInstance?.isRewriting() &&
+    prefs.autoEvaluate &&
+    phase.get() === "playing" &&
+    ownerId === playingSceneId
+  ) {
+    clearTimeout(autoEvalTimer);
+    autoEvalTimer = setTimeout(() => {
+      if (phase.get() === "playing" && ownerId === playingSceneId) sendScore();
+    }, prefs.typingPauseMs);
   }
 }
 
@@ -1475,7 +1506,7 @@ async function runScore(type: "set" | "play", text: string): Promise<number> {
   cur.text = text;
   cur.savedText = text;
   syncSceneNameFromTitle(cur);
-  saveStoredSet(set);
+  setDirty = !saveStoredSet(set);
   const gen = handleDone(await ask((id) => ({ type, id, text })), text);
   playingSceneId = targetId;
   workstationInstance?.syncPrimary();
@@ -1485,7 +1516,8 @@ async function runScore(type: "set" | "play", text: string): Promise<number> {
     pushMixerToEngine();
   }
   renderSceneTabs();
-  if (prefs.evalFlash) editor?.flashEval();
+  if (prefs.evalAnim !== "off") editor?.flashEval(prefs.evalAnim);
+  syncShareHash(text);
   scheduleLint(0);
   syncVisualConfig();
   return gen;
@@ -1591,25 +1623,12 @@ async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<v
 }
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
-  try {
-    const text = (activeEditor() ?? theEditor()).text();
-    const { encodeScoreHash } = await import("./studio-tools.ts");
-    const hash = await encodeScoreHash(text);
-    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
-    const label = extractScoreTitle(text) ?? activeScene().name;
-    const payload = asMarkdown
-      ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
-      : url;
-    if (!asMarkdown) history.replaceState(null, "", hash);
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(payload);
-      showToast(asMarkdown ? "Markdown link copied" : "Share URL copied");
-    } else {
-      showToast("Share URL ready");
-    }
-  } catch {
-    showToast("Could not build share URL");
-  }
+  const text = (activeEditor() ?? theEditor()).text();
+  const label = extractScoreTitle(text) ?? activeScene().name;
+  const msg = await import("./studio-tools.ts")
+    .then((m) => m.shareScore(text, label, asMarkdown))
+    .catch(() => "Could not build share URL");
+  showToast(msg);
 }
 
 async function ingestFiles(files: FileList): Promise<void> {
@@ -1659,7 +1678,13 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   const hasAny = (...keys: (keyof UserPrefs)[]) => keys.some((k) => patch[k] !== undefined);
   Object.assign(prefs, patch);
   savePrefs(prefs);
-  if (patch.autoSave === true) flushSet(true);
+  if (patch.autoSave === true) {
+    setDirty = true;
+    flushSet(true);
+  }
+  if (patch.evalAnim !== undefined && patch.evalAnim !== "off") {
+    editor?.flashEval(patch.evalAnim);
+  }
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
   if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) {
     if (editor !== undefined) applyEditorPrefs(editor);
@@ -2025,8 +2050,11 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       .then((m) => m.decodeScoreHash(location.hash))
       .catch(() => null);
     if (hashScore !== null) {
+      const existing = set.scenes.find((s) => s.text === hashScore);
       const cur = activeScene();
-      if (set.scenes.length === 1 && (cur.text === fallbackText || cur.text === hashScore)) {
+      if (existing !== undefined) {
+        set.activeId = existing.id;
+      } else if (set.scenes.length === 1 && cur.text === fallbackText) {
         cur.text = hashScore;
         cur.savedText = hashScore;
         syncSceneNameFromTitle(cur);
@@ -2056,22 +2084,13 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       const owner = set.scenes.find((s) => s.id === primarySceneId) ?? activeScene();
       const wasDirty = owner.text !== owner.savedText;
       owner.text = text;
+      setDirty = true;
       const isDirty = owner.text !== owner.savedText;
       if (wasDirty !== isDirty) renderSceneTabs();
       toolsInstance?.onEditorChanged();
       scheduleLint();
       scheduleAutoSave();
-      if (
-        !inlineSlidersInstance?.isRewriting() &&
-        prefs.autoEvaluate &&
-        phase.get() === "playing" &&
-        owner.id === playingSceneId
-      ) {
-        clearTimeout(autoEvalTimer);
-        autoEvalTimer = setTimeout(() => {
-          if (phase.get() === "playing" && owner.id === playingSceneId) sendScore();
-        }, prefs.typingPauseMs);
-      }
+      scheduleAutoEval(owner.id);
     },
     onEdit(from, to, insertLen) {
       const txt = created.text();
@@ -2092,6 +2111,15 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     },
     onHover(offset) {
       syncHoverAndDoc(offset);
+    },
+    onTipClick(tip) {
+      if (tip.docName) {
+        void ensureTools()
+          .then((t) => t.openDocByName(tip.docName as string))
+          .then(() => workstationInstance?.syncDockSplitters());
+      } else {
+        void setBottom("problems");
+      }
     },
     onStepSlider(dir, fine) {
       return inlineSlidersInstance?.stepAtCaret(created.caret(), dir, fine) ?? false;
@@ -2199,7 +2227,7 @@ const flushSet = (refreshUi = false): void => {
   clearTimeout(saveTimer);
   saveTimer = undefined;
   saveDirtyAt = 0;
-  if (!setLoaded) return;
+  if (!setLoaded || !setDirty) return;
   if (editor !== undefined) {
     const pScene = set.scenes.find((s) => s.id === primarySceneId);
     if (pScene) pScene.text = editor.text();
@@ -2214,14 +2242,17 @@ const flushSet = (refreshUi = false): void => {
       syncSceneNameFromTitle(s);
     }
   }
-  saveStoredSet(set);
-  if (refreshUi) renderSceneTabs();
+  if (saveStoredSet(set)) setDirty = false;
+  if (refreshUi) {
+    renderSceneTabs();
+    syncShareHash(activeEditor()?.text() ?? activeScene().text);
+  }
 };
 const scheduleAutoSave = (): void => {
   const now = performance.now();
   if (saveDirtyAt === 0) saveDirtyAt = now;
   clearTimeout(saveTimer);
-  const wait = now - saveDirtyAt >= 1200 ? 0 : 250;
+  const wait = now - saveDirtyAt >= 600 ? 0 : 150;
   saveTimer = setTimeout(() => flushSet(true), wait);
 };
 window.addEventListener("beforeunload", () => flushSet());

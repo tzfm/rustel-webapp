@@ -271,6 +271,17 @@ describe("P4 background linter", () => {
     assert.ok(!diags.some((d) => d.message.includes("unclosed")));
     assert.ok(!diags.some((d) => d.message.includes("808bd")));
     assert.ok(diags.some((d) => d.message.includes('unknown sound "gm_synth_bass"')));
+
+    // Colon-separated multi-word scales (e.g. a:minor:pentatonic) are valid identically to rustel-core!
+    const pentCatalog: LintCatalog = {
+      ...catalog,
+      scales: new Set([...catalog.scales, "minor pentatonic"]),
+      scaleList: [...catalog.scaleList, "minor pentatonic"],
+    };
+    const validScaleDiags = lintScore('n("0 2 4").scale("a:minor:pentatonic")', pentCatalog);
+    assert.equal(validScaleDiags.length, 0);
+    const badScaleDiags = lintScore('n("0 2 4").scale("a:minor:pentatonix")', pentCatalog);
+    assert.ok(badScaleDiags.some((d) => d.message.includes("minor:pentatonic")));
   });
 
   test("paintDiagnosticSquiggles draws across wrapped row sub-rects when spanRects is provided", () => {
@@ -394,7 +405,16 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     const scaleCaret = scaleCode.lastIndexOf('")');
     const scaleRes = computeCompletions(scaleCode, scaleCaret, mwCatalog);
     assert.equal(scaleRes?.items[0].label, "minor pentatonic");
+    assert.equal(scaleRes?.items[0].insert, "minor:pentatonic");
     assert.equal(scaleCode.slice(0, scaleRes?.replaceFrom), 'n("0").scale("D4:');
+    const colonScaleCode = 'n("0").scale("a:minor:p")';
+    const colonScaleRes = computeCompletions(
+      colonScaleCode,
+      colonScaleCode.lastIndexOf('")'),
+      mwCatalog,
+    );
+    assert.equal(colonScaleRes?.items[0].label, "minor pentatonic");
+    assert.equal(colonScaleRes?.items[0].insert, "minor:pentatonic");
 
     // Empty chord("") inserts root + quality ("Cm"), not quality alone.
     const emptyChord = 'chord("")';
@@ -446,6 +466,30 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(computeCompletions("slider(0.", 9, richCat), null);
     assert.equal(computeCompletions("slider(.5", 9, richCat), null);
     assert.equal(computeCompletions("// .lpf", 7, richCat), null);
+
+    // 1b. Mini-notation modifiers (: * / ! @ ? % Euclidean) NEVER suggest sounds for indices/multipliers
+    const drumCat: CompletionCatalog = {
+      ...richCat,
+      sounds: [
+        ...richCat.sounds,
+        { name: "hh", kind: "sample" },
+        { name: "808ht4", kind: "sample" },
+        { name: "bd4", kind: "sample" },
+      ],
+    };
+    assert.equal(computeCompletions('s("hh:4")', 7, drumCat), null);
+    assert.equal(computeCompletions('s("hh:")', 6, drumCat), null);
+    assert.equal(computeCompletions('s("bd*4")', 7, drumCat), null);
+    assert.equal(computeCompletions('s("hh/2")', 7, drumCat), null);
+    assert.equal(computeCompletions('s("hh!3")', 7, drumCat), null);
+    assert.equal(computeCompletions('s("hh@2")', 7, drumCat), null);
+    assert.equal(computeCompletions('s("hh?0.5")', 9, drumCat), null);
+    assert.equal(computeCompletions('s("hh(3,8")', 9, drumCat), null);
+    assert.equal(computeCompletions('chord("Cm7*4")', 12, drumCat), null);
+    assert.equal(computeCompletions('scale("a:dorian*2")', 17, drumCat), null);
+    // Sound atom AFTER a space following `hh:4` still completes cleanly
+    const afterMod = computeCompletions('s("hh:4 b")', 9, drumCat);
+    assert.ok(afterMod?.items.some((x) => x.label === "bd"));
 
     // 2. `.pian` suggests `pianoroll` & `_pianoroll` and NEVER leaks scale names (`egyptian`)
     const pianRes = computeCompletions('note("c3").pian', 15, richCat);
@@ -727,13 +771,23 @@ describe("SampleManager waveform preview", () => {
     assert.equal(hoverHit.tip?.message, "Low-pass filter cutoff in Hz.");
     assert.equal(resolveHoverTarget(src, 4, 0, 0, 0, [], refMap).tip, null);
 
-    // Selecting text treats the selection as hover for function tooltips and diagnostics
+    // Selecting a focused symbol treats it as hover and attaches docName; arbitrary args/multi-line do not spam tooltips
     const selStart = src.indexOf(".lpf");
     const selEnd = src.indexOf("(800)");
     const selHit = resolveHoverTarget(src, null, selEnd, selStart, selEnd, [], refMap);
     assert.equal(selHit.tip?.severity, "info");
     assert.equal(selHit.tip?.badge, "lpf(freq)");
+    assert.equal(selHit.tip?.docName, "lpf");
     assert.equal(selHit.tip?.offset, selStart);
+    assert.equal(hoverHit.tip?.docName, "lpf");
+
+    // Selecting numeric argument `800` or multi-line text does NOT pop up an intrusive floating tooltip
+    const argStart = src.indexOf("800");
+    assert.equal(
+      resolveHoverTarget(src, null, argStart + 3, argStart, argStart + 3, [], refMap).tip,
+      null,
+    );
+    assert.equal(resolveHoverTarget(src, null, src.length, 0, src.length, [], refMap).tip, null);
 
     // Diagnostic overlapping selection wins over info doc tip
     const diagHit = resolveHoverTarget(

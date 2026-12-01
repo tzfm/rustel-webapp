@@ -716,7 +716,8 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       const content = rawContent.trim();
       if (content.length === 0 || /[<>[\],]/.test(content)) continue;
       const colon = content.indexOf(":");
-      const scaleName = (colon >= 0 ? content.slice(colon + 1) : content).trim().toLowerCase();
+      const rawScale = (colon >= 0 ? content.slice(colon + 1) : content).trim();
+      const scaleName = rawScale.replaceAll(":", " ").toLowerCase();
       if (scaleName.length === 0 || catalog.scales.has(scaleName)) continue;
       const hint = cachedSuggest("sc", scaleName, catalog.scaleList);
       const from = contentStart + (colon >= 0 ? colon + 1 : 0);
@@ -725,8 +726,8 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       diags.push({
         severity: "warning",
         message: hint
-          ? `unknown scale "${scaleName}" — did you mean "${hint}"?`
-          : `unknown scale "${scaleName}"`,
+          ? `unknown scale "${rawScale}" — did you mean "${hint.replaceAll(" ", ":")}"?`
+          : `unknown scale "${rawScale}"`,
         line: lc.line,
         column: lc.col,
         from,
