@@ -1,9 +1,14 @@
-// The hand-written names which hold host state and no pattern rule: the lanes
-// of `.p` and `all`, the tempo setters, `samples`. Each comment names the
-// function of the engine runtime which holds the rule.
+// Host-state score names: `.p`/`.q`/`all` lanes, tempo setters, gain curve,
+// `samples`, `midin`, and `setGainCurve`.
 
-import type { PatternObject } from "./binding.ts";
-import type { Surface } from "./surface.ts";
+import type { Binding, PatternObject } from "./binding.ts";
+import { define, type Surface } from "./surface.ts";
+
+/** One recorded `samples(...)` specification from a score. */
+export interface SampleSpec {
+  source: unknown;
+  baseUrl?: string;
+}
 
 /** What a score asked of its host. A failed score changes nothing. */
 export interface Effects {
@@ -11,6 +16,8 @@ export interface Effects {
   cps: number | undefined;
   /** How many calls of `samples` the score made. */
   samples: number;
+  /** Recorded sample pack / map specs for the frame loader. */
+  sampleSpecs: SampleSpec[];
 }
 
 export interface ScoreNames {
@@ -23,102 +30,163 @@ export interface ScoreNames {
 
 const TEMPO_VALUE_POLICY = "setCps and setCpm need a finite tempo above zero";
 
+interface MidiCcExports {
+  bind_midi_cc?: (cc: number, channel: number) => number;
+}
+
 /**
  * Define the names on `surface`. The silence and the `stack` of the module
  * must already be there.
  */
-export function installNames(surface: Surface): ScoreNames {
+export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const { scope, proto } = surface;
   const silence = scope.silence as PatternObject;
   const stack = scope.stack as (...patterns: unknown[]) => PatternObject;
-  const effects: Effects = { cps: undefined, samples: 0 };
-  // A lane id is a property key, so an integer id sorts first, as in the
-  // engine runtime. The object has no prototype.
+  const effects: Effects = { cps: undefined, samples: 0, sampleSpecs: [] };
   let lanes: Record<string, PatternObject> = Object.create(null);
   let anonymous = 0;
-  let allTransform: unknown = null;
+  let allTransforms: unknown[] = [];
+  let hydraActive = false;
+
+  let gainCurve: unknown;
 
   function reset(): void {
     lanes = Object.create(null);
     anonymous = 0;
-    allTransform = null;
+    allTransforms = [];
+    hydraActive = false;
+    gainCurve = undefined;
     effects.cps = undefined;
     effects.samples = 0;
+    effects.sampleSpecs = [];
   }
 
-  // `collect` (`install/repl/lanes.rs`): `.p(id)` keeps the pattern as a lane.
-  // An id which starts or ends with an underscore mutes the lane. An id with a
-  // `$` gets the running number of anonymous lanes appended.
-  Object.defineProperty(proto, "p", {
-    value: function (this: PatternObject, ...args: unknown[]) {
-      let id = args[0];
-      if (typeof id === "string") {
-        if (id.startsWith("_") || id.endsWith("_")) return silence;
-        if (id.includes("$")) {
-          id = `${id}${anonymous}`;
-          anonymous += 1;
-        }
+  define(proto, "p", function (this: PatternObject, ...args: unknown[]) {
+    let id = args[0];
+    if (typeof id === "string") {
+      if (id.startsWith("_") || id.endsWith("_")) return silence;
+      if (id.includes("$")) {
+        id = `${id}${anonymous}`;
+        anonymous += 1;
       }
-      lanes[id as string] = this;
-      return this;
-    },
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-  // `quiet`: `.q()` gives silence and makes no lane, as the engine does. A
-  // score writes `.q` in place of `.p` to mute one lane.
-  Object.defineProperty(proto, "q", {
-    value: () => silence,
-    writable: true,
-    enumerable: true,
-    configurable: true,
+    }
+    lanes[id as string] = this;
+    return this;
   });
 
-  // `all` (`install/repl/lanes.rs`): remember the transform for the end.
+  define(proto, "q", () => silence);
+
   scope.all = (transform: unknown) => {
-    allTransform = transform;
+    allTransforms.push(transform);
     return silence;
   };
 
-  // `NativeTempoSetter` (`install/repl/tempo.rs`): a tempo setter stages the
-  // new tempo and returns silence. A missing or null value throws. A pattern
-  // has no pure value here, so `setCps` takes half a cycle per second and
-  // `setCpm` refuses the pattern. `setCpm` divides by 60. A tempo which is not a
-  // finite number above zero is refused.
-  const tempo = (perMinute: boolean) => (value?: unknown) => {
+  scope.hush = () => {
+    lanes = Object.create(null);
+    anonymous = 0;
+    allTransforms = [];
+    return silence;
+  };
+
+  const tempo = (perMinute: boolean, allowLane: boolean) => (value?: unknown) => {
     if (value === null || value === undefined) {
       throw new TypeError(`Cannot read properties of ${value} (reading '_Pattern')`);
     }
-    const raw = value instanceof surface.Pattern ? undefined : value;
+    const isPattern = value instanceof surface.Pattern;
+    if (allowLane && (isPattern || typeof value !== "number")) {
+      const makeLane = scope.__cpsLane as ((arg: unknown) => PatternObject) | undefined;
+      if (makeLane !== undefined) return makeLane(value);
+    }
+    const raw = isPattern ? undefined : value;
     let cps: unknown = perMinute ? Number(raw) / 60 : raw === undefined ? 0.5 : raw;
     if (typeof cps !== "number" || !Number.isFinite(cps) || cps <= 0) cps = undefined;
     if (cps === undefined) throw new RangeError(TEMPO_VALUE_POLICY);
     effects.cps = cps as number;
     return silence;
   };
-  for (const name of ["setCps", "setcps", "cps"]) scope[name] = tempo(false);
-  for (const name of ["setCpm", "setcpm"]) scope[name] = tempo(true);
+  for (const name of ["setCps", "setcps"]) scope[name] = tempo(false, false);
+  scope.cps = tempo(false, true);
+  for (const name of ["setCpm", "setcpm"]) scope[name] = tempo(true, false);
 
-  // `set_gain_curve` and `APPLY_GAIN_CURVE` (`install/native_surface/bindings.rs`,
-  // `install/repl/lanes.rs`): the curve shapes the gain and the velocity of
-  // every value after the lanes and `all`. The curve outlasts a score until
-  // another call replaces the curve.
-  let gainCurve: unknown;
   scope.setGainCurve = (curve?: unknown) => {
     gainCurve = curve;
   };
 
-  // `samples` records a sample source and answers a resolved promise. The
-  // transpiler awaits a bare call. Nothing loads.
-  scope.samples = () => {
+  // Records a sample pack URL or map for the frame loader and resolves immediately
+  // so synchronous score evaluation never blocks on network I/O.
+  scope.samples = (source?: unknown, baseUrl?: unknown) => {
     effects.samples += 1;
+    let clean: unknown = typeof source === "string" ? source : undefined;
+    if (clean === undefined && source && typeof source === "object" && !Array.isArray(source)) {
+      try {
+        clean = JSON.parse(JSON.stringify(source));
+      } catch {
+        // Ignore unserializable user objects (circular refs / BigInt).
+      }
+    }
+    if (clean !== undefined) {
+      effects.sampleSpecs.push({
+        source: clean,
+        baseUrl: typeof baseUrl === "string" ? baseUrl : undefined,
+      });
+    }
     return Promise.resolve();
   };
 
-  // `finish` (`install/repl/lanes.rs`): the lanes are stacked, the solo lanes
-  // (an id of two characters or more which starts with `S`) replace the
-  // others, and `all` transforms the result.
+  // `midin`: resolves to a CC accessor function returning a native Rust pattern.
+  scope.midin = (_selector?: unknown) => {
+    const exports = binding?.exports as unknown as MidiCcExports | undefined;
+    const ccAccessor = (cc: unknown, chan = 0) => {
+      const c = Math.trunc(Number(cc) || 0);
+      const ch = Math.trunc(Number(chan) || 0);
+      if (binding !== undefined && typeof exports?.bind_midi_cc === "function") {
+        const handle = exports.bind_midi_cc(c, ch);
+        return new binding.Pattern(handle);
+      }
+      return silence;
+    };
+    return Promise.resolve(ccAccessor);
+  };
+
+  // Safe Hydra visual chain stubs (app-side WebGL2 HydraEngine parses and renders the chain).
+  const hydraChain: Record<string, unknown> = Object.create(null);
+  const hydraSelf = () => hydraChain;
+  for (const m of "kaleid rotate scale color colorama contrast saturate invert pixelate posterize repeat scrollX scrollY modulate modulateKaleid modulateRotate modulateScale blend add mult diff layer mask luma thresh out".split(
+    " ",
+  )) {
+    hydraChain[m] = hydraSelf;
+  }
+  Object.freeze(hydraChain);
+  const noop = () => undefined;
+  const hydraAudio = Object.freeze({
+    fft: Object.freeze([0, 0, 0, 0]),
+    setBins: noop,
+    setSmooth: noop,
+    setCutoff: noop,
+    setScale: noop,
+    show: noop,
+    hide: noop,
+  });
+  scope.initHydra = () => {
+    hydraActive = true;
+    return Promise.resolve();
+  };
+  for (const fn of "osc noise voronoi gradient solid shape src render".split(" ")) {
+    const orig = scope[fn];
+    if (typeof orig === "function") {
+      scope[fn] = function (this: unknown, ...args: unknown[]) {
+        return hydraActive ? hydraChain : (orig as (...a: unknown[]) => unknown).apply(this, args);
+      };
+    } else if (orig === undefined) {
+      scope[fn] = hydraSelf;
+    }
+  }
+  for (const buf of "o0 o1 o2 o3 s0".split(" ")) {
+    if (scope[buf] === undefined) scope[buf] = hydraChain;
+  }
+  if (scope.H === undefined) scope.H = (p: unknown) => p;
+  if (scope.a === undefined) scope.a = hydraAudio;
+
   function finish(returned: unknown): unknown {
     const selected: PatternObject[] = [];
     let solo = false;
@@ -131,17 +199,20 @@ export function installNames(surface: Surface): ScoreNames {
       if (!solo || isSolo) selected.push(pattern);
     }
     let result = selected.length === 0 ? returned : stack(...selected);
-    if (allTransform) {
-      if (typeof allTransform !== "function")
+    for (const transform of allTransforms) {
+      if (typeof transform !== "function") {
         throw new TypeError("all transform is not a function");
-      result = allTransform(result);
+      }
+      result = (transform as (pattern: unknown) => unknown)(result);
+      if (result === undefined) {
+        throw new TypeError("all transform returned undefined, not a pattern");
+      }
     }
     if (typeof gainCurve === "function")
       result = shapeGain(result, gainCurve as (gain: unknown) => unknown);
     return result;
   }
 
-  // Only a value with members carries controls. Any other value stays.
   function shapeGain(result: unknown, curve: (gain: unknown) => unknown): unknown {
     const pattern = result as { withValue?: (map: (value: unknown) => unknown) => unknown };
     if (!pattern || typeof pattern.withValue !== "function") return result;

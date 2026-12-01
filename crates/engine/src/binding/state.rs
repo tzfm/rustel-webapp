@@ -9,8 +9,8 @@ use crate::binding::tape::{Atoms, Cell};
 use rustel_core::Pattern;
 use std::cell::{Cell as Slot, RefCell};
 
-/// Tape size in cells: 1 MiB. A larger value fails its call.
-pub const TAPE_CELLS: usize = 65_536;
+/// Tape size in cells: 256 KiB. A larger value fails its call.
+pub const TAPE_CELLS: usize = 16_384;
 
 thread_local! {
     pub static TAPE: RefCell<Vec<Cell>> = RefCell::new(vec![Cell::default(); TAPE_CELLS]);

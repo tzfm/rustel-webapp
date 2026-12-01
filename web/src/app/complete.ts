@@ -1,0 +1,883 @@
+// Context-aware fuzzy autocomplete + hover/caret signature documentation engine.
+// Zero first-load bytes (lazy loaded with studio-tools).
+//
+// Features (Studio parity):
+// - String-role context detection: s("...") -> sounds, bank("...") -> banks,
+//   scale("...") -> scales (ranked by scale name, preserving tonic prefix, #361),
+//   chord("...") -> chords, color("...") -> palette, JS code -> functions + score register() names.
+// - Fuzzy ranking: exact prefix > mid-name substring (3+ chars, #360) > subsequence.
+// - Live signature & description lookup for caret enclosing call or hovered identifier.
+
+import type { RefItem, TheoryChord, TheoryScale } from "./browser.ts";
+
+export type CompletionKind = "fn" | "sound" | "bank" | "scale" | "chord" | "color" | "local";
+
+export interface CompletionItem {
+  label: string;
+  insert: string;
+  cursorBack?: number;
+  kind: CompletionKind;
+  detail?: string;
+}
+
+export interface CompletionResult {
+  replaceFrom: number;
+  replaceTo: number;
+  items: CompletionItem[];
+}
+
+export interface CompletionCatalog {
+  refs: readonly RefItem[];
+  refByName: ReadonlyMap<string, RefItem>;
+  sounds: readonly { name: string; kind: string }[];
+  banks: readonly string[];
+  scales: readonly TheoryScale[];
+  chords: readonly TheoryChord[];
+}
+
+const COLORS: readonly string[] = [
+  "cyan",
+  "magenta",
+  "yellow",
+  "red",
+  "green",
+  "blue",
+  "orange",
+  "purple",
+  "pink",
+  "white",
+  "lime",
+  "teal",
+  "violet",
+  "gold",
+  "coral",
+  "aqua",
+  "crimson",
+  "indigo",
+];
+
+type StringRole = "sound" | "bank" | "scale" | "chord" | "color" | null;
+
+const DOT_DEFAULTS: readonly string[] = [
+  "s",
+  "gain",
+  "lpf",
+  "hpf",
+  "room",
+  "delay",
+  "pan",
+  "fast",
+  "slow",
+  "scale",
+  "bank",
+  "orbit",
+  "decay",
+  "release",
+  "fm",
+  "crush",
+  "color",
+  "_scope",
+  "_punchcard",
+  "_pianoroll",
+  "_spectrum",
+];
+const REG_RE = /\bregister\s*\(\s*["'`]([a-zA-Z_$][\w$]*)["'`]/g;
+const DECL_RE = /\b(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/g;
+const ROOT_RE = /^([A-Ga-g][#b]?)(.*)$/;
+
+function isSpaceCode(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+
+function isDigitCode(c: number): boolean {
+  return c >= 48 && c <= 57;
+}
+
+function isWordCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36
+  );
+}
+
+function isAtomSepCode(c: number): boolean {
+  return c <= 32 || c === 60 || c === 62 || c === 91 || c === 93 || c === 44;
+}
+
+function isSoundCharCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 45
+  );
+}
+
+type CaretLexContext = "comment" | { role: StringRole; strStart: number; strText: string } | null;
+
+/** Determines whether `caret` lies inside a comment or a quoted string argument of a known call. */
+function detectCaretContext(text: string, caret: number): CaretLexContext {
+  const limit = Math.max(0, Math.min(caret, text.length));
+  if (limit === 0) return null;
+  let i = 0;
+  let openQuote = 0;
+  let strStart = -1;
+
+  while (i < limit) {
+    const ch = text.charCodeAt(i);
+    if (openQuote !== 0) {
+      if (ch === 92) {
+        i += 2;
+        continue;
+      }
+      if (ch === openQuote || (ch === 10 && openQuote !== 96)) {
+        openQuote = 0;
+        strStart = -1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === 47) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = text.indexOf("\n", i + 2);
+        if (nl < 0 || nl >= limit) return "comment";
+        i = nl + 1;
+        continue;
+      }
+      if (next === 42) {
+        const end = text.indexOf("*/", i + 2);
+        if (end < 0 || end + 2 > limit) return "comment";
+        i = end + 2;
+        continue;
+      }
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      openQuote = ch;
+      strStart = i + 1;
+    }
+    i += 1;
+  }
+
+  if (openQuote === 0 || strStart < 0) return null;
+
+  // Walk backwards from the opening quote to find the enclosing callee name
+  let p = strStart - 2;
+  while (p >= 0 && isSpaceCode(text.charCodeAt(p))) p -= 1;
+  if (p < 0 || text.charCodeAt(p) !== 40)
+    return { role: null, strStart, strText: text.slice(strStart, limit) };
+  p -= 1;
+  while (p >= 0 && isSpaceCode(text.charCodeAt(p))) p -= 1;
+  const endName = p + 1;
+  while (p >= 0 && isWordCode(text.charCodeAt(p))) p -= 1;
+  const callee = text.slice(p + 1, endName);
+
+  let role: StringRole = null;
+  if (callee === "s" || callee === "sound") role = "sound";
+  else if (callee === "bank") role = "bank";
+  else if (callee === "scale") role = "scale";
+  else if (callee === "chord") role = "chord";
+  else if (callee === "color" || callee === "colour") role = "color";
+
+  return { role, strStart, strText: text.slice(strStart, limit) };
+}
+
+/** Determines whether `caret` lies inside a quoted string argument of a known Strudel call. */
+export function detectStringContext(
+  text: string,
+  caret: number,
+): { role: StringRole; strStart: number; strText: string } | null {
+  const ctx = detectCaretContext(text, caret);
+  return ctx === "comment" ? null : ctx;
+}
+
+function lowerCode(c: number): number {
+  return c >= 65 && c <= 90 ? c + 32 : c;
+}
+
+interface TopEntry {
+  score: number;
+  label: string;
+  item: CompletionItem;
+}
+
+/** Returns true if `(score, label)` would enter the bounded sorted top-K list. */
+function canEnterTopK(
+  top: readonly TopEntry[],
+  maxItems: number,
+  score: number,
+  label: string,
+  byLabel: boolean,
+): boolean {
+  if (top.length < maxItems) return true;
+  const worst = top[maxItems - 1];
+  return score > worst.score || (score === worst.score && byLabel && label < worst.label);
+}
+
+/** Inserts an already-qualified item into the bounded sorted top-K list. */
+function insertTopK(
+  top: TopEntry[],
+  maxItems: number,
+  score: number,
+  label: string,
+  byLabel: boolean,
+  item: CompletionItem,
+): void {
+  const len = top.length;
+  let pos = len;
+  while (pos > 0) {
+    const prev = top[pos - 1];
+    if (score < prev.score || (score === prev.score && (!byLabel || label >= prev.label))) break;
+    pos -= 1;
+  }
+  const entry: TopEntry = { score, label, item };
+  if (len < maxItems) {
+    top.splice(pos, 0, entry);
+  } else {
+    for (let k = maxItems - 1; k > pos; k -= 1) top[k] = top[k - 1];
+    top[pos] = entry;
+  }
+}
+
+function finishTopK(
+  replaceFrom: number,
+  replaceTo: number,
+  top: TopEntry[],
+): CompletionResult | null {
+  if (top.length === 0) return null;
+  const items = new Array<CompletionItem>(top.length);
+  for (let i = 0; i < top.length; i += 1) items[i] = top[i].item;
+  return { replaceFrom, replaceTo, items };
+}
+
+function charMask(s: string): number {
+  let m = 0;
+  for (let i = 0; i < s.length; i += 1) m |= 1 << (s.charCodeAt(i) & 31);
+  return m;
+}
+
+function fuzzyScoreWithLower(
+  q: string,
+  q0Code: number,
+  candLower: string,
+  candOrig: string,
+  minScore = 0,
+): number {
+  const qLen = q.length;
+  if (qLen === 0) return 10;
+  const cLen = candLower.length;
+  if (cLen < qLen) return 0;
+
+  // 1. Exact / prefix check guarded by first-char code (avoids startsWith on 95%+ misses).
+  if (candLower.charCodeAt(0) === q0Code && (qLen === 1 || candLower.startsWith(q))) {
+    return cLen === qLen ? 1050 : 1000 - (cLen - qLen);
+  }
+
+  // Pass 2 max is < 720 and pass 3 max is < 300; skip them when top-K is already stronger.
+  if (minScore >= 720) return 0;
+
+  // 2. Mid-name contiguous match via V8 SIMD indexOf.
+  if (qLen >= 2) {
+    const idx = candLower.indexOf(q, 1);
+    if (idx >= 1) {
+      const prev = candOrig.charCodeAt(idx - 1);
+      const orig = candOrig.charCodeAt(idx);
+      const boundary = prev === 95 || prev === 32 || prev === 45 || (orig >= 65 && orig <= 90);
+      return (boundary ? 720 : 560) - idx * 4 - cLen;
+    }
+  } else {
+    if (minScore >= 300) return 0;
+    let idx = candLower.indexOf(q, 1);
+    while (idx >= 1) {
+      const prev = candOrig.charCodeAt(idx - 1);
+      const orig = candOrig.charCodeAt(idx);
+      if (prev === 95 || prev === 32 || prev === 45 || (orig >= 65 && orig <= 90)) {
+        return Math.max(1, 300 - idx * 4 - cLen);
+      }
+      idx = candLower.indexOf(q, idx + 1);
+    }
+    return 0;
+  }
+
+  if (minScore >= 300) return 0;
+
+  // 3. Subsequence fuzzy match via native indexOf; gaps === (lastPos - firstHit) - (qLen - 1).
+  const firstHit = candLower.indexOf(q[0]);
+  if (firstHit < 0 || firstHit > cLen - qLen) return 0;
+  let pos = firstHit;
+  for (let qi = 1; qi < qLen; qi += 1) {
+    pos = candLower.indexOf(q[qi], pos + 1);
+    if (pos < 0) return 0;
+  }
+  const gaps = pos - firstHit - (qLen - 1);
+  return Math.max(1, 300 - gaps * 8 - cLen);
+}
+
+function fuzzyScoreLower(q: string, candidate: string, minScore = 0): number {
+  const qLen = q.length;
+  if (qLen === 0) return 10;
+  const cLen = candidate.length;
+  if (cLen < qLen) return 0;
+
+  const q0 = q.charCodeAt(0);
+  const c0 = lowerCode(candidate.charCodeAt(0));
+  if (c0 === q0) {
+    let prefixMatch = true;
+    for (let i = 1; i < qLen; i += 1) {
+      if (lowerCode(candidate.charCodeAt(i)) !== q.charCodeAt(i)) {
+        prefixMatch = false;
+        break;
+      }
+    }
+    if (prefixMatch) return cLen === qLen ? 1050 : 1000 - (cLen - qLen);
+  }
+  if (minScore >= 720) return 0;
+  return fuzzyScoreWithLower(q, q0, candidate.toLowerCase(), candidate, minScore);
+}
+
+interface LowerCache {
+  len: number;
+  first: string;
+  last: string;
+  lowered: string[];
+  masks: Int32Array;
+}
+
+const EMPTY_LOWER: LowerCache = {
+  len: 0,
+  first: "",
+  last: "",
+  lowered: [],
+  masks: new Int32Array(0),
+};
+const lowerListCache = new WeakMap<object, LowerCache>();
+
+function getLowered<T>(arr: readonly T[], pick: (item: T) => string): LowerCache {
+  const len = arr.length;
+  if (len === 0) return EMPTY_LOWER;
+  const first = pick(arr[0]);
+  const last = pick(arr[len - 1]);
+  const hit = lowerListCache.get(arr);
+  if (hit !== undefined && hit.len === len && hit.first === first && hit.last === last) {
+    return hit;
+  }
+  const lowered = new Array<string>(len);
+  const masks = new Int32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const low = pick(arr[i]).toLowerCase();
+    lowered[i] = low;
+    masks[i] = charMask(low);
+  }
+  const entry: LowerCache = { len, first, last, lowered, masks };
+  lowerListCache.set(arr, entry);
+  return entry;
+}
+
+interface RefLowerCache {
+  len: number;
+  first: string;
+  last: string;
+  names: string[];
+  nameMasks: Int32Array;
+  syns: (string[] | undefined)[];
+  synMasks: (Int32Array | undefined)[];
+  excluded: Uint8Array;
+}
+
+const refLowerCache = new WeakMap<object, RefLowerCache>();
+
+function isVocabRef(r: RefItem): boolean {
+  const tags = r.tags;
+  if (tags === undefined) return false;
+  for (let i = 0; i < tags.length; i += 1) {
+    const t = tags[i];
+    if (t === "chord" || t === "scale" || t === "sound") return true;
+  }
+  return false;
+}
+
+function getRefLowered(refs: readonly RefItem[]): RefLowerCache {
+  const len = refs.length;
+  const first = len > 0 ? refs[0].name : "";
+  const last = len > 0 ? refs[len - 1].name : "";
+  const hit = refLowerCache.get(refs);
+  if (hit !== undefined && hit.len === len && hit.first === first && hit.last === last) {
+    return hit;
+  }
+  const names = new Array<string>(len);
+  const nameMasks = new Int32Array(len);
+  const syns = new Array<string[] | undefined>(len);
+  const synMasks = new Array<Int32Array | undefined>(len);
+  const excluded = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const r = refs[i];
+    const low = r.name.toLowerCase();
+    names[i] = low;
+    nameMasks[i] = charMask(low);
+    excluded[i] = r.noAutocomplete || isVocabRef(r) ? 1 : 0;
+    if (r.synonyms !== undefined && r.synonyms.length > 0) {
+      const sArr = new Array<string>(r.synonyms.length);
+      const mArr = new Int32Array(r.synonyms.length);
+      for (let j = 0; j < r.synonyms.length; j += 1) {
+        const sl = r.synonyms[j].toLowerCase();
+        sArr[j] = sl;
+        mArr[j] = charMask(sl);
+      }
+      syns[i] = sArr;
+      synMasks[i] = mArr;
+    }
+  }
+  const entry: RefLowerCache = { len, first, last, names, nameMasks, syns, synMasks, excluded };
+  refLowerCache.set(refs, entry);
+  return entry;
+}
+
+/** Fuzzy scores `candidate` against lowercase `query` (higher = better; 0 = no match). */
+export function fuzzyScore(query: string, candidate: string): number {
+  return fuzzyScoreLower(query.toLowerCase(), candidate);
+}
+
+let cachedLocalText = "";
+let cachedLocalResult: { reg: string[]; decl: string[]; all: string[] } = {
+  reg: [],
+  decl: [],
+  all: [],
+};
+
+/** Extracts score-local `register('name', ...)` and un-commented `const/let/function` definitions. */
+function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: string[] } {
+  if (text === cachedLocalText) return cachedLocalResult;
+  const clean =
+    text.includes("//") || text.includes("/*")
+      ? text.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "")
+      : text;
+  const regSeen = new Set<string>();
+  if (clean.includes("register")) {
+    REG_RE.lastIndex = 0;
+    let m = REG_RE.exec(clean);
+    while (m !== null) {
+      regSeen.add(m[1]);
+      m = REG_RE.exec(clean);
+    }
+  }
+  const declSeen = new Set<string>();
+  DECL_RE.lastIndex = 0;
+  let m = DECL_RE.exec(clean);
+  while (m !== null) {
+    if (!regSeen.has(m[1])) declSeen.add(m[1]);
+    m = DECL_RE.exec(clean);
+  }
+  const reg = [...regSeen];
+  const decl = [...declSeen];
+  cachedLocalText = text;
+  cachedLocalResult = { reg, decl, all: decl.length === 0 ? reg : [...reg, ...decl] };
+  return cachedLocalResult;
+}
+
+/** Computes context-aware fuzzy completions at `caret`. */
+export function computeCompletions(
+  text: string,
+  caret: number,
+  catalog: CompletionCatalog,
+  maxItems = 14,
+): CompletionResult | null {
+  const lexCtx = detectCaretContext(text, caret);
+  if (lexCtx === "comment") return null;
+  if (lexCtx !== null) {
+    if (lexCtx.role === null) return null;
+    const strCtx = lexCtx;
+
+    // Find the current atom before caret inside the string
+    const raw = strCtx.strText;
+    const top: TopEntry[] = [];
+    if (strCtx.role === "scale") {
+      // Preserve tonic prefix (e.g. "e2:" or "C#:") and allow multi-word scale names like "minor pentatonic".
+      let atomStart = raw.length;
+      while (atomStart > 0) {
+        const cc = raw.charCodeAt(atomStart - 1);
+        if (
+          cc === 60 ||
+          cc === 62 ||
+          cc === 91 ||
+          cc === 93 ||
+          cc === 40 ||
+          cc === 41 ||
+          cc === 44
+        ) {
+          break;
+        }
+        atomStart -= 1;
+      }
+      while (atomStart < raw.length && isSpaceCode(raw.charCodeAt(atomStart))) atomStart += 1;
+      const token = raw.slice(atomStart);
+      const colon = token.indexOf(":");
+      const tonicPrefix = colon >= 0 ? token.slice(0, colon + 1) : "";
+      const scaleQuery = (colon >= 0 ? token.slice(colon + 1) : token).toLowerCase();
+      const replaceFrom = strCtx.strStart + atomStart + tonicPrefix.length;
+
+      const { lowered, masks } = getLowered(catalog.scales, (sc) => sc.name);
+      const qMask = charMask(scaleQuery);
+      const q0 = scaleQuery.length > 0 ? scaleQuery.charCodeAt(0) : 0;
+      for (let i = 0; i < catalog.scales.length; i += 1) {
+        if ((masks[i] & qMask) !== qMask) continue;
+        const sc = catalog.scales[i];
+        const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
+        const s = fuzzyScoreWithLower(scaleQuery, q0, lowered[i], sc.name, cutoff);
+        if (s > 0 && canEnterTopK(top, maxItems, s, sc.name, true)) {
+          insertTopK(top, maxItems, s, sc.name, true, {
+            label: sc.name,
+            insert: sc.name,
+            kind: "scale",
+            detail: sc.aliases?.length ? sc.aliases.join(", ") : `${sc.semis.length} notes`,
+          });
+        }
+      }
+      return finishTopK(replaceFrom, caret, top);
+    }
+
+    if (strCtx.role === "chord") {
+      let atomStart = raw.length;
+      while (atomStart > 0 && !isAtomSepCode(raw.charCodeAt(atomStart - 1))) atomStart -= 1;
+      const token = raw.slice(atomStart);
+      const rootMatch = ROOT_RE.exec(token);
+      const root = rootMatch ? rootMatch[1] : "";
+      const qualQuery = (rootMatch ? rootMatch[2] : token).toLowerCase();
+      const replaceFrom = strCtx.strStart + atomStart + root.length;
+      const displayRoot = root || "C";
+
+      const { lowered, masks } = getLowered(catalog.chords, (ch) => ch.symbol);
+      const qMask = charMask(qualQuery);
+      const q0 = qualQuery.length > 0 ? qualQuery.charCodeAt(0) : 0;
+      for (let i = 0; i < catalog.chords.length; i += 1) {
+        if (qMask !== 0 && (masks[i] & qMask) !== qMask) continue;
+        const ch = catalog.chords[i];
+        const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
+        const s =
+          qualQuery === ""
+            ? 100 - i * 0.01
+            : fuzzyScoreWithLower(qualQuery, q0, lowered[i], ch.symbol, cutoff);
+        if (s > 0 && canEnterTopK(top, maxItems, s, ch.symbol, false)) {
+          insertTopK(top, maxItems, s, ch.symbol, false, {
+            label: `${displayRoot}${ch.symbol}`,
+            insert: root === "" ? `${displayRoot}${ch.symbol}` : ch.symbol,
+            kind: "chord",
+            detail: `${ch.semis.length} voices`,
+          });
+        }
+      }
+      return finishTopK(replaceFrom, caret, top);
+    }
+
+    // Sound / Bank / Color atom before caret
+    let atomStart = raw.length;
+    while (atomStart > 0 && isSoundCharCode(raw.charCodeAt(atomStart - 1))) atomStart -= 1;
+    const prefix = raw.slice(atomStart).toLowerCase();
+    const replaceFrom = strCtx.strStart + atomStart;
+    const qMask = charMask(prefix);
+    const q0 = prefix.length > 0 ? prefix.charCodeAt(0) : 0;
+
+    if (strCtx.role === "sound") {
+      const { lowered, masks } = getLowered(catalog.sounds, (snd) => snd.name);
+      for (let i = 0; i < catalog.sounds.length; i += 1) {
+        if (qMask !== 0 && (masks[i] & qMask) !== qMask) continue;
+        const snd = catalog.sounds[i];
+        const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
+        if (cutoff >= 720 && lowered[i].charCodeAt(0) !== q0) continue;
+        const s =
+          prefix === "" ? 50 : fuzzyScoreWithLower(prefix, q0, lowered[i], snd.name, cutoff);
+        if (s > 0 && canEnterTopK(top, maxItems, s, snd.name, true)) {
+          insertTopK(top, maxItems, s, snd.name, true, {
+            label: snd.name,
+            insert: snd.name,
+            kind: "sound",
+            detail: snd.kind,
+          });
+        }
+      }
+    } else if (strCtx.role === "bank") {
+      const { lowered, masks } = getLowered(catalog.banks, (b) => b);
+      for (let i = 0; i < catalog.banks.length; i += 1) {
+        if (qMask !== 0 && (masks[i] & qMask) !== qMask) continue;
+        const b = catalog.banks[i];
+        const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
+        const s = prefix === "" ? 50 : fuzzyScoreWithLower(prefix, q0, lowered[i], b, cutoff);
+        if (s > 0 && canEnterTopK(top, maxItems, s, b, true)) {
+          insertTopK(top, maxItems, s, b, true, {
+            label: b,
+            insert: b,
+            kind: "bank",
+            detail: "bank",
+          });
+        }
+      }
+    } else if (strCtx.role === "color") {
+      for (let i = 0; i < COLORS.length; i += 1) {
+        const c = COLORS[i];
+        const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
+        const s = prefix === "" ? 50 : fuzzyScoreWithLower(prefix, q0, c, c, cutoff);
+        if (s > 0 && canEnterTopK(top, maxItems, s, c, true)) {
+          insertTopK(top, maxItems, s, c, true, {
+            label: c,
+            insert: c,
+            kind: "color",
+            detail: "color",
+          });
+        }
+      }
+    }
+
+    return finishTopK(replaceFrom, caret, top);
+  }
+
+  // Code context: identifier / method name before caret
+  let start = caret;
+  while (start > 0 && isWordCode(text.charCodeAt(start - 1))) start -= 1;
+  const prefix = text.slice(start, caret);
+  // Never complete numeric literals or decimal tails (`0.01`, `.5`, `1200`).
+  if (prefix.length > 0 && isDigitCode(prefix.charCodeAt(0))) return null;
+  const afterDot = start > 0 && text.charCodeAt(start - 1) === 46;
+  // A dot immediately after a digit (`0.`) is a decimal point, never a method chain.
+  if (afterDot && start >= 2 && isDigitCode(text.charCodeAt(start - 2))) return null;
+  if (prefix.length < 1 && !afterDot) return null;
+  const qLower = prefix.toLowerCase();
+  const wantUnderscore = qLower.startsWith("_");
+
+  // Match Rustel Studio Landing::Call: insert `name()` with caret inside unless `(` already follows.
+  let after = caret;
+  while (after < text.length && (text.charCodeAt(after) === 32 || text.charCodeAt(after) === 9)) {
+    after += 1;
+  }
+  const hasParen = after < text.length && text.charCodeAt(after) === 40;
+  const makeCodeItem = (
+    name: string,
+    kind: CompletionKind,
+    detail: string,
+    valueOnly = false,
+  ): CompletionItem =>
+    valueOnly || hasParen
+      ? { label: name, insert: name, kind, detail }
+      : { label: name, insert: `${name}()`, cursorBack: 1, kind, detail };
+
+  const seen = new Set<string>();
+  const top: TopEntry[] = [];
+
+  const extracted = extractLocalNames(text);
+  const locals = afterDot ? extracted.reg : extracted.all;
+  if (prefix.length === 0 && afterDot) {
+    for (let i = 0; i < locals.length; i += 1) {
+      const name = locals[i];
+      if (!seen.has(name)) {
+        seen.add(name);
+        const s = 200 - i;
+        if (canEnterTopK(top, maxItems, s, name, true)) {
+          insertTopK(top, maxItems, s, name, true, makeCodeItem(name, "local", "score"));
+        }
+      }
+    }
+    for (let i = 0; i < DOT_DEFAULTS.length; i += 1) {
+      const name = DOT_DEFAULTS[i];
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const s = 120 - i;
+      if (!canEnterTopK(top, maxItems, s, name, true)) continue;
+      const ref = catalog.refByName.get(name);
+      const detail = ref
+        ? ref.summary.length > 52
+          ? `${ref.summary.slice(0, 51)}…`
+          : ref.summary
+        : "method";
+      insertTopK(top, maxItems, s, name, true, makeCodeItem(name, "fn", detail, ref?.valueOnly));
+    }
+    return finishTopK(start, caret, top);
+  }
+
+  // Score-local definitions first
+  const matchQ = wantUnderscore && qLower.length > 1 ? qLower.slice(1) : qLower;
+  const matchQ0 = matchQ.charCodeAt(0);
+  const scoreCode = (candLow: string, candOrig: string, cutoff: number): number => {
+    if (qLower === "_") return 1000;
+    if (wantUnderscore) {
+      return fuzzyScoreWithLower(matchQ, matchQ0, candLow.slice(1), candOrig.slice(1), cutoff);
+    }
+    return fuzzyScoreWithLower(qLower, matchQ0, candLow, candOrig, cutoff);
+  };
+
+  for (let i = 0; i < locals.length; i += 1) {
+    const name = locals[i];
+    if (wantUnderscore && !name.startsWith("_")) continue;
+    const s = scoreCode(name.toLowerCase(), name, 0);
+    if (s > 0 && !seen.has(name)) {
+      seen.add(name);
+      const ls = s + 40;
+      if (canEnterTopK(top, maxItems, ls, name, true)) {
+        insertTopK(top, maxItems, ls, name, true, makeCodeItem(name, "local", "score"));
+      }
+    }
+  }
+
+  // Full Rustel reference functions & synonyms (scales/chords/sounds excluded from code completions)
+  const qMask = charMask(qLower);
+  const refCache = getRefLowered(catalog.refs);
+  const refNames = refCache.names;
+  const refNameMasks = refCache.nameMasks;
+  const refSyns = refCache.syns;
+  const refSynMasks = refCache.synMasks;
+  const refExcluded = refCache.excluded;
+  for (let i = 0; i < catalog.refs.length; i += 1) {
+    if (refExcluded[i] !== 0) continue;
+    const ref = catalog.refs[i];
+    const nameLow = refNames[i];
+    if (!wantUnderscore || nameLow.charCodeAt(0) === 95) {
+      if ((refNameMasks[i] & qMask) === qMask) {
+        const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
+        const firstCode = wantUnderscore ? nameLow.charCodeAt(1) : nameLow.charCodeAt(0);
+        if (qLower === "_" || cutoff < 720 || firstCode === matchQ0) {
+          const rs = scoreCode(nameLow, ref.name, cutoff);
+          if (rs > 0 && canEnterTopK(top, maxItems, rs, ref.name, true) && !seen.has(ref.name)) {
+            seen.add(ref.name);
+            const detail = ref.summary.length > 52 ? `${ref.summary.slice(0, 51)}…` : ref.summary;
+            insertTopK(
+              top,
+              maxItems,
+              rs,
+              ref.name,
+              true,
+              makeCodeItem(ref.name, "fn", detail, ref.valueOnly),
+            );
+          }
+        }
+      }
+    }
+    const syns = ref.synonyms;
+    const synsLower = refSyns[i];
+    const sMasks = refSynMasks[i];
+    if (syns !== undefined && synsLower !== undefined && sMasks !== undefined) {
+      for (let j = 0; j < syns.length; j += 1) {
+        const synLow = synsLower[j];
+        if (wantUnderscore && synLow.charCodeAt(0) !== 95) continue;
+        if ((sMasks[j] & qMask) !== qMask) continue;
+        const synCutoff = top.length >= maxItems ? top[maxItems - 1].score + 5 : 0;
+        const synFirst = wantUnderscore ? synLow.charCodeAt(1) : synLow.charCodeAt(0);
+        if (qLower !== "_" && synCutoff >= 720 && synFirst !== matchQ0) continue;
+        const syn = syns[j];
+        const s = scoreCode(synLow, syn, synCutoff);
+        if (s > 0) {
+          const adj = s - 5;
+          if (canEnterTopK(top, maxItems, adj, syn, true) && !seen.has(syn)) {
+            seen.add(syn);
+            insertTopK(
+              top,
+              maxItems,
+              adj,
+              syn,
+              true,
+              makeCodeItem(syn, "fn", `alias of ${ref.name}`, ref.valueOnly),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return finishTopK(start, caret, top);
+}
+
+function lookupRefEntry(name: string, refByName: ReadonlyMap<string, RefItem>): RefItem | null {
+  const direct = refByName.get(name);
+  if (direct !== undefined && !isVocabRef(direct)) return direct;
+  const low = name.toLowerCase();
+  if (low !== name) {
+    const ci = refByName.get(low);
+    if (ci !== undefined && !isVocabRef(ci)) return ci;
+  }
+  return null;
+}
+
+/** Resolves the RefItem for the function under `offset` OR the enclosing call `callee(...)`.
+ * Matches Rustel Studio Ctrl+D: works directly on a callee/value AND anywhere inside call arguments. */
+export function resolveDocTarget(
+  text: string,
+  offset: number,
+  refByName: ReadonlyMap<string, RefItem>,
+): RefItem | null {
+  if (refByName.size === 0 || offset < 0 || offset > text.length) return null;
+  const lexCtx = detectCaretContext(text, offset);
+  if (lexCtx === "comment") return null;
+
+  // 1. Direct identifier touching caret (only in code context, not inside a quoted string).
+  if (lexCtx === null) {
+    let a = offset;
+    let b = offset;
+    while (a > 0 && isWordCode(text.charCodeAt(a - 1))) a -= 1;
+    while (b < text.length && isWordCode(text.charCodeAt(b))) b += 1;
+    if (b > a && !isDigitCode(text.charCodeAt(a))) {
+      const hit = lookupRefEntry(text.slice(a, b), refByName);
+      if (hit !== null) return hit;
+    }
+  }
+
+  // 2. Scan forward from 0..offset tracking strings/comments/parens to find all open enclosing calls.
+  // Innermost known reference callee wins (handles nested calls like `.lpf(slider(800, ...))` and multiline chains).
+  const limit = Math.min(offset, text.length);
+  const openCalls: string[] = [];
+  let quote = 0;
+  for (let i = 0; i < limit; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === 92) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote || (ch === 10 && quote !== 96)) quote = 0;
+      continue;
+    }
+    if (ch === 47) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = text.indexOf("\n", i + 2);
+        if (nl < 0) break;
+        i = nl;
+        continue;
+      }
+      if (next === 42) {
+        const end = text.indexOf("*/", i + 2);
+        if (end < 0) break;
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      quote = ch;
+      continue;
+    }
+    if (ch === 40) {
+      let end = i;
+      while (end > 0 && isSpaceCode(text.charCodeAt(end - 1))) end -= 1;
+      let start = end;
+      while (start > 0 && isWordCode(text.charCodeAt(start - 1))) start -= 1;
+      openCalls.push(
+        end > start && !isDigitCode(text.charCodeAt(start)) ? text.slice(start, end) : "",
+      );
+    } else if (ch === 41) {
+      if (openCalls.length > 0) openCalls.pop();
+    }
+  }
+
+  for (let k = openCalls.length - 1; k >= 0; k -= 1) {
+    const callee = openCalls[k];
+    if (callee === "") continue;
+    const hit = lookupRefEntry(callee, refByName);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+/** Looks up signature/doc text for the identifier at `offset` or its enclosing call. */
+export function lookupSignatureDoc(
+  text: string,
+  offset: number,
+  refByName: ReadonlyMap<string, RefItem>,
+): string | null {
+  const item = resolveDocTarget(text, offset, refByName);
+  if (item === null) return null;
+  if (item.valueOnly) return `${item.name} — ${item.summary}`;
+  const names = item.params ?? item.paramDocs?.map((p) => p.name);
+  const params = names?.length ? `(${names.join(", ")})` : "()";
+  return `${item.name}${params} — ${item.summary}`;
+}

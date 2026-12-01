@@ -60,7 +60,7 @@ fn subcontrol(kind: &str, key: &str) -> String {
 /// A value as a property key of an object.
 fn property_key(value: &Value) -> String {
     match materialize_js_value(value) {
-        Value::Str(value) => value,
+        Value::Str(value) => value.to_string(),
         Value::F64(value) => Value::F64(value).show(),
         Value::Bool(value) => value.to_string(),
         Value::Null => "null".into(),
@@ -75,7 +75,7 @@ fn canonical_control(value: &Value) -> Value {
             default_control_registry()
                 .canonical_name(&value)
                 .unwrap_or(&value)
-                .to_owned(),
+                .into(),
         ),
         value => value,
     }
@@ -83,11 +83,11 @@ fn canonical_control(value: &Value) -> Value {
 
 fn append(left: &Value, right: &Value) -> Value {
     let mut values = match materialize_js_value(left) {
-        Value::List(values) => values,
+        Value::List(values) => values.to_vec(),
         value => vec![value],
     };
     values.push(materialize_js_value(right));
-    Value::List(values)
+    Value::List(values.into())
 }
 
 fn apply_setting(
@@ -97,7 +97,7 @@ fn apply_setting(
     key: &str,
     default: &Mutex<Option<Value>>,
 ) -> Value {
-    let Value::List(mut pair) = materialize_js_value(pair) else {
+    let Value::List(pair) = materialize_js_value(pair) else {
         rustel_core::signal_query_error(|| "invalid modulator state".into());
         return Value::Undefined;
     };
@@ -105,14 +105,14 @@ fn apply_setting(
         rustel_core::signal_query_error(|| "invalid modulator state".into());
         return Value::Undefined;
     }
-    let mut controls = match pair.remove(0) {
+    let mut controls = match pair[0].clone() {
         Value::Object(controls) => controls,
         _ => {
             rustel_core::signal_query_error(|| "modulate expects object-valued haps".into());
             return Value::Undefined;
         }
     };
-    let mut id = pair.remove(0);
+    let mut id = pair[1].clone();
     // The control a modulator without a `control` setting points at: the last
     // control of the value.
     let default_value = {
@@ -128,7 +128,7 @@ fn apply_setting(
                         default_control_registry()
                             .canonical_name(name)
                             .unwrap_or(name)
-                            .to_owned(),
+                            .into(),
                     )
                 })
                 .unwrap_or(Value::Undefined);
@@ -140,7 +140,7 @@ fn apply_setting(
                     .into_iter()
                     .rfind(|(name, _)| *name != "__ids")
             {
-                value = Value::Str(format!("{control}_{last}"));
+                value = Value::Str(format!("{control}_{last}").into());
             }
             *stored = Some(value);
         }
@@ -173,7 +173,7 @@ fn apply_setting(
     }
     modulator.insert(id_key, Value::Object(entry));
     controls.insert(kind.into(), Value::Object(modulator));
-    Value::List(vec![Value::Object(controls), id])
+    Value::List(vec![Value::Object(controls), id].into())
 }
 
 /// `install_modulator`: the settings are the members of `config`, in order,
@@ -196,7 +196,7 @@ fn install(
     }
     let default = Arc::new(Mutex::new(None));
     let mut output = receiver
-        .fmap(|value| Value::List(vec![value.clone()]))
+        .fmap(|value| Value::List(vec![value.clone()].into()))
         .app_left_with(id, append);
     for (raw_key, value) in entries {
         let key = subcontrol(kind, &raw_key);

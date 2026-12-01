@@ -5,7 +5,7 @@
 
 use rustel_core::ops::PatOps;
 use rustel_core::reference::ReferenceEntry;
-use rustel_core::register::{CombinatorFn, DeclaredIn, JoinKind, Registration};
+use rustel_core::register::{CombinatorFn, DeclaredIn, FunctionArgument, JoinKind, Registration};
 use rustel_core::value::FunctionRef;
 use rustel_core::{Pattern, Value, native_combinator};
 use rustel_fraction::Fraction;
@@ -31,7 +31,7 @@ impl Callable {
     }
 
     pub fn takes_function(&self) -> bool {
-        matches!(self, Callable::Registered(registration) if registration.takes_function)
+        matches!(self, Callable::Registered(registration) if registration.takes_function())
     }
 
     /// Apply to the leading arguments as patterns and the receiver.
@@ -93,7 +93,11 @@ fn registration(
         names: names.iter().map(|name| Arc::from(*name)).collect(),
         reference: BLANK,
         declared_in: DeclaredIn::PatternModule,
-        takes_function,
+        function_argument: if takes_function {
+            FunctionArgument::Transformer
+        } else {
+            FunctionArgument::None
+        },
         arity,
         patternify: true,
         preserve_steps: false,
@@ -160,6 +164,21 @@ pub fn registrations() -> Vec<Extra> {
             "scrub",
             2,
             Arc::new(|p| rustel_core::combinators::scrub(&p[1], &p[0])),
+        ),
+        body(
+            "isobite",
+            2,
+            Arc::new(|p| rustel_core::combinators::isobite(&p[1], &p[0])),
+        ),
+        body(
+            "cyclestruct",
+            2,
+            Arc::new(|p| rustel_core::combinators::isobite(&p[1], &p[0])),
+        ),
+        body(
+            "cycleStruct",
+            2,
+            Arc::new(|p| rustel_core::combinators::isobite(&p[1], &p[0])),
         ),
         registered(
             &["chunkInto", "chunkinto"],

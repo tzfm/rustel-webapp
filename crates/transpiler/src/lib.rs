@@ -82,21 +82,24 @@ pub extern "C" fn tp_scratch(bytes: u32) -> *mut u8 {
 /// ```
 #[unsafe(no_mangle)]
 pub extern "C" fn tp_transpile(bytes: u32) -> u32 {
-    let text = SCRATCH.with_borrow(|scratch| {
-        let bytes = scratch.get(..bytes as usize)?;
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
-    });
-    let Some(text) = text else {
-        RESULT.with_borrow_mut(String::clear);
-        LINE_MAP.with_borrow_mut(|map| *map = None);
-        return FAILED;
-    };
-    let run = rustel_transpiler::on_caller_stack(|| wire::run(&text));
-    let json = wire::encode(&run);
-    LINE_MAP.with_borrow_mut(|map| *map = Some(run.output.line_map));
-    RESULT.with_borrow_mut(|result| {
-        *result = json;
-        result.len() as u32
+    SCRATCH.with_borrow(|scratch| {
+        let Some(slice) = scratch.get(..bytes as usize) else {
+            RESULT.with_borrow_mut(String::clear);
+            LINE_MAP.with_borrow_mut(|map| *map = None);
+            return FAILED;
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            RESULT.with_borrow_mut(String::clear);
+            LINE_MAP.with_borrow_mut(|map| *map = None);
+            return FAILED;
+        };
+        let run = rustel_transpiler::on_caller_stack(|| wire::run(text));
+        let len = RESULT.with_borrow_mut(|result| {
+            wire::encode_into(&run, result);
+            result.len() as u32
+        });
+        LINE_MAP.with_borrow_mut(|map| *map = Some(run.output.line_map));
+        len
     })
 }
 

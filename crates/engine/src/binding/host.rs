@@ -71,13 +71,15 @@ pub fn refusal() -> Option<String> {
     REFUSAL.with_borrow(Clone::clone)
 }
 
-/// Forgets the refusal of the score before.
+/// Forgets the refusal of the score before and advances the score generation.
 pub fn begin_score() {
     REFUSAL.with_borrow_mut(Option::take);
+    SCORE_GEN.set(SCORE_GEN.get().wrapping_add(1));
 }
 
 thread_local! {
     static REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static SCORE_GEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl CallbackHost for WebHost {
@@ -88,7 +90,7 @@ impl CallbackHost for WebHost {
 
     fn call_pattern(&self, id: CallbackId, pattern: Pattern) -> Result<Pattern, String> {
         let answer = cross(KIND_PATTERN, id, |writer, table| {
-            writer.pattern(table.insert(pattern))
+            writer.push_pattern(pattern, table)
         })?;
         match answer {
             Arg::Pattern(pattern) => Ok(pattern),
@@ -117,7 +119,7 @@ impl CallbackHost for WebHost {
                 writer.value(value, table)?;
             }
             match patterns {
-                Some(pattern) => writer.pattern(table.insert(pattern)),
+                Some(pattern) => writer.push_pattern(pattern, table),
                 None => Ok(()),
             }
         })?;
@@ -128,6 +130,9 @@ impl CallbackHost for WebHost {
     }
 
     fn call_ref(&self, id: CallbackId) -> Result<Pattern, String> {
+        if let Some(pattern) = crate::sliders::read_pattern(id) {
+            return Ok(pattern);
+        }
         refuse(id, "a reference accessor")
     }
 
@@ -158,7 +163,7 @@ impl CallbackHost for WebHost {
         for (pattern, index) in patterns {
             returned.push(cross(KIND_BODY, id, |writer, table| {
                 writer.list(2)?;
-                writer.pattern(table.insert(pattern))?;
+                writer.push_pattern(pattern, table)?;
                 writer.number(index as f64)
             })?);
         }
@@ -269,7 +274,11 @@ fn cross(
             ATOMS.with_borrow_mut(|atoms| {
                 TABLE.with_borrow_mut(|table| {
                     let mut writer = Writer::new(cells, atoms);
-                    write(&mut writer, table).map(|()| (tape, writer.cells()))
+                    let res = write(&mut writer, table);
+                    if res.is_err() {
+                        writer.rollback(table);
+                    }
+                    res.map(|()| (tape, writer.cells()))
                 })
             })
         })
@@ -304,21 +313,60 @@ pub fn failed(message: impl Into<String>) -> u32 {
 /// with the pattern of the call as receiver. The ids of score functions stay below.
 pub const BODY_BASE: usize = 1 << 30;
 
+#[derive(Default)]
+struct BodyStore {
+    slots: Vec<Option<(u32, u32, Pattern)>>,
+    free: Vec<usize>,
+    live: u32,
+}
+
 thread_local! {
-    static BODIES: std::cell::RefCell<Vec<(u32, Pattern)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BODIES: std::cell::RefCell<BodyStore> = std::cell::RefCell::new(BodyStore::default());
 }
 
 /// Keep a registered body for a later query and return its id.
 pub fn keep_body(function: u32, receiver: Pattern) -> CallbackId {
-    BODIES.with_borrow_mut(|bodies| {
-        bodies.push((function, receiver));
-        BODY_BASE + bodies.len() - 1
+    let generation = SCORE_GEN.get();
+    BODIES.with_borrow_mut(|store| {
+        let entry = Some((generation, function, receiver));
+        store.live = store.live.saturating_add(1);
+        if let Some(index) = store.free.pop() {
+            store.slots[index] = entry;
+            BODY_BASE + index
+        } else {
+            store.slots.push(entry);
+            BODY_BASE + store.slots.len() - 1
+        }
     })
 }
 
 fn body_at(id: CallbackId) -> Option<(u32, Pattern)> {
     let at = id.checked_sub(BODY_BASE)?;
-    BODIES.with_borrow(|bodies| bodies.get(at).cloned())
+    BODIES.with_borrow(|store| {
+        store
+            .slots
+            .get(at)?
+            .as_ref()
+            .map(|(_, function, receiver)| (*function, receiver.clone()))
+    })
+}
+
+/// Releases every registered body allocated in `generation`, returning its slot to the free list.
+pub fn reclaim_gen(generation: u32) {
+    BODIES.with_borrow_mut(|store| {
+        for (index, slot) in store.slots.iter_mut().enumerate() {
+            if matches!(slot, Some((g, _, _)) if *g == generation) {
+                *slot = None;
+                store.free.push(index);
+                store.live = store.live.saturating_sub(1);
+            }
+        }
+    });
+}
+
+/// Number of live registered bodies retained for pattern queries.
+pub fn live_bodies() -> u32 {
+    BODIES.with_borrow(|store| store.live)
 }
 
 /// One argument of a call of a score function: a value or a pattern.
@@ -337,7 +385,7 @@ pub fn call_body(function: u32, items: &[Item]) -> Result<Arg, String> {
             for item in items {
                 match item {
                     Item::Value(value) => writer.value(value, table)?,
-                    Item::Pattern(pattern) => writer.pattern(table.insert((*pattern).clone()))?,
+                    Item::Pattern(pattern) => writer.push_pattern((*pattern).clone(), table)?,
                 }
             }
             Ok(())

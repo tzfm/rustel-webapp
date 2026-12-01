@@ -3,7 +3,14 @@
   <head>
     <meta charset="utf-8">
     <title>rustel engine</title>
+    <link rel="stylesheet" href="frame.css">
+    <link rel="preload" href="engine.wasm" as="fetch" crossorigin>
+    <link rel="preload" href="dsp.wasm" as="fetch" crossorigin>
+    <link rel="preload" href="transpiler.wasm" as="fetch" crossorigin>
+    <link rel="modulepreload" href="worklet.js">
     <script type="module" src="frame.js"></script>
   </head>
-  <body></body>
+  <body>
+    <button id="unlock" type="button" aria-label="Start audio">▶ tap to enable audio</button>
+  </body>
 </html>

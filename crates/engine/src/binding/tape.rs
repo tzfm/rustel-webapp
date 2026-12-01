@@ -42,6 +42,7 @@ use rustel_core::{Hap, OrderedMap, Pattern, State, TimeSpan, Value};
 use rustel_fraction::Fraction;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 pub const UNDEFINED: u8 = 0;
 pub const NULL: u8 = 1;
@@ -141,8 +142,8 @@ impl Hasher for Fnv {
 /// The two-way string table. An atom is an index into `names`.
 #[derive(Default)]
 pub struct Atoms {
-    names: Vec<Box<str>>,
-    ids: HashMap<Box<str>, u32, BuildHasherDefault<Fnv>>,
+    names: Vec<Rc<str>>,
+    ids: HashMap<Rc<str>, u32, BuildHasherDefault<Fnv>>,
 }
 
 impl Atoms {
@@ -151,13 +152,18 @@ impl Atoms {
             return *atom;
         }
         let atom = self.names.len() as u32;
-        self.names.push(text.into());
-        self.ids.insert(text.into(), atom);
+        let shared: Rc<str> = Rc::from(text);
+        self.names.push(Rc::clone(&shared));
+        self.ids.insert(shared, atom);
         atom
     }
 
     pub fn name(&self, atom: u32) -> Option<&str> {
         self.names.get(atom as usize).map(|name| &**name)
+    }
+
+    pub fn name_rc(&self, atom: u32) -> Option<Rc<str>> {
+        self.names.get(atom as usize).map(Rc::clone)
     }
 
     fn text(&self, atom: u32) -> Result<&str, String> {
@@ -171,6 +177,39 @@ impl Atoms {
 
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
+    }
+
+    /// Packs atoms `from..self.len()` into `out` for single-call host sync.
+    /// Format `0` is NUL-delimited UTF-8 when no atom contains NUL (fast path);
+    /// format `1` is length-prefixed `[u32 LE byte_len, bytes...]` otherwise.
+    pub fn pack_names_from(&self, from: usize, out: &mut Vec<u8>) -> u32 {
+        out.clear();
+        let Some(slice) = self.names.get(from..) else {
+            return 0;
+        };
+        if slice.is_empty() {
+            return 0;
+        }
+        let has_nul = slice.iter().any(|s| s.as_bytes().contains(&0));
+        if !has_nul {
+            let total: usize = 1 + slice.iter().map(|s| s.len() + 1).sum::<usize>();
+            out.reserve(total);
+            out.push(0);
+            for (i, s) in slice.iter().enumerate() {
+                if i > 0 {
+                    out.push(0);
+                }
+                out.extend_from_slice(s.as_bytes());
+            }
+        } else {
+            out.push(1);
+            for s in slice {
+                let b = s.as_bytes();
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+        }
+        out.len() as u32
     }
 }
 
@@ -499,6 +538,30 @@ impl<'a> Writer<'a> {
         self.push(Cell::new(PATTERN, words(handle, 0)))
     }
 
+    /// Inserts `pattern` into `table` only if a tape slot is available, preventing handle leaks.
+    pub fn push_pattern(&mut self, pattern: Pattern, table: &mut Table) -> Result<(), String> {
+        if self.at >= self.tape.len() {
+            return Err("value is larger than the tape".into());
+        }
+        let handle = table.insert(pattern);
+        self.push(Cell::new(PATTERN, words(handle, 0)))
+    }
+
+    /// Frees any pattern handles placed onto the tape during an aborted write.
+    pub fn rollback(&self, table: &mut Table) {
+        for cell in &self.tape[..self.at] {
+            if cell.tag == PATTERN {
+                let handle = u32::from_le_bytes([
+                    cell.payload[0],
+                    cell.payload[1],
+                    cell.payload[2],
+                    cell.payload[3],
+                ]);
+                table.free(handle);
+            }
+        }
+    }
+
     /// An exact fraction. A part past 64 bits crosses as text.
     pub fn fraction(&mut self, fraction: Fraction) -> Result<(), String> {
         let (numer, denom) = (fraction.numer(), fraction.denom());
@@ -521,52 +584,124 @@ impl<'a> Writer<'a> {
         self.fraction(span.end)
     }
 
-    /// A hap with the context of the engine.
+    /// A hap with the context of the engine, written directly onto the tape with
+    /// zero intermediate `Value`/`OrderedMap`/`Vec` allocations.
     ///
     /// Source: `callback_hap` and `hap_context_to_js` (`value.rs`).
     pub fn hap(&mut self, hap: &Hap, table: &mut Table) -> Result<(), String> {
+        self.hap_at(hap, table, 0)
+    }
+
+    fn hap_at(&mut self, hap: &Hap, table: &mut Table, depth: u32) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err("value nests too deep for the tape".into());
+        }
         self.push(Cell::new(HAP, words(5, 0)))?;
-        match hap.whole {
+        match hap.whole() {
             Some(whole) => self.span(whole)?,
             None => self.push(Cell::new(UNDEFINED, [0; 8]))?,
         }
-        self.span(hap.part)?;
-        self.value(&hap.value, table)?;
-        let mut context = vec![(
-            "locations".to_owned(),
-            Value::List(
-                hap.context
-                    .iter()
-                    .map(|(start, end)| {
-                        Value::object([
-                            ("start".to_owned(), Value::F64(*start as f64)),
-                            ("end".to_owned(), Value::F64(*end as f64)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        )];
+        self.span(hap.part())?;
+        self.put(&hap.value, table, 0, 0, depth + 1)?;
+
+        let ctx_head = self.at;
+        self.push(Cell::default())?;
+        let mut ctx_count = 1_u32;
+
+        let loc_key = self.atoms.intern("locations");
+        self.push(Cell {
+            tag: LIST,
+            flags: KEYED,
+            pad: 0,
+            key: loc_key,
+            payload: words(hap.context.len() as u32, 0),
+        })?;
+        if !hap.context.is_empty() {
+            let start_key = self.atoms.intern("start");
+            let end_key = self.atoms.intern("end");
+            for (start, end) in hap.context.iter() {
+                self.push(Cell::new(OBJECT, words(2, 0)))?;
+                self.push(Cell {
+                    tag: F64,
+                    flags: KEYED,
+                    pad: 0,
+                    key: start_key,
+                    payload: (start as f64).to_le_bytes(),
+                })?;
+                self.push(Cell {
+                    tag: F64,
+                    flags: KEYED,
+                    pad: 0,
+                    key: end_key,
+                    payload: (end as f64).to_le_bytes(),
+                })?;
+            }
+        }
         if let Some(size) = hap.edo_size_context() {
-            context.push(("edoSize".to_owned(), Value::F64(size)));
+            let key = self.atoms.intern("edoSize");
+            self.push(Cell {
+                tag: F64,
+                flags: KEYED,
+                pad: 0,
+                key,
+                payload: size.to_le_bytes(),
+            })?;
+            ctx_count += 1;
         }
         if let Some(tags) = hap.tags_context() {
-            let tags = tags.iter().map(|tag| Value::Str(tag.to_string())).collect();
-            context.push(("tags".to_owned(), Value::List(tags)));
+            let key = self.atoms.intern("tags");
+            self.push(Cell {
+                tag: LIST,
+                flags: KEYED,
+                pad: 0,
+                key,
+                payload: words(tags.len() as u32, 0),
+            })?;
+            for tag in tags.iter() {
+                let atom = self.atoms.intern(tag.as_ref());
+                self.push(Cell::new(STR, words(atom, 0)))?;
+            }
+            ctx_count += 1;
         }
         if let Some(definition) = hap.scale_definition_context() {
-            context.push(("scaleDefinition".to_owned(), definition.clone()));
+            let key = self.atoms.intern("scaleDefinition");
+            self.put(definition, table, KEYED, key, depth + 1)?;
+            ctx_count += 1;
         }
         if let Some(line) = hap.log_line() {
-            context.push(("logLine".to_owned(), Value::Str(line.to_owned())));
+            let key = self.atoms.intern("logLine");
+            let atom = self.atoms.intern(line);
+            self.push(Cell {
+                tag: STR,
+                flags: KEYED,
+                pad: 0,
+                key,
+                payload: words(atom, 0),
+            })?;
+            ctx_count += 1;
         }
-        self.value(&Value::object(context), table)?;
+        self.tape[ctx_head] = Cell::new(OBJECT, words(ctx_count, 0));
         self.boolean(false)
     }
 
     pub fn state(&mut self, state: &State, table: &mut Table) -> Result<(), String> {
+        self.state_at(state, table, 0)
+    }
+
+    fn state_at(&mut self, state: &State, table: &mut Table, depth: u32) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err("value nests too deep for the tape".into());
+        }
         self.push(Cell::new(STATE, words(2, 0)))?;
         self.span(state.span)?;
-        self.value(&Value::Object(state.controls.clone()), table)
+        let head = self.at;
+        self.push(Cell::default())?;
+        for (name, member) in state.controls.iter() {
+            let atom = self.atoms.intern(name);
+            self.put(member, table, KEYED, atom, depth + 1)?;
+        }
+        self.tape[head] = Cell::new(OBJECT, words(state.controls.len() as u32, 0));
+        Ok(())
     }
 
     /// A list head. The caller writes `count` children next.
@@ -577,16 +712,25 @@ impl<'a> Writer<'a> {
     /// Write a value read off the tape, for the echo check of the host codec.
     /// A pattern gets a new handle in `table`.
     pub fn arg(&mut self, arg: &Arg, table: &mut Table) -> Result<(), String> {
+        self.arg_at(arg, table, 0)
+    }
+
+    fn arg_at(&mut self, arg: &Arg, table: &mut Table, depth: u32) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err("value nests too deep for the tape".into());
+        }
         match arg {
             Arg::Undefined => self.push(Cell::new(UNDEFINED, [0; 8])),
             Arg::Null => self.push(Cell::new(NULL, [0; 8])),
             Arg::Bool(flag) => self.boolean(*flag),
             Arg::Num(number) => self.number(*number),
             Arg::Str(text) => self.text(text),
-            Arg::Pattern(pattern) => self.pattern(table.insert(pattern.clone())),
+            Arg::Pattern(pattern) => self.push_pattern(pattern.clone(), table),
             Arg::List(items) => {
                 self.list(items.len())?;
-                items.iter().try_for_each(|item| self.arg(item, table))
+                items
+                    .iter()
+                    .try_for_each(|item| self.arg_at(item, table, depth + 1))
             }
             Arg::Object(members) => {
                 let head = self.at;
@@ -594,7 +738,7 @@ impl<'a> Writer<'a> {
                 for (name, member) in members {
                     let key = self.atoms.intern(name);
                     let child = self.at;
-                    self.arg(member, table)?;
+                    self.arg_at(member, table, depth + 1)?;
                     self.tape[child].flags |= KEYED;
                     self.tape[child].key = key;
                 }
@@ -610,14 +754,14 @@ impl<'a> Writer<'a> {
                     None => self.push(Cell::new(UNDEFINED, [0; 8]))?,
                 }
                 self.span(hap.part)?;
-                self.arg(&hap.value, table)?;
-                self.arg(&hap.context, table)?;
+                self.arg_at(&hap.value, table, depth + 1)?;
+                self.arg_at(&hap.context, table, depth + 1)?;
                 self.boolean(false)
             }
             Arg::State(state) => {
                 self.push(Cell::new(STATE, words(2, 0)))?;
                 self.span(state.span)?;
-                self.arg(&state.controls, table)
+                self.arg_at(&state.controls, table, depth + 1)
             }
             Arg::Func(Func {
                 id,
@@ -629,7 +773,9 @@ impl<'a> Writer<'a> {
             }) => {
                 self.push(Cell::new(REF, words(*id, bound.len() as u32 + 1)))?;
                 self.text(name)?;
-                bound.iter().try_for_each(|item| self.arg(item, table))
+                bound
+                    .iter()
+                    .try_for_each(|item| self.arg_at(item, table, depth + 1))
             }
         }
     }
@@ -660,7 +806,7 @@ impl<'a> Writer<'a> {
             Value::F64(number) => (F64, number.to_le_bytes()),
             Value::Str(text) => (STR, words(self.atoms.intern(text), 0)),
             Value::List(items) => {
-                for item in items {
+                for item in items.iter() {
                     self.put(item, table, 0, 0, depth + 1)?;
                 }
                 (LIST, words(items.len() as u32, 0))
@@ -672,7 +818,12 @@ impl<'a> Writer<'a> {
                 }
                 (OBJECT, words(members.len() as u32, 0))
             }
-            Value::Pattern(inner) => (PATTERN, words(table.insert(inner.pattern().clone()), 0)),
+            Value::Pattern(inner) => {
+                if self.at >= self.tape.len() {
+                    return Err("value is larger than the tape".into());
+                }
+                (PATTERN, words(table.insert(inner.pattern().clone()), 0))
+            }
             // A function with a callback id is the function of the host. A
             // native function has none, and the host sees its name.
             Value::Function(function) => match function.callback_id() {
@@ -681,7 +832,7 @@ impl<'a> Writer<'a> {
             },
             Value::Haps(haps) => {
                 for hap in haps.as_slice() {
-                    self.hap(hap, table)?;
+                    self.hap_at(hap, table, depth + 1)?;
                 }
                 (LIST, words(haps.as_slice().len() as u32, 0))
             }
@@ -708,10 +859,14 @@ pub fn to_value(arg: &Arg, identity: &mut u64) -> Value {
         Arg::Null => Value::Null,
         Arg::Bool(flag) => Value::Bool(*flag),
         Arg::Num(number) => Value::F64(*number),
-        Arg::Str(text) => Value::Str(text.clone()),
-        Arg::List(items) => {
-            Value::List(items.iter().map(|item| to_value(item, identity)).collect())
-        }
+        Arg::Str(text) => Value::Str(text.as_str().into()),
+        Arg::List(items) => Value::List(
+            items
+                .iter()
+                .map(|item| to_value(item, identity))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
         Arg::Object(members) => {
             let mut map = OrderedMap::new();
             for (name, member) in members {
@@ -726,7 +881,9 @@ pub fn to_value(arg: &Arg, identity: &mut u64) -> Value {
                 pattern.clone(),
             )))
         }
-        Arg::Func(func) => Value::Function(rustel_core::value::FunctionRef::js(func.id as usize)),
+        Arg::Func(func) => Value::Function(std::sync::Arc::new(
+            rustel_core::value::FunctionRef::js(func.id as usize),
+        )),
         // A fraction in a value is its number, as a fraction which reaches a
         // registry name is. The exact value stays on the objects.
         Arg::Frac(fraction) => Value::F64(fraction.to_f64()),

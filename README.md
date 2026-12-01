@@ -2,9 +2,6 @@
 
 rustel in your browser. Type a score, press Ctrl+Enter, hear the pattern.
 
-It's still early but here is a screenshot of what it looks like so far:
-![The editor with a score](docs/screenshot.png)
-
 A score is JavaScript of the pattern language. Edit the score while the sound
 runs and press Ctrl+Enter again. The new pattern takes over 8 ms later and
 keeps the beat.
@@ -16,60 +13,77 @@ note("c3 e3 g3 c4").s("sawtooth")
 
 The engine is [rustel](https://github.com/tzfm/rustel), compiled to
 WebAssembly. No server makes the sound. Your browser runs the pattern engine in
-a Worker and the synth in an AudioWorklet. The first load is about 1 MB.
+a Worker and the synth in an AudioWorklet. The built page ships zero runtime
+npm packages.
 
 ## Try the page
 
-You need Node 24, Rust 1.98.1 with the `wasm32-unknown-unknown` target, and
-Firefox.
+You need Node 24, Rust 1.100.0 with the `wasm32-unknown-unknown` target, and
+Firefox or Chrome.
 
 ```sh
 npm ci --ignore-scripts
 node scripts/dev.ts
 ```
 
-Open `http://127.0.0.1:8080/` in Firefox. Chrome plays too.
+Open `http://127.0.0.1:8080/` in Firefox or Chrome.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| Ctrl+Enter or Cmd+Enter | Play the score, or replace the sound while the score plays |
-| Ctrl+. or Cmd+. | Stop |
+| Ctrl+Enter, Cmd+Enter, or Alt+Enter | Play the score, or replace the sound while the score plays |
+| Ctrl+., Cmd+., or Alt+. | Stop |
+| Ctrl+Space | Open autocomplete |
+| Ctrl+/ or Cmd+/ | Toggle line comment |
 | Tab, Shift+Tab | Indent and dedent by two spaces |
 | Escape, then Tab | Leave the editor |
 
-## What works today
+Toggle Vim mode from the toolbar or type `:w`, `:stop`, `:bpm 120`, `:cps 0.5`,
+`:theme nord`, `:viz spectrum`, `:share`, or `:export 8` in command mode.
 
-- Scores with the pattern functions of the engine, `register`, and your own
-  functions inside a pattern.
-- The built-in waveforms (`sine`, `sawtooth`, `square`, `triangle`) and one
-  sample, `bd`.
-- 1,472 of the 1,479 test scores of the engine give the same events as native
-  rustel.
-- A score runs in a sandbox: a frame on a second site, and a Worker with no
-  network and no storage.
-- A score which hangs does not stop the music. A standby Worker takes over
-  after about 1 s and plays the last good score.
+## Features
 
-Not yet: other samples, reverb, visuals, MIDI, named scales.
-[Issue 1](https://github.com/tzfm/rustel-webapp/issues/1) lists the next
-steps.
+- Full rustel v0.1.10 pattern engine with `register`, callbacks, modulators,
+  supersaw, 8-operator FM, wavetables, ZzFX, bytebeat, and speech synthesis.
+- Zero-dependency shadow-DOM code editor with syntax highlighting, active
+  mini-notation highlights, bracket matching, autocomplete, undo and redo, and
+  Vim modal editing.
+- On-demand HTTPS sample packs (`samples(...)`, default drum banks) and local
+  drag-and-drop audio files with a strict 16 MiB LRU memory cap.
+- Partitioned FFT convolution reverb (`room`, `roomsize`, `roomfade`, `roomlp`,
+  `roomdim`) generated on demand outside the audio callback hot path.
+- Lazy-loaded Tune.js microtonal scale table (3,304 scales in `scales.json.gz`,
+  fetched only when a score calls `tune(...)`).
+- Interactive live sliders (`slider(...)`) with 5 ms click-free DSP ramping over
+  a lock-free SharedArrayBuffer ring.
+- Seven Canvas 2D visualizers (`pianoroll`, `punchcard`, `scope`, `spectrum`,
+  `spiral`, `pitchwheel`, `wordfall`) in docked or translucent backdrop mode.
+- 16-orbit mixer with live VU meters, mute, solo, and master gain.
+- Web MIDI output (`.midi()`) and CC input (`midin()`).
+- Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
+  examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
+- 1,479 of the 1,496 test scores of the engine match native rustel.
+- Cross-origin sandbox with Worker CSP `default-src 'none'`, global lockdown,
+  and standby Worker recovery on hang, trap, or death.
 
 ## How the page is built
 
 ```text
 app page                   engine frame, on a second site
 +----------------+         +---------------------------------------+
-| editor         |  score  | Worker: transpile, evaluate, schedule |
-| Play, Stop     | ------> |      | events, up to 2 s ahead        |
-| status line    | <------ |      v                                |
-+----------------+ status  | AudioWorklet: render 128 frames       |
+| zero-dep editor|  score  | Worker: transpile, evaluate, schedule |
+| Vim, visuals,  | ------> |      | events, up to 2 s ahead        |
+| mixer, MIDI    | <------ |      v                                |
++----------------+ traces  | AudioWorklet: render 128 frames       |
+                   & stats | SampleManager + lazy scales.json.gz   |
                            +---------------------------------------+
 ```
 
-Three wasm modules do the work: the pattern engine (523 KB), the score
-transpiler (243 KB) and the audio renderer (138 KB). Sizes are at brotli 11.
+Three wasm modules do the work: the pattern engine (864 KB), the score
+transpiler (266 KB) and the audio renderer (192 KB). The entire JS, HTML and
+CSS layer is 45 KB. Sizes are at brotli 11. Lazy assets (`scales.json.gz`,
+`reference.json`, `examples.json`) load only on demand.
 
 [docs/design.md](docs/design.md) has the details: the parts, the recovery, the
 headers a host must send, and the limits.
@@ -80,9 +94,10 @@ headers a host must send, and the limits.
 scripts/gate
 ```
 
-The gate runs every check: the Rust tests, the type check, the 1,479 scores,
-the size budget and a silent browser test in headless Firefox. Read
-[CONTRIBUTING.md](CONTRIBUTING.md) before you change code.
+The gate runs every check: the Rust tests, the type check, the 1,496 scores,
+the size budget, path leak checks, and silent browser tests in headless Firefox.
+Run `node scripts/browser-test.ts --browser chrome` to verify headless Chrome.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you change code.
 
 ## Licence
 

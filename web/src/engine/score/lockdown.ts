@@ -22,71 +22,10 @@
 // name reaches them. `register` and scores define on them.
 
 /** The names a score keeps. The global holds no other name after the lockdown. */
-export const ALLOWED_GLOBALS: readonly string[] = [
-  // Values and functions of the language.
-  "globalThis",
-  "Infinity",
-  "NaN",
-  "undefined",
-  "eval",
-  "isFinite",
-  "isNaN",
-  "parseFloat",
-  "parseInt",
-  "decodeURI",
-  "decodeURIComponent",
-  "encodeURI",
-  "encodeURIComponent",
-  "escape",
-  "unescape",
-  // Fundamental objects, text, numbers, dates and reflection. `Function` also
-  // stays because the score text runs through `new Function`.
-  "Object",
-  "Function",
-  "Boolean",
-  "Symbol",
-  "Number",
-  "BigInt",
-  "Math",
-  "Date",
-  "String",
-  "RegExp",
-  "JSON",
-  "Reflect",
-  "Proxy",
-  // Collections and promises.
-  "Array",
-  "Map",
-  "Set",
-  "WeakMap",
-  "WeakSet",
-  "Iterator",
-  "Promise",
-  // Buffers and typed arrays. Not `SharedArrayBuffer`.
-  "ArrayBuffer",
-  "DataView",
-  "Int8Array",
-  "Uint8Array",
-  "Uint8ClampedArray",
-  "Int16Array",
-  "Uint16Array",
-  "Int32Array",
-  "Uint32Array",
-  "Float16Array",
-  "Float32Array",
-  "Float64Array",
-  "BigInt64Array",
-  "BigUint64Array",
-  // Errors.
-  "Error",
-  "AggregateError",
-  "EvalError",
-  "RangeError",
-  "ReferenceError",
-  "SyntaxError",
-  "TypeError",
-  "URIError",
-];
+export const ALLOWED_GLOBALS: readonly string[] =
+  "globalThis Infinity NaN undefined eval isFinite isNaN parseFloat parseInt decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape Object Function Boolean Symbol Number BigInt Math Date String RegExp JSON Reflect Proxy Array Map Set WeakMap WeakSet Iterator Promise ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError".split(
+    " ",
+  );
 
 /** The result of the calls on each global object. A failure stays. */
 const outcomes = new WeakMap<object, "locked" | "failed">();
@@ -104,11 +43,7 @@ function isObject(value: unknown): value is object {
  * of the helpers go through a local type.
  */
 function syntaxRoots(): unknown[] {
-  const { Iterator: iterator } = globalThis as unknown as {
-    Iterator: { from: (source: object) => object };
-  };
-  const values = [].values() as unknown as { map: (map: (value: unknown) => unknown) => object };
-  return [
+  const roots: unknown[] = [
     () => {},
     async () => {},
     function* () {},
@@ -120,11 +55,21 @@ function syntaxRoots(): unknown[] {
     new Set().values(),
     ""[Symbol.iterator](),
     "".matchAll(/./g),
-    values.map((value) => value),
-    iterator.from({ next() {} }),
     /./,
     Promise.resolve(),
   ];
+  const values = [].values() as unknown as {
+    map?: (map: (value: unknown) => unknown) => object;
+  };
+  if (typeof values.map === "function") {
+    roots.push(values.map((value) => value));
+  }
+  const iterator = (globalThis as unknown as { Iterator?: { from?: (source: object) => object } })
+    .Iterator;
+  if (typeof iterator?.from === "function") {
+    roots.push(iterator.from({ next() {} }));
+  }
+  return roots;
 }
 
 /** The prototype, the values, the getters and the setters of an object: what the freeze walks on. */
@@ -149,6 +94,21 @@ function freezeFrom(roots: unknown[], skip: object): void {
   }
 }
 
+/** Legacy non-configurable numeric WebIDL constants on Chromium's WorkerGlobalScope.prototype. */
+const PROTO_NUMERIC_CONSTANTS = new Set<Key>(["TEMPORARY", "PERSISTENT"]);
+
+function isBenignProtoConstant(object: object, global: object, key: Key): boolean {
+  if (object === global || !PROTO_NUMERIC_CONSTANTS.has(key)) return false;
+  const descriptor = Reflect.getOwnPropertyDescriptor(object, key);
+  return (
+    descriptor !== undefined &&
+    !descriptor.configurable &&
+    !descriptor.writable &&
+    !("get" in descriptor && descriptor.get !== undefined) &&
+    typeof descriptor.value === "number"
+  );
+}
+
 function apply(global: object, allowed: ReadonlySet<Key>): void {
   // The syntax roots use names of the language, so they come before the delete step.
   const syntax = syntaxRoots();
@@ -166,6 +126,7 @@ function apply(global: object, allowed: ReadonlySet<Key>): void {
     for (const key of Reflect.ownKeys(object)) {
       if (object === global && allowed.has(key)) continue;
       if (!Reflect.deleteProperty(object, key)) {
+        if (isBenignProtoConstant(object, global, key)) continue;
         throw new Error(`lockdown: ${String(key)} does not delete`);
       }
       deleted.add(key);
@@ -193,6 +154,7 @@ function apply(global: object, allowed: ReadonlySet<Key>): void {
   }
   for (const object of chain) {
     for (const key of Reflect.ownKeys(object)) {
+      if (object !== global && isBenignProtoConstant(object, global, key)) continue;
       if (object !== global || !allowed.has(key)) {
         throw new Error(`lockdown: ${String(key)} appeared`);
       }

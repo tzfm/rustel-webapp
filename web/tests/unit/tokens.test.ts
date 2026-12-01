@@ -4,8 +4,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { StringStream } from "@codemirror/language";
-import { scoreParser } from "../../src/app/tokens.ts";
+import {
+  findPlainStringStarts,
+  StringStream,
+  scoreParser,
+  tokenizeLine,
+} from "../../src/app/tokens.ts";
 
 type Token = [text: string, name: string];
 
@@ -14,7 +18,7 @@ function tokens(source: string): Token[] {
   const found: { text: string; name: string; end: number }[] = [];
   let offset = 0;
   for (const line of source.split("\n")) {
-    const stream = new StringStream(line, 2, 2);
+    const stream = new StringStream(line);
     while (!stream.eol()) {
       stream.start = stream.pos;
       const name = scoreParser.token(stream, state);
@@ -327,3 +331,87 @@ for (const [title, source, expected] of cases) {
     assert.deepEqual(tokens(source), expected);
   });
 }
+
+test("findPlainStringStarts keeps non-mini double strings as plain string tokens", () => {
+  const source = 'samples("https://ex.com/a.json")\nnote("c3 e3").color("blue")';
+  // Only `c3` and `e3` inside note("c3 e3") are transpiler mini_locations.
+  const c3Start = source.indexOf("c3");
+  const e3Start = source.indexOf("e3");
+  const plainStarts = findPlainStringStarts(source, [
+    [c3Start, c3Start + 2],
+    [e3Start, e3Start + 2],
+  ]);
+  const lines = source.split("\n");
+  const state = scoreParser.startState();
+  const r0 = tokenizeLine(lines[0], state, 0, plainStarts);
+  const r1 = tokenizeLine(lines[1], r0.endState, lines[0].length + 1, plainStarts);
+  const line0 = r0.tokens
+    .filter((t) => t.kind !== null)
+    .map((t) => [lines[0].slice(t.from, t.to), t.kind]);
+  const line1 = r1.tokens
+    .filter((t) => t.kind !== null)
+    .map((t) => [lines[1].slice(t.from, t.to), t.kind]);
+  // URL inside samples("...") must be a single plain string token, not mini-notation tokens.
+  assert.deepEqual(line0, [
+    ["samples", "function"],
+    ["(", "punctuation"],
+    ['"https://ex.com/a.json"', "string"],
+    [")", "punctuation"],
+  ]);
+  // note("c3 e3") stays mini-notation, while .color("blue") is plain string.
+  assert.deepEqual(line1, [
+    ["note", "function"],
+    ["(", "punctuation"],
+    ['"', "string"],
+    ["c3", "name"],
+    ["e3", "name"],
+    ['"', "string"],
+    [").", "punctuation"],
+    ["color", "function"],
+    ["(", "punctuation"],
+    ['"blue"', "string"],
+    [")", "punctuation"],
+  ]);
+});
+
+test("ASCII fast paths and Unicode fallbacks tokenize edge cases identically", () => {
+  // Hex, decimal, scientific, and incomplete-suffix number literals
+  assert.deepEqual(tokens("0x1aF + 0X0 + 0x + 3.14 + 3. + 1e-5 + 2.5E+10 + 1e"), [
+    ["0x1aF", "number"],
+    ["0X0", "number"],
+    ["0", "number"],
+    ["3.14", "number"],
+    ["3", "number"],
+    [".", "punctuation"],
+    ["1e-5", "number"],
+    ["2.5E+10", "number"],
+    ["1", "number"],
+  ]);
+  // Unicode identifiers, ASCII+Unicode identifiers, and emoji outside words
+  assert.deepEqual(tokens("const café = α1(fooé(1))"), [
+    ["const", "keyword"],
+    ["α1", "function"],
+    ["(", "punctuation"],
+    ["fooé", "function"],
+    ["(", "punctuation"],
+    ["1", "number"],
+    ["))", "punctuation"],
+  ]);
+  // Mini-notation marks, numbers, edge decimals, names, Unicode steps, and non-letter emoji
+  assert.deepEqual(tokens('"~ -._ 1.5 .5 5. -2.5 1..2 1-2 c#3 bd_1 café a🎵"'), [
+    ['"', "string"],
+    ["~", "structure"],
+    ["-._", "structure"],
+    ["1.5", "number"],
+    [".5", "number"],
+    ["5.", "number"],
+    ["-2.5", "number"],
+    ["1..2", "name"],
+    ["1-2", "name"],
+    ["c#3", "name"],
+    ["bd_1", "name"],
+    ["café", "name"],
+    ["a", "name"],
+    ['🎵"', "string"],
+  ]);
+});

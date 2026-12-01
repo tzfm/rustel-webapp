@@ -1,0 +1,526 @@
+// Authentic rustel studio Canvas 2D Master Dock meter + interactive fader,
+// live mini Master Scope, and active orbit level chips.
+// Matches studio's -60..+6 dB knee scale (-20 dB at 40% travel), 1.2 s peak hold
+// with 24 dB/s fall, 2 s clip hold, and zero inline style mutations.
+
+const FLOOR_DB = -60;
+const KNEE_DB = -20;
+const CEILING_DB = 6;
+const KNEE_RATIO = 0.4;
+const PEAK_HOLD_MS = 1200;
+const PEAK_FALL_DB_PER_S = 24;
+const CLIP_HOLD_MS = 2000;
+const FALL_PER_S = 36;
+
+export function linearToDb(amp: number): number {
+  return amp > 1e-6 ? 20 * Math.log10(amp) : -120;
+}
+
+export function dbToLinear(db: number): number {
+  return db <= FLOOR_DB + 0.05 ? 0 : 10 ** (db / 20);
+}
+
+/** Studio's piecewise dB travel: -60..-20 dB occupies 0..40%, -20..+6 dB occupies 40..100%. */
+export function dbToTravel(db: number): number {
+  if (!Number.isFinite(db) || db <= FLOOR_DB) return 0;
+  if (db >= CEILING_DB) return 1;
+  if (db <= KNEE_DB) {
+    return ((db - FLOOR_DB) / (KNEE_DB - FLOOR_DB)) * KNEE_RATIO;
+  }
+  return KNEE_RATIO + ((db - KNEE_DB) / (CEILING_DB - KNEE_DB)) * (1 - KNEE_RATIO);
+}
+
+export function travelToDb(ratio: number): number {
+  const t = Math.max(0, Math.min(1, ratio));
+  if (t <= KNEE_RATIO) {
+    return FLOOR_DB + (t / KNEE_RATIO) * (KNEE_DB - FLOOR_DB);
+  }
+  return KNEE_DB + ((t - KNEE_RATIO) / (1 - KNEE_RATIO)) * (CEILING_DB - KNEE_DB);
+}
+
+export function formatGainDb(gain: number): string {
+  if (gain <= 1e-4) return "-inf";
+  const db = 20 * Math.log10(gain);
+  const clamped = Math.abs(db) < 0.05 ? 0 : db;
+  return `${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)}dB`.replace(/^\+0\.0dB$/, "0.0dB");
+}
+
+interface MeterPalette {
+  low: string;
+  mid: string;
+  high: string;
+  peak: string;
+  track: string;
+  fader: string;
+  accent: string;
+  rule: string;
+  surface: string;
+}
+
+function readPalette(): MeterPalette {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  return {
+    low: v("--meter-low", "#70d98b"),
+    mid: v("--meter-mid", "#c8e06a"),
+    high: v("--meter-high", "#ffca28"),
+    peak: v("--meter-peak", "#ff6b6b"),
+    track: v("--meter-track", "#242833"),
+    fader: v("--meter-fader", "#e2e7ef"),
+    accent: v("--accent", "#55d6e8"),
+    rule: v("--rule", "#303640"),
+    surface: v("--surface", "#181b22"),
+  };
+}
+
+export class MasterDockMeter {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly scopeCanvas: HTMLCanvasElement;
+  private readonly meterCtx: CanvasRenderingContext2D | null;
+  private readonly scopeCtx: CanvasRenderingContext2D | null;
+  private meterW = 184;
+  private meterH = 14;
+  private scopeW = 84;
+  private scopeH = 28;
+  private readonly dbEl: HTMLElement;
+  private readonly pkEl: HTMLElement;
+  private readonly lufsEl: HTMLElement;
+  private readonly onGainChange: (gain: number) => void;
+
+  private palette: MeterPalette;
+  private gain = 1.0;
+  private muted = false;
+  private savedGain = 1.0;
+
+  private dispL = FLOOR_DB;
+  private dispR = FLOOR_DB;
+  private holdDb = FLOOR_DB;
+  private holdUntilMs = 0;
+  private clipUntilMs = 0;
+  private lastDrawMs = 0;
+  private dragging = false;
+  private rested = false;
+  private scopeRested = false;
+  private lastPkText = "";
+  private lastClip = false;
+  private lastLufsText = "";
+  private lastReadoutMs = 0;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    scopeCanvas: HTMLCanvasElement,
+    dbEl: HTMLElement,
+    pkEl: HTMLElement,
+    lufsEl: HTMLElement,
+    initialGain: number,
+    onGainChange: (gain: number) => void,
+  ) {
+    this.canvas = canvas;
+    this.scopeCanvas = scopeCanvas;
+    this.meterCtx = canvas.getContext("2d");
+    this.scopeCtx = scopeCanvas.getContext("2d");
+    this.meterW = canvas.clientWidth || 184;
+    this.meterH = canvas.clientHeight || 14;
+    this.scopeW = scopeCanvas.clientWidth;
+    this.scopeH = scopeCanvas.clientHeight;
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const w = Math.round(entry.contentRect.width);
+          const h = Math.round(entry.contentRect.height);
+          if (entry.target === canvas) {
+            if (w <= 0 || h <= 0) continue;
+            this.meterW = w;
+            this.meterH = h;
+            this.rested = false;
+          } else if (entry.target === scopeCanvas) {
+            this.scopeW = w;
+            this.scopeH = h;
+            this.scopeRested = false;
+          }
+        }
+      });
+      ro.observe(canvas);
+      ro.observe(scopeCanvas);
+    }
+    this.dbEl = dbEl;
+    this.pkEl = pkEl;
+    this.lufsEl = lufsEl;
+    this.onGainChange = onGainChange;
+    this.palette = readPalette();
+    this.gain = Math.max(0, Math.min(2.0, initialGain));
+    this.dbEl.textContent = formatGainDb(this.gain);
+
+    this.bindPointer();
+    this.drawMeter(performance.now());
+    this.drawScope(undefined);
+  }
+
+  refreshTheme(): void {
+    this.palette = readPalette();
+    this.rested = false;
+    this.scopeRested = false;
+    this.drawMeter(performance.now());
+    this.drawScope(undefined);
+  }
+
+  getGain(): number {
+    return this.muted ? 0 : this.gain;
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  setGain(gain: number, notify = false): void {
+    const clamped = Math.max(0, Math.min(2.0, gain));
+    this.gain = clamped;
+    if (clamped > 0) {
+      this.muted = false;
+      this.savedGain = clamped;
+    }
+    this.dbEl.textContent = this.muted ? "MUTE" : formatGainDb(this.gain);
+    this.rested = false;
+    this.drawMeter(performance.now());
+    if (notify) this.onGainChange(this.getGain());
+  }
+
+  nudgeDb(deltaDb: number): void {
+    const curDb = this.muted ? FLOOR_DB : Math.max(FLOOR_DB, linearToDb(this.gain));
+    const nextDb = Math.max(FLOOR_DB, Math.min(CEILING_DB, Math.round(curDb + deltaDb)));
+    this.setGain(dbToLinear(nextDb), true);
+  }
+
+  toggleMute(): void {
+    if (this.muted) {
+      this.muted = false;
+      this.gain = this.savedGain > 1e-4 ? this.savedGain : 1.0;
+    } else {
+      if (this.gain > 1e-4) this.savedGain = this.gain;
+      this.muted = true;
+    }
+    this.dbEl.textContent = this.muted ? "MUTE" : formatGainDb(this.gain);
+    this.rested = false;
+    this.drawMeter(performance.now());
+    this.onGainChange(this.getGain());
+  }
+
+  update(
+    peak: number,
+    peakL: number | undefined,
+    peakR: number | undefined,
+    lufs: number | undefined,
+    audioTap: Float32Array | undefined,
+    playing: boolean,
+  ): void {
+    const now = performance.now();
+    const dt = this.lastDrawMs > 0 ? Math.min(0.1, (now - this.lastDrawMs) / 1000) : 0.016;
+    this.lastDrawMs = now;
+
+    const dbL = linearToDb(peakL ?? peak);
+    const dbR = linearToDb(peakR ?? peak);
+    const maxDb = Math.max(dbL, dbR);
+
+    this.dispL = dbL >= this.dispL ? dbL : Math.max(FLOOR_DB, this.dispL - FALL_PER_S * dt);
+    this.dispR = dbR >= this.dispR ? dbR : Math.max(FLOOR_DB, this.dispR - FALL_PER_S * dt);
+
+    if (maxDb >= this.holdDb) {
+      this.holdDb = maxDb;
+      this.holdUntilMs = now + PEAK_HOLD_MS;
+    } else if (now > this.holdUntilMs) {
+      this.holdDb = Math.max(FLOOR_DB, this.holdDb - PEAK_FALL_DB_PER_S * dt);
+    }
+
+    if (maxDb >= -0.05) {
+      this.clipUntilMs = now + CLIP_HOLD_MS;
+    }
+
+    const silent =
+      !playing &&
+      this.dispL <= FLOOR_DB + 0.1 &&
+      this.dispR <= FLOOR_DB + 0.1 &&
+      this.holdDb <= FLOOR_DB + 0.1 &&
+      now > this.clipUntilMs;
+
+    if (!silent || !this.rested) {
+      this.drawMeter(now);
+      this.rested = silent;
+    }
+
+    if (this.scopeW > 0 && this.scopeH > 0) {
+      if (playing && audioTap !== undefined) {
+        this.scopeRested = false;
+        this.drawScope(audioTap);
+      } else if (!this.scopeRested) {
+        this.drawScope(undefined);
+        this.scopeRested = true;
+      }
+    }
+
+    const isClip = now <= this.clipUntilMs;
+    if (isClip !== this.lastClip) {
+      this.lastClip = isClip;
+      this.pkEl.classList.toggle("is-clip", isClip);
+    }
+    if (!playing || now - this.lastReadoutMs >= 100) {
+      this.lastReadoutMs = now;
+      const pkText = this.holdDb > FLOOR_DB + 0.5 ? `pk ${this.holdDb.toFixed(1)}` : "pk --";
+      if (pkText !== this.lastPkText) {
+        this.lastPkText = pkText;
+        this.pkEl.textContent = pkText;
+      }
+      const lufsText =
+        lufs !== undefined && lufs > -90 && Number.isFinite(lufs)
+          ? `LUFS ${lufs.toFixed(1)}`
+          : "LUFS --";
+      if (lufsText !== this.lastLufsText) {
+        this.lastLufsText = lufsText;
+        this.lufsEl.textContent = lufsText;
+      }
+    }
+  }
+
+  private bindPointer(): void {
+    const applyClientX = (clientX: number) => {
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = (clientX - rect.left) / rect.width;
+      const db = travelToDb(ratio);
+      this.setGain(dbToLinear(db), true);
+    };
+
+    this.canvas.addEventListener("pointerdown", (e) => {
+      this.dragging = true;
+      this.canvas.setPointerCapture(e.pointerId);
+      applyClientX(e.clientX);
+    });
+    this.canvas.addEventListener("pointermove", (e) => {
+      if (this.dragging) applyClientX(e.clientX);
+    });
+    this.canvas.addEventListener("pointerup", (e) => {
+      if (!this.dragging) return;
+      this.dragging = false;
+      this.canvas.releasePointerCapture(e.pointerId);
+    });
+    this.canvas.addEventListener("dblclick", () => {
+      this.setGain(1.0, true);
+    });
+    this.canvas.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        this.nudgeDb(e.deltaY < 0 ? 1 : -1);
+      },
+      { passive: false },
+    );
+  }
+
+  private drawMeter(now: number): void {
+    const w = this.meterW;
+    const h = this.meterH;
+    const ctx = this.meterCtx;
+    if (ctx === null) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const p = this.palette;
+    const xMid = Math.round(w * dbToTravel(-12));
+    const xHigh = Math.round(w * dbToTravel(-6));
+    const xZero = Math.round(w * dbToTravel(0));
+
+    // Dim tinted studio zone background (matches real rustel studio footer bar!)
+    ctx.fillStyle = p.track;
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = p.low;
+    ctx.fillRect(0, 0, xMid, h);
+    ctx.fillStyle = p.mid;
+    ctx.fillRect(xMid, 0, xHigh - xMid, h);
+    ctx.fillStyle = p.high;
+    ctx.fillRect(xHigh, 0, xZero - xHigh, h);
+    ctx.fillStyle = p.peak;
+    ctx.fillRect(xZero, 0, w - xZero, h);
+    ctx.globalAlpha = 1;
+
+    // Stereo L (top) and R (bottom) active level bars
+    const drawChannel = (db: number, y: number, chH: number) => {
+      const end = Math.round(w * dbToTravel(db));
+      if (end <= 0) return;
+      const seg = (x0: number, x1: number, col: string) => {
+        const to = Math.min(end, x1);
+        if (to > x0) {
+          ctx.fillStyle = col;
+          ctx.fillRect(x0, y, to - x0, chH);
+        }
+      };
+      seg(0, xMid, p.low);
+      seg(xMid, xHigh, p.mid);
+      seg(xHigh, xZero, p.high);
+      seg(xZero, w, p.peak);
+    };
+
+    const half = Math.max(1, Math.floor((h - 1) / 2));
+    drawChannel(this.dispL, 0, half);
+    drawChannel(this.dispR, half + 1, h - half - 1);
+
+    // 1.2 s Peak hold tick
+    if (this.holdDb > FLOOR_DB + 0.5) {
+      const hx = Math.min(w - 2, Math.max(0, Math.round(w * dbToTravel(this.holdDb))));
+      ctx.fillStyle = this.holdDb >= -0.05 ? p.peak : this.holdDb >= -6 ? p.high : p.fader;
+      ctx.fillRect(hx, 0, 2, h);
+    }
+
+    // Clip LED bar at right edge
+    if (now <= this.clipUntilMs) {
+      ctx.fillStyle = p.peak;
+      ctx.fillRect(w - 3, 0, 3, h);
+    }
+
+    // Crisp vertical fader thumb notch at current master gain dB (like studio's white tick!)
+    const faderDb = this.muted ? FLOOR_DB : linearToDb(this.gain);
+    const fx = Math.min(w - 3, Math.max(0, Math.round(w * dbToTravel(faderDb)) - 1));
+    ctx.fillStyle = this.muted ? p.peak : p.fader;
+    ctx.fillRect(fx, 0, 3, h);
+  }
+
+  private drawScope(audioTap: Float32Array | undefined): void {
+    const w = this.scopeW;
+    const h = this.scopeH;
+    const ctx = this.scopeCtx;
+    if (ctx === null || w <= 0 || h <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.scopeCanvas.width !== pw || this.scopeCanvas.height !== ph) {
+      this.scopeCanvas.width = pw;
+      this.scopeCanvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const p = this.palette;
+    const mid = h * 0.5;
+    // Center hairline at rest (matches studio's "instrument at rest" rule)
+    ctx.strokeStyle = p.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, mid);
+    ctx.lineTo(w, mid);
+    ctx.stroke();
+
+    if (audioTap === undefined || audioTap.length < 4) return;
+    // Trigger on first rising zero crossing for rock-steady scope trace
+    let start = 0;
+    const half = audioTap.length >> 1;
+    for (let i = 1; i < half; i += 1) {
+      if (audioTap[i - 1] <= 0 && audioTap[i] > 0) {
+        start = i;
+        break;
+      }
+    }
+    const span = Math.min(512, audioTap.length - start);
+    let peak = 0;
+    for (let i = 0; i < span; i += 1) {
+      const a = Math.abs(audioTap[start + i]);
+      if (a > peak) peak = a;
+    }
+    const gain = peak > 0.002 ? Math.min(10.0, 0.86 / peak) : 1.0;
+    const scaleX = w / (span - 1);
+    const scaleY = h * 0.45;
+    ctx.strokeStyle = p.accent;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    for (let i = 0; i < span; i += 1) {
+      const s = audioTap[start + i] * gain;
+      const y = mid - (s < -1 ? -1 : s > 1 ? 1 : s) * scaleY;
+      if (i === 0) ctx.moveTo(0, y);
+      else ctx.lineTo(i * scaleX, y);
+    }
+    ctx.stroke();
+  }
+}
+
+const orbitIdxScratch = new Int32Array(4);
+const orbitPeakScratch = new Float32Array(4);
+// Calibrated Studio dB thresholds for the 4-LED orbit micro-meter (-48/-24/-12/-3 dB).
+const ORBIT_DB_THRESHOLDS = [-48, -24, -12, -3] as const;
+
+function makeOrbitChip(): HTMLSpanElement {
+  const chip = document.createElement("span");
+  chip.className = "orbit-chip";
+  const idx = document.createElement("span");
+  idx.className = "orbit-idx";
+  const segs = document.createElement("span");
+  segs.className = "orbit-segs";
+  for (let i = 0; i < 4; i += 1) {
+    const seg = document.createElement("i");
+    seg.className = "orbit-seg";
+    segs.append(seg);
+  }
+  chip.append(idx, segs);
+  return chip;
+}
+
+/** Renders active studio-style segmented LED orbit chips without per-frame allocations or Unicode glyphs. */
+export function renderOrbitChips(
+  container: HTMLElement,
+  peaks: readonly number[] | undefined,
+): void {
+  if (peaks === undefined) return;
+  let count = 0;
+  for (let i = 0; i < peaks.length && count < 4; i += 1) {
+    if (peaks[i] > 0.002) {
+      orbitIdxScratch[count] = i;
+      orbitPeakScratch[count] = peaks[i];
+      count += 1;
+    }
+  }
+  if (count === 0) {
+    if (container.dataset.empty !== "1") {
+      container.dataset.empty = "1";
+      container.replaceChildren();
+    }
+    return;
+  }
+  container.dataset.empty = "0";
+  while (container.children.length > count) {
+    container.lastElementChild?.remove();
+  }
+  while (container.children.length < count) {
+    container.append(makeOrbitChip());
+  }
+  for (let idx = 0; idx < count; idx += 1) {
+    const orbit = orbitIdxScratch[idx];
+    const peak = orbitPeakScratch[idx];
+    const db = linearToDb(peak);
+    let lit = 1;
+    if (db >= ORBIT_DB_THRESHOLDS[3]) lit = 4;
+    else if (db >= ORBIT_DB_THRESHOLDS[2]) lit = 3;
+    else if (db >= ORBIT_DB_THRESHOLDS[1]) lit = 2;
+    else if (db >= ORBIT_DB_THRESHOLDS[0]) lit = 1;
+    const el = container.children[idx] as HTMLElement;
+    const idxEl = el.firstElementChild as HTMLElement;
+    const segsEl = idxEl.nextElementSibling as HTMLElement;
+    const label = String(orbit);
+    if (idxEl.textContent !== label) idxEl.textContent = label;
+    const key = `${lit}`;
+    if (el.dataset.lit !== key) {
+      el.dataset.lit = key;
+      for (let s = 0; s < 4; s += 1) {
+        const seg = segsEl.children[s] as HTMLElement;
+        if (s < lit) {
+          seg.className =
+            s === 3 ? "orbit-seg is-peak" : s === 2 ? "orbit-seg is-high" : "orbit-seg is-on";
+        } else {
+          seg.className = "orbit-seg";
+        }
+      }
+    }
+  }
+}

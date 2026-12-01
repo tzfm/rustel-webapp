@@ -22,7 +22,10 @@ thread_local! {
 /// Start a score: the timeline offsets and the default alignment go back to
 /// their start. Source: `execute_score` (`runtime/evaluation.rs`).
 pub fn begin_score() {
-    TIMELINE.with(rustel_core::TimelineState::reset);
+    TIMELINE.with(|state| {
+        let _ = state.take();
+    });
+    crate::sliders::begin_score();
     rustel_core::compose::set_default_alignment(rustel_core::compose::Alignment::In);
 }
 
@@ -96,7 +99,7 @@ fn binary_list_value(number: &Value, bits: &Value) -> Value {
     let number = js_to_number(number);
     let start = js_to_number(bits) - 1.0;
     if start.is_nan() || start < 0.0 {
-        return Value::List(Vec::new());
+        return Value::List(Vec::new().into());
     }
     let count = if start >= u64::MAX as f64 {
         rustel_core::MAX_STEPWISE_ENTRIES + 1
@@ -113,7 +116,8 @@ fn binary_list_value(number: &Value, bits: &Value) -> Value {
                 let shift = js_to_int32(start - index as f64) as u32 & 31;
                 Value::F64(f64::from((number >> shift) & 1))
             })
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
     )
 }
 
@@ -153,11 +157,11 @@ fn binary_l(call: &Call) -> Result<Pattern, String> {
 
 fn append(left: &Value, right: &Value) -> Value {
     let mut values = match rustel_core::materialize_js_value(left) {
-        Value::List(values) => values,
+        Value::List(values) => values.to_vec(),
         value => vec![value],
     };
     values.push(rustel_core::materialize_js_value(right));
-    Value::List(values)
+    Value::List(values.into())
 }
 
 /// The pattern of a `morph` call, for one value `[from, to, by]`: the onsets

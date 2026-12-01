@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  colorWithAlpha,
+  convertByteRangesToUtf16,
+  HighlightTracker,
+} from "../../src/app/highlights.ts";
+
+describe("colorWithAlpha", () => {
+  test("resolves CSS named colors, short/long hex, rgb(), and default fallback", () => {
+    assert.equal(colorWithAlpha("blue", 0.5), "rgba(92, 168, 255, 0.50)");
+    assert.equal(colorWithAlpha("YELLOW", 0.25), "rgba(242, 204, 96, 0.25)");
+    assert.equal(colorWithAlpha("#f0a", 0.4), "rgba(255, 0, 170, 0.40)");
+    assert.equal(colorWithAlpha("#112233", 0.38), "rgba(17, 34, 51, 0.38)");
+    assert.equal(colorWithAlpha("rgb(10, 20, 30)", 1), "rgba(10, 20, 30, 1.00)");
+    assert.equal(colorWithAlpha(undefined, 0.38), "rgba(86, 212, 221, 0.38)");
+  });
+});
+
+describe("convertByteRangesToUtf16", () => {
+  test("maps UTF-8 byte offsets accurately across multi-byte characters", () => {
+    const text = '// café\nnote("c3")';
+    // `é` is 2 bytes in UTF-8 (1 UTF-16 unit), so byte index of `c3` is +1 vs UTF-16.
+    const u16 = text.indexOf("c3");
+    const utf8Byte = new TextEncoder().encode(text.slice(0, u16)).length;
+    assert.equal(utf8Byte, u16 + 1);
+    assert.deepEqual(convertByteRangesToUtf16(text, [[utf8Byte, utf8Byte + 2]]), [[u16, u16 + 2]]);
+  });
+});
+
+describe("HighlightTracker", () => {
+  test("filters old generations, buffers early traces, and prunes after decay", () => {
+    const tracker = new HighlightTracker();
+    const score = 'note("c3 e3").color("blue")';
+    const c3 = score.indexOf("c3");
+    const e3 = score.indexOf("e3");
+
+    // Trace arrives before setGeneration(2, score) resolves: buffered and replayed!
+    tracker.push([{ f: 1000, d: 4800, g: 2, c: "blue", x: [c3, c3 + 2] }]);
+    tracker.setGeneration(2, score);
+
+    // Older generation event must be dropped.
+    tracker.push([{ f: 1000, d: 4800, g: 1, c: "red", x: [e3, e3 + 2] }]);
+
+    // During hold window: full alpha, named color resolved.
+    const mid = tracker.active(2000, 48_000);
+    assert.equal(mid.length, 1);
+    assert.equal(mid[0].from, c3);
+    assert.equal(mid[0].to, c3 + 2);
+    assert.equal(mid[0].color, "rgba(92, 168, 255, 0.28)");
+
+    // Halfway through 90ms decay (4320 frames after hold end 5800): dimmer alpha.
+    const decaying = tracker.active(5800 + 2160, 48_000);
+    assert.equal(decaying.length, 1);
+    assert.equal(decaying[0].color, "rgba(92, 168, 255, 0.14)");
+
+    // Past decay window: pruned cleanly.
+    const expired = tracker.active(5800 + 5000, 48_000);
+    assert.equal(expired.length, 0);
+  });
+
+  test("remaps active and incoming highlight offsets across multiple edits", () => {
+    const tracker = new HighlightTracker();
+    const score = 'note("c3 e3 g3")';
+    const c3 = score.indexOf("c3");
+    const e3 = score.indexOf("e3");
+    const g3 = score.indexOf("g3");
+
+    tracker.setGeneration(1, score);
+    tracker.push([{ f: 0, d: 4800, g: 1, c: "yellow", x: [c3, c3 + 2, g3, g3 + 2] }]);
+
+    // Edit 1: prepend 4 chars before score (`$: ` + space).
+    tracker.onEdit(0, 0, 4);
+    // Edit 2: overwrite `e3` (now at e3+4..e3+6) with `f#3` (+1 char).
+    tracker.onEdit(e3 + 4, e3 + 6, 3);
+
+    // Newly arriving trace from original gen=1 should be shifted by both edits!
+    tracker.push([{ f: 0, d: 4800, g: 1, c: "cyan", x: [e3, e3 + 2, g3, g3 + 2] }]);
+
+    const spans = tracker.active(100, 48_000);
+    // c3 shifted +4; g3 shifted +5 (deduplicated across events); overwritten e3 invalidated.
+    assert.deepEqual(
+      spans.map((s) => [s.from, s.to]),
+      [
+        [c3 + 4, c3 + 6],
+        [g3 + 5, g3 + 7],
+      ],
+    );
+  });
+});

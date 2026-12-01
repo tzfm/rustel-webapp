@@ -159,9 +159,8 @@ const BASE: &[Native] = &[
         call, "partials"
     )),
     native!("phases", BOTH, 1, Late, |call| list_control(call, "phases")),
-    native!("sliderWithID", GLOBAL, 4, Early, |call| reify_direct(
-        call.arg(1)
-    )),
+    native!("sliderWithID", GLOBAL, 4, Early, slider_with_id),
+    native!("slider", GLOBAL, 4, Early, slider_anon),
     native!("_scope", METHOD, 0, Late, visual),
     native!("_tscope", METHOD, 0, Late, visual),
     native!("_pianoroll", METHOD, 0, Late, visual),
@@ -191,8 +190,10 @@ const BASE: &[Native] = &[
     native!("fontFamily", METHOD, 0, Late, same),
     native!("fontSize", METHOD, 0, Late, same),
     native!("markcss", METHOD, 0, Late, same),
+    native!("onSchedule", METHOD, 1, Late, same),
     native!("onTrigger", METHOD, 1, Late, same),
     native!("onTriggerTime", METHOD, 1, Late, same),
+    native!("__cpsLane", GLOBAL, 1, Late, cps_lane),
     native!("mini", GLOBAL, 0, Early, mini),
     native!("sortHapsByPart", METHOD, 0, Late, |call| Ok(call
         .receiver()?
@@ -207,8 +208,8 @@ const BASE: &[Native] = &[
     native!("withQuerySpan", METHOD, 1, Late, with_query_span),
     native!("arpWith", METHOD, 1, Late, arp_with_method),
     native!("arpWith", GLOBAL | PLAIN_CURRY, 2, Late, arp_with_free),
-    native!("log", METHOD, 0, Late, same),
-    native!("logValues", METHOD, 0, Late, same),
+    native!("log", METHOD, 0, Late, log_haps),
+    native!("logValues", METHOD, 0, Late, log_values),
     native!("soft", BOTH, 1, Late, |call| distort(call, "soft")),
     native!("hard", BOTH, 1, Late, |call| distort(call, "hard")),
     native!("cubic", BOTH, 1, Late, |call| distort(call, "cubic")),
@@ -325,7 +326,7 @@ fn transformers(call: &Call, name: &str, keep_original: bool) -> Result<Pattern,
     let mut functions: Vec<FunctionRef> = Vec::with_capacity(call.args.len());
     for arg in call.args {
         match reify_bridged(arg)?.as_pure() {
-            Some(Value::Function(function)) => functions.push(function),
+            Some(Value::Function(function)) => functions.push((*function).clone()),
             _ => return Err(format!("{name}: expects pattern transformers")),
         }
     }
@@ -456,7 +457,7 @@ pub fn stepcat_args(args: &[Arg]) -> Result<Pattern, String> {
             }
             other => {
                 let steps = match other {
-                    Arg::Pattern(pattern) => pattern.steps,
+                    Arg::Pattern(pattern) => pattern.steps(),
                     _ => None,
                 };
                 raw.push((steps.or(Some(Fraction::ONE)), other));
@@ -491,8 +492,19 @@ pub fn stepcat(call: &Call) -> Result<Pattern, String> {
     stepcat_args(call.args)
 }
 
+fn section_mark(pair: &[Arg]) -> Option<(usize, usize)> {
+    let offset = |index: usize| match pair.get(index) {
+        Some(Arg::Num(v)) if *v >= 0.0 && v.fract() == 0.0 => Some(*v as usize),
+        _ => None,
+    };
+    match (offset(2), offset(3)) {
+        (Some(from), Some(to)) if from < to => Some((from, to)),
+        _ => None,
+    }
+}
+
 /// `arrange` (`install/native_surface/patterns.rs`): sections of `[cycles,
-/// pattern]`, each played for its cycles.
+/// pattern]` (with optional transpiler `[from, to]` span), each played for its cycles.
 fn arrange(call: &Call) -> Result<Pattern, String> {
     let mut items = Vec::with_capacity(call.args.len());
     let mut total = Fraction::ZERO;
@@ -504,13 +516,25 @@ fn arrange(call: &Call) -> Result<Pattern, String> {
             pair.first().unwrap_or(&Arg::Undefined),
             "arrangement cycles must be finite",
         )?;
-        let pattern = reify_bridged(pair.get(1).unwrap_or(&Arg::Undefined))?;
+        let mut pattern = reify_bridged(pair.get(1).unwrap_or(&Arg::Undefined))?;
+        if let Some(mark) = section_mark(pair) {
+            pattern = pattern.with_added_context(vec![mark]);
+        }
         total = total
             .checked_add(cycles)
             .ok_or("arrangement total cycles overflow")?;
         items.push((Some(cycles), pattern.fast(cycles)));
     }
     Ok(rustel_core::combinators::stepcat(&items).slow(total))
+}
+
+fn cps_lane(call: &Call) -> Result<Pattern, String> {
+    let pattern = reify_bridged(call.arg(0))?;
+    Ok(pattern.fmap(|value| {
+        let cps =
+            rustel_core::util::parse_numeral(value).map_or_else(|_| value.clone(), Value::F64);
+        Value::object([("cps".into(), cps)])
+    }))
 }
 
 /// `seq_p_loop` (`install/native_surface/composition.rs`): sections of
@@ -617,13 +641,38 @@ fn piano(call: &Call) -> Result<Pattern, String> {
     }))
 }
 
+fn slider_with_id(call: &Call) -> Result<Pattern, String> {
+    if let (Arg::Str(id), Arg::Num(val)) = (call.arg(0), call.arg(1))
+        && val.is_finite()
+    {
+        return Ok(crate::sliders::register(id, *val));
+    }
+    reify_direct(call.arg(1))
+}
+
+fn slider_anon(call: &Call) -> Result<Pattern, String> {
+    reify_direct(call.arg(0))
+}
+
+fn log_haps(call: &Call) -> Result<Pattern, String> {
+    Ok(call
+        .receiver()?
+        .map_haps_native(|hap| Some(hap.clone().with_log_line_context(hap.show()))))
+}
+
+fn log_values(call: &Call) -> Result<Pattern, String> {
+    Ok(call
+        .receiver()?
+        .map_haps_native(|hap| Some(hap.clone().with_log_line_context(hap.value.show()))))
+}
+
 fn append_value(left: &Value, right: &Value) -> Value {
     let mut values = match rustel_core::materialize_js_value(left) {
-        Value::List(values) => values,
+        Value::List(values) => values.to_vec(),
         value => vec![value],
     };
     values.push(rustel_core::materialize_js_value(right));
-    Value::List(values)
+    Value::List(values.into())
 }
 
 /// `reify_pattern_list` (`install/native_surface/controls.rs`): a list is a
@@ -632,7 +681,7 @@ fn pattern_list(arg: &Arg) -> Result<Pattern, String> {
     let Arg::List(items) = arg else {
         return reify_bridged(arg);
     };
-    let mut result = pure(Value::List(Vec::new()));
+    let mut result = pure(Value::List(Vec::new().into()));
     for item in items {
         result = result.app_both_with(reify_bridged(item)?, append_value);
     }
@@ -651,16 +700,16 @@ fn fx(call: &Call) -> Result<Pattern, String> {
         let mut combined = match controls
             .get("FX")
             .cloned()
-            .unwrap_or(Value::List(Vec::new()))
+            .unwrap_or_else(|| Value::List(Vec::new().into()))
         {
-            Value::List(values) => values,
+            Value::List(values) => values.to_vec(),
             value => vec![value],
         };
         match rustel_core::materialize_js_value(effects) {
-            Value::List(values) => combined.extend(values),
+            Value::List(values) => combined.extend(values.iter().cloned()),
             value => combined.push(value),
         }
-        controls.insert("FX".into(), Value::List(combined));
+        controls.insert("FX".into(), Value::List(combined.into()));
         Value::Object(controls)
     }))
 }
@@ -690,11 +739,12 @@ fn list_control(call: &Call, name: &'static str) -> Result<Pattern, String> {
 fn distort(call: &Call, algorithm: &'static str) -> Result<Pattern, String> {
     let arguments = reify_bridged(call.arg(0))?.fmap(move |value| {
         match rustel_core::materialize_js_value(value) {
-            Value::List(mut values) => {
-                values.push(Value::Str(algorithm.into()));
-                Value::List(values)
+            Value::List(values) => {
+                let mut next = values.to_vec();
+                next.push(Value::Str(algorithm.into()));
+                Value::List(next.into())
             }
-            value => Value::List(vec![value, Value::F64(1.0), Value::Str(algorithm.into())]),
+            value => Value::List(vec![value, Value::F64(1.0), Value::Str(algorithm.into())].into()),
         }
     });
     let receiver = call
@@ -830,10 +880,12 @@ fn mini(call: &Call) -> Result<Pattern, String> {
     for arg in call.args {
         patterns.push(match arg {
             Arg::Pattern(pattern) => pattern.clone(),
-            Arg::Str(text) => rustel_mini::mini(text).map_err(|error| error.to_string())?,
-            Arg::Num(number) => {
-                rustel_mini::mini(&Value::F64(*number).show()).map_err(|error| error.to_string())?
-            }
+            Arg::Str(text) => rustel_mini::mini(text)
+                .map_err(|error| error.to_string())?
+                .map_haps_native(|hap| Some(hap.clone().with_context(Vec::new()))),
+            Arg::Num(number) => rustel_mini::mini(&Value::F64(*number).show())
+                .map_err(|error| error.to_string())?
+                .map_haps_native(|hap| Some(hap.clone().with_context(Vec::new()))),
             _ => return Err("mini() needs a string".into()),
         });
     }

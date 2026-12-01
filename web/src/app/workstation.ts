@@ -1,0 +1,587 @@
+// Lazy-loaded S-Tier Workstation Controller:
+// - Strict-CSP adoptedStyleSheets dynamic panel sizing (zero inline style="...")
+// - Pointer-capture resizable splitters on EVERY panel (side dock, bottom dock, viz bar, split-tree)
+// - VS Code-style binary split-tree with 5-zone drag-to-split & tab reordering
+// - Dock drag-out (side/bottom headers -> split-tree) & drag-in
+// - Activity rail, 1-click Layout Presets (Code / Studio / Visual / Live), and localStorage persistence
+
+import {
+  endExternalDrag,
+  isTabDragEvent,
+  readDraggedTab,
+  SplitDock,
+  startExternalPanelDrag,
+  type TabMeta,
+} from "./layout/dock.ts";
+import {
+  DEFAULT_BOTTOM_HEIGHT,
+  DEFAULT_SIDE_WIDTH,
+  DEFAULT_VIZ_HEIGHT,
+  type LayoutPresetId,
+  loadLayout,
+  type PersistedBottomPanel,
+  type PersistedLayout,
+  type PersistedSidePanel,
+  saveLayout,
+} from "./layout/presets.ts";
+import { attachSplitter } from "./layout/resize.ts";
+import { LayoutStyleSheet } from "./layout/sheets.ts";
+import {
+  allTabs,
+  findLeaf,
+  findTab,
+  type LayoutNode,
+  type LayoutTab,
+  nextVisualsTab,
+  type PanelTabId,
+  panelTab,
+  reconcileScenes,
+  removeTab,
+  sceneTab,
+} from "./layout/tree.ts";
+
+export type { LayoutPresetId, PanelTabId };
+
+export const PANEL_TITLES: Record<PanelTabId, string> = {
+  reference: "browser",
+  knobs: "knobs",
+  outline: "outline",
+  examples: "examples",
+  mixer: "mixer",
+  problems: "problems",
+  log: "log",
+  memory: "memory",
+  midi: "midi",
+  visuals: "visuals",
+};
+
+const SIDE_PANELS = new Set<PanelTabId>(["reference", "knobs", "outline"]);
+const BOTTOM_PANELS = new Set<PanelTabId>([
+  "mixer",
+  "memory",
+  "examples",
+  "midi",
+  "problems",
+  "log",
+]);
+
+export interface WorkstationHost {
+  sceneRow: HTMLElement;
+  splitRoot: HTMLElement;
+  stageWrap: HTMLElement;
+  vizCanvas: HTMLCanvasElement;
+  vizSplitter: HTMLElement;
+  sideDock: HTMLElement;
+  sideHead: HTMLElement;
+  sideSplitter: HTMLElement;
+  bottomDock: HTMLElement;
+  bottomHead: HTMLElement;
+  bottomSplitter: HTMLElement;
+  activityRail: HTMLElement;
+  presetBar: HTMLElement;
+  getScenes(): readonly { id: number; name: string; text: string; savedText: string }[];
+  getActiveSceneId(): number;
+  getPlayingSceneId(): number | null;
+  onPrimarySceneChanged?(sceneId: number | null): void;
+  isPlaying(): boolean;
+  getSidePanel(): string;
+  getBottomPanel(): string;
+  onActivateScene(sceneId: number): void;
+  onCloseScene(sceneId: number): void;
+  onNewScene(): void;
+  onRenameScene(sceneId: number): void;
+  onToggleSide(panel: "closed" | "knobs" | "outline" | "reference"): void | Promise<void>;
+  onToggleBottom(
+    panel: "closed" | "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
+  ): void | Promise<void>;
+  onOpenVizMode(): void;
+  onOpenSettings(): void;
+  mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
+  mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
+  getVisualsTabLabel?(tabId: string): string;
+}
+
+export class Workstation {
+  private readonly host: WorkstationHost;
+  private readonly sheet: LayoutStyleSheet;
+  private readonly dock: SplitDock;
+  private layout: PersistedLayout;
+  private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private restoreSeq = 0;
+  private restoring = false;
+  readonly restored: Promise<void>;
+
+  constructor(host: WorkstationHost) {
+    this.host = host;
+    this.sheet = new LayoutStyleSheet();
+    const sceneIds = host.getScenes().map((s) => s.id);
+    this.layout = loadLayout(sceneIds, host.getActiveSceneId());
+
+    // Hide legacy single-row scene strip; SplitDock renders per-pane draggable tabs inside #split-root.
+    host.sceneRow.hidden = true;
+
+    this.applyDimensions();
+
+    this.dock = new SplitDock(host.splitRoot, this.sheet, this.layout.tree, {
+      stageWrap: host.stageWrap,
+      getTabMeta: (tab) => this.describeTab(tab),
+      getPlayingSceneId: () => host.getPlayingSceneId(),
+      onPrimarySceneChanged: (id) => host.onPrimarySceneChanged?.(id),
+      onActivateScene: (sceneId) => host.onActivateScene(sceneId),
+      onCloseScene: (sceneId) => host.onCloseScene(sceneId),
+      onNewScene: () => host.onNewScene(),
+      onRenameScene: (sceneId) => host.onRenameScene(sceneId),
+      onClosePanelTab: () => this.syncRailAndPresets(),
+      mountSecondaryScene: (sceneId, el) => host.mountSecondaryScene(sceneId, el),
+      mountPanelTab: (panelId, el, tabId) => host.mountPanelTab(panelId, el, tabId),
+      onTreeChanged: (tree) => {
+        this.layout.tree = tree;
+        this.saveNow();
+        this.syncRailAndPresets();
+      },
+    });
+
+    this.wireSplitters();
+    this.wireDockDragHandles();
+    this.wireActivityRail();
+    this.wirePresetBar();
+
+    // Restore persisted side & bottom docks on boot (before first paint).
+    const tasks: Promise<void>[] = [];
+    if (this.layout.sidePanel !== "closed" || this.layout.bottomPanel !== "closed") {
+      this.restoring = true;
+      if (this.layout.sidePanel !== "closed") {
+        const p = host.onToggleSide(this.layout.sidePanel);
+        if (p) tasks.push(p);
+      }
+      if (this.layout.bottomPanel !== "closed") {
+        const p = host.onToggleBottom(this.layout.bottomPanel);
+        if (p) tasks.push(p);
+      }
+    }
+    const seq = ++this.restoreSeq;
+    this.restored = Promise.all(tasks).then(() => {
+      if (this.restoreSeq === seq) {
+        this.restoring = false;
+        this.syncDockSplitters();
+      }
+    });
+    if (tasks.length === 0) this.syncDockSplitters();
+  }
+
+  private describeTab(tab: LayoutTab): TabMeta {
+    if (tab.kind === "scene" && tab.sceneId !== undefined) {
+      const scenes = this.host.getScenes();
+      const idx = scenes.findIndex((s) => s.id === tab.sceneId);
+      const scene = idx >= 0 ? scenes[idx] : undefined;
+      const playing = this.host.isPlaying() && this.host.getPlayingSceneId() === tab.sceneId;
+      const dirty = scene !== undefined && scene.text !== scene.savedText;
+      return {
+        label: scene ? `${idx + 1} ${scene.name}` : `scene ${tab.sceneId}`,
+        playing,
+        dirty,
+        closable: scenes.length > 1,
+        title: "Drag tab to reorder or drop on any pane edge to split · Double-click to rename",
+      };
+    }
+    const pid = tab.panelId ?? "visuals";
+    const label =
+      pid === "visuals"
+        ? (this.host.getVisualsTabLabel?.(tab.id) ?? "visuals")
+        : (PANEL_TITLES[pid] ?? pid);
+    return {
+      label,
+      closable: true,
+      title:
+        pid === "visuals"
+          ? "Drag onto any pane edge to split/stack · Use ◫ or ⬓ to add more visuals panes"
+          : "Drag panel tab onto any pane edge to split, or drop onto side/bottom dock",
+    };
+  }
+
+  private applyDimensions(): void {
+    this.sheet.setVar("--side-w", `${this.layout.sideWidth}px`);
+    this.sheet.setVar("--bottom-h", `${this.layout.bottomHeight}px`);
+    this.sheet.setVar("--viz-h", `${this.layout.vizHeight}px`);
+    this.sheet.flush();
+    this.host.sideSplitter.setAttribute("aria-valuenow", String(this.layout.sideWidth));
+    this.host.bottomSplitter.setAttribute("aria-valuenow", String(this.layout.bottomHeight));
+    this.host.vizSplitter.setAttribute("aria-valuenow", String(this.layout.vizHeight));
+  }
+
+  private saveNow(): void {
+    clearTimeout(this.saveTimer);
+    saveLayout(this.layout);
+  }
+
+  private scheduleSave(): void {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => saveLayout(this.layout), 180);
+  }
+
+  private wireSplitters(): void {
+    // 1. Visualizer canvas height splitter inside stageWrap
+    attachSplitter(this.host.vizSplitter, {
+      axis: "row",
+      sign: 1,
+      getSize: () => this.host.vizCanvas.getBoundingClientRect().height || this.layout.vizHeight,
+      setSize: (px) => {
+        this.layout.vizHeight = Math.round(px);
+        this.applyDimensions();
+      },
+      min: 48,
+      max: () => Math.max(120, Math.round(window.innerHeight * 0.6)),
+      defaultSize: DEFAULT_VIZ_HEIGHT,
+      onDragEnd: () => this.scheduleSave(),
+    });
+
+    // 2. Side dock width splitter (dragging left grows right side dock -> sign = -1)
+    attachSplitter(this.host.sideSplitter, {
+      axis: "col",
+      sign: -1,
+      getSize: () => this.host.sideDock.getBoundingClientRect().width || this.layout.sideWidth,
+      setSize: (px) => {
+        this.layout.sideWidth = Math.round(px);
+        this.applyDimensions();
+      },
+      min: 180,
+      max: () => Math.max(240, Math.round(window.innerWidth * 0.65)),
+      defaultSize: DEFAULT_SIDE_WIDTH,
+      snapCollapsePx: 110,
+      onCollapse: () => this.host.onToggleSide("closed"),
+      onDragEnd: () => this.scheduleSave(),
+    });
+
+    // 3. Bottom dock height splitter (dragging up grows bottom dock -> sign = -1)
+    attachSplitter(this.host.bottomSplitter, {
+      axis: "row",
+      sign: -1,
+      getSize: () =>
+        this.host.bottomDock.getBoundingClientRect().height || this.layout.bottomHeight,
+      setSize: (px) => {
+        this.layout.bottomHeight = Math.round(px);
+        this.applyDimensions();
+      },
+      min: 100,
+      max: () => Math.max(160, Math.round(window.innerHeight * 0.65)),
+      defaultSize: DEFAULT_BOTTOM_HEIGHT,
+      snapCollapsePx: 70,
+      onCollapse: () => this.host.onToggleBottom("closed"),
+      onDragEnd: () => this.scheduleSave(),
+    });
+  }
+
+  private wireDockDragHandles(): void {
+    // Allow dragging the Side Dock header directly into the center split-tree!
+    this.host.sideHead.draggable = true;
+    this.host.sideHead.title = "Drag into workspace to split as a tab";
+    this.host.sideHead.addEventListener("dragstart", (e) => {
+      const panel = this.host.getSidePanel();
+      if (panel === "closed") {
+        e.preventDefault();
+        return;
+      }
+      startExternalPanelDrag(e, panel as PanelTabId);
+    });
+    this.host.sideHead.addEventListener("dragend", endExternalDrag);
+
+    // Allow dragging the Bottom Dock header directly into the center split-tree!
+    this.host.bottomHead.draggable = true;
+    this.host.bottomHead.title = "Drag into workspace to split as a tab";
+    this.host.bottomHead.addEventListener("dragstart", (e) => {
+      const panel = this.host.getBottomPanel();
+      if (panel === "closed") {
+        e.preventDefault();
+        return;
+      }
+      startExternalPanelDrag(e, panel as PanelTabId);
+    });
+    this.host.bottomHead.addEventListener("dragend", endExternalDrag);
+
+    // Allow dropping a panel tab from the split-tree back onto Side Dock or Bottom Dock!
+    const bindDockDrop = (dockEl: HTMLElement, target: "side" | "bottom"): void => {
+      dockEl.addEventListener("dragover", (e) => {
+        if (!isTabDragEvent(e)) return;
+        const dragged = readDraggedTab(e);
+        if (dragged?.kind !== "panel" || !dragged.panelId) return;
+        const ok =
+          target === "side" ? SIDE_PANELS.has(dragged.panelId) : BOTTOM_PANELS.has(dragged.panelId);
+        if (!ok) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dockEl.classList.add("is-dock-drop");
+      });
+      dockEl.addEventListener("dragleave", (e) => {
+        if (!dockEl.contains(e.relatedTarget as Node | null)) {
+          dockEl.classList.remove("is-dock-drop");
+        }
+      });
+      dockEl.addEventListener("drop", (e) => {
+        dockEl.classList.remove("is-dock-drop");
+        if (!isTabDragEvent(e)) return;
+        const dragged = readDraggedTab(e);
+        endExternalDrag();
+        if (dragged?.kind !== "panel" || !dragged.panelId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.dock.removePanelTab(dragged.panelId);
+        if (target === "side" && SIDE_PANELS.has(dragged.panelId)) {
+          this.host.onToggleSide(dragged.panelId as "knobs" | "outline" | "reference");
+        } else if (target === "bottom" && BOTTOM_PANELS.has(dragged.panelId)) {
+          this.host.onToggleBottom(
+            dragged.panelId as "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
+          );
+        }
+      });
+    };
+    bindDockDrop(this.host.sideDock, "side");
+    bindDockDrop(this.host.bottomDock, "bottom");
+  }
+
+  private wireActivityRail(): void {
+    // Make every panel icon on the Activity Rail directly draggable onto ANY pane's 5 drop zones!
+    for (const btn of this.host.activityRail.querySelectorAll<HTMLButtonElement>("[data-rail]")) {
+      const target = btn.dataset.rail as PanelTabId | "split" | "settings" | undefined;
+      if (!target || target === "split" || target === "settings") continue;
+      btn.draggable = true;
+      btn.addEventListener("dragstart", (e) => {
+        const tabId = target === "visuals" ? nextVisualsTab(this.dock.getTree()).id : undefined;
+        startExternalPanelDrag(e, target, tabId);
+      });
+      btn.addEventListener("dragend", endExternalDrag);
+    }
+
+    this.host.activityRail.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-rail]");
+      if (!btn) return;
+      const target = btn.dataset.rail as PanelTabId | "split" | "settings" | undefined;
+      if (!target) return;
+      if (target === "split") {
+        this.splitRight();
+        return;
+      }
+      if (target === "settings") {
+        this.host.onOpenSettings();
+        return;
+      }
+      if (target === "visuals") {
+        const vizTabs = allTabs(this.dock.getTree()).filter(
+          (t) => t.kind === "panel" && t.panelId === "visuals",
+        );
+        if (vizTabs.length === 0) {
+          this.dock.openNewVisualsTab("row");
+        } else if (e.shiftKey) {
+          this.dock.openNewVisualsTab("col");
+        } else {
+          // Close the open visuals panes cleanly on toggle click.
+          let next = this.dock.getTree();
+          for (const vt of vizTabs) next = removeTab(next, vt.id);
+          this.dock.setTree(next);
+        }
+        return;
+      }
+      if (SIDE_PANELS.has(target)) {
+        // If panel is already open as a split-tree tab, toggle it closed; else toggle in side dock.
+        if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
+          this.dock.removePanelTab(target);
+        } else {
+          this.host.onToggleSide(target as "knobs" | "outline" | "reference");
+        }
+        return;
+      }
+      if (BOTTOM_PANELS.has(target)) {
+        if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
+          this.dock.removePanelTab(target);
+        } else {
+          this.host.onToggleBottom(
+            target as "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
+          );
+        }
+      }
+    });
+  }
+
+  private wirePresetBar(): void {
+    this.host.presetBar.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-preset]");
+      if (!btn) return;
+      const preset = btn.dataset.preset as LayoutPresetId | undefined;
+      if (preset) this.applyPreset(preset);
+    });
+  }
+
+  applyPreset(preset: LayoutPresetId): void {
+    this.layout.preset = preset;
+    const sceneIds = this.host.getScenes().map((s) => s.id);
+    const activeId = this.host.getActiveSceneId();
+    // Start from clean single scene leaf so presets are predictable and crisp.
+    let tree: LayoutNode = {
+      type: "leaf",
+      id: "g1",
+      tabs: sceneIds.map(sceneTab),
+      activeTabId: `scene:${activeId}`,
+    };
+    let wantSide: PersistedSidePanel = "closed";
+    let wantBottom: PersistedBottomPanel = "closed";
+
+    if (preset === "studio") {
+      wantSide = "reference";
+      wantBottom = "mixer";
+    } else if (preset === "visual") {
+      tree = {
+        type: "split",
+        id: "s1",
+        dir: "row",
+        ratio: 0.56,
+        a: tree,
+        b: {
+          type: "leaf",
+          id: "g2",
+          tabs: [panelTab("visuals")],
+          activeTabId: "panel:visuals",
+        },
+      };
+      this.host.onOpenVizMode();
+    } else if (preset === "live") {
+      wantSide = "knobs";
+      wantBottom = "mixer";
+      tree = {
+        type: "split",
+        id: "s1",
+        dir: "row",
+        ratio: 0.62,
+        a: tree,
+        b: {
+          type: "leaf",
+          id: "g2",
+          tabs: [panelTab("visuals")],
+          activeTabId: "panel:visuals",
+        },
+      };
+    }
+
+    this.layout.sidePanel = wantSide;
+    this.layout.bottomPanel = wantBottom;
+    this.layout.tree = tree;
+    this.dock.setTree(tree, "g1");
+    this.saveNow();
+
+    this.restoring = true;
+    const seq = ++this.restoreSeq;
+    const tasks: Promise<void>[] = [];
+    if (this.host.getSidePanel() !== wantSide) {
+      const p = this.host.onToggleSide(wantSide);
+      if (p) tasks.push(p);
+    }
+    if (this.host.getBottomPanel() !== wantBottom) {
+      const p = this.host.onToggleBottom(wantBottom);
+      if (p) tasks.push(p);
+    }
+    void Promise.all(tasks).then(() => {
+      if (this.restoreSeq === seq) {
+        this.restoring = false;
+        this.syncDockSplitters();
+      }
+    });
+    this.syncRailAndPresets();
+  }
+
+  syncScenes(): void {
+    const ids = this.host.getScenes().map((s) => s.id);
+    const activeId = this.host.getActiveSceneId();
+    const reconciled = reconcileScenes(this.dock.getTree(), ids, activeId);
+    if (reconciled !== this.dock.getTree()) {
+      this.dock.setTree(reconciled);
+    }
+    this.dock.focusScene(activeId);
+    this.dock.refreshTabLabels();
+  }
+
+  focusScene(sceneId: number): void {
+    this.dock.focusScene(sceneId);
+  }
+
+  refreshLabels(): void {
+    this.dock.refreshTabLabels();
+  }
+
+  syncPrimary(): void {
+    this.dock.syncPrimary();
+  }
+
+  syncDockSplitters(): void {
+    this.host.sideSplitter.hidden = this.host.sideDock.hidden;
+    this.host.bottomSplitter.hidden = this.host.bottomDock.hidden;
+    const vizInlineVisible =
+      !this.host.vizCanvas.classList.contains("viz-hidden") &&
+      !this.host.stageWrap.classList.contains("viz-backdrop");
+    this.host.vizSplitter.hidden = !vizInlineVisible;
+    if (!this.restoring) {
+      const side = this.host.getSidePanel() as PersistedSidePanel;
+      const bottom = this.host.getBottomPanel() as PersistedBottomPanel;
+      if (side !== this.layout.sidePanel || bottom !== this.layout.bottomPanel) {
+        this.layout.sidePanel = side;
+        this.layout.bottomPanel = bottom;
+        this.saveNow();
+      }
+    }
+    this.syncRailAndPresets();
+  }
+
+  openPanelAsTab(panelId: PanelTabId, splitDir: "row" | "col" = "row"): void {
+    this.dock.openPanelTab(panelId, splitDir);
+  }
+
+  closePanelTab(panelId: PanelTabId): void {
+    this.dock.removePanelTab(panelId);
+  }
+
+  splitRight(): void {
+    const focused = findLeaf(this.dock.getTree(), this.dock.getFocusedLeafId());
+    if (focused && focused.tabs.length > 1) {
+      this.dock.splitFocused("row");
+    } else if (findTab(this.dock.getTree(), "panel:visuals") === null) {
+      this.dock.openPanelTab("visuals", "row");
+    } else {
+      this.dock.openNewVisualsTab("row");
+    }
+  }
+
+  hopPane(): void {
+    this.dock.hopPane();
+  }
+
+  private syncRailAndPresets(): void {
+    const side = this.host.getSidePanel();
+    const bottom = this.host.getBottomPanel();
+    const tree = this.dock.getTree();
+
+    const treeTabs = allTabs(tree);
+    for (const btn of this.host.activityRail.querySelectorAll<HTMLButtonElement>("[data-rail]")) {
+      const id = btn.dataset.rail as PanelTabId | "split" | "settings" | undefined;
+      if (!id || id === "split" || id === "settings") continue;
+      const inTree =
+        id === "visuals"
+          ? treeTabs.some((t) => t.kind === "panel" && t.panelId === "visuals")
+          : findTab(tree, `panel:${id}`) !== null;
+      const active = side === id || bottom === id || inTree;
+      btn.setAttribute("aria-pressed", String(active));
+    }
+
+    for (const btn of this.host.presetBar.querySelectorAll<HTMLButtonElement>("[data-preset]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.preset === this.layout.preset));
+    }
+  }
+
+  /** Removes a panel tab from the tree if it gets docked back to side/bottom. */
+  ensurePanelNotInTree(panelId: PanelTabId): void {
+    const tree = this.dock.getTree();
+    if (findTab(tree, `panel:${panelId}`) !== null) {
+      this.dock.setTree(removeTab(tree, `panel:${panelId}`));
+    }
+  }
+}
+
+export function createWorkstation(host: WorkstationHost): Workstation {
+  return new Workstation(host);
+}

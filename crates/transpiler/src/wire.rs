@@ -6,7 +6,8 @@
 //! calls and answers one printed position at a time. The native program lists
 //! the answers with `line_map_runs`.
 
-use std::fmt::{Display, Write};
+use std::fmt::Write;
+use std::sync::OnceLock;
 
 use rustel_transpiler::{
     LineMap, ParseDiagnostic, RegistrationHints, TranspileOptions, TranspileOutput,
@@ -31,6 +32,11 @@ pub fn score_options() -> TranspileOptions {
     }
 }
 
+fn cached_score_options() -> &'static TranspileOptions {
+    static OPTIONS: OnceLock<TranspileOptions> = OnceLock::new();
+    OPTIONS.get_or_init(score_options)
+}
+
 /// One transpile.
 pub struct Run {
     /// The engine result. `output.output` is the text every position refers
@@ -52,7 +58,7 @@ pub struct Run {
 /// final return the evaluator of the engine adds. The text of a score which the
 /// engine refuses gets no body.
 pub fn run(source: &str) -> Run {
-    let output = rustel_transpiler::transpile(source, &score_options());
+    let output = rustel_transpiler::transpile(source, cached_score_options());
     let awaits = rustel_transpiler::awaits_in_code(&output.output);
     let body = if output.diagnostics.is_empty() {
         rustel_transpiler::add_final_return_or_undefined(&output.output)
@@ -68,44 +74,59 @@ pub fn run(source: &str) -> Run {
 
 /// Every field a host reads, except the line map, as one JSON object.
 pub fn encode(run: &Run) -> String {
+    let mut out = String::new();
+    encode_into(run, &mut out);
+    out
+}
+
+/// Encodes `run` into a reusable buffer `out`, avoiding per-call allocations.
+pub fn encode_into(run: &Run, out: &mut String) {
     let result = &run.output;
-    let mut out = String::with_capacity(result.output.len() * 3 + 256);
+    out.clear();
+    let needed = result.output.len() * 3 + 256;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     out.push_str("{\"output\":");
-    string(&mut out, &result.output);
+    string(out, &result.output);
     out.push_str(",\"body\":");
-    string(&mut out, &run.body);
-    let awaits = run.awaits;
-    let _ = write!(out, ",\"awaits\":{awaits},\"mini_locations\":[");
-    for (index, (from, to)) in result.mini_locations.iter().enumerate() {
-        comma(&mut out, index);
-        let _ = write!(out, "[{from},{to}]");
+    string(out, &run.body);
+    out.push_str(",\"awaits\":");
+    out.push_str(if run.awaits { "true" } else { "false" });
+    out.push_str(",\"mini_locations\":[");
+    for (index, &(from, to)) in result.mini_locations.iter().enumerate() {
+        comma(out, index);
+        out.push('[');
+        push_u64(out, from as u64);
+        out.push(',');
+        push_u64(out, to as u64);
+        out.push(']');
     }
     out.push_str("],\"diagnostics\":[");
     for (index, diagnostic) in result.diagnostics.iter().enumerate() {
-        comma(&mut out, index);
-        diagnostic_json(&mut out, diagnostic);
+        comma(out, index);
+        diagnostic_json(out, diagnostic);
     }
     out.push_str("],\"widgets\":[");
     for (index, widget) in result.widgets.iter().enumerate() {
-        comma(&mut out, index);
-        widget_json(&mut out, widget);
+        comma(out, index);
+        widget_json(out, widget);
     }
     out.push_str("],\"registrations\":");
-    registrations_json(&mut out, &result.registrations);
+    registrations_json(out, &result.registrations);
     out.push('}');
-    out
 }
 
 /// The answers of a line map over every printed position of `output`, as runs.
 ///
-/// Lines split at `\n`. A position is a column from 0 to the byte length of
+/// Lines split at `\n`. A position is a column from 0 to the UTF-16 length of
 /// its line. A run starts where the answer changes. Each run is
 /// `[line, column, source_line, source_column]`, with -1 twice for no answer.
 pub fn line_map_runs(map: &LineMap, output: &str) -> Vec<[i64; 4]> {
     let mut runs = Vec::new();
     for (line, text) in output.split('\n').enumerate() {
         let mut previous = None;
-        for column in 0..=text.len() {
+        for column in 0..=text.encode_utf16().count() {
             let answer = map.original_position(line as u32, column as u32);
             if previous != Some(answer) {
                 let (source_line, source_column) = answer.map_or((-1, -1), |(line, column)| {
@@ -125,11 +146,15 @@ fn comma(out: &mut String, index: usize) {
     }
 }
 
+fn push_bool(out: &mut String, value: bool) {
+    out.push_str(if value { "true" } else { "false" });
+}
+
 fn diagnostic_json(out: &mut String, diagnostic: &ParseDiagnostic) {
     out.push_str("{\"message\":");
     string(out, &diagnostic.message);
     out.push_str(",\"offset\":");
-    number(out, diagnostic.offset);
+    opt_u64(out, diagnostic.offset.map(|n| n as u64));
     out.push('}');
 }
 
@@ -139,24 +164,30 @@ fn registrations_json(out: &mut String, hints: &RegistrationHints) {
         comma(out, index);
         string(out, name);
     }
-    let _ = write!(
-        out,
-        "],\"has_dynamic_names\":{},\"final_expression_is_registration\":{}}}",
-        hints.has_dynamic_names, hints.final_expression_is_registration
-    );
+    out.push_str("],\"has_dynamic_names\":");
+    push_bool(out, hints.has_dynamic_names);
+    out.push_str(",\"final_expression_is_registration\":");
+    push_bool(out, hints.final_expression_is_registration);
+    out.push('}');
 }
 
 fn widget_json(out: &mut String, widget: &WidgetRecord) {
-    let _ = write!(
-        out,
-        "{{\"from\":{},\"to\":{},\"call_from\":{},\"call_to\":{},\"index\":{},\"widget_type\":",
-        widget.from, widget.to, widget.call_from, widget.call_to, widget.index
-    );
+    out.push_str("{\"from\":");
+    push_u64(out, widget.from as u64);
+    out.push_str(",\"to\":");
+    push_u64(out, widget.to as u64);
+    out.push_str(",\"call_from\":");
+    push_u64(out, widget.call_from as u64);
+    out.push_str(",\"call_to\":");
+    push_u64(out, widget.call_to as u64);
+    out.push_str(",\"index\":");
+    push_u64(out, widget.index as u64);
+    out.push_str(",\"widget_type\":");
     string(out, &widget.widget_type);
     out.push_str(",\"id\":");
     string(out, &widget.id);
     out.push_str(",\"visual_slot\":");
-    number(out, widget.visual_slot);
+    opt_u64(out, widget.visual_slot.map(u64::from));
     out.push_str(",\"value\":");
     optional_string(out, widget.value.as_deref());
     out.push_str(",\"min\":");
@@ -169,25 +200,28 @@ fn widget_json(out: &mut String, widget: &WidgetRecord) {
     optional_string(out, widget.options.as_deref());
     out.push_str(",\"label\":");
     optional_string(out, widget.label.as_deref());
-    let _ = write!(
-        out,
-        ",\"deferred_rendering\":{},\"frequency\":{}}}",
-        widget.deferred_rendering, widget.frequency
-    );
+    out.push_str(",\"deferred_rendering\":");
+    push_bool(out, widget.deferred_rendering);
+    out.push_str(",\"frequency\":");
+    push_bool(out, widget.frequency);
+    out.push('}');
 }
 
-fn number<T: Display>(out: &mut String, value: Option<T>) {
+fn opt_u64(out: &mut String, value: Option<u64>) {
     match value {
-        Some(value) => {
-            let _ = write!(out, "{value}");
-        }
+        Some(value) => push_u64(out, value),
         None => out.push_str("null"),
     }
 }
 
 /// A number, or `null`. JSON has no spelling for a value which is not finite.
 fn float(out: &mut String, value: Option<f64>) {
-    number(out, value.filter(|value| value.is_finite()));
+    match value.filter(|v| v.is_finite()) {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
 }
 
 fn optional_string(out: &mut String, value: Option<&str>) {
@@ -197,22 +231,52 @@ fn optional_string(out: &mut String, value: Option<&str>) {
     }
 }
 
-/// Appends a JSON string. A control character other than `\n`, `\r` and `\t`
-/// becomes a `\u` escape.
-pub fn string(out: &mut String, text: &str) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            control if (control as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", control as u32);
-            }
-            other => out.push(other),
+fn push_u64(out: &mut String, mut value: u64) {
+    let mut buf = [0_u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
         }
+    }
+    // SAFETY: `buf[i..]` contains ASCII digits only.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+/// Appends a JSON string using chunked byte-slice copying. A control character
+/// other than `\n`, `\r` and `\t` becomes a `\u` escape.
+pub fn string(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0_usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        if let Some(s) = esc {
+            out.push_str(s);
+        } else {
+            out.push_str("\\u00");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+        start = i + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
     }
     out.push('"');
 }
@@ -257,6 +321,7 @@ mod tests {
             registrations: RegistrationHints {
                 names: vec!["a".to_owned()],
                 has_dynamic_names: false,
+                first_dynamic_offset: None,
                 final_expression_is_registration: true,
             },
             ..TranspileOutput::default()

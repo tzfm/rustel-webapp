@@ -49,26 +49,27 @@ pub const EXTENSION: u32 = 16;
 /// the compatibility registrations.
 pub const PLAIN_CURRY: u32 = 8;
 
+static REGISTRY_LEN: LazyLock<usize> = LazyLock::new(|| registry().names().len());
+static EXTRAS: LazyLock<Vec<extras::Extra>> = LazyLock::new(extras::registrations);
+
 /// Every registered name, aliases included, with its registration. The
 /// compatibility registrations of the engine runtime follow the registry.
 pub static COMBINATORS: LazyLock<Vec<(String, Callable)>> = LazyLock::new(|| {
     let registry = registry();
-    let mut all: Vec<_> = registry
-        .names()
-        .into_iter()
-        .map(|name| {
-            (
-                name.to_owned(),
-                Callable::Registered(Box::new(
-                    registry
-                        .get(name)
-                        .expect("a name from the registry")
-                        .clone(),
-                )),
-            )
-        })
-        .collect();
-    for extra in extras::registrations() {
+    let names = registry.names();
+    let mut all = Vec::with_capacity(names.len() + 32);
+    for name in names {
+        all.push((
+            name.to_owned(),
+            Callable::Registered(Box::new(
+                registry
+                    .get(name)
+                    .expect("a name from the registry")
+                    .clone(),
+            )),
+        ));
+    }
+    for extra in EXTRAS.iter() {
         all.extend(
             extra
                 .names
@@ -81,7 +82,7 @@ pub static COMBINATORS: LazyLock<Vec<(String, Callable)>> = LazyLock::new(|| {
 
 /// How many entries of `COMBINATORS` come from the registry.
 pub fn registry_len() -> usize {
-    registry().names().len()
+    *REGISTRY_LEN
 }
 
 /// Every control name, aliases included, in the order of the registry.
@@ -143,7 +144,8 @@ pub static READS: LazyLock<Vec<(&'static str, Pattern)>> = LazyLock::new(|| {
         ("nothing", rustel_core::combinators::nothing::<Pattern>()),
         ("silence", silence()),
     ];
-    reads.extend(rustel_core::signal::signals(None));
+    reads.extend(rustel_core::signal::signals());
+    reads.extend(rustel_core::signal::pointer_signals(None));
     // `span_signal` (`install/native_surface/controls.rs`).
     for name in ["cyclesPer", "per", "perCycle", "perx"] {
         reads.push((name, span_signal(name)));
@@ -184,19 +186,20 @@ const ALIASES: &[(&str, &str)] = &[
 /// One row of the list.
 pub struct Row {
     pub kind: u32,
-    pub name: String,
+    pub name: &'static str,
     pub arity: u32,
     pub flags: u32,
     pub index: u32,
 }
 
 fn combinators(rows: &mut Vec<Row>, wanted: impl Fn(DeclaredIn) -> bool) {
-    for (index, (name, callable)) in COMBINATORS.iter().enumerate() {
+    let reg_len = registry_len();
+    for (index, (name, callable)) in COMBINATORS[..reg_len].iter().enumerate() {
         // The compatibility registrations come later, from `extras`.
         let Callable::Registered(registration) = callable else {
             continue;
         };
-        if index >= registry_len() || !wanted(registration.declared_in) {
+        if !wanted(registration.declared_in) {
             continue;
         }
         // MIDI output is a method only. Source: `install_combinator`.
@@ -217,7 +220,7 @@ fn combinators(rows: &mut Vec<Row>, wanted: impl Fn(DeclaredIn) -> bool) {
         };
         rows.push(Row {
             kind: COMBINATOR,
-            name: name.clone(),
+            name: name.as_str(),
             arity: callable.arity() as u32,
             flags: surface | function | extension,
             index: index as u32,
@@ -233,7 +236,7 @@ fn natives(rows: &mut Vec<Row>, phase: Phase) {
     {
         rows.push(Row {
             kind: NATIVE,
-            name: native.name.to_owned(),
+            name: native.name,
             arity: native.length,
             flags: native.surface,
             index: index as u32,
@@ -243,7 +246,7 @@ fn natives(rows: &mut Vec<Row>, phase: Phase) {
 
 /// The ordered rows.
 pub fn rows() -> Vec<Row> {
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(1200);
     natives(&mut rows, Phase::Early);
     combinators(&mut rows, DeclaredIn::is_extension);
     combinators(&mut rows, |declared| declared == DeclaredIn::PatternModule);
@@ -257,7 +260,7 @@ pub fn rows() -> Vec<Row> {
         };
         rows.push(Row {
             kind: CONTROL,
-            name: name.clone(),
+            name: name.as_str(),
             arity: spec.names.len() as u32,
             flags: surface,
             index: index as u32,
@@ -271,7 +274,7 @@ pub fn rows() -> Vec<Row> {
         let callable = &COMBINATORS[index].1;
         rows.push(Row {
             kind: COMBINATOR,
-            name: (*alias).to_owned(),
+            name: alias,
             arity: callable.arity() as u32,
             flags: METHOD
                 | GLOBAL
@@ -286,7 +289,7 @@ pub fn rows() -> Vec<Row> {
     for (alignment_index, alignment) in Alignment::ALL.iter().enumerate() {
         rows.push(Row {
             kind: ALIGNMENT,
-            name: alignment.name().to_owned(),
+            name: alignment.name(),
             arity: 0,
             flags: 0,
             index: alignment_index as u32,
@@ -295,7 +298,7 @@ pub fn rows() -> Vec<Row> {
     for (index, op) in ComposeOp::ALL.iter().enumerate() {
         rows.push(Row {
             kind: COMPOSER,
-            name: op.name().to_owned(),
+            name: op.name(),
             arity: 1,
             flags: METHOD,
             index: index as u32,
@@ -304,7 +307,7 @@ pub fn rows() -> Vec<Row> {
     for (index, shortcut) in SHORTCUTS.iter().enumerate() {
         rows.push(Row {
             kind: SHORTCUT,
-            name: shortcut.name.to_owned(),
+            name: shortcut.name,
             arity: 1,
             flags: METHOD,
             index: index as u32,
@@ -312,7 +315,7 @@ pub fn rows() -> Vec<Row> {
     }
     natives(&mut rows, Phase::Late);
     let mut offset = registry_len();
-    for extra in extras::registrations() {
+    for extra in EXTRAS.iter() {
         let surface = if extra.global {
             METHOD | GLOBAL | PLAIN_CURRY
         } else {
@@ -326,7 +329,7 @@ pub fn rows() -> Vec<Row> {
         for name in &extra.names {
             rows.push(Row {
                 kind: COMBINATOR,
-                name: name.clone(),
+                name: name.as_str(),
                 arity: extra.callable.arity() as u32,
                 flags: surface | function,
                 index: offset as u32,
@@ -337,7 +340,7 @@ pub fn rows() -> Vec<Row> {
     for (index, effect) in natives::EFFECTS.iter().enumerate() {
         rows.push(Row {
             kind: EFFECT,
-            name: effect.name.to_owned(),
+            name: effect.name,
             arity: effect.length,
             flags: GLOBAL,
             index: index as u32,
@@ -346,7 +349,7 @@ pub fn rows() -> Vec<Row> {
     for (index, value) in crate::binding::generators::VALUES.iter().enumerate() {
         rows.push(Row {
             kind: VALUE,
-            name: value.name.to_owned(),
+            name: value.name,
             arity: value.length,
             flags: GLOBAL,
             index: index as u32,
@@ -355,7 +358,7 @@ pub fn rows() -> Vec<Row> {
     for (name, arity) in FALLBACKS {
         rows.push(Row {
             kind: FALLBACK,
-            name: (*name).to_owned(),
+            name,
             arity: *arity,
             flags: 0,
             index: 0,
@@ -364,7 +367,7 @@ pub fn rows() -> Vec<Row> {
     for (index, (name, _)) in READS.iter().enumerate() {
         rows.push(Row {
             kind: READ,
-            name: (*name).to_owned(),
+            name,
             arity: 0,
             flags: GLOBAL,
             index: index as u32,

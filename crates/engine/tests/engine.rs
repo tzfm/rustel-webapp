@@ -5,7 +5,6 @@ use std::ops::RangeInclusive;
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use rustel_audio::AudioEvent;
 use rustel_core::Pattern;
 use rustel_core::controls::default_control_registry;
 use rustel_web_dsp::{
@@ -20,7 +19,7 @@ use rustel_web_engine::{
     engine_play, engine_position, engine_set_cps, engine_set_pattern, engine_set_score,
     engine_stop, engine_turn,
 };
-use rustel_web_wire::{CONTROL_WORDS, canonical_event};
+use rustel_web_wire::{CONTROL_WORDS, WireEvent as AudioEvent, canonical_event};
 
 const RATE: u32 = 48_000;
 /// The glue turns the engine every 10 ms.

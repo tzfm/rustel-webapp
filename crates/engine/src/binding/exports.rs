@@ -84,6 +84,14 @@ pub extern "C" fn bind_atom_name(atom: u32) -> u32 {
     })
 }
 
+/// Pack all atom names starting at `from` into the scratch buffer in one call.
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_atom_names(from: u32) -> u32 {
+    ATOMS.with_borrow(|atoms| {
+        SCRATCH.with_borrow_mut(|scratch| atoms.pack_names_from(from as usize, scratch))
+    })
+}
+
 /// Copy the message of the last failed call into the scratch buffer. Returns
 /// its byte length.
 #[unsafe(no_mangle)]
@@ -114,7 +122,7 @@ pub extern "C" fn bind_install_list() -> u32 {
             writer.list(rows.len() * 5)?;
             for row in &rows {
                 writer.number(f64::from(row.kind))?;
-                writer.text(&row.name)?;
+                writer.text(row.name)?;
                 writer.number(f64::from(row.arity))?;
                 writer.number(f64::from(row.flags))?;
                 writer.number(f64::from(row.index))?;
@@ -298,15 +306,17 @@ pub extern "C" fn bind_query(handle: u32, begin: i32, end: i32) -> u32 {
             Vec::new()
         }
     };
-    let mut text = String::new();
     let mut context = 0_usize;
-    for hap in &haps {
-        text.push_str(&hap.show());
-        text.push('\n');
-        context += hap.context.len();
-    }
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.clear();
+        scratch.reserve(haps.len().saturating_mul(48));
+        for hap in &haps {
+            scratch.extend_from_slice(hap.show().as_bytes());
+            scratch.push(b'\n');
+            context += hap.context.len();
+        }
+    });
     QUERY.with_borrow_mut(|query| query.0 = context as f64);
-    fill_scratch(text.as_bytes());
     haps.len() as u32
 }
 
@@ -412,6 +422,25 @@ pub extern "C" fn bind_call_value(index: u32, cells: u32) -> u32 {
 pub extern "C" fn bind_begin_score() {
     crate::binding::generators::begin_score();
     crate::binding::host::begin_score();
+    crate::sliders::begin_score();
+}
+
+/// Releases registered bodies allocated during `generation` once no longer reachable.
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_reclaim_gen(generation: u32) {
+    crate::binding::host::reclaim_gen(generation);
+}
+
+/// Number of live registered bodies currently retained by the binding.
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_live_bodies() -> u32 {
+    crate::binding::host::live_bodies()
+}
+
+/// Returns a pattern handle that reads a live MIDI CC value without crossing JS.
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_midi_cc(cc: i32, channel: i32) -> u32 {
+    keep(crate::sliders::midi_cc_pattern(cc, channel))
 }
 
 /// A name the score registered. `flags` holds `PATTERNIFY` and
@@ -426,7 +455,7 @@ pub extern "C" fn bind_call_registered(
     receiver: u32,
     cells: u32,
 ) -> u32 {
-    let name = ATOMS.with_borrow(|atoms| atoms.name(name).map(str::to_owned));
+    let name = ATOMS.with_borrow(|atoms| atoms.name_rc(name));
     let Some(name) = name else {
         return fail("unknown name".into());
     };
@@ -481,13 +510,20 @@ pub extern "C" fn bind_query_state(handle: u32, cells: u32) -> u32 {
         }
     }
     let haps = with_callback_host(&HOST, || pattern.query(&engine_state));
+    if let Some(error) = rustel_core::take_query_error() {
+        return fail(error);
+    }
     TAPE.with_borrow_mut(|tape| {
         ATOMS.with_borrow_mut(|atoms| {
             TABLE.with_borrow_mut(|table| {
                 let mut writer = Writer::new(tape, atoms);
-                writer.list(haps.len())?;
-                haps.iter().try_for_each(|hap| writer.hap(hap, table))?;
-                Ok::<_, String>(writer.cells() as u32)
+                let res = writer
+                    .list(haps.len())
+                    .and_then(|()| haps.iter().try_for_each(|hap| writer.hap(hap, table)));
+                if res.is_err() {
+                    writer.rollback(table);
+                }
+                res.map(|()| writer.cells() as u32)
             })
         })
     })

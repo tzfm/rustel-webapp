@@ -40,7 +40,7 @@ pub fn value_of(arg: &Arg) -> Value {
 pub fn pure_of(arg: &Arg) -> Pattern {
     match arg {
         Arg::Pattern(inner) => pure_pattern(inner.clone()),
-        Arg::Func(func) => pure(Value::Function(FunctionRef::js(func.id as usize))),
+        Arg::Func(func) => pure(Value::Function(Arc::new(FunctionRef::js(func.id as usize)))),
         other => pure(value_of(other)),
     }
 }
@@ -101,7 +101,7 @@ pub fn sequence_args(args: &[Arg]) -> Result<Pattern, String> {
 /// holds, else by its callback.
 pub fn reify_bridged(arg: &Arg) -> Result<Pattern, String> {
     match arg {
-        Arg::Func(func) => Ok(pure(Value::Function(function_of(func)))),
+        Arg::Func(func) => Ok(pure(Value::Function(Arc::new(function_of(func))))),
         other => reify_direct(other),
     }
 }
@@ -131,7 +131,7 @@ fn reference(func: &Func, depth: usize) -> Option<FunctionRef> {
     for value in bound {
         args.push(match value {
             Arg::Pattern(_) | Arg::Str(_) => return None,
-            Arg::Func(inner) => pure(Value::Function(reference(inner, depth + 1)?)),
+            Arg::Func(inner) => pure(Value::Function(Arc::new(reference(inner, depth + 1)?))),
             other => pure(value_of(other)),
         });
     }

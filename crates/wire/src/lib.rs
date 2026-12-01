@@ -1,26 +1,125 @@
-//! What the engine module and the renderer module agree on.
-//!
-//! The two modules build the same `rustel-audio` source. An event record is
-//! the bytes of an `AudioEvent`, so a build with another layout must stop the
-//! page before the first record moves.
+//! POD contract shared by the engine and renderer wasm modules.
 
 use rustel_audio::{
-    AudioEvent, DelayControls, FilterStages, OscillatorControls, ReverbControls, SampleControls,
-    SampleHold, SampleId, StaticBiquad, SynthSource, Waveform,
+    AudioEvent, DelayControls, FilterStages, FxStage, OscillatorControls, ReverbControls,
+    SampleControls, SampleHold, SampleId, StaticBiquad, SynthSource, Waveform,
 };
 
-/// `u32` words of the control block. Four `u64` values, each as a low word
-/// then a high word: generation (words 0 and 1), takeover frame (2 and 3),
-/// takeover cut (4 and 5) and line arm (6 and 7). Then the stop flag, 0 or 1
-/// (word 8). The engine module publishes words 0 to 7. The page owns word 8.
 pub const CONTROL_WORDS: usize = 9;
+pub const MAX_ORBITS: usize = 16;
+pub const REVERB_NEED_WORDS: usize = 10;
 
-/// One event with many fields away from their defaults. Each module builds
-/// this event. The engine module exports its bytes, and the renderer module
-/// compares them with its own event, so a layout difference between the two
-/// builds stops the page.
-pub fn canonical_event() -> AudioEvent {
-    let mut event = AudioEvent {
+/// Heap-free event layout sent across the SharedArrayBuffer ring.
+pub type WireEvent = AudioEvent<()>;
+
+const _: () = assert!(!std::mem::needs_drop::<WireEvent>());
+
+fn strip_fx<K, L>(fx: FxStage<K>) -> FxStage<L> {
+    FxStage {
+        kabel: None,
+        stretch: fx.stretch,
+        transient: fx.transient,
+        gain: fx.gain,
+        filters: fx.filters,
+        vowel: fx.vowel,
+        coarse: fx.coarse,
+        crush: fx.crush,
+        shape: fx.shape,
+        distort: fx.distort,
+        tremolo: fx.tremolo,
+        compressor: fx.compressor,
+        pan_x: fx.pan_x,
+        phaser: fx.phaser,
+        delay: fx.delay,
+        dry: fx.dry,
+        room: fx.room,
+    }
+}
+
+fn remap_controls<K, L>(c: OscillatorControls<K>) -> OscillatorControls<L> {
+    OscillatorControls {
+        kabel: None,
+        live_controls: c.live_controls,
+        preview_epoch: c.preview_epoch,
+        choke_only: c.choke_only,
+        piano: c.piano,
+        noise: c.noise,
+        waveform: c.waveform,
+        envelope: c.envelope,
+        worklet_begin_secs: c.worklet_begin_secs,
+        lfo_end_secs: c.lfo_end_secs,
+        filter_lfo_end_secs: c.filter_lfo_end_secs,
+        modulator_release_secs: c.modulator_release_secs,
+        velocity: c.velocity,
+        postgain: c.postgain,
+        pan: c.pan,
+        filters: c.filters,
+        distort: c.distort,
+        delay: c.delay,
+        duck: c.duck,
+        reverb: c.reverb,
+        dry: c.dry,
+        stretch: c.stretch,
+        fm: c.fm,
+        orbit: c.orbit,
+        insert_chain: c.insert_chain,
+        effects: c.effects,
+        instrument: c.instrument,
+        lead: c.lead,
+        lfos: c.lfos,
+        bus_mods: c.bus_mods,
+        bus: c.bus,
+        busgain: c.busgain,
+        channels: c.channels,
+        envs: c.envs,
+        phaser: c.phaser,
+        tremolo: c.tremolo,
+        vowel: c.vowel,
+        coarse: c.coarse,
+        crush: c.crush,
+        shape: c.shape,
+        vibrato: c.vibrato,
+        pitch_env: c.pitch_env,
+        djf: c.djf,
+        compressor: c.compressor,
+        limit: c.limit,
+        transient: c.transient,
+        fx_stages: c.fx_stages.map(|stage| stage.map(strip_fx)),
+        // `PartialsControls` holds a process-local `engine.wasm` registry ID whose
+        // `CustomWave` table cannot cross the SAB into `dsp.wasm`; drop it here so
+        // stock waveforms keep sounding instead of rendering silence.
+        partials: None,
+    }
+}
+
+fn remap_event<K, L>(e: AudioEvent<K>) -> AudioEvent<L> {
+    AudioEvent {
+        onset_id: e.onset_id,
+        generation: e.generation,
+        ui_visuals: e.ui_visuals,
+        target_frame: e.target_frame,
+        onset_lead: e.onset_lead,
+        freq_hz: e.freq_hz,
+        gain: e.gain,
+        duration_secs: e.duration_secs,
+        controls: remap_controls(e.controls),
+        sample: e.sample,
+        wavetable: e.wavetable,
+        synth: e.synth,
+        cut: e.cut,
+    }
+}
+
+pub fn pack(event: AudioEvent) -> WireEvent {
+    remap_event(event)
+}
+
+pub fn unpack(event: WireEvent) -> AudioEvent {
+    remap_event(event)
+}
+
+pub fn canonical_event() -> WireEvent {
+    let mut event = WireEvent {
         onset_id: 0x0102_0304_0506_0708,
         generation: 9,
         ui_visuals: 0x8000_0000_0000_0001,

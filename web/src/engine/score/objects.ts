@@ -22,7 +22,11 @@ function abs(value: bigint): bigint {
 }
 
 function gcd(a: bigint, b: bigint): bigint {
-  while (b !== ZERO) [a, b] = [b, a % b];
+  while (b !== ZERO) {
+    const t = a % b;
+    a = b;
+    b = t;
+  }
   return a;
 }
 
@@ -231,8 +235,24 @@ export class Fraction {
 
   /** A fraction of two BigInt, for a result. */
   static of(numerator: bigint, denominator: bigint): Fraction {
-    const fraction = normalise(numerator, denominator);
-    return Object.assign(Object.create(Fraction.prototype) as Fraction, fraction);
+    if (denominator === ZERO) throw new Error("Division by Zero");
+    const n = numerator < ZERO ? -numerator : numerator;
+    const d = denominator < ZERO ? -denominator : denominator;
+    const divisor = gcd(n, d);
+    const f = Object.create(Fraction.prototype) as Fraction;
+    f.s = numerator < ZERO === denominator < ZERO ? ONE : -ONE;
+    f.n = n / divisor;
+    f.d = d / divisor;
+    return f;
+  }
+
+  /** Fast path for fractions already normalized in Rust (`denominator > 0`, lowest terms). */
+  static fromNormalized(numerator: bigint, denominator: bigint): Fraction {
+    const f = Object.create(Fraction.prototype) as Fraction;
+    f.s = numerator < ZERO ? -ONE : ONE;
+    f.n = numerator < ZERO ? -numerator : numerator;
+    f.d = denominator;
+    return f;
   }
 
   abs(): Fraction {
@@ -550,3 +570,9 @@ function fractionCall(first?: unknown, second?: unknown): Fraction {
   return new Fraction(first, second);
 }
 export const FractionFunction = Object.assign(fractionCall, { prototype: Fraction.prototype });
+
+for (const t of [Fraction, TimeSpan, Hap, State]) {
+  Object.freeze(t);
+  Object.freeze(t.prototype);
+}
+Object.freeze(FractionFunction);

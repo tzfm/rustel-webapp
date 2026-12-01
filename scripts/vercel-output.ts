@@ -1,0 +1,65 @@
+// Stages Vercel Build Output API v3 directories (`dist/vercel/app` and
+// `dist/vercel/engine`) from `dist/app`, `dist/engine`, and `headers.json`.
+//
+//     APP_ORIGIN=https://app.rustel.cc ENGINE_ORIGIN=https://engine.rustel.cc node scripts/vercel-output.ts
+
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { origins, root } from "./build.ts";
+
+type HeaderMap = Record<string, string>;
+
+interface HeaderSpec {
+  app: HeaderMap;
+  engine: HeaderMap;
+  engineWorker: HeaderMap;
+}
+
+interface Route {
+  src?: string;
+  headers?: HeaderMap;
+  continue?: boolean;
+  handle?: "filesystem";
+}
+
+function fillHeaders(map: HeaderMap, appOrigin: string, engineOrigin: string): HeaderMap {
+  return Object.fromEntries(
+    Object.entries(map).map(([key, value]) => [
+      key,
+      value.replaceAll("{appOrigin}", appOrigin).replaceAll("{engineOrigin}", engineOrigin),
+    ]),
+  );
+}
+
+function stage(srcDir: string, targetDir: string, routes: Route[]): void {
+  if (!existsSync(srcDir)) {
+    throw new Error(`missing build output: ${srcDir}`);
+  }
+  const outputDir = join(targetDir, ".vercel/output");
+  const staticDir = join(outputDir, "static");
+  rmSync(targetDir, { recursive: true, force: true });
+  mkdirSync(staticDir, { recursive: true });
+  cpSync(srcDir, staticDir, { recursive: true });
+  writeFileSync(
+    join(outputDir, "config.json"),
+    `${JSON.stringify({ version: 3, routes: [...routes, { handle: "filesystem" }] }, null, 2)}\n`,
+  );
+}
+
+const { appOrigin, engineOrigin } = origins();
+const spec: HeaderSpec = JSON.parse(readFileSync(join(root, "headers.json"), "utf8"));
+
+const appHeaders = fillHeaders(spec.app, appOrigin, engineOrigin);
+const engineHeaders = fillHeaders(spec.engine, appOrigin, engineOrigin);
+const workerHeaders = fillHeaders(spec.engineWorker, appOrigin, engineOrigin);
+
+stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
+  { src: "^/(.*)$", headers: appHeaders, continue: true },
+]);
+
+stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
+  { src: "^/worker\\.js$", headers: workerHeaders, continue: true },
+  { src: "^/(?!worker\\.js$).*$", headers: engineHeaders, continue: true },
+]);
+
+console.log(`staged dist/vercel/app (${appOrigin}) and dist/vercel/engine (${engineOrigin})`);

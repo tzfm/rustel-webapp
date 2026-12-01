@@ -22,7 +22,7 @@ remap="--remap-path-prefix=$HOME=~ \
 # rlib too, and the module grows by 10% at brotli 11.
 build_dsp() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
-        RUSTFLAGS="-C target-feature=+simd128 $remap" \
+        RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext -C link-arg=-zstack-size=131072 $remap" \
         cargo rustc --release -p rustel-web-dsp --target wasm32-unknown-unknown \
         --crate-type cdylib
 }
@@ -39,8 +39,10 @@ build_dsp() {
 # the deepest query and 1.5 MiB traps, so 4 MiB leaves 2.4 times the deepest
 # use for a build with other frames.
 build_engine() {
-    RUSTFLAGS="-C link-arg=-zstack-size=4194304 $remap" \
-        cargo build --release -p rustel-web-engine --target wasm32-unknown-unknown
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+        RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext -C link-arg=-zstack-size=2097152 $remap" \
+        cargo rustc --release -p rustel-web-engine --target wasm32-unknown-unknown \
+        --crate-type cdylib
 }
 
 # Level "z" builds 243 KB at brotli 11 against 316 KB at level 3, for 0.02 ms
@@ -49,7 +51,7 @@ build_engine() {
 # rlib too, and the module grows by 8% at brotli 11.
 build_transpiler() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-        RUSTFLAGS="-C link-arg=-zstack-size=1048576 $remap" \
+        RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext -C link-arg=-zstack-size=1048576 $remap" \
         cargo rustc --release -p rustel-web-transpiler --target wasm32-unknown-unknown \
         --crate-type cdylib
 }

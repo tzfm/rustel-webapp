@@ -2,10 +2,8 @@
 
 ## Unreleased
 
-- First version. A page with a code editor plays scores of the pattern language in the browser.
-- The engine of rustel runs as three wasm modules: the pattern engine with the score binding, the score transpiler and the audio renderer.
-- A score runs in a Worker behind three walls: a frame on a second site, a content security policy on the Worker script, and a lockdown of the global names.
-- A standby Worker takes over when a score hangs, makes the engine module trap or kills the Worker. The last good score plays on.
-- The gate plays the 1,479 committed scores of the engine and compares each one with its golden row. 1,472 pass, and `web/tests/conformance/expected.json` names the other 7 with the reason.
-- Each score starts with no stored callback error. The conformance run uses the transpiler glue of the page. The design notes name every table which grows while a score plays.
-- The Rust tests check the pointer of an init call before they read through the pointer. A failed init is now a clear test failure.
+- Upgrade the engine crates to rustel v0.1.10 with heap-free POD `WireEvent` transfer and 2 MiB Worker stack.
+- Replace CodeMirror 6 with a zero-dependency shadow-DOM code editor with full Vim mode, active mini-notation highlights, bracket matching, and autocomplete (87% smaller editor bundle, zero runtime npm packages).
+- Add on-demand HTTPS and drag-and-drop local audio samples with a 16 MiB LRU memory cap, partitioned FFT convolution reverb, and lazy-loaded Tune.js microtonal scales.
+- Add live sliders over a lock-free SharedArrayBuffer ring, seven Canvas 2D visualizers, 16-orbit mixer with VU meters, Web MIDI I/O, six themes, URL hash sharing, curated examples, lazy reference index, and sandboxed offline WAV export.
+- Add Chrome V8 stack-trace error mapping and headless Chrome support to the browser test harness alongside Firefox.

@@ -1,73 +1,307 @@
-//! The audio renderer as a wasm module with no imports.
+//! Zero-import audio renderer wasm module.
 //!
-//! One thread calls every export: the audio render thread. The glue copies
-//! bytes into the areas `dsp_init` hands out, then calls `dsp_render`. Nothing
-//! allocates after `dsp_init`.
-//!
-//! ```text
-//! glue, once per quantum                      this module
-//! control words (9 x u32)  ----copy---->  layout.control   \
-//! event records            ----copy---->  layout.inbox      > dsp_render
-//! 256 floats               <---read-----  layout.output    /
-//! counters                 <---read-----  layout.telemetry
-//! ```
+//! Single-threaded render exports. Nothing allocates inside `dsp_render`.
 
 use std::cell::UnsafeCell;
 use std::mem::{MaybeUninit, size_of};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use rustel_audio::limiter::{Character as LimiterCharacter, InlineLimiter};
+use rustel_audio::live_control::LiveControlUpdate;
+use rustel_audio::reverb::{
+    IrParams, MAX_REVERB_SECONDS, OrbitReverb, ReverbParams, ReverbResponse,
+};
 use rustel_audio::tripwire::{self, TripwireAlloc, Violations};
-use rustel_audio::{AudioEvent, LiveFlipAtomics, LiveScalarBackend, Ring};
-use rustel_web_wire::{CONTROL_WORDS, canonical_event};
+use rustel_audio::{
+    DecodedSample, LiveFlipAtomics, LiveScalarBackend, Ring, SAMPLE_BANK_CAPACITY, SampleId,
+};
+use rustel_web_wire::{
+    CONTROL_WORDS, MAX_ORBITS, REVERB_NEED_WORDS, WireEvent, canonical_event, unpack,
+};
 
 #[global_allocator]
 static ALLOCATOR: TripwireAlloc = TripwireAlloc;
 
-/// Frames per render call.
 pub const QUANTUM: usize = 128;
-/// Event records the glue stages for one render call, at most.
 pub const INBOX_RECORDS: usize = 64;
-/// `u32` words of the telemetry block.
 pub const TELEMETRY_WORDS: usize = 8;
 
-// Telemetry word indexes. Counts start at 0 in `dsp_init` and wrap at 2^32.
-
-/// Events the engine accepted.
 pub const ACCEPTED: usize = 0;
-/// Events of a replaced generation, dropped.
 pub const STALE: usize = 1;
-/// Events the engine refused, for example with no free voice.
 pub const REFUSED: usize = 2;
-/// Accepted events with a target frame already in the past.
 pub const LATE: usize = 3;
-/// Records dropped because the local ring was full.
 pub const RING_REFUSED: usize = 4;
-/// Ring operations refused because a second thread tried to use the ring.
 pub const ROLE_CONFLICTS: usize = 5;
-/// Events dropped from the ring under stop.
 pub const FLUSHED: usize = 6;
-/// Low 32 bits of the generation the engine plays now. Not a count.
 pub const GENERATION: usize = 7;
 
-/// Slots of the ring between the inbox and the engine. An event past the 2 s
-/// admission horizon waits here. The count equals the shared event ring.
-const RING_RECORDS: usize = 512;
+const RING_RECORDS: usize = 128;
+const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REVERB_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const MAX_REVERB_RESPONSES: usize = 4;
+const MIN_SAMPLE_RATE: u32 = 8_000;
+const MAX_SAMPLE_RATE: u32 = 384_000;
+const AUDITION_VISUAL_SLOT: usize = 63;
+const AUDITION_VISUAL_BIT: u64 = 1u64 << AUDITION_VISUAL_SLOT;
+const AUDITION_GAIN_BINDING: u64 = 0xA0D1_710A_0000_0001;
 
-/// Where the glue finds every area of the module. On wasm32 each field is one
-/// `u32` and the struct holds five.
 #[repr(C)]
 pub struct DspLayout {
-    /// Bytes of one event record, the size of `AudioEvent`.
     pub record_bytes: usize,
-    /// `INBOX_RECORDS` records. The glue writes, the module reads.
     pub inbox: *mut u8,
-    /// `CONTROL_WORDS` words. The glue writes, the module reads.
     pub control: *mut u32,
-    /// `QUANTUM * 2` interleaved stereo floats. The module writes.
     pub output: *const f32,
-    /// `TELEMETRY_WORDS` words. The module writes.
     pub telemetry: *const u32,
+    pub orbit_peaks: *const f32,
+    pub orbit_gains: *mut f32,
+    pub master_gain: *mut f32,
+    pub visual_mask: *mut u32,
+    pub reverb_need: *const u32,
+    pub out_l: *const f32,
+    pub out_r: *const f32,
+    pub meters: *const f32,
+    pub slot_mono: *const f32,
+}
+
+struct KWeightState {
+    k1b0: f32,
+    k1b1: f32,
+    k1b2: f32,
+    k1a1: f32,
+    k1a2: f32,
+    k2b0: f32,
+    k2b1: f32,
+    k2b2: f32,
+    k2a1: f32,
+    k2a2: f32,
+    k1_l1: f32,
+    k1_l2: f32,
+    k1_r1: f32,
+    k1_r2: f32,
+    k2_l1: f32,
+    k2_l2: f32,
+    k2_r1: f32,
+    k2_r2: f32,
+    ring: Box<[f32]>,
+    inv_ring_len: f32,
+    pos: usize,
+    sum: f32,
+    silent: bool,
+}
+
+#[inline]
+fn flush_denormal(x: f32) -> f32 {
+    if x.is_finite() && x.abs() >= f32::MIN_POSITIVE {
+        x
+    } else {
+        0.0
+    }
+}
+
+impl KWeightState {
+    fn new(sample_rate: u32) -> Self {
+        let sr = f64::from(sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE));
+        let k1 = (std::f64::consts::PI * 1_681.974_450_955_533 / sr).tan();
+        let q1 = 0.707_175_236_955_419_6;
+        let vh = 10.0_f64.powf(3.999_843_853_973_347 / 20.0);
+        let vb = vh.powf(0.499_666_774_154_541_6);
+        let a0 = 1.0 + k1 / q1 + k1 * k1;
+
+        let k2 = (std::f64::consts::PI * 38.135_470_876_024_44 / sr).tan();
+        let q2 = 0.500_327_037_323_877_3;
+        let b0d = 1.0 + k2 / q2 + k2 * k2;
+
+        let ring_len = ((0.4 * sr / QUANTUM as f64).round() as usize).max(1);
+        Self {
+            k1b0: ((vh + (vb * k1) / q1 + k1 * k1) / a0) as f32,
+            k1b1: ((2.0 * (k1 * k1 - vh)) / a0) as f32,
+            k1b2: ((vh - (vb * k1) / q1 + k1 * k1) / a0) as f32,
+            k1a1: ((2.0 * (k1 * k1 - 1.0)) / a0) as f32,
+            k1a2: ((1.0 - k1 / q1 + k1 * k1) / a0) as f32,
+            k2b0: (1.0 / b0d) as f32,
+            k2b1: (-2.0 / b0d) as f32,
+            k2b2: (1.0 / b0d) as f32,
+            k2a1: ((2.0 * (k2 * k2 - 1.0)) / b0d) as f32,
+            k2a2: ((1.0 - k2 / q2 + k2 * k2) / b0d) as f32,
+            k1_l1: 0.0,
+            k1_l2: 0.0,
+            k1_r1: 0.0,
+            k1_r2: 0.0,
+            k2_l1: 0.0,
+            k2_l2: 0.0,
+            k2_r1: 0.0,
+            k2_r2: 0.0,
+            ring: vec![0.0; ring_len].into_boxed_slice(),
+            inv_ring_len: 1.0 / ring_len as f32,
+            pos: 0,
+            sum: 0.0,
+            silent: true,
+        }
+    }
+
+    fn reset(&mut self) {
+        if !self.silent {
+            self.k1_l1 = 0.0;
+            self.k1_l2 = 0.0;
+            self.k1_r1 = 0.0;
+            self.k1_r2 = 0.0;
+            self.k2_l1 = 0.0;
+            self.k2_l2 = 0.0;
+            self.k2_r1 = 0.0;
+            self.k2_r2 = 0.0;
+            self.ring.fill(0.0);
+            self.pos = 0;
+            self.sum = 0.0;
+            self.silent = true;
+        }
+    }
+
+    #[inline]
+    fn process_block(&mut self, out: &[f32; QUANTUM * 2], peak: f32) -> f32 {
+        let q_mean_sq = if peak == 0.0 && self.silent {
+            0.0_f32
+        } else {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (energy, k1_l1, k1_l2, k1_r1, k1_r2, k2_l1, k2_l2, k2_r1, k2_r2) = {
+                use std::arch::wasm32::*;
+                let k1b0 = f32x4_splat(self.k1b0);
+                let k1b1 = f32x4_splat(self.k1b1);
+                let k1b2 = f32x4_splat(self.k1b2);
+                let k1a1 = f32x4_splat(self.k1a1);
+                let k1a2 = f32x4_splat(self.k1a2);
+                let k2b0 = f32x4_splat(self.k2b0);
+                let k2b1 = f32x4_splat(self.k2b1);
+                let k2b2 = f32x4_splat(self.k2b2);
+                let k2a1 = f32x4_splat(self.k2a1);
+                let k2a2 = f32x4_splat(self.k2a2);
+                let mut k1_1 = f32x4(self.k1_l1, self.k1_r1, 0.0, 0.0);
+                let mut k1_2 = f32x4(self.k1_l2, self.k1_r2, 0.0, 0.0);
+                let mut k2_1 = f32x4(self.k2_l1, self.k2_r1, 0.0, 0.0);
+                let mut k2_2 = f32x4(self.k2_l2, self.k2_r2, 0.0, 0.0);
+                let mut v_energy = f32x4_splat(0.0);
+                let out_ptr = out.as_ptr();
+                for i in 0..QUANTUM {
+                    // SAFETY: `i * 2 + 1 < QUANTUM * 2`, loading 64 bits `[L, R]` directly.
+                    let x = unsafe { v128_load64_zero(out_ptr.add(i * 2).cast()) };
+                    let y1 = f32x4_add(f32x4_mul(k1b0, x), k1_1);
+                    k1_1 = f32x4_add(f32x4_sub(f32x4_mul(k1b1, x), f32x4_mul(k1a1, y1)), k1_2);
+                    k1_2 = f32x4_sub(f32x4_mul(k1b2, x), f32x4_mul(k1a2, y1));
+                    let y2 = f32x4_add(f32x4_mul(k2b0, y1), k2_1);
+                    k2_1 = f32x4_add(f32x4_sub(f32x4_mul(k2b1, y1), f32x4_mul(k2a1, y2)), k2_2);
+                    k2_2 = f32x4_sub(f32x4_mul(k2b2, y1), f32x4_mul(k2a2, y2));
+                    v_energy = f32x4_add(v_energy, f32x4_mul(y2, y2));
+                }
+                (
+                    f32x4_extract_lane::<0>(v_energy) + f32x4_extract_lane::<1>(v_energy),
+                    f32x4_extract_lane::<0>(k1_1),
+                    f32x4_extract_lane::<0>(k1_2),
+                    f32x4_extract_lane::<1>(k1_1),
+                    f32x4_extract_lane::<1>(k1_2),
+                    f32x4_extract_lane::<0>(k2_1),
+                    f32x4_extract_lane::<0>(k2_2),
+                    f32x4_extract_lane::<1>(k2_1),
+                    f32x4_extract_lane::<1>(k2_2),
+                )
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (energy, k1_l1, k1_l2, k1_r1, k1_r2, k2_l1, k2_l2, k2_r1, k2_r2) = {
+                let mut k1_l1 = self.k1_l1;
+                let mut k1_l2 = self.k1_l2;
+                let mut k1_r1 = self.k1_r1;
+                let mut k1_r2 = self.k1_r2;
+                let mut k2_l1 = self.k2_l1;
+                let mut k2_l2 = self.k2_l2;
+                let mut k2_r1 = self.k2_r1;
+                let mut k2_r2 = self.k2_r2;
+                let (k1b0, k1b1, k1b2, k1a1, k1a2) =
+                    (self.k1b0, self.k1b1, self.k1b2, self.k1a1, self.k1a2);
+                let (k2b0, k2b1, k2b2, k2a1, k2a2) =
+                    (self.k2b0, self.k2b1, self.k2b2, self.k2a1, self.k2a2);
+                let mut energy = 0.0_f32;
+                for i in 0..QUANTUM {
+                    let l = out[i * 2];
+                    let r = out[i * 2 + 1];
+                    let y1_l = k1b0 * l + k1_l1;
+                    k1_l1 = k1b1 * l - k1a1 * y1_l + k1_l2;
+                    k1_l2 = k1b2 * l - k1a2 * y1_l;
+                    let y2_l = k2b0 * y1_l + k2_l1;
+                    k2_l1 = k2b1 * y1_l - k2a1 * y2_l + k2_l2;
+                    k2_l2 = k2b2 * y1_l - k2a2 * y2_l;
+
+                    let y1_r = k1b0 * r + k1_r1;
+                    k1_r1 = k1b1 * r - k1a1 * y1_r + k1_r2;
+                    k1_r2 = k1b2 * r - k1a2 * y1_r;
+                    let y2_r = k2b0 * y1_r + k2_r1;
+                    k2_r1 = k2b1 * y1_r - k2a1 * y2_r + k2_r2;
+                    k2_r2 = k2b2 * y1_r - k2a2 * y2_r;
+
+                    energy += y2_l * y2_l + y2_r * y2_r;
+                }
+                (
+                    energy, k1_l1, k1_l2, k1_r1, k1_r2, k2_l1, k2_l2, k2_r1, k2_r2,
+                )
+            };
+            if peak == 0.0 && energy < 1e-14 {
+                self.k1_l1 = 0.0;
+                self.k1_l2 = 0.0;
+                self.k1_r1 = 0.0;
+                self.k1_r2 = 0.0;
+                self.k2_l1 = 0.0;
+                self.k2_l2 = 0.0;
+                self.k2_r1 = 0.0;
+                self.k2_r2 = 0.0;
+                self.silent = true;
+                0.0_f32
+            } else {
+                self.k1_l1 = flush_denormal(k1_l1);
+                self.k1_l2 = flush_denormal(k1_l2);
+                self.k1_r1 = flush_denormal(k1_r1);
+                self.k1_r2 = flush_denormal(k1_r2);
+                self.k2_l1 = flush_denormal(k2_l1);
+                self.k2_l2 = flush_denormal(k2_l2);
+                self.k2_r1 = flush_denormal(k2_r1);
+                self.k2_r2 = flush_denormal(k2_r2);
+                self.silent = false;
+                if energy.is_finite() {
+                    energy * (1.0 / QUANTUM as f32)
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let len = self.ring.len();
+        self.sum += q_mean_sq - self.ring[self.pos];
+        if !self.sum.is_finite() || self.sum < 0.0 {
+            self.sum = 0.0;
+        }
+        self.ring[self.pos] = q_mean_sq;
+        self.pos += 1;
+        if self.pos >= len {
+            self.pos = 0;
+            let mut exact = 0.0_f32;
+            for &v in &self.ring {
+                exact += v;
+            }
+            self.sum = exact;
+        }
+        let mean_power = self.sum * self.inv_ring_len;
+        if mean_power > 1e-10 {
+            -0.691 + 10.0 * mean_power.log10()
+        } else {
+            -120.0
+        }
+    }
+}
+
+struct StagingSample {
+    id: u32,
+    sample_rate: u32,
+    channels: u16,
+    pcm: Vec<f32>,
 }
 
 struct Dsp {
@@ -77,26 +311,100 @@ struct Dsp {
     takeover_frame: AtomicU64,
     takeover_cut: AtomicU64,
     line_arm: AtomicU64,
+    line_fired: AtomicU64,
     stopped: AtomicBool,
+    always_stopped: AtomicBool,
+    audition_not_stopped: AtomicBool,
+    was_stopped: bool,
+    audition_active: bool,
+    audition_until_frame: u64,
+    audition_gain: Option<f32>,
+    last_live_end_frame: u64,
+    silent_stopped: bool,
     out: [f32; QUANTUM * 2],
-    inbox: Box<[MaybeUninit<AudioEvent>]>,
+    out_l: [f32; QUANTUM],
+    out_r: [f32; QUANTUM],
+    slot_mono: [f32; QUANTUM],
+    meters: [f32; 5],
+    limiter: InlineLimiter,
+    limiter_active: bool,
+    limiter_character: LimiterCharacter,
+    limiter_makeup_gain: f32,
+    smooth_limiter_makeup: f32,
+    limiter_xfade: bool,
+    kweight: KWeightState,
+    inbox: Box<[MaybeUninit<WireEvent>]>,
     control: [u32; CONTROL_WORDS],
+    last_control: [u32; CONTROL_WORDS],
     telemetry: [u32; TELEMETRY_WORDS],
+    orbit_peaks: [f32; MAX_ORBITS],
+    orbit_gains: [f32; MAX_ORBITS],
+    last_orbit_gains: [f32; MAX_ORBITS],
+    master_gain: f32,
+    smooth_master_gain: f32,
+    visual_mask: [u32; 2],
+    last_visual_mask: u64,
+    reverb_need: [u32; REVERB_NEED_WORDS],
+    staging: Option<StagingSample>,
+    sample_bytes: usize,
+    reverb_cache: Vec<ReverbResponse>,
+    uncached_reverb_bytes: [usize; MAX_ORBITS],
     layout: DspLayout,
-    /// Allocator counts at the end of `dsp_init`.
     baseline: Violations,
 }
 
 struct Slot(UnsafeCell<Option<Box<Dsp>>>);
 
-// SAFETY: the module has one thread. No export runs inside another.
+// SAFETY: wasm module runs on a single audio render thread.
 unsafe impl Sync for Slot {}
 
 static DSP: Slot = Slot(UnsafeCell::new(None));
 
 fn dsp() -> Option<&'static mut Dsp> {
-    // SAFETY: single thread, and each export takes this reference once.
+    // SAFETY: single thread, non-reentrant export calls.
     unsafe { (*DSP.0.get()).as_deref_mut() }
+}
+
+#[inline]
+fn finite_or(val: f32, fallback: f32) -> f32 {
+    if val.is_finite() { val } else { fallback }
+}
+
+fn sanitize_reverb_params(
+    size_secs: f32,
+    fade_secs: f32,
+    lp_start_hz: f32,
+    lp_end_hz: f32,
+    ir: Option<IrParams>,
+) -> ReverbParams {
+    ReverbParams {
+        size_secs: finite_or(size_secs, 1.5).clamp(0.05, MAX_REVERB_SECONDS),
+        fade_secs: finite_or(fade_secs, 0.1).clamp(0.0, 5.0),
+        lp_start_hz: finite_or(lp_start_hz, 15_000.0).clamp(20.0, 22_000.0),
+        lp_end_hz: finite_or(lp_end_hz, 1_000.0).clamp(20.0, 22_000.0),
+        ir: ir.map(|ir| IrParams {
+            sample: ir.sample,
+            speed: finite_or(ir.speed, 1.0).clamp(0.05, 16.0),
+            begin: finite_or(ir.begin, 0.0).clamp(0.0, 0.999),
+        }),
+    }
+}
+
+fn reverb_params_of(event: &WireEvent) -> Option<(usize, ReverbParams)> {
+    let rc = event.controls.reverb?;
+    if !rc.wet.is_finite() || rc.wet <= 0.0 {
+        return None;
+    }
+    let orbit = usize::from(event.controls.orbit).min(MAX_ORBITS - 1);
+    let ir = rc.ir.map(|ir| IrParams {
+        sample: ir.sample,
+        speed: ir.speed,
+        begin: ir.begin,
+    });
+    Some((
+        orbit,
+        sanitize_reverb_params(rc.size_secs, rc.fade_secs, rc.lp_start_hz, rc.lp_end_hz, ir),
+    ))
 }
 
 impl Dsp {
@@ -104,8 +412,6 @@ impl Dsp {
         u64::from(self.control[index]) | (u64::from(self.control[index + 1]) << 32)
     }
 
-    /// Moves the control words into the atomics the engine reads. The order
-    /// matches a native producer: takeover and cut first, generation last.
     fn adopt_control(&self) {
         self.takeover_frame
             .store(self.control_value(2), Ordering::Release);
@@ -117,16 +423,290 @@ impl Dsp {
             .store(self.control_value(0), Ordering::Release);
         self.stopped.store(self.control[8] != 0, Ordering::Release);
     }
+
+    fn note_reverb_need(&mut self, event: &WireEvent) {
+        if self.reverb_need[0] != 0 {
+            return;
+        }
+        let Some((orbit, params)) = reverb_params_of(event) else {
+            return;
+        };
+        if self.live.orbit_reverb_params(orbit) == Some(params) {
+            return;
+        }
+        self.reverb_need[0] = 1;
+        self.reverb_need[1] = orbit as u32;
+        self.reverb_need[2] = params.size_secs.to_bits();
+        self.reverb_need[3] = params.fade_secs.to_bits();
+        self.reverb_need[4] = params.lp_start_hz.to_bits();
+        self.reverb_need[5] = params.lp_end_hz.to_bits();
+        if let Some(ir) = params.ir {
+            self.reverb_need[6] = 1;
+            self.reverb_need[7] = ir.sample.0;
+            self.reverb_need[8] = ir.speed.to_bits();
+            self.reverb_need[9] = ir.begin.to_bits();
+        } else {
+            self.reverb_need[6] = 0;
+            self.reverb_need[7] = 0;
+            self.reverb_need[8] = 0;
+            self.reverb_need[9] = 0;
+        }
+    }
+
+    fn prepare_and_install_reverb(&mut self, orbit: usize, params: ReverbParams) -> bool {
+        if self.live.orbit_reverb_params(orbit) == Some(params) {
+            return true;
+        }
+        if let Some(existing) = self.reverb_cache.iter().find(|r| r.params() == params) {
+            let reverb = Box::new(existing.reverb());
+            drop(self.live.install_reverb(orbit, reverb));
+            self.uncached_reverb_bytes[orbit] = 0;
+            self.reverb_cache.retain(ReverbResponse::in_use);
+            return true;
+        }
+        if let Some(ir) = params.ir
+            && self.live.sample(ir.sample).is_none()
+        {
+            return false;
+        }
+        let used_cached: usize = self
+            .reverb_cache
+            .iter()
+            .filter(|r| r.in_use())
+            .map(ReverbResponse::approx_bytes)
+            .sum();
+        let used_uncached: usize = self
+            .uncached_reverb_bytes
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != orbit)
+            .map(|(_, &bytes)| bytes)
+            .sum();
+        if used_cached.saturating_add(used_uncached) >= MAX_REVERB_TOTAL_BYTES {
+            return false;
+        }
+        // Release the displaced orbit reverb and any unreferenced cached spectra before
+        // generating the replacement IR so wasm's allocator reuses freed memory in place
+        // instead of growing linear memory across repeated reverb edits.
+        drop(self.live.clear_reverb(orbit));
+        self.uncached_reverb_bytes[orbit] = 0;
+        self.reverb_cache.retain(ReverbResponse::in_use);
+        let dispatch = self.live.dispatch();
+        let rate = self.live.sample_rate();
+        let reverb = if let Some(ir) = params.ir {
+            let Some(sample) = self.live.sample(ir.sample) else {
+                return false;
+            };
+            OrbitReverb::generate_custom_with_dispatch(rate, params, sample, dispatch)
+        } else {
+            OrbitReverb::generate_with_dispatch(rate, params, dispatch)
+        };
+        let response = reverb.response();
+        let approx_bytes = response.approx_bytes();
+        drop(self.live.install_reverb(orbit, Box::new(reverb)));
+        self.reverb_cache.retain(ReverbResponse::in_use);
+        let total: usize = self
+            .reverb_cache
+            .iter()
+            .map(ReverbResponse::approx_bytes)
+            .sum();
+        if self.reverb_cache.len() < MAX_REVERB_RESPONSES
+            && total.saturating_add(approx_bytes) <= MAX_REVERB_CACHE_BYTES
+        {
+            self.reverb_cache.push(response);
+        } else {
+            self.uncached_reverb_bytes[orbit] = approx_bytes;
+        }
+        true
+    }
 }
 
-/// Limits every sample to -1..1 and turns a NaN into 0.
-fn sanitize(samples: &mut [f32]) {
-    for sample in samples {
-        *sample = if sample.is_nan() {
-            0.0
-        } else {
-            sample.clamp(-1.0, 1.0)
-        };
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn clean_sample(s: f32) -> f32 {
+    // Branchless NaN-to-zero + [-1, 1] clamp.
+    if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) }
+}
+
+/// Fused master-gain ramp + NaN-safe clamp + deinterleave + stereo peak.
+#[inline]
+fn post_process_stereo(
+    out: &mut [f32; QUANTUM * 2],
+    out_l: &mut [f32; QUANTUM],
+    out_r: &mut [f32; QUANTUM],
+    target_gain: f32,
+    smooth_gain: &mut f32,
+) -> (f32, f32) {
+    let apply_gain =
+        (target_gain - 1.0).abs() > f32::EPSILON || (*smooth_gain - 1.0).abs() > f32::EPSILON;
+    if apply_gain {
+        let step = (target_gain - *smooth_gain) * (1.0 / QUANTUM as f32);
+        let g0 = *smooth_gain;
+        *smooth_gain = target_gain;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use std::arch::wasm32::*;
+            let v_min = f32x4_splat(-1.0);
+            let v_max = f32x4_splat(1.0);
+            let mut v_peak_lr = f32x4_splat(0.0);
+            let v_step4 = f32x4_splat(step * 4.0);
+            let mut vg_a = f32x4(g0 + step, g0 + step, g0 + step * 2.0, g0 + step * 2.0);
+            let mut vg_b = f32x4(
+                g0 + step * 3.0,
+                g0 + step * 3.0,
+                g0 + step * 4.0,
+                g0 + step * 4.0,
+            );
+            let out_ptr = out.as_mut_ptr();
+            let l_ptr = out_l.as_mut_ptr();
+            let r_ptr = out_r.as_mut_ptr();
+            let mut i = 0usize;
+            while i < QUANTUM {
+                let a = f32x4_mul(v128_load(out_ptr.add(i * 2).cast()), vg_a);
+                let b = f32x4_mul(v128_load(out_ptr.add(i * 2 + 4).cast()), vg_b);
+                vg_a = f32x4_add(vg_a, v_step4);
+                vg_b = f32x4_add(vg_b, v_step4);
+                let a_clean = f32x4_pmin(f32x4_pmax(v128_and(a, f32x4_eq(a, a)), v_min), v_max);
+                let b_clean = f32x4_pmin(f32x4_pmax(v128_and(b, f32x4_eq(b, b)), v_min), v_max);
+                v128_store(out_ptr.add(i * 2).cast(), a_clean);
+                v128_store(out_ptr.add(i * 2 + 4).cast(), b_clean);
+                v128_store(
+                    l_ptr.add(i).cast(),
+                    i32x4_shuffle::<0, 2, 4, 6>(a_clean, b_clean),
+                );
+                v128_store(
+                    r_ptr.add(i).cast(),
+                    i32x4_shuffle::<1, 3, 5, 7>(a_clean, b_clean),
+                );
+                v_peak_lr = f32x4_pmax(v_peak_lr, f32x4_abs(a_clean));
+                v_peak_lr = f32x4_pmax(v_peak_lr, f32x4_abs(b_clean));
+                i += 4;
+            }
+            (
+                f32x4_extract_lane::<0>(v_peak_lr).max(f32x4_extract_lane::<2>(v_peak_lr)),
+                f32x4_extract_lane::<1>(v_peak_lr).max(f32x4_extract_lane::<3>(v_peak_lr)),
+            )
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut peak_l = 0.0_f32;
+            let mut peak_r = 0.0_f32;
+            let mut g = g0;
+            for i in 0..QUANTUM {
+                g += step;
+                let l = clean_sample(out[i * 2] * g);
+                let r = clean_sample(out[i * 2 + 1] * g);
+                out[i * 2] = l;
+                out[i * 2 + 1] = r;
+                out_l[i] = l;
+                out_r[i] = r;
+                let al = l.abs();
+                let ar = r.abs();
+                if al > peak_l {
+                    peak_l = al;
+                }
+                if ar > peak_r {
+                    peak_r = ar;
+                }
+            }
+            (peak_l, peak_r)
+        }
+    } else {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use std::arch::wasm32::*;
+            let v_min = f32x4_splat(-1.0);
+            let v_max = f32x4_splat(1.0);
+            let v_zero = f32x4_splat(0.0);
+            let mut v_peak_lr = v_zero;
+            let out_ptr = out.as_mut_ptr();
+            let l_ptr = out_l.as_mut_ptr();
+            let r_ptr = out_r.as_mut_ptr();
+            let mut i = 0usize;
+            while i < QUANTUM {
+                // Load 4 interleaved stereo frames = 8 f32s = 2x v128: [L0,R0,L1,R1], [L2,R2,L3,R3]
+                let a = v128_load(out_ptr.add(i * 2).cast());
+                let b = v128_load(out_ptr.add(i * 2 + 4).cast());
+                // NaN -> 0 via equality self-mask, then clamp [-1, 1]
+                let a_clean = f32x4_pmin(f32x4_pmax(v128_and(a, f32x4_eq(a, a)), v_min), v_max);
+                let b_clean = f32x4_pmin(f32x4_pmax(v128_and(b, f32x4_eq(b, b)), v_min), v_max);
+                v128_store(out_ptr.add(i * 2).cast(), a_clean);
+                v128_store(out_ptr.add(i * 2 + 4).cast(), b_clean);
+                let vl = i32x4_shuffle::<0, 2, 4, 6>(a_clean, b_clean);
+                let vr = i32x4_shuffle::<1, 3, 5, 7>(a_clean, b_clean);
+                v128_store(l_ptr.add(i).cast(), vl);
+                v128_store(r_ptr.add(i).cast(), vr);
+                v_peak_lr = f32x4_pmax(v_peak_lr, f32x4_abs(a_clean));
+                v_peak_lr = f32x4_pmax(v_peak_lr, f32x4_abs(b_clean));
+                i += 4;
+            }
+            (
+                f32x4_extract_lane::<0>(v_peak_lr).max(f32x4_extract_lane::<2>(v_peak_lr)),
+                f32x4_extract_lane::<1>(v_peak_lr).max(f32x4_extract_lane::<3>(v_peak_lr)),
+            )
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut peak_l = 0.0_f32;
+            let mut peak_r = 0.0_f32;
+            for i in 0..QUANTUM {
+                let l = clean_sample(out[i * 2]);
+                let r = clean_sample(out[i * 2 + 1]);
+                out[i * 2] = l;
+                out[i * 2 + 1] = r;
+                out_l[i] = l;
+                out_r[i] = r;
+                let al = l.abs();
+                let ar = r.abs();
+                if al > peak_l {
+                    peak_l = al;
+                }
+                if ar > peak_r {
+                    peak_r = ar;
+                }
+            }
+            (peak_l, peak_r)
+        }
+    }
+}
+
+#[inline]
+fn peak_abs_slice(samples: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use std::arch::wasm32::*;
+        let mut v_pk = f32x4_splat(0.0);
+        let ptr = samples.as_ptr();
+        let len = samples.len();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let v = f32x4_abs(v128_load(ptr.add(i).cast()));
+            v_pk = f32x4_pmax(v_pk, v);
+            i += 4;
+        }
+        let mut pk = f32x4_extract_lane::<0>(v_pk)
+            .max(f32x4_extract_lane::<1>(v_pk))
+            .max(f32x4_extract_lane::<2>(v_pk))
+            .max(f32x4_extract_lane::<3>(v_pk));
+        while i < len {
+            let a = samples[i].abs();
+            if a > pk {
+                pk = a;
+            }
+            i += 1;
+        }
+        pk
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut pk = 0.0_f32;
+        for &s in samples {
+            let a = s.abs();
+            if a > pk {
+                pk = a;
+            }
+        }
+        pk
     }
 }
 
@@ -134,21 +714,23 @@ fn count(word: &mut u32, by: usize) {
     *word = word.wrapping_add(by as u32);
 }
 
-/// Prepares the renderer and returns the layout of its areas. Allocates
-/// everything the render path needs. Returns null when the engine refuses the
-/// arguments (`voice_capacity` outside 1..=4096) or the allocation tripwire
-/// does not count. A second call replaces the first state and its layout.
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspLayout {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate)
+        || voice_capacity == 0
+        || voice_capacity > 1024
+    {
+        return ptr::null();
+    }
+    let _ = rustel_audio::set_sample_pcm_ceiling(MAX_SAMPLE_FLOATS * size_of::<f32>());
     let Ok(live) = LiveScalarBackend::new(sample_rate, voice_capacity as usize) else {
         return ptr::null();
     };
     let canonical = canonical_event();
     let ring = Ring::new(RING_RECORDS);
-    // Claim both ring roles here. The first use of the thread handle
-    // allocates, and the allocation must not happen inside a render call.
-    ring.push(canonical);
+    ring.push(unpack(canonical));
     ring.pop();
+    let kweight = KWeightState::new(sample_rate);
     if !tripwire::allocator_is_armed() {
         return ptr::null();
     }
@@ -159,76 +741,322 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         takeover_frame: AtomicU64::new(0),
         takeover_cut: AtomicU64::new(0),
         line_arm: AtomicU64::new(0),
+        line_fired: AtomicU64::new(0),
         stopped: AtomicBool::new(false),
+        always_stopped: AtomicBool::new(true),
+        audition_not_stopped: AtomicBool::new(false),
+        was_stopped: false,
+        audition_active: false,
+        audition_until_frame: 0,
+        audition_gain: None,
+        last_live_end_frame: 0,
+        silent_stopped: false,
         out: [0.0; QUANTUM * 2],
+        out_l: [0.0; QUANTUM],
+        out_r: [0.0; QUANTUM],
+        slot_mono: [0.0; QUANTUM],
+        meters: [0.0, 0.0, -120.0, 0.0, 0.0],
+        limiter: InlineLimiter::in_line(sample_rate, -1.0, LimiterCharacter::Transparent),
+        limiter_active: false,
+        limiter_character: LimiterCharacter::Transparent,
+        limiter_makeup_gain: 1.0,
+        smooth_limiter_makeup: 1.0,
+        limiter_xfade: false,
+        kweight,
         inbox: Box::new_uninit_slice(INBOX_RECORDS),
         control: [0; CONTROL_WORDS],
+        last_control: [0; CONTROL_WORDS],
         telemetry: [0; TELEMETRY_WORDS],
+        orbit_peaks: [0.0; MAX_ORBITS],
+        orbit_gains: [1.0; MAX_ORBITS],
+        last_orbit_gains: [1.0; MAX_ORBITS],
+        master_gain: 1.0,
+        smooth_master_gain: 1.0,
+        visual_mask: [0; 2],
+        last_visual_mask: 0,
+        reverb_need: [0; REVERB_NEED_WORDS],
+        staging: None,
+        sample_bytes: 0,
+        reverb_cache: Vec::new(),
+        uncached_reverb_bytes: [0; MAX_ORBITS],
         layout: DspLayout {
-            record_bytes: size_of::<AudioEvent>(),
+            record_bytes: size_of::<WireEvent>(),
             inbox: ptr::null_mut(),
             control: ptr::null_mut(),
             output: ptr::null(),
             telemetry: ptr::null(),
+            orbit_peaks: ptr::null(),
+            orbit_gains: ptr::null_mut(),
+            master_gain: ptr::null_mut(),
+            visual_mask: ptr::null_mut(),
+            reverb_need: ptr::null(),
+            out_l: ptr::null(),
+            out_r: ptr::null(),
+            meters: ptr::null(),
+            slot_mono: ptr::null(),
         },
         baseline: Violations::capture(),
     });
-    // The areas live in the box, so their addresses stay fixed from here on.
     state.layout.inbox = state.inbox.as_mut_ptr().cast();
     state.layout.control = state.control.as_mut_ptr();
     state.layout.output = state.out.as_ptr();
     state.layout.telemetry = state.telemetry.as_ptr();
+    state.layout.orbit_peaks = state.orbit_peaks.as_ptr();
+    state.layout.orbit_gains = state.orbit_gains.as_mut_ptr();
+    state.layout.master_gain = &raw mut state.master_gain;
+    state.layout.visual_mask = state.visual_mask.as_mut_ptr();
+    state.layout.reverb_need = state.reverb_need.as_ptr();
+    state.layout.out_l = state.out_l.as_ptr();
+    state.layout.out_r = state.out_r.as_ptr();
+    state.layout.meters = state.meters.as_ptr();
+    state.layout.slot_mono = state.slot_mono.as_ptr();
     let layout = &raw const state.layout;
-    // SAFETY: single thread, and no reference into the slot is alive.
+    // SAFETY: single thread, no active references into slot.
     unsafe { *DSP.0.get() = Some(state) };
     layout
 }
 
-/// Renders one quantum of interleaved stereo into `layout.output`.
-///
-/// `frame` is the absolute frame of the first sample. `records` is the number
-/// of event records in `layout.inbox`. `layout.control` holds one whole
-/// snapshot of the control words. When the glue misses a whole snapshot, the
-/// glue leaves the previous words in place and passes 0 records: a record
-/// judged against old words is dropped as stale.
-///
-/// Under stop the engine admits nothing and leaves the ring alone. The module
-/// empties the ring, so no event sent under stop sounds later.
-///
-/// Returns the number of events the engine accepted in this call.
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
     let Some(dsp) = dsp() else { return 0 };
-    tripwire::audio_scope(|| {
+    if !frame.is_finite() || frame < 0.0 {
+        return 0;
+    }
+    let is_stopped = dsp.control[8] != 0;
+    let stop_edge = is_stopped && !dsp.was_stopped;
+    // Transport Stop rising edge silences both score and any active browser audition.
+    if stop_edge {
+        dsp.audition_active = false;
+        dsp.audition_until_frame = 0;
+    }
+    dsp.was_stopped = is_stopped;
+    // Ultra-fast idle path once stopped ramp has drained and no new records or audition voices are active.
+    if dsp.silent_stopped && is_stopped && records == 0 && !dsp.audition_active {
+        return 0;
+    }
+    if dsp.control != dsp.last_control {
         dsp.adopt_control();
-        for record in &dsp.inbox[..(records as usize).min(INBOX_RECORDS)] {
-            // SAFETY: the glue copied the bytes of an `AudioEvent` from the
-            // engine module. Both modules build the same source with the same
-            // compiler, and the page compares their canonical events.
-            let event = unsafe { record.assume_init_read() };
-            if !dsp.ring.push(event) {
+        dsp.last_control = dsp.control;
+    }
+    if dsp.orbit_gains != dsp.last_orbit_gains {
+        dsp.live.set_orbit_gains(&dsp.orbit_gains);
+        dsp.last_orbit_gains = dsp.orbit_gains;
+    }
+    let sr = f64::from(dsp.live.sample_rate().max(1));
+    let frame_u64 = frame as u64;
+    let cur_gen = dsp.live.generation();
+    // After skipped idle-stopped quanta, re-align scalar's internal frame clock to `frame_u64`
+    // BEFORE pushing new inbox records into `dsp.ring` so fresh audition or score events are
+    // never drained/discarded while `always_stopped` is active.
+    if dsp.live.stop_ramp_complete()
+        && frame_u64 > dsp.last_live_end_frame
+        && frame_u64 >= QUANTUM as u64
+    {
+        tripwire::audio_scope(|| {
+            let _ = dsp.live.process_block_with(
+                &mut dsp.out,
+                QUANTUM,
+                frame_u64 - QUANTUM as u64,
+                &dsp.ring,
+                LiveFlipAtomics {
+                    generation: &dsp.generation,
+                    takeover_frame: &dsp.takeover_frame,
+                    takeover_cut: &dsp.takeover_cut,
+                    line_arm: &dsp.line_arm,
+                    line_fired: &dsp.line_fired,
+                },
+                &dsp.always_stopped,
+            );
+        });
+        if let Some(gain) = dsp.audition_gain {
+            dsp.live.set_live_control(LiveControlUpdate {
+                binding: AUDITION_GAIN_BINDING,
+                value: gain,
+                smooth: false,
+            });
+        }
+    }
+    // Drain inbox and push to producer ring outside `audio_scope` (Ring::push_queued
+    // performs producer-side wave lease bookkeeping / mutex locking).
+    let count_in = (records as usize).min(INBOX_RECORDS);
+    let stopped_quiet =
+        !is_stopped || (!stop_edge && (dsp.audition_active || dsp.live.stop_ramp_complete()));
+    for index in 0..count_in {
+        // SAFETY: glue copied `WireEvent` bytes verified via canonical match.
+        let mut event = unsafe { dsp.inbox[index].assume_init_read() };
+        if event.controls.piano {
+            if !stopped_quiet {
+                continue;
+            }
+            event.generation = cur_gen;
+            event.ui_visuals |= AUDITION_VISUAL_BIT;
+            if event.controls.choke_only || event.gain <= 0.0 {
+                dsp.audition_until_frame = dsp
+                    .audition_until_frame
+                    .min(frame_u64.saturating_add((0.05 * sr) as u64));
+            } else {
+                dsp.audition_active = true;
+                let hold = (f64::from(event.duration_secs.max(0.15)) + 0.35) * sr;
+                let end = event.target_frame.saturating_add(hold as u64);
+                dsp.audition_until_frame = dsp.audition_until_frame.max(end);
+                dsp.silent_stopped = false;
+            }
+            if !dsp.ring.push(unpack(event)) {
                 count(&mut dsp.telemetry[RING_REFUSED], 1);
             }
+            continue;
         }
+        if is_stopped {
+            continue;
+        }
+        dsp.note_reverb_need(&event);
+        if !dsp.ring.push(unpack(event)) {
+            count(&mut dsp.telemetry[RING_REFUSED], 1);
+        }
+    }
+    tripwire::audio_scope(|| {
+        let base_mask = u64::from(dsp.visual_mask[0]) | (u64::from(dsp.visual_mask[1]) << 32);
+        let mask = if dsp.audition_active {
+            base_mask | AUDITION_VISUAL_BIT
+        } else {
+            base_mask
+        };
+        if mask != dsp.last_visual_mask {
+            dsp.live.set_ui_visual_capture_mask(mask);
+            dsp.last_visual_mask = mask;
+        }
+        let audition_override = is_stopped && dsp.audition_active;
+        let stop_flag = if audition_override {
+            &dsp.audition_not_stopped
+        } else {
+            &dsp.stopped
+        };
         let report = dsp.live.process_block_with(
             &mut dsp.out,
             QUANTUM,
-            frame as u64,
+            frame_u64,
             &dsp.ring,
             LiveFlipAtomics {
                 generation: &dsp.generation,
                 takeover_frame: &dsp.takeover_frame,
                 takeover_cut: &dsp.takeover_cut,
                 line_arm: &dsp.line_arm,
+                line_fired: &dsp.line_fired,
             },
-            &dsp.stopped,
+            stop_flag,
         );
-        if dsp.stopped.load(Ordering::Acquire) {
+        dsp.last_live_end_frame = frame_u64.saturating_add(QUANTUM as u64);
+        if is_stopped && !audition_override {
             while dsp.ring.pop().is_some() {
                 count(&mut dsp.telemetry[FLUSHED], 1);
             }
         }
-        sanitize(&mut dsp.out);
+        if is_stopped && !audition_override && dsp.live.stop_ramp_complete() && dsp.ring.is_empty()
+        {
+            dsp.out.fill(0.0);
+            dsp.out_l.fill(0.0);
+            dsp.out_r.fill(0.0);
+            dsp.orbit_peaks.fill(0.0);
+            dsp.kweight.reset();
+            if dsp.limiter_active {
+                dsp.limiter.reset();
+                dsp.limiter_xfade = true;
+            }
+            dsp.smooth_limiter_makeup = 1.0;
+            dsp.meters = [0.0, 0.0, -120.0, 0.0, 0.0];
+            dsp.silent_stopped = true;
+            let telemetry = &mut dsp.telemetry;
+            count(&mut telemetry[ACCEPTED], report.accepted);
+            count(&mut telemetry[STALE], report.stale);
+            count(&mut telemetry[REFUSED], report.refused);
+            count(&mut telemetry[LATE], report.late);
+            telemetry[ROLE_CONFLICTS] = dsp.ring.role_conflicts.load(Ordering::Relaxed) as u32;
+            telemetry[GENERATION] = dsp.live.generation() as u32;
+            return report.accepted as u32;
+        }
+        dsp.silent_stopped = false;
+        let target_gain = if dsp.master_gain.is_finite() {
+            dsp.master_gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let (peak_l, peak_r, limit_gr) = if dsp.limiter_active {
+            let g0 = dsp.smooth_master_gain;
+            let step = (target_gain - g0) / QUANTUM as f32;
+            dsp.smooth_master_gain = target_gain;
+            if (g0 - 1.0).abs() > 1e-6 || (target_gain - 1.0).abs() > 1e-6 {
+                let mut g = g0;
+                for i in 0..QUANTUM {
+                    g += step;
+                    dsp.out[i * 2] *= g;
+                    dsp.out[i * 2 + 1] *= g;
+                }
+            }
+            let dry = if dsp.limiter_xfade {
+                dsp.limiter_xfade = false;
+                Some(dsp.out)
+            } else {
+                None
+            };
+            dsp.limiter.process_stereo(&mut dsp.out);
+            if let Some(pre) = dry {
+                let inv_q = 1.0 / QUANTUM as f32;
+                for i in 0..QUANTUM {
+                    let t = (i + 1) as f32 * inv_q;
+                    let u = 1.0 - t;
+                    let dl = if pre[i * 2].is_finite() {
+                        pre[i * 2]
+                    } else {
+                        0.0
+                    };
+                    let dr = if pre[i * 2 + 1].is_finite() {
+                        pre[i * 2 + 1]
+                    } else {
+                        0.0
+                    };
+                    dsp.out[i * 2] = dl * u + dsp.out[i * 2] * t;
+                    dsp.out[i * 2 + 1] = dr * u + dsp.out[i * 2 + 1] * t;
+                }
+            }
+            let r = dsp.limiter.take_reduction();
+            let gr_db = if r < 0.9999 {
+                -20.0 * r.max(1e-6).log10()
+            } else {
+                0.0
+            };
+            let mg = dsp.limiter_makeup_gain;
+            let (pl, pr) = post_process_stereo(
+                &mut dsp.out,
+                &mut dsp.out_l,
+                &mut dsp.out_r,
+                mg,
+                &mut dsp.smooth_limiter_makeup,
+            );
+            (pl, pr, gr_db)
+        } else {
+            let (pl, pr) = post_process_stereo(
+                &mut dsp.out,
+                &mut dsp.out_l,
+                &mut dsp.out_r,
+                target_gain,
+                &mut dsp.smooth_master_gain,
+            );
+            (pl, pr, 0.0)
+        };
+        let audition_peak = if dsp.audition_active {
+            let mix = dsp.live.ui_visual_mix(AUDITION_VISUAL_SLOT, QUANTUM);
+            let pk = peak_abs_slice(mix);
+            if frame_u64 > dsp.audition_until_frame && pk < 1e-5 {
+                dsp.audition_active = false;
+            }
+            pk
+        } else {
+            0.0
+        };
+        let peak = peak_l.max(peak_r);
+        let lufs = dsp.kweight.process_block(&dsp.out, peak);
+        dsp.meters = [peak_l, peak_r, lufs, audition_peak, limit_gr];
+        dsp.orbit_peaks = dsp.live.take_orbit_peaks();
         let telemetry = &mut dsp.telemetry;
         count(&mut telemetry[ACCEPTED], report.accepted);
         count(&mut telemetry[STALE], report.stale);
@@ -240,8 +1068,297 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
     })
 }
 
-/// Allocations inside render calls since `dsp_init`. The count is 0 in steady
-/// state. Returns `u32::MAX` before `dsp_init`.
+/// Configures the master safety limiter in-place with zero allocations.
+/// `flags`: bit 0 = active (enabled and not bypassed), bits 1..2 = character (0=clean, 1=punch, 2=warm, 3=hard),
+/// bit 3 = auto makeup gain (`1 / ceiling`).
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_set_limiter(flags: u32, ceiling_db: f32) {
+    let Some(dsp) = dsp() else { return };
+    let active = (flags & 1) != 0;
+    let ch = match (flags >> 1) & 3 {
+        1 => LimiterCharacter::Punchy,
+        2 => LimiterCharacter::Warm,
+        3 => LimiterCharacter::Hard,
+        _ => LimiterCharacter::Transparent,
+    };
+    let clamped_db = if ceiling_db.is_finite() {
+        ceiling_db.clamp(-24.0, 0.0)
+    } else {
+        -1.0
+    };
+    let was_active = dsp.limiter_active;
+    let prev_ch = dsp.limiter_character;
+    if !active && was_active {
+        dsp.smooth_master_gain =
+            (dsp.smooth_master_gain * dsp.smooth_limiter_makeup).clamp(0.0, 16.0);
+        dsp.smooth_limiter_makeup = 1.0;
+        dsp.limiter.reset();
+        dsp.limiter_xfade = false;
+    } else if (!was_active && active) || (active && ch != prev_ch) {
+        if !was_active {
+            dsp.smooth_limiter_makeup = 1.0;
+        }
+        dsp.limiter_xfade = true;
+    }
+    dsp.limiter_active = active;
+    dsp.limiter_character = ch;
+    dsp.limiter_makeup_gain = if (flags & 8) != 0 {
+        10.0_f32.powf(-clamped_db / 20.0)
+    } else {
+        1.0
+    };
+    if ch != prev_ch {
+        dsp.limiter
+            .reconfigure(dsp.live.sample_rate(), clamped_db, ch);
+    } else {
+        dsp.limiter.set_threshold_db(clamped_db);
+    }
+}
+
+/// Services a pending reverb request outside `audio_scope`. Returns 1 if installed.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_service_reverb() -> u32 {
+    let Some(dsp) = dsp() else { return 0 };
+    if dsp.reverb_need[0] == 0 {
+        return 0;
+    }
+    dsp.reverb_need[0] = 0;
+    let orbit = (dsp.reverb_need[1] as usize).min(MAX_ORBITS - 1);
+    let ir = if dsp.reverb_need[6] != 0 {
+        Some(IrParams {
+            sample: SampleId(dsp.reverb_need[7]),
+            speed: f32::from_bits(dsp.reverb_need[8]),
+            begin: f32::from_bits(dsp.reverb_need[9]),
+        })
+    } else {
+        None
+    };
+    let params = sanitize_reverb_params(
+        f32::from_bits(dsp.reverb_need[2]),
+        f32::from_bits(dsp.reverb_need[3]),
+        f32::from_bits(dsp.reverb_need[4]),
+        f32::from_bits(dsp.reverb_need[5]),
+        ir,
+    );
+    u32::from(dsp.prepare_and_install_reverb(orbit, params))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_clear_reverbs() -> u32 {
+    let Some(dsp) = dsp() else { return 0 };
+    for orbit in 0..MAX_ORBITS {
+        drop(dsp.live.clear_reverb(orbit));
+        dsp.uncached_reverb_bytes[orbit] = 0;
+    }
+    dsp.reverb_cache.clear();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_reverb_bytes() -> u32 {
+    let Some(dsp) = dsp() else { return 0 };
+    let cached: usize = dsp
+        .reverb_cache
+        .iter()
+        .map(ReverbResponse::approx_bytes)
+        .sum();
+    let uncached: usize = dsp.uncached_reverb_bytes.iter().sum();
+    cached.saturating_add(uncached) as u32
+}
+
+/// Allocates a staging buffer for sample `id` outside `audio_scope`.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_begin(
+    id: u32,
+    sample_rate: u32,
+    channels: u32,
+    total_samples: u32,
+) -> *mut f32 {
+    let Some(dsp) = dsp() else {
+        return ptr::null_mut();
+    };
+    if id == 0
+        || id as usize >= SAMPLE_BANK_CAPACITY
+        || sample_rate == 0
+        || sample_rate > MAX_SAMPLE_RATE
+        || !matches!(channels, 1 | 2)
+        || total_samples == 0
+        || total_samples as usize > MAX_SAMPLE_FLOATS
+        || !(total_samples as usize).is_multiple_of(channels as usize)
+    {
+        return ptr::null_mut();
+    }
+    // Reclaim any prior unfinished staging buffer or displaced sample in slot `id`
+    // before allocating the new staging PCM so wasm's allocator reuses freed pages in place.
+    dsp.staging = None;
+    if let Some(old) = dsp.live.clear_sample(SampleId(id)) {
+        dsp.sample_bytes = dsp.sample_bytes.saturating_sub(old.pcm_bytes());
+    }
+    let mut pcm = vec![0.0_f32; total_samples as usize];
+    let ptr = pcm.as_mut_ptr();
+    dsp.staging = Some(StagingSample {
+        id,
+        sample_rate,
+        channels: channels as u16,
+        pcm,
+    });
+    ptr
+}
+
+/// Finalizes staged PCM and installs into slot `id`. Returns resident bytes, or -1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_commit(id: u32) -> i32 {
+    let Some(dsp) = dsp() else { return -1 };
+    let Some(staged) = dsp.staging.take() else {
+        return -1;
+    };
+    if staged.id != id {
+        return -1;
+    }
+    let Ok(decoded) = DecodedSample::from_parts(staged.sample_rate, staged.channels, staged.pcm)
+    else {
+        return -1;
+    };
+    let target_rate = dsp.live.sample_rate();
+    let sample = if decoded.sample_rate() != target_rate {
+        let frames = decoded.frames() as u128;
+        let predicted_floats = frames
+            .saturating_mul(u128::from(target_rate))
+            .div_ceil(u128::from(decoded.sample_rate()))
+            .saturating_mul(u128::from(decoded.channels()));
+        if predicted_floats <= MAX_SAMPLE_FLOATS as u128 {
+            match decoded.resampled_to(target_rate) {
+                Ok(resampled) => resampled,
+                Err(_) => decoded,
+            }
+        } else {
+            decoded
+        }
+    } else {
+        decoded
+    };
+    let added = sample.pcm_bytes();
+    let displaced_bytes = dsp
+        .live
+        .sample(SampleId(id))
+        .map_or(0, |old| old.pcm_bytes());
+    if dsp
+        .sample_bytes
+        .saturating_sub(displaced_bytes)
+        .saturating_add(added)
+        > MAX_TOTAL_SAMPLE_BYTES
+    {
+        return -1;
+    }
+    match dsp.live.install_sample(SampleId(id), Box::new(sample)) {
+        Ok(displaced) => {
+            if let Some(old) = displaced {
+                dsp.sample_bytes = dsp.sample_bytes.saturating_sub(old.pcm_bytes());
+            }
+            dsp.sample_bytes = dsp.sample_bytes.saturating_add(added);
+            i32::try_from(dsp.sample_bytes).unwrap_or(i32::MAX)
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_clear(id: u32) -> u32 {
+    let Some(dsp) = dsp() else { return 0 };
+    if let Some(old) = dsp.live.clear_sample(SampleId(id)) {
+        dsp.sample_bytes = dsp.sample_bytes.saturating_sub(old.pcm_bytes());
+    }
+    dsp.sample_bytes as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_bytes() -> u32 {
+    dsp().map_or(0, |dsp| dsp.sample_bytes as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_set_live_control(binding_lo: u32, binding_hi: u32, value: f32, smooth: u32) {
+    let Some(dsp) = dsp() else { return };
+    if !value.is_finite() {
+        return;
+    }
+    let binding = u64::from(binding_lo) | (u64::from(binding_hi) << 32);
+    if binding == 0 {
+        return;
+    }
+    if binding == AUDITION_GAIN_BINDING {
+        dsp.audition_gain = Some(value);
+    }
+    dsp.live.set_live_control(LiveControlUpdate {
+        binding,
+        value,
+        smooth: smooth != 0,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_set_max_polyphony(limit: u32) {
+    if let Some(dsp) = dsp() {
+        dsp.live.set_max_polyphony(limit.clamp(1, 256) as usize);
+    }
+}
+
+#[inline]
+fn downmix_stereo_to_mono(src: &[f32], dst: &mut [f32; QUANTUM]) {
+    let frames = (src.len() / 2).min(QUANTUM);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use std::arch::wasm32::*;
+        let v_half = f32x4_splat(0.5);
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 4 <= frames {
+            let a = v128_load(src_ptr.add(i * 2).cast());
+            let b = v128_load(src_ptr.add(i * 2 + 4).cast());
+            let vl = i32x4_shuffle::<0, 2, 4, 6>(a, b);
+            let vr = i32x4_shuffle::<1, 3, 5, 7>(a, b);
+            v128_store(dst_ptr.add(i).cast(), f32x4_mul(f32x4_add(vl, vr), v_half));
+            i += 4;
+        }
+        while i < frames {
+            dst[i] = 0.5 * (src[i * 2] + src[i * 2 + 1]);
+            i += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for i in 0..frames {
+            dst[i] = 0.5 * (src[i * 2] + src[i * 2 + 1]);
+        }
+    }
+    if frames < QUANTUM {
+        dst[frames..].fill(0.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_visual_mix(slot: u32) -> *const f32 {
+    let Some(dsp) = dsp() else {
+        return ptr::null();
+    };
+    let slice = dsp.live.ui_visual_mix(slot as usize, QUANTUM);
+    if slice.is_empty() {
+        ptr::null()
+    } else {
+        downmix_stereo_to_mono(slice, &mut dsp.slot_mono);
+        dsp.slot_mono.as_ptr()
+    }
+}
+
+/// Returns 1 once the stopped ramp and any audition voices have fully drained to silence.
+/// The Worklet uses this to enter its zero-CPU `idleStopped` skip path without ever freezing
+/// the DSP clock while `StopRamp::Running` is still active.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_is_idle_stopped() -> u32 {
+    dsp().map_or(0, |d| u32::from(d.silent_stopped))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_allocations() -> u32 {
     dsp().map_or(u32::MAX, |dsp| {
@@ -249,17 +1366,10 @@ pub extern "C" fn dsp_allocations() -> u32 {
     })
 }
 
-/// Compares record 0 of `layout.inbox` with this module's canonical event.
-/// The glue copies the canonical event of the engine module there first.
-/// Returns 1 when the two events are equal, and 0 when they differ or before
-/// `dsp_init`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_canonical_matches() -> u32 {
     let Some(dsp) = dsp() else { return 0 };
-    // SAFETY: the glue wrote record 0 with the bytes of the engine module's
-    // canonical event. Both modules build the same source, and this check
-    // exists to catch a build which does not. The comparison is by value,
-    // since padding bytes are not defined.
+    // SAFETY: record 0 holds canonical event bytes from engine module.
     let event = unsafe { dsp.inbox[0].assume_init_read() };
     u32::from(event == canonical_event())
 }
@@ -267,24 +1377,147 @@ pub extern "C" fn dsp_canonical_matches() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static DSP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn sanitize_limits_and_clears_nan() {
-        let mut samples = [0.5, 3.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-        sanitize(&mut samples);
-        assert_eq!(samples, [0.5, 1.0, -1.0, 0.0, 1.0, -1.0]);
+    fn post_process_stereo_ramps_and_clears_nan() {
+        let mut out = [0.0_f32; QUANTUM * 2];
+        out[0] = 0.5;
+        out[1] = 3.0;
+        out[2] = -3.0;
+        out[3] = f32::NAN;
+        out[4] = f32::INFINITY;
+        out[5] = f32::NEG_INFINITY;
+        let mut out_l = [0.0_f32; QUANTUM];
+        let mut out_r = [0.0_f32; QUANTUM];
+        let mut smooth = 1.0_f32;
+        let (pl, pr) = post_process_stereo(&mut out, &mut out_l, &mut out_r, 1.0, &mut smooth);
+        assert_eq!(
+            &out[..6],
+            &[0.5, 1.0, -1.0, 0.0, 1.0, -1.0],
+            "non-finite and out-of-range values sanitized"
+        );
+        assert_eq!((pl, pr), (1.0, 1.0));
+        assert_eq!(&out_l[..3], &[0.5, -1.0, 1.0]);
+        assert_eq!(&out_r[..3], &[1.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn init_bounds_and_kweight_stability() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(dsp_init(0, 8).is_null());
+        assert!(dsp_init(1_000, 8).is_null());
+        assert!(dsp_init(1_000_000, 8).is_null());
+        assert!(dsp_init(48_000, 0).is_null());
+        let mut kw = KWeightState::new(1_000);
+        assert!(kw.k1b0.is_finite() && kw.k1a1.is_finite());
+        let mut block = [0.0_f32; QUANTUM * 2];
+        block[0] = 0.25;
+        let lufs = kw.process_block(&block, 0.25);
+        assert!(lufs.is_finite());
+    }
+
+    #[test]
+    fn limiter_makeup_ramps_smoothly_and_invalid_sample_does_not_clobber_slot() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let ptr1 = dsp_sample_begin(1, 48_000, 1, 1024);
+        assert!(!ptr1.is_null());
+        assert_eq!(dsp_sample_commit(1), 4096);
+        // Invalid sample_rate or odd-channel total_samples must not wipe existing slot 1.
+        assert!(dsp_sample_begin(1, 500_000, 1, 1024).is_null());
+        assert!(dsp_sample_begin(1, 48_000, 2, 1023).is_null());
+        assert_eq!(dsp_sample_bytes(), 4096);
+
+        // Enable limiter with -12dB ceiling and auto-makeup (~3.98x): makeup smooths from 1.0.
+        dsp_set_limiter(1 | 8, -12.0);
+        let d = dsp().expect("dsp live");
+        assert!((d.smooth_limiter_makeup - 1.0).abs() < 1e-6);
+        dsp_render(0.0, 0);
+        assert!((d.smooth_limiter_makeup - d.limiter_makeup_gain).abs() < 1e-5);
+
+        // NaN reverb params are sanitized cleanly without breaking cache comparison.
+        let mut ev = canonical_event();
+        if let Some(rc) = &mut ev.controls.reverb {
+            rc.size_secs = f32::NAN;
+            rc.fade_secs = f32::INFINITY;
+            rc.lp_start_hz = f32::NAN;
+            rc.lp_end_hz = f32::NEG_INFINITY;
+        }
+        let (_, params) = reverb_params_of(&ev).expect("valid wet keeps reverb");
+        assert!(params.size_secs.is_finite() && params.fade_secs.is_finite());
+        assert!(params.lp_start_hz.is_finite() && params.lp_end_hz.is_finite());
+    }
+
+    #[test]
+    fn transport_stop_overrides_concurrent_audition_to_silence_score() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let inbox = ptr::NonNull::new(layout.inbox).expect("inbox allocated");
+        let control = ptr::NonNull::new(layout.control).expect("control allocated");
+        let output = ptr::NonNull::new(layout.output.cast_mut()).expect("output allocated");
+        // Start playing a loud score note at frame 0.
+        unsafe {
+            *control.as_ptr().add(0) = 1;
+            *control.as_ptr().add(8) = 0;
+        }
+        let mut score_ev = canonical_event();
+        score_ev.onset_id = 10;
+        score_ev.generation = 1;
+        score_ev.sample = None;
+        score_ev.synth = None;
+        score_ev.controls.reverb = None;
+        score_ev.controls.delay = None;
+        score_ev.target_frame = 0;
+        score_ev.duration_secs = 4.0;
+        score_ev.gain = 0.8;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                ptr::from_ref(&score_ev).cast::<u8>(),
+                inbox.as_ptr(),
+                layout.record_bytes,
+            );
+        }
+        for q in 0..8u64 {
+            dsp_render((q * QUANTUM as u64) as f64, u32::from(q == 0));
+        }
+        // Trigger transport Stop AND queue an audition event on the very same quantum.
+        unsafe { *control.as_ptr().add(8) = 1 };
+        let mut aud = score_ev;
+        aud.onset_id = 11;
+        aud.controls.piano = true;
+        aud.controls.preview_epoch = 1;
+        aud.target_frame = 8 * QUANTUM as u64;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                ptr::from_ref(&aud).cast::<u8>(),
+                inbox.as_ptr(),
+                layout.record_bytes,
+            );
+        }
+        for q in 8..20u64 {
+            dsp_render((q * QUANTUM as u64) as f64, u32::from(q == 8));
+        }
+        let tail = unsafe { std::slice::from_raw_parts(output.as_ptr(), QUANTUM * 2) };
+        assert!(
+            tail.iter().all(|&s| s == 0.0),
+            "transport stop must silence score even if audition arrived on stop edge"
+        );
     }
 
     #[test]
     fn canonical_bytes_decode_to_the_canonical_event() {
-        // SAFETY: the layout lives in the module state until the next init.
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: layout stays live until next init.
         let layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
-        assert_eq!(layout.record_bytes, size_of::<AudioEvent>());
-        // The glue copies the bytes of an event into record 0.
-        let copy = |event: &AudioEvent| {
+        let inbox = ptr::NonNull::new(layout.inbox).expect("inbox allocated");
+        assert_eq!(layout.record_bytes, size_of::<WireEvent>());
+        let copy = |event: &WireEvent| {
             let bytes = ptr::from_ref(event).cast::<u8>();
-            // SAFETY: the inbox holds a record of `record_bytes` bytes.
-            unsafe { ptr::copy_nonoverlapping(bytes, layout.inbox, layout.record_bytes) };
+            // SAFETY: inbox holds record_bytes bytes.
+            unsafe { ptr::copy_nonoverlapping(bytes, inbox.as_ptr(), layout.record_bytes) };
         };
         let mut event = canonical_event();
         copy(&event);
@@ -292,5 +1525,128 @@ mod tests {
         event.cut = None;
         copy(&event);
         assert_eq!(dsp_canonical_matches(), 0);
+    }
+
+    #[test]
+    fn audition_sounds_while_stopped_with_zero_allocs_and_live_peak() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: layout stays live until next init.
+        let layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let inbox = ptr::NonNull::new(layout.inbox).expect("inbox allocated");
+        let control = ptr::NonNull::new(layout.control).expect("control allocated");
+        let meters = ptr::NonNull::new(layout.meters.cast_mut()).expect("meters allocated");
+        // Put transport into stopped state first and settle into silent_stopped.
+        unsafe { *control.as_ptr().add(8) = 1 };
+        for q in 0..8u64 {
+            dsp_render((q * QUANTUM as u64) as f64, 0);
+        }
+        // Test three separate auditions separated by long idle-stopped gaps (simulating worklet skipping dsp_render).
+        let mut cur_q = 800u64;
+        for epoch in 1u64..=3 {
+            let mut ev = canonical_event();
+            ev.onset_id = epoch;
+            ev.sample = None;
+            ev.synth = None;
+            ev.controls.piano = true;
+            ev.controls.preview_epoch = epoch;
+            ev.controls.live_controls[0] = AUDITION_GAIN_BINDING;
+            ev.controls.reverb = None;
+            ev.controls.delay = None;
+            ev.target_frame = cur_q * QUANTUM as u64 + QUANTUM as u64;
+            ev.duration_secs = 0.25;
+            ev.gain = 0.8;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ptr::from_ref(&ev).cast::<u8>(),
+                    inbox.as_ptr(),
+                    layout.record_bytes,
+                );
+            }
+            let mut max_audition_peak = 0.0_f32;
+            for q in cur_q..(cur_q + 20) {
+                dsp_render((q * QUANTUM as u64) as f64, u32::from(q == cur_q));
+                let m = unsafe { std::slice::from_raw_parts(meters.as_ptr(), 4) };
+                max_audition_peak = max_audition_peak.max(m[3]);
+            }
+            assert!(
+                max_audition_peak > 0.01,
+                "epoch {epoch}: expected audition peak > 0, got {max_audition_peak}"
+            );
+            // Drain past audition_until_frame into silent_stopped, then jump forward 2 seconds.
+            for q in (cur_q + 20)..(cur_q + 900) {
+                dsp_render((q * QUANTUM as u64) as f64, 0);
+            }
+            cur_q += 1700;
+        }
+        assert_eq!(dsp_allocations(), 0, "audition render must not allocate");
+    }
+
+    #[test]
+    fn replacing_reverb_evicts_displaced_spectrum_immediately() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let dsp = dsp().expect("dsp live");
+        let p1 = ReverbParams {
+            size_secs: 1.5,
+            fade_secs: 0.1,
+            lp_start_hz: 15_000.0,
+            lp_end_hz: 1_000.0,
+            ir: None,
+        };
+        let p2 = ReverbParams {
+            size_secs: 2.0,
+            ..p1
+        };
+        assert!(dsp.prepare_and_install_reverb(0, p1));
+        assert_eq!(dsp.reverb_cache.len(), 1);
+        let b1 = dsp_reverb_bytes();
+        assert!(b1 > 0);
+        assert!(dsp.prepare_and_install_reverb(0, p2));
+        // Replacing orbit 0's reverb must immediately drop p1 from cache rather than leaking it.
+        assert_eq!(dsp.reverb_cache.len(), 1);
+        assert_eq!(dsp.reverb_cache[0].params(), p2);
+        let b2 = dsp_reverb_bytes();
+        assert!(
+            b2 > b1 && b2 < b1 * 2,
+            "expected single 2.0s reverb, got {b2} (1.5s was {b1})"
+        );
+    }
+
+    #[test]
+    fn reloading_sample_reclaims_displaced_slot_before_staging() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let ptr1 = dsp_sample_begin(1, 48_000, 1, 1024);
+        assert!(!ptr1.is_null());
+        assert_eq!(dsp_sample_commit(1), 4096);
+        assert_eq!(dsp_sample_bytes(), 4096);
+        // Staging a replacement into slot 1 must release the prior slot immediately.
+        let ptr2 = dsp_sample_begin(1, 48_000, 1, 2048);
+        assert!(!ptr2.is_null());
+        assert_eq!(dsp_sample_bytes(), 0);
+        assert_eq!(dsp_sample_commit(1), 8192);
+        assert_eq!(dsp_sample_bytes(), 8192);
+    }
+
+    #[test]
+    fn downmix_stereo_to_mono_averages_pairs_and_pads_tail() {
+        let mut src = [0.0_f32; QUANTUM * 2];
+        for i in 0..QUANTUM {
+            src[i * 2] = i as f32;
+            src[i * 2 + 1] = (i as f32) + 2.0;
+        }
+        let mut dst = [9.0_f32; QUANTUM];
+        downmix_stereo_to_mono(&src, &mut dst);
+        for (i, &val) in dst.iter().enumerate() {
+            assert!((val - (i as f32 + 1.0)).abs() < 1e-6);
+        }
+        // Partial stereo slice zero-pads remaining mono frames.
+        let partial = [0.25_f32, 0.75, -0.5, 0.5, 1.0, 0.0];
+        let mut padded = [5.0_f32; QUANTUM];
+        downmix_stereo_to_mono(&partial, &mut padded);
+        assert!((padded[0] - 0.5).abs() < 1e-6);
+        assert!(padded[1].abs() < 1e-6);
+        assert!((padded[2] - 0.5).abs() < 1e-6);
+        assert!(padded[3..].iter().all(|&v| v == 0.0));
     }
 }

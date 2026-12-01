@@ -223,6 +223,52 @@ function editorChecks(result: Result): Check[] {
       "Cmd+Enter plays and Cmd+. stops",
       num(editor?.meta.playing) > 0 && editor?.meta.stopped === 0,
     ],
+    ["Vim mode edits and undoes cleanly", editor?.vimWorked === true],
+    [
+      "live slider + convolution reverb renders slider and sounds",
+      num(editor?.sliderCount) >= 1 && num(editor?.sliderReverbPeak) > 0,
+    ],
+    [
+      "cycle clock advances while playing and freezes at 0.00 when stopped",
+      num(editor?.playingCycle) > 0 && editor?.stoppedCycleSame === true,
+    ],
+    [
+      "orbit meter renders CSS micro-LED segments with zero Unicode box glyphs",
+      num(editor?.orbitLedCount) >= 4 && editor?.orbitHasTofuGlyph === false,
+    ],
+    [
+      "multi-all() score plays and paints named-color active mini-notation highlights",
+      num(editor?.multiAllPeak) > 0 && editor?.highlightPainted === true,
+    ],
+    [
+      "workstation split-tree, resizable splitters, and layout presets work with 0 inline styles",
+      editor?.workstationMounted === true &&
+        editor?.sideResized === true &&
+        num(editor?.splitPaneCount) >= 2 &&
+        editor?.inlineStyleCount === 0,
+    ],
+    [
+      "browser loads scales + 24-key piano, auditions via Rustel WASM while stopped, and inserts on Enter",
+      num(editor?.browserScaleCount) >= 50 &&
+        editor?.pianoKeyCount === 24 &&
+        num(editor?.auditionPeakWhileStopped) > 0.005 &&
+        editor?.enterInsertedScale === true,
+    ],
+    [
+      "inline _scope/_punchcard widgets paint and vectorscope/events/hydra tabs work with 0 inline styles",
+      editor?.p3InlineVizPainted === true &&
+        editor?.p3VisualTabsReady === true &&
+        num(editor?.p3HydraPresetsCount) >= 4 &&
+        editor?.inlineStyleCount === 0,
+    ],
+    [
+      "P4 inline slider Alt+Up rewrite, background linter Problems dock, and context-aware fuzzy autocomplete work",
+      editor?.p4InlineSliderStepped === true &&
+        editor?.p4LintProblemFound === true &&
+        editor?.p4ContextAutocomplete === true &&
+        editor?.horizScrollFollowsTyping === true &&
+        editor?.inlineStyleCount === 0,
+    ],
   ];
 }
 
@@ -408,12 +454,16 @@ async function intercept(kind: Kind, request: IncomingMessage, send: Send): Prom
   return false;
 }
 
-/** Plays one session in a Firefox of its own. */
-async function runSession(origin: string, which: Session): Promise<Result> {
+/** Plays one session in headless Firefox or Chrome. */
+async function runSession(
+  origin: string,
+  which: Session,
+  browser: "firefox" | "chrome",
+): Promise<Result> {
   session = which;
   canaries = [];
   icons = 0;
-  const profile = mkdtempSync(join(tmpdir(), "rustel-firefox-"));
+  const profile = mkdtempSync(join(tmpdir(), `rustel-${browser}-`));
   const arrived = new Promise<Result>((resolve) => {
     posted = resolve;
   });
@@ -421,12 +471,35 @@ async function runSession(origin: string, which: Session): Promise<Result> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: Result;
   try {
-    writeProfile(profile);
     const url = `${origin}/?session=${which.name}`;
-    const flags = ["--no-remote", "--new-instance", "--profile", profile, "--headless", url];
-    const firefox = spawn("firefox", flags, { detached: true, stdio: "ignore" });
-    child = firefox;
-    const failed = new Promise<never>((_, reject) => firefox.on("error", reject));
+    let proc: ChildProcess;
+    if (browser === "chrome") {
+      const chromeBin =
+        process.env.CHROME_BIN ??
+        (process.platform === "darwin"
+          ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          : "google-chrome");
+      const flags = [
+        "--headless=new",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--mute-audio",
+        "--autoplay-policy=no-user-gesture-required",
+        `--user-data-dir=${profile}`,
+        url,
+      ];
+      proc = spawn(chromeBin, flags, { detached: true, stdio: "ignore" });
+    } else {
+      writeProfile(profile);
+      const flags = ["--no-remote", "--new-instance", "--profile", profile, "--headless", url];
+      proc = spawn("firefox", flags, {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, MOZ_DISABLE_UPDATE_PROCESSING: "1" },
+      });
+    }
+    child = proc;
+    const failed = new Promise<never>((_, reject) => proc.on("error", reject));
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => reject(new Error(`no result within ${TIMEOUT_MS / 1000} s`)),
@@ -466,15 +539,24 @@ function report(which: Session, result: Result, results: Check[]): void {
 }
 
 const { values: options } = parseArgs({
-  options: { session: { type: "string" }, repeat: { type: "string" } },
+  options: {
+    session: { type: "string" },
+    repeat: { type: "string" },
+    browser: { type: "string" },
+  },
 });
+const browser = (options.browser ?? "firefox") as "firefox" | "chrome";
+if (browser !== "firefox" && browser !== "chrome") {
+  console.error("usage: --browser firefox|chrome");
+  process.exit(2);
+}
 const planned = SESSIONS.filter(
   (one) => options.session === undefined || one.name === options.session,
 );
 const repeat = Number(options.repeat ?? 1);
 if (planned.length === 0 || !Number.isInteger(repeat) || repeat < 1) {
   console.error(
-    "usage: node scripts/browser-test.ts [--session scores|closed|recovery] [--repeat N]",
+    "usage: node scripts/browser-test.ts [--browser firefox|chrome] [--session scores|closed|recovery] [--repeat N]",
   );
   process.exit(2);
 }
@@ -507,7 +589,7 @@ try {
   const late: Record<string, number> = {};
   for (let run = 1; run <= repeat; run += 1) {
     for (const which of planned) {
-      const result = await runSession(running.appOrigin, which);
+      const result = await runSession(running.appOrigin, which, browser);
       const results = checks(which, result);
       failed ||= results.some(([, ok]) => !ok);
       if (repeat === 1) {

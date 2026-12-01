@@ -22,19 +22,4 @@ The tools below build and check the page. The built files do not include them.
 
 ## Runtime packages
 
-The editor file of the page includes the packages below. A new runtime package
-needs a row here.
-
-| Package | Licence |
-| --- | --- |
-| @codemirror/commands | MIT |
-| @codemirror/language | MIT |
-| @codemirror/state | MIT |
-| @codemirror/view | MIT |
-| @lezer/common | MIT |
-| @lezer/highlight | MIT |
-| @lezer/lr | MIT |
-| @marijn/find-cluster-break | MIT |
-| crelt | MIT |
-| style-mod | MIT |
-| w3c-keyname | MIT |
+The built page includes zero runtime npm packages.

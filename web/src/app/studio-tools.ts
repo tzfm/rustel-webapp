@@ -1,0 +1,4222 @@
+// Lazy-loaded studio tools bundle (0 first-load bytes):
+// - Docked right columns: Knobs (caret param rails), Score Outline, Reference & Sounds (incl. 128 GM)
+// - Docked bottom bands: 16-orbit Mixer Desk, Memory Breakdown, Examples, Web MIDI, Log
+// - Inline Find bar (text + regex), Piano Mode (playable keyboard synth), SMF (.mid) importer
+// - Centered TUI modal sheets: Keyboard Reference, Export WAV, Rename Scene, About
+//
+// Zero inline styles: strict `style-src 'self'` CSP compliant.
+
+import type { SampleCatalogEntry, Telemetry, TraceEvent } from "../protocol.ts";
+import {
+  type AuditionReq,
+  type BrowserTab,
+  type RefItem,
+  StudioBrowser,
+  type TheoryChord,
+  type TheoryScale,
+} from "./browser.ts";
+import {
+  type CompletionCatalog,
+  computeCompletions,
+  lookupSignatureDoc,
+  resolveDocTarget,
+} from "./complete.ts";
+import { convertByteRangesToUtf16, HighlightTracker, refreshHighlightTheme } from "./highlights.ts";
+import type { HydraEngine, HydraPresetId } from "./hydra.ts";
+import { InlineSliderManager } from "./inline-sliders.ts";
+import { InlineVizManager } from "./inline-viz.ts";
+import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
+import {
+  type LintCatalog,
+  type LintDiagnostic,
+  lintScore,
+  paintDiagnosticSquiggles,
+} from "./lint.ts";
+import { type MenuState, StudioMenuBar } from "./menus.ts";
+import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
+import type { LimiterCharacter, SpectrumStyle, ThemeId, UserPrefs } from "./share.ts";
+import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
+import { VisualEngine, type VisualMode } from "./visuals.ts";
+
+export type {
+  AuditionReq,
+  BrowserTab,
+  CompletionCatalog,
+  HydraEngine,
+  HydraPresetId,
+  InsertPayload,
+  LintCatalog,
+  LintDiagnostic,
+  MenuState,
+  MidiDeviceInfo,
+  MidiState,
+  VisualMode,
+};
+export {
+  computeCompletions,
+  computeSmartInsertion,
+  convertByteRangesToUtf16,
+  decodeScoreHash,
+  encodeScoreHash,
+  HighlightTracker,
+  InlineSliderManager,
+  InlineVizManager,
+  lintScore,
+  lookupSignatureDoc,
+  MidiBridge,
+  paintDiagnosticSquiggles,
+  refreshHighlightTheme,
+  resolveDocTarget,
+  StudioMenuBar,
+  VisualEngine,
+};
+
+function formatGainDb(gain: number): string {
+  if (gain <= 1e-4) return "-inf";
+  const db = 20 * Math.log10(gain);
+  const clamped = Math.abs(db) < 0.05 ? 0 : db;
+  return `${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)}dB`.replace(/^\+0\.0dB$/, "0.0dB");
+}
+
+function dbTravel(db: number): number {
+  if (!Number.isFinite(db) || db <= -60) return 0;
+  if (db >= 6) return 1;
+  if (db <= -20) return ((db + 60) / 40) * 0.4;
+  return 0.4 + ((db + 20) / 26) * 0.6;
+}
+
+function travelDb(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c <= 0.4 ? -60 + (c / 0.4) * 40 : -20 + ((c - 0.4) / 0.6) * 26;
+}
+
+function asciiGauge(value: number, max: number, width = 16): { text: string; cls: string } {
+  const ratio = Math.max(0, Math.min(1, value / Math.max(1e-6, max)));
+  const filled = Math.round(ratio * width);
+  const text = `${"█".repeat(filled)}${"░".repeat(width - filled)}`;
+  const cls =
+    ratio >= 0.85 ? "mem-gauge is-peak" : ratio >= 0.6 ? "mem-gauge is-warn" : "mem-gauge";
+  return { text, cls };
+}
+
+export type SidePanelId = "closed" | "knobs" | "outline" | "reference";
+export type BottomPanelId =
+  | "closed"
+  | "mixer"
+  | "memory"
+  | "examples"
+  | "midi"
+  | "problems"
+  | "log";
+export type SheetId = "help" | "export" | "rename" | "settings" | "about";
+
+interface ExampleItem {
+  title: string;
+  category: string;
+  description: string;
+  code: string;
+}
+
+export interface ToolsHost {
+  getText(): string;
+  getCaret(): number;
+  getCps(): number;
+  getSceneCount(): number;
+  getSceneBytes(): number;
+  getActiveSceneName(): string;
+  getTelemetry(): Telemetry | null;
+  getLogs(): readonly string[];
+  getLocalSounds(): readonly string[];
+  getMidiInfo(): {
+    state: MidiState;
+    outputs: MidiDeviceInfo[];
+    inputs: MidiDeviceInfo[];
+    selectedOut: string | null;
+  };
+  getMixerState(): { master: number; orbits: number[]; muted: boolean[]; solo: number };
+  getPrefs(): UserPrefs;
+  onUpdatePrefs(patch: Partial<UserPrefs>): void;
+  onReplaceSlice(
+    from: number,
+    to: number,
+    insert: string,
+    liveEval: boolean,
+    coalesceKey?: string,
+  ): void;
+  onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
+  hasLiveSlider?(from: number, to: number): boolean;
+  onJumpOffset(offset: number, selectEnd?: number): void;
+  onInsertSnippet(snippet: string): void;
+  onInsertItem(item: InsertPayload, keepFocus: boolean): void;
+  onAudition(req: AuditionReq): void;
+  onAuditionStop(): void;
+  onAuditionGain(gain: number): void;
+  onFetchSampleCatalog(): Promise<SampleCatalogEntry[]>;
+  onLoadExample(code: string, title: string): void;
+  onMixerChange(master: number, orbits: number[], muted: boolean[], solo: number): void;
+  onUploadFiles(files: FileList): void;
+  onClearSamples(): void;
+  onClearLogs(): void;
+  onEnableMidi(): void;
+  onSelectMidiOutput(id: string): void;
+  onMidiPanic(): void;
+  onExportWav(seconds: number, filename: string): void;
+  onRenameScene(name: string): void;
+  onPianoStatus(text: string | null, chordSnippet: string | null): void;
+  onCloseSide(): void;
+  onCloseBottom(): void;
+  onFocusEditor(): void;
+}
+
+// Program number (0..127) -> closest gm_* name
+const GM_PROGRAM_MAP: readonly string[] = [
+  "gm_piano",
+  "gm_piano",
+  "gm_piano",
+  "gm_piano",
+  "gm_epiano1",
+  "gm_epiano2",
+  "gm_harpsichord",
+  "gm_clavinet",
+  "gm_celesta",
+  "gm_glockenspiel",
+  "gm_music_box",
+  "gm_vibraphone",
+  "gm_marimba",
+  "gm_xylophone",
+  "gm_tubular_bells",
+  "gm_dulcimer",
+  "gm_drawbar_organ",
+  "gm_percussive_organ",
+  "gm_rock_organ",
+  "gm_church_organ",
+  "gm_reed_organ",
+  "gm_accordion",
+  "gm_harmonica",
+  "gm_bandoneon",
+  "gm_acoustic_guitar_nylon",
+  "gm_acoustic_guitar_steel",
+  "gm_electric_guitar_jazz",
+  "gm_electric_guitar_clean",
+  "gm_electric_guitar_muted",
+  "gm_overdriven_guitar",
+  "gm_distortion_guitar",
+  "gm_guitar_harmonics",
+  "gm_acoustic_bass",
+  "gm_electric_bass_finger",
+  "gm_electric_bass_pick",
+  "gm_fretless_bass",
+  "gm_slap_bass_1",
+  "gm_slap_bass_2",
+  "gm_synth_bass_1",
+  "gm_synth_bass_2",
+  "gm_violin",
+  "gm_viola",
+  "gm_cello",
+  "gm_contrabass",
+  "gm_tremolo_strings",
+  "gm_pizzicato_strings",
+  "gm_orchestral_harp",
+  "gm_timpani",
+  "gm_string_ensemble_1",
+  "gm_string_ensemble_2",
+  "gm_synth_strings_1",
+  "gm_synth_strings_2",
+  "gm_choir_aahs",
+  "gm_voice_oohs",
+  "gm_synth_choir",
+  "gm_orchestra_hit",
+  "gm_trumpet",
+  "gm_trombone",
+  "gm_tuba",
+  "gm_muted_trumpet",
+  "gm_french_horn",
+  "gm_brass_section",
+  "gm_synth_brass_1",
+  "gm_synth_brass_2",
+  "gm_soprano_sax",
+  "gm_alto_sax",
+  "gm_tenor_sax",
+  "gm_baritone_sax",
+  "gm_oboe",
+  "gm_english_horn",
+  "gm_bassoon",
+  "gm_clarinet",
+  "gm_piccolo",
+  "gm_flute",
+  "gm_recorder",
+  "gm_pan_flute",
+  "gm_blown_bottle",
+  "gm_shakuhachi",
+  "gm_whistle",
+  "gm_ocarina",
+  "gm_lead_1_square",
+  "gm_lead_2_sawtooth",
+  "gm_lead_3_calliope",
+  "gm_lead_4_chiff",
+  "gm_lead_5_charang",
+  "gm_lead_6_voice",
+  "gm_lead_7_fifths",
+  "gm_lead_8_bass_lead",
+  "gm_pad_new_age",
+  "gm_pad_warm",
+  "gm_pad_poly",
+  "gm_pad_choir",
+  "gm_pad_bowed",
+  "gm_pad_metallic",
+  "gm_pad_halo",
+  "gm_pad_sweep",
+  "gm_fx_rain",
+  "gm_fx_soundtrack",
+  "gm_fx_crystal",
+  "gm_fx_atmosphere",
+  "gm_fx_brightness",
+  "gm_fx_goblins",
+  "gm_fx_echoes",
+  "gm_fx_sci_fi",
+  "gm_sitar",
+  "gm_banjo",
+  "gm_shamisen",
+  "gm_koto",
+  "gm_kalimba",
+  "gm_bagpipe",
+  "gm_fiddle",
+  "gm_shanai",
+  "gm_tinkle_bell",
+  "gm_agogo",
+  "gm_steel_drums",
+  "gm_woodblock",
+  "gm_taiko_drum",
+  "gm_melodic_tom",
+  "gm_synth_drum",
+  "gm_reverse_cymbal",
+  "gm_guitar_fret_noise",
+  "gm_breath_noise",
+  "gm_seashore",
+  "gm_bird_tweet",
+  "gm_telephone",
+  "gm_helicopter",
+  "gm_applause",
+  "gm_gunshot",
+];
+
+// ── Knobs Parser ─────────────────────────────────────────────────────────────
+
+interface KnobSpec {
+  min: number;
+  max: number;
+  step: number;
+  log?: boolean;
+}
+
+const KNOWN_KNOBS: Record<string, KnobSpec> = {
+  lpf: { min: 40, max: 16000, step: 1, log: true },
+  lp: { min: 40, max: 16000, step: 1, log: true },
+  cutoff: { min: 40, max: 16000, step: 1, log: true },
+  hpf: { min: 20, max: 12000, step: 1, log: true },
+  hp: { min: 20, max: 12000, step: 1, log: true },
+  bpf: { min: 40, max: 12000, step: 1, log: true },
+  bp: { min: 40, max: 12000, step: 1, log: true },
+  roomlp: { min: 200, max: 16000, step: 1, log: true },
+  roomdim: { min: 200, max: 16000, step: 1, log: true },
+  roomfade: { min: 0.1, max: 10, step: 0.1 },
+  resonance: { min: 0, max: 20, step: 0.1 },
+  lpq: { min: 0, max: 20, step: 0.1 },
+  hpq: { min: 0, max: 20, step: 0.1 },
+  bpq: { min: 0, max: 20, step: 0.1 },
+  lpenv: { min: -8, max: 8, step: 0.1 },
+  lpa: { min: 0, max: 2, step: 0.01 },
+  lpd: { min: 0, max: 2, step: 0.01 },
+  lps: { min: 0, max: 1, step: 0.01 },
+  lpr: { min: 0, max: 2, step: 0.01 },
+  gain: { min: 0, max: 1.5, step: 0.01 },
+  postgain: { min: 0, max: 1.5, step: 0.01 },
+  pg: { min: 0, max: 1.5, step: 0.01 },
+  velocity: { min: 0, max: 1, step: 0.01 },
+  pan: { min: 0, max: 1, step: 0.01 },
+  clip: { min: 0.05, max: 4, step: 0.05 },
+  legato: { min: 0.05, max: 4, step: 0.05 },
+  room: { min: 0, max: 1, step: 0.01 },
+  sz: { min: 0, max: 1, step: 0.01 },
+  roomsize: { min: 0, max: 1, step: 0.01 },
+  delay: { min: 0, max: 1, step: 0.01 },
+  delaytime: { min: 0.01, max: 1, step: 0.01 },
+  delayfeedback: { min: 0, max: 0.95, step: 0.01 },
+  attack: { min: 0, max: 2, step: 0.01 },
+  att: { min: 0, max: 2, step: 0.01 },
+  decay: { min: 0, max: 2, step: 0.01 },
+  dec: { min: 0, max: 2, step: 0.01 },
+  sustain: { min: 0, max: 1, step: 0.01 },
+  sus: { min: 0, max: 1, step: 0.01 },
+  release: { min: 0, max: 3, step: 0.01 },
+  rel: { min: 0, max: 3, step: 0.01 },
+  degradeBy: { min: 0, max: 1, step: 0.01 },
+  duckatt: { min: 0.01, max: 1, step: 0.01 },
+  duckattack: { min: 0.01, max: 1, step: 0.01 },
+  duckdepth: { min: 0, max: 1, step: 0.01 },
+  duckorbit: { min: 0, max: 15, step: 1 },
+  orbit: { min: 0, max: 15, step: 1 },
+  o: { min: 0, max: 15, step: 1 },
+  fast: { min: 0.25, max: 8, step: 0.25 },
+  slow: { min: 0.25, max: 16, step: 0.25 },
+  speed: { min: -2, max: 4, step: 0.05 },
+  pw: { min: 0.05, max: 0.95, step: 0.01 },
+  detune: { min: -50, max: 50, step: 1 },
+  unison: { min: 1, max: 9, step: 1 },
+  spread: { min: 0, max: 1, step: 0.01 },
+  phaser: { min: 0, max: 8, step: 0.1 },
+  tremolo: { min: 0, max: 16, step: 0.1 },
+  djf: { min: 0, max: 1, step: 0.01 },
+  crush: { min: 1, max: 16, step: 0.25 },
+  coarse: { min: 1, max: 32, step: 1 },
+  shape: { min: 0, max: 1, step: 0.01 },
+  sinefold: { min: 0, max: 8, step: 0.1 },
+  distort: { min: 0, max: 10, step: 0.1 },
+  drive: { min: 0, max: 10, step: 0.1 },
+  diode: { min: 0, max: 1, step: 0.01 },
+  fm: { min: 0, max: 16, step: 0.1 },
+  fmi: { min: 0, max: 16, step: 0.1 },
+  fmh: { min: 0.25, max: 12, step: 0.25 },
+  vib: { min: 0, max: 16, step: 0.1 },
+  vibmod: { min: 0, max: 2, step: 0.02 },
+  seg: { min: 1, max: 32, step: 1 },
+  segment: { min: 1, max: 32, step: 1 },
+  setcps: { min: 0.1, max: 3, step: 0.01 },
+  setcpm: { min: 20, max: 240, step: 1 },
+};
+
+export interface ParsedKnob {
+  label: string;
+  context?: string;
+  line: number;
+  from: number;
+  to: number;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  log: boolean;
+}
+
+/** Replaces comments and string literals with spaces (keeping newlines) to preserve exact UTF-16 indices. */
+function maskCommentsAndStrings(src: string): string {
+  const len = src.length;
+  const out = new Array<string>(len);
+  let i = 0;
+  while (i < len) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === "/" && next === "/") {
+      while (i < len && src[i] !== "\n") {
+        out[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out[i++] = " ";
+      out[i++] = " ";
+      while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
+        out[i] = src[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      if (i < len) {
+        out[i++] = " ";
+        if (i < len) out[i++] = " ";
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      out[i++] = " ";
+      while (i < len) {
+        const c = src[i];
+        if (c === "\\" && i + 1 < len) {
+          out[i++] = " ";
+          out[i] = src[i] === "\n" ? "\n" : " ";
+          i += 1;
+          continue;
+        }
+        out[i] = c === "\n" ? "\n" : " ";
+        i += 1;
+        if (c === q) break;
+      }
+      continue;
+    }
+    out[i] = ch;
+    i += 1;
+  }
+  return out.join("");
+}
+
+function lineNumberAt(text: string, offset: number): number {
+  let ln = 1;
+  const lim = Math.min(offset, text.length);
+  for (let i = 0; i < lim; i += 1) {
+    if (text.charCodeAt(i) === 10) ln += 1;
+  }
+  return ln;
+}
+
+function statementRangeAt(text: string, caret: number): [number, number] {
+  const clamped = Math.max(0, Math.min(caret, text.length));
+  let start = clamped;
+  while (start > 0) {
+    if (text[start - 1] === "\n" && (start < 2 || text[start - 2] === "\n")) break;
+    start -= 1;
+  }
+  let end = clamped;
+  while (end < text.length) {
+    if (text[end] === "\n" && (end + 1 >= text.length || text[end + 1] === "\n")) break;
+    end += 1;
+  }
+  return [start, end];
+}
+
+function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number): ParsedKnob[] {
+  const rawSlice = text.slice(rangeStart, rangeEnd);
+  const masked = maskCommentsAndStrings(rawSlice);
+  const out: ParsedKnob[] = [];
+  const callRe = /\b([a-zA-Z_$][\w$]*)\s*\(\s*([^()"'`]+?)\s*\)/g;
+  for (const m of masked.matchAll(callRe)) {
+    const name = m[1];
+    const argStr = m[2];
+    const matchIdx = m.index ?? 0;
+    const parenIdx = masked.indexOf("(", matchIdx + name.length);
+    if (parenIdx < 0) continue;
+
+    // Handle slider(value, min?, max?, step?)
+    if (name === "slider") {
+      const nums = [...argStr.matchAll(/-?(?:\d+\.?\d*|\.\d+)/g)];
+      if (nums.length >= 1) {
+        const val = Number(nums[0][0]);
+        if (!Number.isFinite(val)) continue;
+        const min = nums[1] ? Number(nums[1][0]) : 0;
+        const max = nums[2] ? Number(nums[2][0]) : Math.max(1, val * 2);
+        const span = Math.abs(max - min) || 1;
+        const step = nums[3] ? Number(nums[3][0]) : span / 100;
+        const innerOffset = masked.indexOf(argStr, parenIdx + 1);
+        const litStart = rangeStart + innerOffset + (nums[0].index ?? 0);
+        // Check enclosing call name, e.g. `.lpf(slider(...))` -> context "lpf"
+        const before = masked.slice(Math.max(0, matchIdx - 28), matchIdx);
+        const ctxMatch = /\b([a-zA-Z_$][\w$]*)\s*\(\s*$/.exec(before);
+        const context = ctxMatch?.[1];
+        out.push({
+          label: "slider",
+          context,
+          line: lineNumberAt(text, litStart),
+          from: litStart,
+          to: litStart + nums[0][0].length,
+          value: val,
+          min: Math.min(min, max),
+          max: Math.max(min, max),
+          step: step > 0 ? step : 0.01,
+          log: false,
+        });
+      }
+      continue;
+    }
+
+    const numMatch = /^-?(?:\d+\.?\d*|\.\d+)$/.exec(argStr.trim());
+    if (!numMatch) continue;
+    const val = Number(numMatch[0]);
+    if (!Number.isFinite(val)) continue;
+    const argPos = masked.indexOf(numMatch[0], parenIdx + 1);
+    const known = KNOWN_KNOBS[name];
+    let min = known?.min ?? (val < 0 ? val * 2 : 0);
+    let max = known?.max ?? (val === 0 ? 1 : Math.abs(val) * 2.5);
+    if (val < min) min = val;
+    if (val > max) max = val;
+    const step = known?.step ?? (max - min >= 20 ? 1 : 0.01);
+    const from = rangeStart + argPos;
+    out.push({
+      label: name,
+      line: lineNumberAt(text, from),
+      from,
+      to: from + numMatch[0].length,
+      value: val,
+      min,
+      max,
+      step,
+      log: known?.log ?? false,
+    });
+  }
+  return out;
+}
+
+export function extractKnobsAtCaret(text: string, caret: number): ParsedKnob[] {
+  const [stmtStart, stmtEnd] = statementRangeAt(text, caret);
+  return extractKnobsInRange(text, stmtStart, stmtEnd);
+}
+
+export function extractAllKnobs(text: string): ParsedKnob[] {
+  return extractKnobsInRange(text, 0, text.length);
+}
+
+function formatKnobNumber(value: number, step: number): string {
+  if (!Number.isFinite(value)) return "0";
+  let decimals = 2;
+  if (step > 0 && Number.isFinite(step)) {
+    if (step >= 1 && Math.abs(step - Math.round(step)) < 1e-9) {
+      decimals = 0;
+    } else {
+      const s = step.toPrecision(6).replace(/0+$/, "");
+      const dot = s.indexOf(".");
+      decimals = dot >= 0 ? Math.min(4, s.length - dot - 1) : 0;
+    }
+  }
+  const fixed = value.toFixed(decimals);
+  if (decimals === 0) return fixed === "-0" ? "0" : fixed;
+  const trimmed = fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+  return trimmed === "-0" ? "0" : trimmed;
+}
+
+// ── Outline Parser ───────────────────────────────────────────────────────────
+
+export interface OutlineRow {
+  label: string;
+  detail: string;
+  depth: number;
+  line: number;
+  offset: number;
+  endOffset: number;
+}
+
+export function extractOutline(text: string): OutlineRow[] {
+  const rows: OutlineRow[] = [];
+  const rawLines = text.split("\n");
+  const maskedLines = maskCommentsAndStrings(text).split("\n");
+  let offset = 0;
+  let currentTop: OutlineRow | null = null;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const raw = rawLines[i];
+    const masked = maskedLines[i] ?? "";
+    const trimmed = raw.trim();
+    const maskedTrim = masked.trim();
+    const lineStart = offset;
+    const lineEnd = offset + raw.length;
+    offset = lineEnd + 1;
+
+    if (trimmed === "" || maskedTrim === "") {
+      if (trimmed === "" && currentTop !== null) {
+        currentTop.endOffset = lineStart;
+        currentTop = null;
+      }
+      continue;
+    }
+
+    const labelMatch = /^(\$|\w+)\s*:/.exec(maskedTrim);
+    const declMatch = /^(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/.exec(maskedTrim);
+    const topCallMatch = /^(setcps|setcpm|samples|register|all|stack|note|s|sound|chord)\s*\(/.exec(
+      maskedTrim,
+    );
+
+    if (labelMatch) {
+      const colonAt = trimmed.indexOf(":");
+      const detail = colonAt >= 0 ? trimmed.slice(colonAt + 1).trimStart() : "";
+      const top: OutlineRow = {
+        label: `${labelMatch[1]}:`,
+        detail: detail.slice(0, 34),
+        depth: 0,
+        line: i + 1,
+        offset: lineStart,
+        endOffset: lineEnd,
+      };
+      rows.push(top);
+      currentTop = top;
+    } else if (declMatch) {
+      const top: OutlineRow = {
+        label: declMatch[1],
+        detail: trimmed.slice(0, 34),
+        depth: 0,
+        line: i + 1,
+        offset: lineStart,
+        endOffset: lineEnd,
+      };
+      rows.push(top);
+      currentTop = top;
+    } else if (
+      topCallMatch &&
+      !raw.startsWith(" ") &&
+      !raw.startsWith(".") &&
+      !raw.startsWith("\t")
+    ) {
+      const openIdx = trimmed.indexOf("(");
+      const closeIdx = openIdx >= 0 ? trimmed.indexOf(")", openIdx + 1) : -1;
+      const detail =
+        openIdx >= 0
+          ? trimmed.slice(openIdx + 1, closeIdx > openIdx ? closeIdx : openIdx + 31)
+          : "";
+      const top: OutlineRow = {
+        label: topCallMatch[1],
+        detail: detail.slice(0, 30),
+        depth: 0,
+        line: i + 1,
+        offset: lineStart,
+        endOffset: lineEnd,
+      };
+      rows.push(top);
+      currentTop = top;
+    } else if (currentTop !== null) {
+      currentTop.endOffset = lineEnd;
+    }
+
+    // Extract key chained methods on this line using masked code (ignoring comments & strings)
+    for (const cm of masked.matchAll(
+      /\.(s|sound|bank|lpf|hpf|room|delay|orbit|gain|fast|slow|scale|voicing)\s*\(/g,
+    )) {
+      const matchAt = cm.index ?? 0;
+      const openAt = matchAt + cm[0].length - 1;
+      const closeAt = masked.indexOf(")", openAt + 1);
+      if (closeAt < 0 || closeAt - openAt - 1 > 28) continue;
+      rows.push({
+        label: `.${cm[1]}`,
+        detail: raw
+          .slice(openAt + 1, closeAt)
+          .trim()
+          .slice(0, 20),
+        depth: 1,
+        line: i + 1,
+        offset: lineStart + matchAt,
+        endOffset: lineEnd,
+      });
+    }
+  }
+  if (currentTop !== null) currentTop.endOffset = text.length;
+  return rows;
+}
+
+// ── Standard MIDI File (.mid) Importer ───────────────────────────────────────
+
+const NOTE_NAMES = ["c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"];
+const DRUM_MAP: Record<number, string> = {
+  35: "bd",
+  36: "bd",
+  37: "rim",
+  38: "sd",
+  39: "cp",
+  40: "sd",
+  41: "lt",
+  42: "hh",
+  43: "lt",
+  44: "hh",
+  45: "mt",
+  46: "oh",
+  47: "mt",
+  48: "ht",
+  49: "cr",
+  50: "ht",
+  51: "rd",
+  52: "cr",
+  53: "rd",
+  54: "sh",
+  55: "cr",
+  56: "cb",
+  57: "cr",
+  59: "rd",
+  70: "sh",
+};
+
+function midiNoteName(n: number): string {
+  const oct = Math.floor(n / 12) - 1;
+  return `${NOTE_NAMES[((n % 12) + 12) % 12]}${oct}`;
+}
+
+export function importMidiBytes(buffer: ArrayBuffer, filename: string): string {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 14 || view.getUint32(0, false) !== 0x4d546864) {
+    throw new Error("Not a valid Standard MIDI File (missing MThd header).");
+  }
+  const format = view.getUint16(8, false);
+  const tracks = view.getUint16(10, false);
+  const division = view.getUint16(12, false);
+  const ppq = division & 0x8000 ? 480 : Math.max(1, division);
+
+  let tempoUs = 500_000; // 120 bpm default
+  const programs = new Map<number, number>();
+  interface MidiNote {
+    ch: number;
+    note: number;
+    start: number;
+    end: number;
+  }
+  const notes: MidiNote[] = [];
+  let maxTick = 0;
+
+  let pos = 8 + view.getUint32(4, false);
+  for (let t = 0; t < tracks && pos + 8 <= bytes.length; t += 1) {
+    const tag = view.getUint32(pos, false);
+    const len = view.getUint32(pos + 4, false);
+    pos += 8;
+    const endPos = Math.min(bytes.length, pos + len);
+    if (tag !== 0x4d54726b) {
+      pos = endPos;
+      continue;
+    }
+    let tick = 0;
+    let running = 0;
+    const active = new Map<number, number>();
+
+    const readVlq = () => {
+      let val = 0;
+      while (pos < endPos) {
+        const b = bytes[pos++];
+        val = (val << 7) | (b & 0x7f);
+        if ((b & 0x80) === 0) break;
+      }
+      return val;
+    };
+
+    while (pos < endPos) {
+      tick += readVlq();
+      if (pos >= endPos) break;
+      let status = bytes[pos];
+      if (status & 0x80) {
+        pos += 1;
+        if (status < 0xf0) running = status;
+      } else {
+        status = running;
+      }
+
+      if (status === 0xff) {
+        const metaType = bytes[pos++] ?? 0;
+        const metaLen = readVlq();
+        if (metaType === 0x51 && metaLen === 3 && pos + 3 <= endPos) {
+          tempoUs = (bytes[pos] << 16) | (bytes[pos + 1] << 8) | bytes[pos + 2];
+        }
+        pos = Math.min(endPos, pos + metaLen);
+        continue;
+      }
+      if (status === 0xf0 || status === 0xf7) {
+        const sysLen = readVlq();
+        pos = Math.min(endPos, pos + sysLen);
+        continue;
+      }
+
+      const hi = status & 0xf0;
+      const ch = status & 0x0f;
+      if (hi === 0xc0) {
+        const prog = bytes[pos++] ?? 0;
+        if (!programs.has(ch)) programs.set(ch, prog);
+      } else if (hi === 0xd0) {
+        pos += 1;
+      } else if (hi === 0x80 || hi === 0x90) {
+        const note = bytes[pos++] ?? 0;
+        const vel = bytes[pos++] ?? 0;
+        const key = (ch << 8) | note;
+        if (hi === 0x90 && vel > 0) {
+          if (active.has(key)) {
+            notes.push({ ch, note, start: active.get(key) as number, end: tick });
+          }
+          active.set(key, tick);
+        } else if (active.has(key)) {
+          notes.push({
+            ch,
+            note,
+            start: active.get(key) as number,
+            end: Math.max(tick, (active.get(key) as number) + 1),
+          });
+          active.delete(key);
+        }
+        if (tick > maxTick) maxTick = tick;
+      } else {
+        pos += 2;
+      }
+    }
+    for (const [key, start] of active) {
+      notes.push({
+        ch: key >> 8,
+        note: key & 0xff,
+        start,
+        end: Math.max(maxTick, start + ppq / 4),
+      });
+    }
+    pos = endPos;
+  }
+
+  if (notes.length === 0) {
+    throw new Error(`No notes found in ${filename}.`);
+  }
+
+  const bpm = Math.max(20, Math.min(300, 60_000_000 / Math.max(1, tempoUs)));
+  const cpm = bpm / 4;
+  const stepsPerBar = 16;
+  const barTicks = ppq * 4;
+  const stepTicks = barTicks / stepsPerBar;
+  const totalBars = Math.max(1, Math.min(128, Math.ceil(maxTick / barTicks)));
+  const totalSteps = totalBars * stepsPerBar;
+
+  const byChannel = new Map<number, MidiNote[]>();
+  for (const n of notes) {
+    const list = byChannel.get(n.ch) ?? [];
+    list.push(n);
+    byChannel.set(n.ch, list);
+  }
+
+  const out: string[] = [
+    `// MIDI import: ${filename}, format ${format}, ${ppq} ppq, ${Math.round(bpm)} bpm, 4/4, ${totalBars} bars`,
+    `setcpm(${cpm.toFixed(4)})`,
+    "",
+  ];
+
+  const channels = [...byChannel.keys()].sort((a, b) => a - b);
+  for (const ch of channels) {
+    const chNotes = byChannel.get(ch) ?? [];
+    const buckets = new Map<number, string[]>();
+    const durs = new Map<number, number>();
+    for (const n of chNotes) {
+      const step = Math.floor(n.start / stepTicks);
+      if (step < 0 || step >= totalSteps) continue;
+      const durSteps = Math.max(1, Math.round((n.end - n.start) / stepTicks));
+      const token = ch === 9 ? (DRUM_MAP[n.note] ?? "perc") : midiNoteName(n.note);
+      const list = buckets.get(step) ?? [];
+      if (!list.includes(token)) list.push(token);
+      buckets.set(step, list);
+      durs.set(step, Math.max(durs.get(step) ?? 1, durSteps));
+    }
+
+    const tokens: string[] = [];
+    let step = 0;
+    while (step < totalSteps) {
+      const hit = buckets.get(step);
+      if (!hit) {
+        let restEnd = step + 1;
+        while (restEnd < totalSteps && !buckets.has(restEnd)) restEnd += 1;
+        const len = restEnd - step;
+        tokens.push(len === 1 ? "~" : `~@${len}`);
+        step = restEnd;
+        continue;
+      }
+      let nextHit = step + 1;
+      while (nextHit < totalSteps && !buckets.has(nextHit)) nextHit += 1;
+      const maxSpan = nextHit - step;
+      const dur = ch === 9 ? 1 : Math.min(durs.get(step) ?? 1, maxSpan);
+      const atom = hit.length === 1 ? hit[0] : `[${hit.join(",")}]`;
+      tokens.push(dur === 1 ? atom : `${atom}@${dur}`);
+      step += dur;
+    }
+
+    const pat = tokens.join(" ");
+    if (ch === 9) {
+      out.push(`ch10: s("${pat}").slow(${totalBars})`);
+    } else {
+      const prog = programs.get(ch) ?? 0;
+      const gm = GM_PROGRAM_MAP[prog] ?? "gm_piano";
+      out.push(`ch${ch + 1}: note("${pat}").s("${gm}").slow(${totalBars})`);
+    }
+  }
+  return out.join("\n");
+}
+
+// ── Ableton Live / Rustel Studio Computer-Keyboard Piano Mode ────────────────
+// Matches crates/studio/src/piano.rs & app/piano_mode.rs:
+// - 15-semitone Ableton layout: A W S E D F T G Y H U J K O L (C..D+1)
+// - Z / X shift octave (-1..8, base MIDI 0..108, default 60 = C4) for future notes only
+// - C cycles oscillator tone (triangle -> square -> sine)
+// - True polyphonic Web Audio sustain while held + smooth release on exact keyup
+// - Never edits the score while open; retains last chord in footer for 60s on exit
+
+const PIANO_SLOTS: readonly string[] = [
+  "a",
+  "w",
+  "s",
+  "e",
+  "d",
+  "f",
+  "t",
+  "g",
+  "y",
+  "h",
+  "u",
+  "j",
+  "k",
+  "o",
+  "l",
+];
+
+const PIANO_CODE_MAP: Record<string, number> = {
+  KeyA: 0,
+  KeyW: 1,
+  KeyS: 2,
+  KeyE: 3,
+  KeyD: 4,
+  KeyF: 5,
+  KeyT: 6,
+  KeyG: 7,
+  KeyY: 8,
+  KeyH: 9,
+  KeyU: 10,
+  KeyJ: 11,
+  KeyK: 12,
+  KeyO: 13,
+  KeyL: 14,
+};
+
+const PIANO_FLATS = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"] as const;
+const PIANO_SOUNDS: readonly OscillatorType[] = ["triangle", "square", "sine"];
+const PIANO_NOTES_RETENTION_MS = 60_000;
+
+function pianoNoteLabel(midi: number): string {
+  const pc = ((midi % 12) + 12) % 12;
+  const oct = Math.floor(midi / 12) - 1;
+  const sharp = `${NOTE_NAMES[pc].toUpperCase()}${oct}`;
+  return NOTE_NAMES[pc].includes("#") ? `${sharp} / ${PIANO_FLATS[pc]}${oct}` : sharp;
+}
+
+function pianoSlotOf(e: KeyboardEvent): number {
+  const byCode = PIANO_CODE_MAP[e.code];
+  if (byCode !== undefined) return byCode;
+  return PIANO_SLOTS.indexOf(e.key.toLowerCase());
+}
+
+interface PianoVoice {
+  midi: number;
+  release(): void;
+}
+
+class PianoSynth {
+  private baseMidi = 60; // MIDI 60 = C4
+  private soundIdx = 0; // triangle
+  private enabled = false;
+  private showOctave = false;
+  private held = new Map<number, PianoVoice>();
+  private lastNotes: number[] = [];
+  private retainTimer: ReturnType<typeof setTimeout> | undefined;
+  private audioCtx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private readonly onStatus: (text: string | null, chordSnippet: string | null) => void;
+  private readonly onAuditionStop: () => void;
+  private readonly onBlur = (): void => {
+    if (this.enabled) this.releaseAll(false);
+  };
+  private readonly onPaste = (e: ClipboardEvent): void => {
+    if (!this.enabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  constructor(
+    onStatus: (text: string | null, chordSnippet: string | null) => void,
+    _onAudition: (req: AuditionReq) => void,
+    onAuditionStop: () => void,
+  ) {
+    this.onStatus = onStatus;
+    this.onAuditionStop = onAuditionStop;
+    window.addEventListener("keydown", this.onKeyDown, true);
+    window.addEventListener("keyup", this.onKeyUp, true);
+    window.addEventListener("blur", this.onBlur);
+    window.addEventListener("paste", this.onPaste, true);
+  }
+
+  destroy(): void {
+    clearTimeout(this.retainTimer);
+    this.releaseAll(false);
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => undefined);
+      this.audioCtx = null;
+      this.masterGain = null;
+    }
+    window.removeEventListener("keydown", this.onKeyDown, true);
+    window.removeEventListener("keyup", this.onKeyUp, true);
+    window.removeEventListener("blur", this.onBlur);
+    window.removeEventListener("paste", this.onPaste, true);
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  setEnabled(on: boolean): void {
+    if (this.enabled === on) return;
+    clearTimeout(this.retainTimer);
+    this.enabled = on;
+    if (!on) {
+      this.releaseAll(false);
+      this.showOctave = false;
+      if (this.lastNotes.length > 0) {
+        const sorted = [...this.lastNotes].sort((a, b) => a - b);
+        const names = sorted.map(pianoNoteLabel).join(" + ");
+        const lower = sorted.map(midiNoteName);
+        const snippet = lower.length === 1 ? lower[0] : `[${lower.join(",")}]`;
+        this.onStatus(`Notes  ${names} · [${sorted.join(",")}]`, snippet);
+        this.retainTimer = setTimeout(() => {
+          this.lastNotes = [];
+          if (!this.enabled) this.onStatus(null, null);
+        }, PIANO_NOTES_RETENTION_MS);
+      } else {
+        this.onStatus(null, null);
+      }
+    } else {
+      this.showOctave = false;
+      this.lastNotes = [];
+      this.ensureAudio();
+      this.publishStatus();
+    }
+  }
+
+  private ensureAudio(): AudioContext | null {
+    if (typeof AudioContext === "undefined") return null;
+    if (this.audioCtx === null) {
+      try {
+        const ctx = new AudioContext();
+        const master = ctx.createGain();
+        master.gain.value = 0.28;
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -10;
+        comp.ratio.value = 4;
+        master.connect(comp);
+        comp.connect(ctx.destination);
+        this.audioCtx = ctx;
+        this.masterGain = master;
+      } catch {
+        return null;
+      }
+    }
+    if (this.audioCtx.state === "suspended") {
+      void this.audioCtx.resume().catch(() => undefined);
+    }
+    return this.audioCtx;
+  }
+
+  private startVoice(midi: number): PianoVoice {
+    const ctx = this.ensureAudio();
+    const dest = this.masterGain;
+    if (!ctx || !dest) return { midi, release: () => undefined };
+    const now = ctx.currentTime;
+    const freq = 440 * 2 ** ((midi - 69) / 12);
+    const wave = PIANO_SOUNDS[this.soundIdx] ?? "triangle";
+
+    const osc = ctx.createOscillator();
+    osc.type = wave;
+    osc.frequency.setValueAtTime(freq, now);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(wave === "square" ? Math.min(3200, freq * 5) : 7200, now);
+    filter.Q.value = 0.7;
+
+    const env = ctx.createGain();
+    const peak = wave === "square" ? 0.55 : 0.85;
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(peak, now + 0.006);
+    env.gain.exponentialRampToValueAtTime(peak * 0.68, now + 0.14);
+
+    osc.connect(filter);
+    filter.connect(env);
+    env.connect(dest);
+    osc.start(now);
+
+    let released = false;
+    return {
+      midi,
+      release() {
+        if (released) return;
+        released = true;
+        const t = ctx.currentTime;
+        try {
+          env.gain.cancelScheduledValues(t);
+          env.gain.setValueAtTime(Math.max(0.0001, env.gain.value), t);
+          env.gain.exponentialRampToValueAtTime(0.0001, t + 0.085);
+          osc.stop(t + 0.095);
+          osc.onended = () => {
+            osc.disconnect();
+            filter.disconnect();
+            env.disconnect();
+          };
+        } catch {
+          // Ignore closed AudioContext errors.
+        }
+      },
+    };
+  }
+
+  private pressSlot(slot: number): void {
+    if (this.held.has(slot)) return;
+    const midi = Math.max(0, Math.min(127, this.baseMidi + slot));
+    this.held.set(slot, this.startVoice(midi));
+    this.showOctave = false;
+    this.lastNotes = [...this.held.values()].map((v) => v.midi).sort((a, b) => a - b);
+    this.publishStatus();
+  }
+
+  private releaseSlot(slot: number): void {
+    const voice = this.held.get(slot);
+    if (!voice) return;
+    this.held.delete(slot);
+    voice.release();
+    this.publishStatus();
+  }
+
+  private releaseAll(keepStatus = true): void {
+    if (this.held.size > 0) {
+      for (const voice of this.held.values()) voice.release();
+      this.held.clear();
+      this.onAuditionStop();
+    }
+    if (keepStatus) this.publishStatus();
+  }
+
+  private publishStatus(): void {
+    if (!this.enabled) return;
+    const oct = Math.floor(this.baseMidi / 12) - 1;
+    const tone = PIANO_SOUNDS[this.soundIdx] ?? "triangle";
+    if (this.showOctave) {
+      this.onStatus(`PIANO (${tone})  Octave ${oct} · A..L notes · Z/X oct · C tone`, null);
+      return;
+    }
+    const notes = this.lastNotes;
+    if (notes.length === 0) {
+      this.onStatus(
+        `PIANO (${tone})  A S D F G H J K L notes · Z/X oct ${oct} · C tone · Esc exit`,
+        null,
+      );
+      return;
+    }
+    const names = notes.map(pianoNoteLabel).join(" + ");
+    const lower = notes.map(midiNoteName);
+    const snippet = lower.length === 1 ? lower[0] : `[${lower.join(",")}]`;
+    this.onStatus(`PIANO  ${names}`, snippet);
+  }
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (!this.enabled) return;
+    // Let modifier chords (Ctrl+Enter, Ctrl+., Alt+P, etc.) work normally
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      this.setEnabled(false);
+      return;
+    }
+    const low = e.key.toLowerCase();
+    if (e.code === "KeyZ" || low === "z") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) {
+        this.baseMidi = Math.max(0, this.baseMidi - 12);
+        this.showOctave = true;
+        this.publishStatus();
+      }
+      return;
+    }
+    if (e.code === "KeyX" || low === "x") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) {
+        this.baseMidi = Math.min(108, this.baseMidi + 12);
+        this.showOctave = true;
+        this.publishStatus();
+      }
+      return;
+    }
+    if (e.code === "KeyC" || low === "c") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) {
+        this.soundIdx = (this.soundIdx + 1) % PIANO_SOUNDS.length;
+        this.publishStatus();
+      }
+      return;
+    }
+    const slot = pianoSlotOf(e);
+    if (slot >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) this.pressSlot(slot);
+      return;
+    }
+    // Never leak printable keys or Backspace/Enter into the code editor while Piano Mode is open
+    if (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete" || e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    if (!this.enabled) return;
+    const slot = pianoSlotOf(e);
+    if (slot < 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this.releaseSlot(slot);
+  };
+}
+
+// ── StudioTools Controller ───────────────────────────────────────────────────
+
+export class StudioTools {
+  private readonly host: ToolsHost;
+  private readonly sideEl: HTMLElement;
+  private readonly sideBody: HTMLElement;
+  private readonly sideTitle: HTMLElement;
+  private readonly bottomEl: HTMLElement;
+  private readonly bottomBody: HTMLElement;
+  private readonly bottomTitle: HTMLElement;
+  private readonly findBar: HTMLElement;
+  private readonly modalHost: HTMLElement;
+
+  private sidePanel: SidePanelId = "closed";
+  private bottomPanel: BottomPanelId = "closed";
+  private zenSavedSide: SidePanelId = "closed";
+  private zenSavedBottom: BottomPanelId = "closed";
+  private readonly detachedHosts = new Map<string, HTMLElement>();
+  private readonly detachedVisuals: {
+    engine: VisualEngine;
+    mode: VisualMode | "slots";
+    canvas2d: HTMLCanvasElement;
+    ctx2d: CanvasRenderingContext2D | null;
+    cachedW: number;
+    cachedH: number;
+    ro: ResizeObserver | null;
+    hydraCanvas: HTMLCanvasElement | null;
+    hydra: HydraEngine | null;
+    hydraBar: HTMLElement | null;
+    disposed: boolean;
+  }[] = [];
+  private inlineVizRef: InlineVizManager | null = null;
+  private logQuery = "";
+  private examples: ExampleItem[] | null = null;
+
+  private mixerStrips: {
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D | null;
+    w: number;
+    h: number;
+    lastLit: number;
+    lastFy: number;
+    lastMuted: boolean;
+    lastDbText: string;
+    dbEl: HTMLElement;
+    kind: "master" | "limiter" | "orbit";
+    index: number;
+  }[] = [];
+  private mixerPalette: {
+    low: string;
+    mid: string;
+    high: string;
+    pkCol: string;
+    track: string;
+    faderCol: string;
+    muted: string;
+  } | null = null;
+  private mixerGains = new Array<number>(17).fill(1.0); // [0]=master, [1..16]=orbits 0..15
+  private mixerPeaks = new Array<number>(17).fill(0);
+  private orbitSeenAt = new Float64Array(16);
+  private activeOrbitSig = "";
+  private mixerDragging = false;
+  private limitGrDb = 0;
+  private visualsTab: VisualMode | "slots" = "pianoroll";
+  private visualModes: Record<string, VisualMode | "slots"> = {};
+  private lastMemoryMs = 0;
+  private outlineItems: {
+    el: HTMLButtonElement;
+    offset: number;
+    endOffset: number;
+    lit: boolean;
+  }[] = [];
+  private memoryEls: {
+    total: HTMLElement;
+    wasmGauge: HTMLElement;
+    wasmVal: HTMLElement;
+    sampleGauge: HTMLElement;
+    sampleVal: HTMLElement;
+    reverbGauge: HTMLElement;
+    reverbVal: HTMLElement;
+    jsVal: HTMLElement;
+    sceneVal: HTMLElement;
+    dspVal: HTMLElement;
+  } | null = null;
+  private logListEl: HTMLElement | null = null;
+  private diagnostics: readonly LintDiagnostic[] = [];
+  private knobsDebounce: ReturnType<typeof setTimeout> | undefined;
+  private lastKnobSig = "";
+  private lastOutlineText = "";
+  private knobsFineLock = false;
+  private knobsFineHeld = false;
+  private fineIndicatorEl: HTMLButtonElement | null = null;
+  private knobsScope: "cursor" | "all" = "cursor";
+  private knobEditing = false;
+  private knobSelfMutating = false;
+  private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
+  private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
+  private previousSheetFocus: HTMLElement | null = null;
+  private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private readonly onWinKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Shift" || e.key === "Alt") this.setFineHeld(true);
+  };
+  private readonly onWinKeyUp = (e: KeyboardEvent): void => {
+    if (e.key === "Shift" || e.key === "Alt") this.setFineHeld(e.shiftKey || e.altKey);
+  };
+  private readonly onWinBlur = (): void => this.setFineHeld(false);
+
+  // Find bar state
+  private findOpen = false;
+  private findInput: HTMLInputElement | null = null;
+  private findCountEl: HTMLElement | null = null;
+  private findRegex = false;
+  private findCase = false;
+  private findMatches: [number, number][] = [];
+  private findIdx = 0;
+
+  private readonly piano: PianoSynth;
+  private readonly browser: StudioBrowser;
+
+  constructor(
+    sideEl: HTMLElement,
+    sideTitle: HTMLElement,
+    sideBody: HTMLElement,
+    bottomEl: HTMLElement,
+    bottomTitle: HTMLElement,
+    bottomBody: HTMLElement,
+    findBar: HTMLElement,
+    modalHost: HTMLElement,
+    host: ToolsHost,
+  ) {
+    this.sideEl = sideEl;
+    this.sideTitle = sideTitle;
+    this.sideBody = sideBody;
+    this.bottomEl = bottomEl;
+    this.bottomTitle = bottomTitle;
+    this.bottomBody = bottomBody;
+    this.findBar = findBar;
+    this.modalHost = modalHost;
+    this.host = host;
+    this.piano = new PianoSynth(
+      (text, chord) => host.onPianoStatus(text, chord),
+      (req) => host.onAudition(req),
+      () => host.onAuditionStop(),
+    );
+    this.browser = new StudioBrowser({
+      getLocalSounds: () => host.getLocalSounds(),
+      onAudition: (req) => host.onAudition(req),
+      onAuditionStop: () => host.onAuditionStop(),
+      onAuditionGain: (g) => host.onAuditionGain(g),
+      onFetchSampleCatalog: () => host.onFetchSampleCatalog(),
+      onLoadCatalog: () =>
+        this.ensureIntelligenceCatalogAsync().then((cat) => ({
+          refs: cat.complete.refs,
+          scales: cat.complete.scales,
+          chords: cat.complete.chords,
+        })),
+      onInsertItem: (item, keep) => host.onInsertItem(item, keep),
+      onUploadFiles: (files) => host.onUploadFiles(files),
+      onClearSamples: () => host.onClearSamples(),
+    });
+    this.loadToolPrefs();
+    if (typeof window !== "undefined") {
+      window.addEventListener("keydown", this.onWinKeyDown);
+      window.addEventListener("keyup", this.onWinKeyUp);
+      window.addEventListener("blur", this.onWinBlur);
+    }
+  }
+
+  destroy(): void {
+    clearTimeout(this.knobsDebounce);
+    this.closeSheet();
+    this.piano.destroy();
+    for (const v of this.detachedVisuals) {
+      v.disposed = true;
+      v.ro?.disconnect();
+      v.engine.destroy();
+      v.hydra?.destroy();
+    }
+    this.detachedVisuals.length = 0;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("keydown", this.onWinKeyDown);
+      window.removeEventListener("keyup", this.onWinKeyUp);
+      window.removeEventListener("blur", this.onWinBlur);
+    }
+  }
+
+  private loadToolPrefs(): void {
+    try {
+      const raw = localStorage.getItem("rustel.tools.v1");
+      if (!raw) return;
+      const p = JSON.parse(raw) as Partial<{
+        knobsScope: "cursor" | "all";
+        knobsFineLock: boolean;
+        visualsTab: VisualMode | "slots";
+        visualModes: Record<string, VisualMode | "slots">;
+      }>;
+      if (p.knobsScope === "cursor" || p.knobsScope === "all") this.knobsScope = p.knobsScope;
+      if (typeof p.knobsFineLock === "boolean") this.knobsFineLock = p.knobsFineLock;
+      if (typeof p.visualsTab === "string") this.visualsTab = p.visualsTab;
+      if (p.visualModes && typeof p.visualModes === "object") {
+        this.visualModes = { ...p.visualModes };
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  private saveToolPrefs(): void {
+    try {
+      localStorage.setItem(
+        "rustel.tools.v1",
+        JSON.stringify({
+          knobsScope: this.knobsScope,
+          knobsFineLock: this.knobsFineLock,
+          visualsTab: this.visualsTab,
+          visualModes: this.visualModes,
+        }),
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  getVisualsTabLabel(tabId: string): string {
+    const m = this.visualModes[tabId] ?? (tabId === "panel:visuals" ? this.visualsTab : undefined);
+    if (!m) return "visuals";
+    const short: Record<string, string> = {
+      pianoroll: "roll",
+      punchcard: "punch",
+      scope: "scope",
+      spectrum: "spec",
+      vectorscope: "xy",
+      spiral: "spiral",
+      pitchwheel: "pitch",
+      wordfall: "words",
+      events: "events",
+      slots: "slots",
+      hydra: "hydra",
+    };
+    return `viz · ${short[m] ?? m}`;
+  }
+
+  private setFineHeld(held: boolean): void {
+    if (this.knobsFineHeld === held) return;
+    this.knobsFineHeld = held;
+    this.syncFineIndicator();
+  }
+
+  private syncFineIndicator(): void {
+    const el = this.fineIndicatorEl;
+    if (!el) return;
+    const active = this.knobsFineLock || this.knobsFineHeld;
+    el.classList.toggle("is-active", active);
+    el.setAttribute("aria-pressed", String(this.knobsFineLock));
+    el.textContent = this.knobsFineLock
+      ? "FINE · locked"
+      : this.knobsFineHeld
+        ? "FINE · 0.1×"
+        : "hold Shift: fine";
+  }
+
+  getSidePanel(): SidePanelId {
+    return this.sidePanel;
+  }
+
+  setZenHidden(on: boolean): void {
+    if (on) {
+      this.zenSavedSide = this.sidePanel;
+      this.zenSavedBottom = this.bottomPanel;
+      if (this.sidePanel !== "closed") this.setSidePanel("closed");
+      if (this.bottomPanel !== "closed") this.setBottomPanel("closed");
+    } else {
+      if (this.zenSavedSide !== "closed") this.setSidePanel(this.zenSavedSide);
+      if (this.zenSavedBottom !== "closed") this.setBottomPanel(this.zenSavedBottom);
+      this.zenSavedSide = "closed";
+      this.zenSavedBottom = "closed";
+    }
+  }
+
+  closeZenOverlay(): boolean {
+    if (this.sidePanel !== "closed") {
+      this.setSidePanel("closed");
+      return true;
+    }
+    if (this.bottomPanel !== "closed") {
+      this.setBottomPanel("closed");
+      return true;
+    }
+    return false;
+  }
+
+  resolveCommandArg(verb: "theme" | "viz", arg: string): boolean {
+    const list =
+      verb === "theme"
+        ? "dark light nord tokyo gruvbox catppuccin-mocha dracula ayu-mirage one-dark synthwave strudel ember lavender solarized matrix catppuccin-latte solarized-light"
+        : "pianoroll punchcard scope spectrum vectorscope spiral pitchwheel wordfall events hydra off";
+    return list.split(" ").includes(arg);
+  }
+
+  getBottomPanel(): BottomPanelId {
+    return this.bottomPanel;
+  }
+
+  isPianoMode(): boolean {
+    return this.piano.isEnabled();
+  }
+
+  togglePianoMode(): void {
+    this.piano.setEnabled(!this.piano.isEnabled());
+  }
+
+  private hostForSide(id: "knobs" | "outline" | "reference"): HTMLElement {
+    return this.detachedHosts.get(id) ?? this.sideBody;
+  }
+
+  private hostForBottom(
+    id: "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
+  ): HTMLElement {
+    return this.detachedHosts.get(id) ?? this.bottomBody;
+  }
+
+  /** Lazily loads `reference.json`, `theory.json`, and sample catalog for lint & completion without blocking docs on sample discovery. */
+  ensureIntelligenceCatalog(
+    onReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void,
+  ): { lint: LintCatalog; complete: CompletionCatalog } | null {
+    if (this.intelCatalog !== null) return this.intelCatalog;
+    void this.ensureIntelligenceCatalogAsync(onReady);
+    return null;
+  }
+
+  ensureIntelligenceCatalogAsync(
+    onReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void,
+  ): Promise<{ lint: LintCatalog; complete: CompletionCatalog }> {
+    if (this.intelCatalog !== null) {
+      onReady?.(this.intelCatalog);
+      return Promise.resolve(this.intelCatalog);
+    }
+    if (this.intelPromise !== null) {
+      if (onReady) void this.intelPromise.then(onReady);
+      return this.intelPromise;
+    }
+    const samplePromise = this.host.onFetchSampleCatalog().catch(() => [] as SampleCatalogEntry[]);
+    this.intelPromise = Promise.all([
+      fetch("reference.json")
+        .then((r) => (r.ok ? (r.json() as Promise<RefItem[]>) : []))
+        .catch(() => [] as RefItem[]),
+      fetch("theory.json")
+        .then((r) =>
+          r.ok
+            ? (r.json() as Promise<{ scales?: TheoryScale[]; chords?: TheoryChord[] }>)
+            : ({} as { scales?: TheoryScale[]; chords?: TheoryChord[] }),
+        )
+        .catch(() => ({}) as { scales?: TheoryScale[]; chords?: TheoryChord[] }),
+    ]).then(([refs, theory]) => {
+      const refByName = new Map<string, RefItem>();
+      const registerRef = (key: string, item: RefItem) => {
+        if (!refByName.has(key)) refByName.set(key, item);
+        const low = key.toLowerCase();
+        if (!refByName.has(low)) refByName.set(low, item);
+      };
+      for (const r of refs) {
+        if (!r.params && r.paramDocs && r.paramDocs.length > 0) {
+          r.params = r.paramDocs.map((p) => p.name);
+        }
+        registerRef(r.name, r);
+        if (r.synonyms) {
+          for (const syn of r.synonyms) registerRef(syn, r);
+        }
+      }
+      const soundSet = new Set<string>([
+        "sine",
+        "sawtooth",
+        "saw",
+        "square",
+        "sqr",
+        "triangle",
+        "tri",
+        "supersaw",
+        "pulse",
+        "sbd",
+        "white",
+        "pink",
+        "brown",
+        "crackle",
+        "z_sine",
+        "z_sawtooth",
+        "z_square",
+        "z_triangle",
+        "z_noise",
+        "z_tan",
+        "zzfx",
+        "bytebeat",
+        "bd",
+        "sd",
+        "hh",
+        "cp",
+        "oh",
+        "cb",
+        "cr",
+        "lt",
+        "mt",
+        "ht",
+        "rim",
+        "perc",
+        "piano",
+        "casio",
+        "arpy",
+        "pluck",
+        "bass",
+        "gtr",
+        "talkit",
+        "speak",
+        "user",
+      ]);
+      const soundList = [...soundSet];
+      const soundEntries: { name: string; kind: string }[] = [];
+      const seenSound = new Set<string>();
+      const pushSound = (name: string, kind: string) => {
+        const low = name.toLowerCase();
+        if (!soundSet.has(low)) {
+          soundSet.add(low);
+          soundList.push(low);
+        }
+        if (!seenSound.has(low)) {
+          seenSound.add(low);
+          soundEntries.push({ name, kind });
+        }
+      };
+      for (const local of this.host.getLocalSounds()) pushSound(local, "local");
+      for (const base of soundList) pushSound(base, "synth");
+      for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
+
+      const bankList = [
+        "RolandTR909",
+        "RolandTR808",
+        "RolandTR707",
+        "AkaiLinn",
+        "RhythmAce",
+        "KorgDDM110",
+        "ViscoSpaceDrum",
+        "BossDR110",
+        "BossDR55",
+        "LinnDrum",
+        "OberheimDMX",
+        "YamahaRX5",
+        "CasioRZ1",
+      ];
+      const bankSet = new Set<string>(bankList.map((b) => b.toLowerCase()));
+      const scales = theory.scales ?? [];
+      const chords = theory.chords ?? [];
+      const scaleSet = new Set<string>();
+      const scaleList: string[] = [];
+      for (const sc of scales) {
+        scaleSet.add(sc.name.toLowerCase());
+        scaleList.push(sc.name);
+        if (sc.aliases) {
+          for (const a of sc.aliases) {
+            scaleSet.add(a.toLowerCase());
+            scaleList.push(a);
+          }
+        }
+      }
+      const chordSet = new Set<string>();
+      const chordList: string[] = [];
+      for (const ch of chords) {
+        chordSet.add(ch.symbol);
+        chordList.push(ch.symbol);
+      }
+
+      const catalog = {
+        lint: {
+          sounds: soundSet,
+          soundList,
+          banks: bankSet,
+          bankList,
+          scales: scaleSet,
+          scaleList,
+          chords: chordSet,
+          chordList,
+        },
+        complete: {
+          refs,
+          refByName,
+          sounds: soundEntries,
+          banks: bankList,
+          scales,
+          chords,
+        },
+      };
+      this.intelCatalog = catalog;
+      this.browser.setCatalogData(refs, scales, chords);
+      onReady?.(catalog);
+
+      void samplePromise.then((samples) => {
+        if (samples.length === 0) return;
+        let added = 0;
+        for (const s of samples) {
+          const prev = seenSound.size;
+          pushSound(s.name, s.kind);
+          if (seenSound.size > prev) added += 1;
+        }
+        if (added > 0) onReady?.(catalog);
+      });
+      return catalog;
+    });
+    return this.intelPromise;
+  }
+
+  /** Rustel Studio `Ctrl+D` behavior: looks up the function under or enclosing the caret,
+   * opens or re-targets the Docs detail view, and toggles closed when pressed again on the same doc. */
+  async toggleDocsAt(text: string, caret: number): Promise<boolean> {
+    const cat = await this.ensureIntelligenceCatalogAsync();
+    const target = resolveDocTarget(text, caret, cat.complete.refByName);
+    const detached = this.detachedHosts.has("reference");
+    const isDocsOpen =
+      (this.sidePanel === "reference" || detached) && this.browser.getTab() === "docs";
+    const focusedName = this.browser.getFocusedDocName();
+
+    if (isDocsOpen && !detached) {
+      if (
+        (target !== null && focusedName === target.name) ||
+        (target === null && focusedName === null)
+      ) {
+        this.setSidePanel("closed");
+        return false;
+      }
+    }
+
+    this.browser.openDoc(target);
+    if (detached) {
+      this.browser.mount(this.hostForSide("reference"));
+    } else if (this.sidePanel !== "reference") {
+      this.sidePanel = "reference";
+      this.sideEl.hidden = false;
+      if (!this.detachedHosts.has("outline")) this.outlineItems = [];
+      this.renderSide();
+    }
+    return true;
+  }
+
+  /** Updates the diagnostics list shown in the Problems panel. */
+  setDiagnostics(diags: readonly LintDiagnostic[]): void {
+    this.diagnostics = diags;
+    if (this.isPanelActive("problems")) {
+      this.renderProblems();
+    }
+    if (this.bottomPanel === "problems") {
+      this.bottomTitle.textContent = `problems (${diags.length})`;
+    }
+  }
+
+  private isPanelActive(id: string): boolean {
+    return this.sidePanel === id || this.bottomPanel === id || this.detachedHosts.has(id);
+  }
+
+  /** Connects the active InlineVizManager so detached Visuals panes can render per-slot decks. */
+  setInlineViz(mgr: InlineVizManager): void {
+    this.inlineVizRef = mgr;
+  }
+
+  /** Syncs score-parsed Hydra shaders across any open detached Hydra visual panes. */
+  syncDetachedHydraScore(source: string): void {
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].hydra?.syncScore(source);
+    }
+  }
+
+  /** Mounts any Studio panel (or a live Visuals pane) inside a split-tree tab leaf. */
+  mountPanelTab(
+    panelId: string,
+    container: HTMLElement,
+    onVisualModeChanged?: () => void,
+    tabId = `panel:${panelId}`,
+  ): () => void {
+    if (panelId === "visuals") {
+      const wrap = document.createElement("div");
+      wrap.className = "pane-viz-wrap";
+      const bar = document.createElement("div");
+      bar.className = "pane-viz-bar";
+      const canvas = document.createElement("canvas");
+      canvas.className = "pane-viz-cv";
+      const engine = new VisualEngine(canvas);
+      const prefs = this.host.getPrefs();
+      engine.setCps(this.host.getCps());
+      engine.setSpectrumStyle(prefs.spectrumStyle);
+      engine.setScopeSamples(prefs.scopeSamples);
+      const usedModes = new Set(this.detachedVisuals.map((v) => v.mode));
+      const order: (VisualMode | "slots")[] = [
+        "pianoroll",
+        "scope",
+        "spectrum",
+        "vectorscope",
+        "punchcard",
+        "spiral",
+        "slots",
+        "pitchwheel",
+        "wordfall",
+        "events",
+        "hydra",
+      ];
+      const initMode: VisualMode | "slots" =
+        this.visualModes[tabId] ??
+        (tabId === "panel:visuals" && !usedModes.has(this.visualsTab)
+          ? this.visualsTab
+          : (order.find((m) => !usedModes.has(m)) ?? "scope"));
+      this.visualModes[tabId] = initMode;
+      this.saveToolPrefs();
+      const entry: (typeof this.detachedVisuals)[number] = {
+        engine,
+        mode: initMode,
+        canvas2d: canvas,
+        ctx2d: canvas.getContext("2d"),
+        cachedW: 0,
+        cachedH: 0,
+        ro: null,
+        hydraCanvas: null,
+        hydra: null,
+        hydraBar: null,
+        disposed: false,
+      };
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver((entries) => {
+          const cr = entries[0]?.contentRect;
+          if (cr) {
+            entry.cachedW = Math.round(cr.width);
+            entry.cachedH = Math.round(cr.height);
+          }
+        });
+        ro.observe(canvas);
+        entry.ro = ro;
+      }
+      if (initMode !== "slots" && initMode !== "hydra") engine.setMode(initMode);
+      const modes: readonly [VisualMode | "slots", string][] = [
+        ["pianoroll", "roll"],
+        ["punchcard", "punch"],
+        ["scope", "scope"],
+        ["spectrum", "spec"],
+        ["vectorscope", "xy"],
+        ["spiral", "spiral"],
+        ["pitchwheel", "pitch"],
+        ["wordfall", "words"],
+        ["events", "events"],
+        ["slots", "slots"],
+        ["hydra", "hydra"],
+      ];
+      const ensureHydra = () => {
+        if (entry.hydra !== null || entry.hydraCanvas !== null) return;
+        const hCv = document.createElement("canvas");
+        hCv.className = "pane-viz-cv";
+        entry.hydraCanvas = hCv;
+        const hBar = document.createElement("div");
+        hBar.className = "pane-viz-bar hydra-bar";
+        entry.hydraBar = hBar;
+        wrap.insertBefore(hBar, canvas);
+        wrap.append(hCv);
+        void import("./hydra.ts").then(({ HydraEngine: Cls, HYDRA_PRESETS }) => {
+          if (entry.disposed) return;
+          const eng = new Cls(hCv);
+          eng.syncScore(this.host.getText());
+          entry.hydra = eng;
+          const pBtns: HTMLButtonElement[] = [];
+          for (const [pid, lbl] of HYDRA_PRESETS) {
+            const pb = document.createElement("button");
+            pb.type = "button";
+            pb.className = "chip";
+            pb.textContent = lbl;
+            pb.setAttribute("aria-pressed", String(eng.getPreset() === pid));
+            pb.addEventListener("click", () => {
+              eng.setPreset(pid);
+              for (let j = 0; j < pBtns.length; j += 1) {
+                pBtns[j].setAttribute("aria-pressed", String(HYDRA_PRESETS[j][0] === pid));
+              }
+            });
+            pBtns.push(pb);
+            hBar.append(pb);
+          }
+        });
+      };
+      const buttons: HTMLButtonElement[] = [];
+      for (const [m, label] of modes) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "sub-tab";
+        b.textContent = label;
+        b.setAttribute("aria-pressed", String(entry.mode === m));
+        b.addEventListener("click", () => {
+          entry.mode = m;
+          this.visualModes[tabId] = m;
+          if (tabId === "panel:visuals") this.visualsTab = m;
+          this.saveToolPrefs();
+          const isHydra = m === "hydra";
+          if (isHydra) ensureHydra();
+          canvas.hidden = isHydra;
+          if (entry.hydraCanvas) entry.hydraCanvas.hidden = !isHydra;
+          if (entry.hydraBar) entry.hydraBar.hidden = !isHydra;
+          if (m !== "slots") engine.setMode(m);
+          for (let i = 0; i < buttons.length; i += 1) {
+            buttons[i].setAttribute("aria-pressed", String(modes[i][0] === m));
+          }
+          onVisualModeChanged?.();
+        });
+        buttons.push(b);
+        bar.append(b);
+      }
+      wrap.append(bar, canvas);
+      if (initMode === "hydra") {
+        canvas.hidden = true;
+        ensureHydra();
+      }
+      container.replaceChildren(wrap);
+      this.detachedVisuals.push(entry);
+      onVisualModeChanged?.();
+      return () => {
+        entry.disposed = true;
+        entry.ro?.disconnect();
+        entry.engine.destroy();
+        entry.hydra?.destroy();
+        const idx = this.detachedVisuals.indexOf(entry);
+        if (idx >= 0) this.detachedVisuals.splice(idx, 1);
+        wrap.remove();
+        onVisualModeChanged?.();
+      };
+    }
+
+    if (this.sidePanel === panelId) this.setSidePanel("closed");
+    if (this.bottomPanel === panelId) this.setBottomPanel("closed");
+    const scroll = document.createElement("div");
+    scroll.className = "pane-panel-scroll";
+    container.replaceChildren(scroll);
+    this.detachedHosts.set(panelId, scroll);
+    this.lastKnobSig = "";
+    this.lastOutlineText = "";
+
+    switch (panelId) {
+      case "knobs":
+        this.renderKnobs(true);
+        break;
+      case "outline":
+        this.renderOutline();
+        break;
+      case "reference":
+        void this.renderReferenceOrSounds();
+        break;
+      case "mixer":
+        this.renderMixer();
+        break;
+      case "memory":
+        this.renderMemory();
+        break;
+      case "examples":
+        void this.renderExamples();
+        break;
+      case "midi":
+        this.renderMidi();
+        break;
+      case "problems":
+        this.renderProblems();
+        break;
+      case "log":
+        this.renderLog();
+        break;
+    }
+
+    return () => {
+      if (this.detachedHosts.get(panelId) === scroll) {
+        this.detachedHosts.delete(panelId);
+      }
+      if (panelId === "mixer" && this.bottomPanel !== "mixer") this.mixerStrips = [];
+      if (panelId === "memory" && this.bottomPanel !== "memory") this.memoryEls = null;
+      if (panelId === "log" && this.bottomPanel !== "log") this.logListEl = null;
+      if (panelId === "outline" && this.sidePanel !== "outline") this.outlineItems = [];
+      scroll.remove();
+    };
+  }
+
+  needsDetachedAudioTap(): boolean {
+    return this.detachedVisuals.some(
+      (v) =>
+        v.mode === "scope" ||
+        v.mode === "spectrum" ||
+        v.mode === "vectorscope" ||
+        v.mode === "hydra" ||
+        v.mode === "slots",
+    );
+  }
+
+  needsDetachedStereoTap(): boolean {
+    return this.detachedVisuals.some((v) => v.mode === "vectorscope");
+  }
+
+  pushDetachedTraces(events: readonly TraceEvent[]): void {
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].engine.pushTraces(events);
+    }
+  }
+
+  setDetachedCps(cps: number): void {
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].engine.setCps(cps);
+    }
+  }
+
+  renderDetachedVisuals(
+    frame: number,
+    sampleRate: number,
+    audioTap?: Float32Array,
+    audioTapL?: Float32Array,
+    audioTapR?: Float32Array,
+  ): void {
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      const v = this.detachedVisuals[i];
+      if (v.mode === "hydra") {
+        v.hydra?.render(audioTap);
+      } else if (v.mode === "slots") {
+        this.renderSlotsDeck(v);
+      } else {
+        v.engine.render(frame, sampleRate, audioTap, audioTapL, audioTapR);
+      }
+    }
+  }
+
+  private renderSlotsDeck(entry: (typeof this.detachedVisuals)[number]): void {
+    const canvas = entry.canvas2d;
+    const ctx = entry.ctx2d;
+    if (entry.cachedW <= 0 || entry.cachedH <= 0) {
+      entry.cachedW = canvas.clientWidth;
+      entry.cachedH = canvas.clientHeight;
+    }
+    const w = entry.cachedW;
+    const h = entry.cachedH;
+    if (w <= 0 || h <= 0 || ctx === null) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const mgr = this.inlineVizRef;
+    const widgets = mgr?.getWidgets() ?? [];
+    if (!mgr || widgets.length === 0) {
+      ctx.fillStyle = "rgba(160, 175, 195, 0.55)";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Add ._scope() / ._punchcard() / ._pianoroll() to your score", w * 0.5, h * 0.5);
+      return;
+    }
+    const cols = widgets.length > 4 && w > 420 ? 2 : 1;
+    const rows = Math.ceil(widgets.length / cols);
+    const gap = 6;
+    const cw = (w - gap * (cols + 1)) / cols;
+    const ch = Math.max(36, (h - gap * (rows + 1)) / rows);
+    for (let i = 0; i < widgets.length; i += 1) {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      mgr.drawWidgetCard(
+        ctx,
+        widgets[i],
+        gap + col * (cw + gap),
+        gap + row * (ch + gap),
+        cw,
+        ch,
+        true,
+      );
+    }
+  }
+
+  clearDetachedVisuals(): void {
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].engine.clear();
+    }
+  }
+
+  getBrowserTab(): BrowserTab {
+    return this.browser.getTab();
+  }
+
+  setSidePanel(id: SidePanelId, subTab?: "ref" | "sounds"): void {
+    if (subTab === "sounds") this.browser.setTab("sounds");
+    else if (subTab === "ref") this.browser.setTab("docs");
+    this.sidePanel = id;
+    this.sideEl.hidden = id === "closed";
+    if (!this.detachedHosts.has("outline")) this.outlineItems = [];
+    if (id === "closed") return;
+    this.renderSide();
+  }
+
+  refreshTheme(): void {
+    this.mixerPalette = null;
+    this.browser.refreshTheme();
+    this.inlineVizRef?.refreshTheme();
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].engine.refreshTheme();
+    }
+    if (this.isPanelActive("mixer") && this.mixerStrips.length > 0) {
+      for (const s of this.mixerStrips) {
+        s.lastLit = -1;
+        s.lastFy = -1;
+      }
+      this.drawAllMixerStrips();
+    }
+  }
+
+  syncVisualPrefs(spectrumStyle: SpectrumStyle, scopeSamples: 512 | 1024 | 2048): void {
+    this.inlineVizRef?.setSpectrumStyle(spectrumStyle);
+    this.inlineVizRef?.setScopeSamples(scopeSamples);
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].engine.setSpectrumStyle(spectrumStyle);
+      this.detachedVisuals[i].engine.setScopeSamples(scopeSamples);
+    }
+  }
+
+  refreshMixer(): void {
+    if (this.isPanelActive("mixer")) this.renderMixer();
+  }
+
+  setBottomPanel(id: BottomPanelId): void {
+    this.bottomPanel = id;
+    this.bottomEl.hidden = id === "closed";
+    if (!this.detachedHosts.has("mixer")) this.mixerStrips = [];
+    if (!this.detachedHosts.has("memory")) {
+      this.memoryEls = null;
+      this.lastMemoryMs = 0;
+    }
+    if (!this.detachedHosts.has("log")) this.logListEl = null;
+    if (id === "closed") return;
+    this.renderBottom();
+  }
+
+  onEditorChanged(): void {
+    if (this.isPanelActive("knobs")) this.renderKnobs(false);
+    if (this.isPanelActive("outline")) this.renderOutline();
+    if (this.isPanelActive("mixer") && !this.mixerDragging) {
+      const sig = this.computeActiveOrbits().join(",");
+      if (sig !== this.activeOrbitSig) this.renderMixer();
+    }
+    if (this.findOpen) this.runFind(false);
+  }
+
+  onCursorChanged(): void {
+    if (this.isPanelActive("knobs")) {
+      this.renderKnobs(false);
+    }
+    if (this.isPanelActive("outline")) {
+      const caret = this.host.getCaret();
+      for (let i = 0; i < this.outlineItems.length; i += 1) {
+        const item = this.outlineItems[i];
+        const nextLit = caret >= item.offset && caret <= item.endOffset;
+        if (nextLit !== item.lit) {
+          item.lit = nextLit;
+          item.el.classList.toggle("is-lit", nextLit);
+        }
+      }
+    }
+  }
+
+  onTelemetry(t: Telemetry): void {
+    if (this.isPanelActive("reference")) {
+      this.browser.onTelemetry(t.auditionPeak ?? 0);
+    }
+    if (this.isPanelActive("mixer")) {
+      const now = performance.now();
+      this.mixerPeaks[0] = Math.min(2, Math.max(0, t.peak));
+      this.limitGrDb = Math.max(0, t.limitGr ?? 0);
+      if (t.orbitPeaks !== undefined) {
+        for (let i = 0; i < 16 && i < t.orbitPeaks.length; i += 1) {
+          const pk = Math.min(2, Math.max(0, t.orbitPeaks[i]));
+          this.mixerPeaks[i + 1] = pk;
+          if (pk > 1e-4) this.orbitSeenAt[i] = now;
+        }
+      }
+      if (!this.mixerDragging) {
+        const sig = this.computeActiveOrbits(now).join(",");
+        if (sig !== this.activeOrbitSig) {
+          this.renderMixer();
+        }
+      }
+      if (this.mixerStrips.length > 0) this.drawAllMixerStrips();
+    }
+    if (this.isPanelActive("memory") && this.memoryEls !== null) {
+      const now = performance.now();
+      if (now - this.lastMemoryMs < 200) return;
+      this.lastMemoryMs = now;
+      const m = this.memoryEls;
+      const setText = (el: HTMLElement, text: string) => {
+        if (el.textContent !== text) el.textContent = text;
+      };
+      const wasmMb = (t.dspMemBytes ?? 0) / 1_048_576;
+      const smpMb = (t.sampleBytes ?? 0) / 1_048_576;
+      const revMb = (t.reverbBytes ?? 0) / 1_048_576;
+      // dspMemBytes (wasm linear memory) already includes resident samples and reverb spectra.
+      setText(m.total, `${wasmMb.toFixed(1)} MiB`);
+
+      const wg = asciiGauge(wasmMb, 64);
+      setText(m.wasmGauge, wg.text);
+      if (m.wasmGauge.className !== wg.cls) m.wasmGauge.className = wg.cls;
+      setText(m.wasmVal, `${wasmMb.toFixed(1)} MiB`);
+
+      const sg = asciiGauge(smpMb, 24);
+      setText(m.sampleGauge, sg.text);
+      if (m.sampleGauge.className !== sg.cls) m.sampleGauge.className = sg.cls;
+      setText(m.sampleVal, `${smpMb.toFixed(2)} / 24 MiB`);
+
+      const rg = asciiGauge(revMb, 8);
+      setText(m.reverbGauge, rg.text);
+      if (m.reverbGauge.className !== rg.cls) m.reverbGauge.className = rg.cls;
+      setText(m.reverbVal, `${revMb.toFixed(2)} / 8 MiB`);
+
+      const heap = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
+        ?.usedJSHeapSize;
+      setText(m.jsVal, heap ? `${(heap / 1_048_576).toFixed(1)} MiB` : "n/a");
+      const bytes = this.host.getSceneBytes();
+      const sizeStr = bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
+      setText(m.sceneVal, `${this.host.getSceneCount()} open (${sizeStr})`);
+      const loadStr =
+        t.dspLoad !== undefined && t.dspLoad >= 0
+          ? `${t.dspLoad.toFixed(1)}% (pk ${(t.dspPeakLoad ?? t.dspLoad).toFixed(1)}%)`
+          : t.audio;
+      const aheadMs = Math.round((t.ahead / Math.max(1, t.sampleRate)) * 1000);
+      setText(m.dspVal, `${loadStr} · ${t.sampleRate} Hz · ${aheadMs}ms · ${t.late} late`);
+    }
+  }
+
+  onLogAppended(line: string): void {
+    if (!this.isPanelActive("log") || this.logListEl === null) return;
+    if (this.logQuery && !line.toLowerCase().includes(this.logQuery.toLowerCase())) return;
+    const row = document.createElement("div");
+    row.className = "log-entry";
+    row.textContent = line;
+    this.logListEl.append(row);
+    while (this.logListEl.children.length > 200) {
+      this.logListEl.firstElementChild?.remove();
+    }
+    this.logListEl.scrollTop = this.logListEl.scrollHeight;
+  }
+
+  onMidiUpdated(): void {
+    if (this.isPanelActive("midi")) this.renderMidi();
+  }
+
+  onSoundsUpdated(): void {
+    this.browser.onSoundsUpdated();
+  }
+
+  onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
+    this.browser.onSampleWaveform(sound, variant, peaks, durationSecs);
+  }
+
+  // ── Side Columns ───────────────────────────────────────────────────────────
+
+  private renderSide(): void {
+    this.lastKnobSig = "";
+    this.lastOutlineText = "";
+    switch (this.sidePanel) {
+      case "knobs":
+        this.sideTitle.textContent = "knobs";
+        this.renderKnobs(true);
+        break;
+      case "outline":
+        this.sideTitle.textContent = "outline";
+        this.renderOutline();
+        break;
+      case "reference":
+        this.sideTitle.textContent = "browser";
+        this.renderReferenceOrSounds();
+        break;
+    }
+  }
+
+  private renderKnobs(force: boolean): void {
+    if (force) this.knobEditing = false;
+    else if (this.knobEditing || this.knobSelfMutating) return;
+    const body = this.hostForSide("knobs");
+    const text = this.host.getText();
+    let knobs =
+      this.knobsScope === "all"
+        ? extractAllKnobs(text)
+        : extractKnobsAtCaret(text, this.host.getCaret());
+    let fellBackToAll = false;
+    if (knobs.length === 0 && this.knobsScope === "cursor") {
+      const all = extractAllKnobs(text);
+      if (all.length > 0) {
+        knobs = all;
+        fellBackToAll = true;
+      }
+    }
+    const computeSig = (
+      items: readonly { label: string; from: number; to: number; value: number }[],
+    ) =>
+      `${this.knobsScope}:${fellBackToAll ? "fb" : ""}|${items
+        .map((k) => `${k.label}@${k.from}:${k.to}=${k.value}`)
+        .join("|")}`;
+    const sig = computeSig(knobs);
+    if (!force && sig === this.lastKnobSig) return;
+    this.lastKnobSig = sig;
+    body.replaceChildren();
+
+    const frag = document.createDocumentFragment();
+    const topBar = document.createElement("div");
+    topBar.className = "knob-bar";
+
+    const filterGroup = document.createElement("div");
+    filterGroup.className = "knob-seg";
+    for (const [mode, label, tip] of [
+      ["cursor", "at cursor", "Show parameters for the pattern under your cursor"],
+      ["all", "all", "Show all numeric parameters in the score"],
+    ] as const) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "knob-seg-btn";
+      btn.textContent = label;
+      btn.title = tip;
+      btn.setAttribute("aria-pressed", String(this.knobsScope === mode));
+      btn.addEventListener("click", () => {
+        if (this.knobsScope === mode) return;
+        this.knobsScope = mode;
+        this.saveToolPrefs();
+        this.renderKnobs(true);
+      });
+      filterGroup.append(btn);
+    }
+
+    const fineBtn = document.createElement("button");
+    fineBtn.type = "button";
+    fineBtn.className = "knob-fine-ind";
+    fineBtn.title =
+      "Hold Shift (or Alt) while moving a knob for 10× finer control · click or press f to lock";
+    this.fineIndicatorEl = fineBtn;
+    this.syncFineIndicator();
+    fineBtn.addEventListener("click", () => {
+      this.knobsFineLock = !this.knobsFineLock;
+      this.saveToolPrefs();
+      this.syncFineIndicator();
+    });
+    topBar.append(filterGroup, fineBtn);
+    frag.append(topBar);
+
+    if (fellBackToAll) {
+      const note = document.createElement("div");
+      note.className = "knob-note";
+      note.textContent = "cursor not on a control · showing all";
+      frag.append(note);
+    }
+
+    if (knobs.length === 0) {
+      const p = document.createElement("p");
+      p.className = "panel-muted";
+      p.textContent = "No numeric controls or sliders in this score yet.";
+      frag.append(p);
+      body.append(frag);
+      return;
+    }
+
+    const RANGE_STEPS = 1000;
+    const states = knobs.map((k) => ({
+      ...k,
+      initial: k.value,
+      formatted: formatKnobNumber(k.value, k.step),
+    }));
+    const labelCounts = new Map<string, number>();
+    for (const s of states) {
+      const base = s.context ? `${s.context} · ${s.label}` : s.label;
+      labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
+    }
+
+    for (let idx = 0; idx < states.length; idx += 1) {
+      const st = states[idx];
+      const card = document.createElement("div");
+      card.className = "knob-row";
+
+      const isLive = this.host.hasLiveSlider?.(st.from, st.to) ?? false;
+      const head = document.createElement("div");
+      head.className = "knob-head";
+      const nameWrap = document.createElement("span");
+      nameWrap.className = "knob-name-wrap";
+
+      const displayBase = st.context ? `${st.context} · ${st.label}` : st.label;
+      const showLine =
+        (labelCounts.get(displayBase) ?? 0) > 1 || this.knobsScope === "all" || fellBackToAll;
+      const nameBtn = document.createElement("button");
+      nameBtn.type = "button";
+      nameBtn.className = "knob-name";
+      nameBtn.title = `Jump to line ${st.line}`;
+      nameBtn.textContent = showLine ? `${displayBase} L${st.line}` : displayBase;
+      nameBtn.addEventListener("click", () => {
+        this.host.onJumpOffset(st.from, st.to);
+      });
+      nameWrap.append(nameBtn);
+      if (isLive) {
+        const badge = document.createElement("span");
+        badge.className = "knob-live";
+        badge.textContent = "live";
+        nameWrap.append(badge);
+      }
+
+      const valEl = document.createElement("button");
+      valEl.type = "button";
+      valEl.className = "knob-val";
+      valEl.title = "Click to type exact value";
+      valEl.textContent = st.formatted;
+      head.append(nameWrap, valEl);
+
+      const useLog = st.log && st.min > 0 && st.max > st.min;
+      const logMin = useLog ? Math.log(st.min) : 0;
+      const logSpan = useLog ? Math.log(st.max) - logMin : 0;
+      const invLogSpan = useLog && logSpan > 0 ? 1 / logSpan : 0;
+      const linSpan = st.max - st.min;
+      const invLinSpan = linSpan > 0 ? 1 / linSpan : 0;
+
+      const toRatio = (v: number) => {
+        if (linSpan <= 0) return 0;
+        if (useLog) {
+          const r = (Math.log(Math.max(st.min, v)) - logMin) * invLogSpan;
+          return r < 0 ? 0 : r > 1 ? 1 : r;
+        }
+        const r = (v - st.min) * invLinSpan;
+        return r < 0 ? 0 : r > 1 ? 1 : r;
+      };
+
+      const fromRatio = (r: number, fine: boolean) => {
+        const c = r < 0 ? 0 : r > 1 ? 1 : r;
+        const raw = useLog ? Math.exp(logMin + c * logSpan) : st.min + c * linSpan;
+        const effStep = fine ? st.step * 0.1 : st.step;
+        return effStep > 0 ? Math.round(raw / effStep) * effStep : raw;
+      };
+
+      const range = document.createElement("input");
+      range.type = "range";
+      range.className = isLive ? "knob-range is-live" : "knob-range";
+      range.min = "0";
+      range.max = String(RANGE_STEPS);
+      range.step = "1";
+      range.value = String(Math.round(toRatio(st.value) * RANGE_STEPS));
+      range.setAttribute("aria-label", displayBase);
+      range.setAttribute("aria-valuemin", String(st.min));
+      range.setAttribute("aria-valuemax", String(st.max));
+      range.setAttribute("aria-valuenow", st.formatted);
+
+      const applyVal = (nextVal: number, fine = false, immediateEval = false) => {
+        const clamped = Math.max(st.min, Math.min(st.max, nextVal));
+        const formatted = formatKnobNumber(clamped, fine ? st.step * 0.1 : st.step);
+        if (formatted === st.formatted) return;
+        const parsed = Number(formatted);
+        const finalVal = Number.isFinite(parsed) ? parsed : clamped;
+        const prevFrom = st.from;
+        const prevTo = st.to;
+        const delta = formatted.length - (prevTo - prevFrom);
+
+        st.value = finalVal;
+        st.formatted = formatted;
+        valEl.textContent = formatted;
+        const nextPos = String(Math.round(toRatio(finalVal) * RANGE_STEPS));
+        if (range.value !== nextPos) range.value = nextPos;
+        range.setAttribute("aria-valuenow", formatted);
+
+        // Shift sibling knob offsets in-place BEFORE mutating editor so nothing ever goes stale
+        st.to = prevFrom + formatted.length;
+        if (delta !== 0) {
+          for (let j = 0; j < states.length; j += 1) {
+            if (j === idx) continue;
+            if (states[j].from >= prevTo) {
+              states[j].from += delta;
+              states[j].to += delta;
+            }
+          }
+        }
+        this.lastKnobSig = computeSig(states);
+
+        this.knobSelfMutating = true;
+        try {
+          // If backed by a live slider cell, push straight to lock-free DSP without re-eval!
+          if (this.host.onSliderLive?.(prevFrom, prevTo, finalVal, fine)) {
+            return;
+          }
+          this.host.onReplaceSlice(prevFrom, prevTo, formatted, false, `knob:${idx}`);
+        } finally {
+          this.knobSelfMutating = false;
+        }
+        clearTimeout(this.knobsDebounce);
+        if (immediateEval) {
+          this.host.onReplaceSlice(st.from, st.to, formatted, true);
+        } else {
+          this.knobsDebounce = setTimeout(() => {
+            this.host.onReplaceSlice(st.from, st.to, formatted, true);
+          }, 50);
+        }
+      };
+
+      valEl.addEventListener("click", () => {
+        this.knobEditing = true;
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "knob-val-input";
+        input.value = valEl.textContent ?? "";
+        valEl.replaceWith(input);
+        input.focus();
+        input.select();
+        let finished = false;
+        const commit = (apply: boolean) => {
+          if (finished) return;
+          finished = true;
+          this.knobEditing = false;
+          if (apply) {
+            const parsed = Number(input.value.trim());
+            if (Number.isFinite(parsed)) applyVal(parsed, true, true);
+          }
+          if (input.isConnected) input.replaceWith(valEl);
+        };
+        input.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            commit(true);
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            commit(false);
+          }
+        });
+        input.addEventListener("blur", () => commit(true), { once: true });
+      });
+
+      let dragShift = false;
+      let dragStartPos = 0;
+      let dragStartRatio = 0;
+      let dragFineMode = false;
+
+      range.addEventListener("pointerdown", (e) => {
+        this.knobEditing = true;
+        dragShift = e.shiftKey || e.altKey;
+        dragFineMode = this.knobsFineLock || dragShift;
+        dragStartPos = Number(range.value);
+        dragStartRatio = toRatio(st.value);
+      });
+      range.addEventListener("pointermove", (e) => {
+        if (!this.knobEditing) return;
+        const nextFine = this.knobsFineLock || e.shiftKey || e.altKey;
+        if (nextFine !== dragFineMode) {
+          dragFineMode = nextFine;
+          dragStartPos = Number(range.value);
+          dragStartRatio = toRatio(st.value);
+        }
+      });
+      const finishDrag = () => {
+        if (!this.knobEditing) return;
+        this.knobEditing = false;
+      };
+      range.addEventListener("pointerup", finishDrag);
+      range.addEventListener("pointercancel", finishDrag);
+      range.addEventListener("change", finishDrag);
+
+      range.addEventListener("input", () => {
+        const curPos = Number(range.value);
+        const fine = dragFineMode || this.knobsFineLock;
+        const ratio = fine
+          ? Math.max(
+              0,
+              Math.min(1, dragStartRatio + ((curPos - dragStartPos) / RANGE_STEPS) * 0.15),
+            )
+          : curPos / RANGE_STEPS;
+        applyVal(fromRatio(ratio, fine), fine, false);
+      });
+
+      range.addEventListener("dblclick", () => {
+        applyVal(st.initial, false, true);
+      });
+
+      range.addEventListener("keydown", (e) => {
+        if (e.key === "f" || e.key === "F") {
+          e.preventDefault();
+          fineBtn.click();
+          return;
+        }
+        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const fine = this.knobsFineLock || e.shiftKey || e.altKey;
+          applyVal(fromRatio(toRatio(st.value) + (fine ? 0.005 : 0.04), fine), fine, false);
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+          e.preventDefault();
+          const fine = this.knobsFineLock || e.shiftKey || e.altKey;
+          applyVal(fromRatio(toRatio(st.value) - (fine ? 0.005 : 0.04), fine), fine, false);
+        }
+      });
+
+      range.addEventListener(
+        "wheel",
+        (e) => {
+          e.preventDefault();
+          const fine = this.knobsFineLock || e.shiftKey || e.altKey;
+          const dir = e.deltaY < 0 ? 1 : -1;
+          applyVal(fromRatio(toRatio(st.value) + dir * (fine ? 0.005 : 0.04), fine), fine, false);
+        },
+        { passive: false },
+      );
+
+      card.append(head, range);
+      frag.append(card);
+    }
+
+    const hint = document.createElement("div");
+    hint.className = "knob-hint";
+    hint.textContent = "drag · Shift/f fine · wheel · dbl-click reset · click value";
+    frag.append(hint);
+    body.append(frag);
+  }
+
+  private renderOutline(): void {
+    const body = this.hostForSide("outline");
+    const text = this.host.getText();
+    if (text === this.lastOutlineText && this.outlineItems.length > 0) return;
+    this.lastOutlineText = text;
+    const caret = this.host.getCaret();
+    const rows = extractOutline(text);
+    body.replaceChildren();
+    this.outlineItems = [];
+
+    if (rows.length === 0) {
+      const p = document.createElement("p");
+      p.className = "panel-muted";
+      p.textContent = "No statements in this score yet.";
+      body.append(p);
+      return;
+    }
+
+    const list = document.createElement("div");
+    list.className = "outline-list";
+    const frag = document.createDocumentFragment();
+    for (const row of rows) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const lit = caret >= row.offset && caret <= row.endOffset;
+      btn.className = row.depth > 0 ? "outline-row is-child" : "outline-row";
+      if (lit) btn.classList.add("is-lit");
+
+      const ln = document.createElement("span");
+      ln.className = "outline-ln";
+      ln.textContent = String(row.line);
+
+      const lbl = document.createElement("span");
+      lbl.className = row.depth > 0 ? "outline-fn" : "outline-head";
+      lbl.textContent = row.label;
+
+      const det = document.createElement("span");
+      det.className = "outline-det";
+      det.textContent = row.detail;
+
+      btn.append(ln, lbl, det);
+      btn.addEventListener("click", () => {
+        this.host.onJumpOffset(row.offset);
+      });
+      this.outlineItems.push({ el: btn, offset: row.offset, endOffset: row.endOffset, lit });
+      frag.append(btn);
+    }
+    list.append(frag);
+    body.append(list);
+  }
+
+  private renderReferenceOrSounds(): void {
+    const body = this.hostForSide("reference");
+    this.browser.mount(body);
+  }
+
+  // ── Bottom Bands ───────────────────────────────────────────────────────────
+
+  private renderBottom(): void {
+    switch (this.bottomPanel) {
+      case "mixer":
+        this.bottomTitle.textContent = "mixer";
+        this.renderMixer();
+        break;
+      case "memory":
+        this.bottomTitle.textContent = "memory & dsp breakdown";
+        this.renderMemory();
+        break;
+      case "examples":
+        this.bottomTitle.textContent = "examples library";
+        void this.renderExamples();
+        break;
+      case "midi":
+        this.bottomTitle.textContent = "web midi";
+        this.renderMidi();
+        break;
+      case "problems":
+        this.bottomTitle.textContent = `problems (${this.diagnostics.length})`;
+        this.renderProblems();
+        break;
+      case "log":
+        this.bottomTitle.textContent = "log";
+        this.renderLog();
+        break;
+    }
+  }
+
+  private computeActiveOrbits(now = performance.now()): number[] {
+    const found = new Set<number>();
+    const rawText = this.host.getText();
+    const text = maskCommentsAndStrings(rawText);
+    const re = /\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
+    for (const m of text.matchAll(re)) {
+      const n = Number(m[1]);
+      if (n >= 0 && n < 16) found.add(n);
+    }
+    for (let i = 0; i < 16; i += 1) {
+      if (
+        this.mixerPeaks[i + 1] > 1e-4 ||
+        (this.orbitSeenAt[i] > 0 && now - this.orbitSeenAt[i] < 4000)
+      ) {
+        found.add(i);
+      }
+    }
+    if (found.size === 0 && (this.mixerPeaks[0] > 1e-4 || rawText.trim().length > 0)) {
+      found.add(0);
+    }
+    return [...found].sort((a, b) => a - b);
+  }
+
+  private readMixerPalette() {
+    if (this.mixerPalette !== null) return this.mixerPalette;
+    const cs = getComputedStyle(document.documentElement);
+    const c = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb;
+    this.mixerPalette = {
+      low: c("--meter-low", "#70d98b"),
+      mid: c("--meter-mid", "#c8e06a"),
+      high: c("--meter-high", "#ffca28"),
+      pkCol: c("--meter-peak", "#ff6b6b"),
+      track: c("--meter-track", "#242833"),
+      faderCol: c("--meter-fader", "#e2e7ef"),
+      muted: c("--muted", "#5b6371"),
+    };
+    return this.mixerPalette;
+  }
+
+  private drawMixerStrip(
+    strip: (typeof this.mixerStrips)[number],
+    peak: number,
+    gain: number,
+  ): void {
+    const ctx = strip.ctx;
+    if (ctx === null) return;
+    const w = strip.w;
+    const h = strip.h;
+    const cells = 12;
+    const prefs = this.host.getPrefs();
+    let litCells = 0;
+    let fy = -1;
+    let isMuted = false;
+    let dbText = strip.lastDbText;
+
+    if (strip.kind === "limiter") {
+      // Gain reduction fills TOP-DOWN (0..12 dB GR, matching rustel-studio's REDUCTION_FULL_DB)
+      isMuted = prefs.limiterBypass;
+      const gr = isMuted ? 0 : this.limitGrDb;
+      litCells = Math.min(cells, Math.round((gr / 12) * cells));
+      const ceilFrac = Math.max(0, Math.min(1, (prefs.limiterCeilingDb + 24) / 24));
+      fy = Math.max(1, Math.min(h - 4, Math.round((1 - ceilFrac) * (h - 3))));
+      dbText = isMuted ? "byp" : gr > 0.1 ? `-${gr.toFixed(1)}` : prefs.limiterCeilingDb.toFixed(1);
+    } else if (strip.kind === "master") {
+      isMuted = prefs.masterMuted;
+      const db = peak > 1e-6 ? 20 * Math.log10(peak) : -120;
+      litCells = Math.round(dbTravel(db) * cells);
+      const gDb = gain > 1e-4 ? 20 * Math.log10(gain) : -60;
+      fy = Math.max(1, Math.min(h - 4, Math.round((1 - dbTravel(gDb)) * (h - 3))));
+      dbText = isMuted ? "MUTE" : formatGainDb(gain).replace("dB", "");
+    } else {
+      // Active orbit: pure peak meter only (no fader handle)
+      const db = peak > 1e-6 ? 20 * Math.log10(peak) : -120;
+      litCells = Math.round(dbTravel(db) * cells);
+      dbText = db <= -59.5 ? "-inf" : db.toFixed(1);
+    }
+
+    if (dbText !== strip.lastDbText) {
+      strip.lastDbText = dbText;
+      strip.dbEl.textContent = dbText;
+      if (strip.kind !== "orbit") strip.canvas.setAttribute("aria-valuenow", dbText);
+    }
+    if (litCells === strip.lastLit && fy === strip.lastFy && isMuted === strip.lastMuted) return;
+    strip.lastLit = litCells;
+    strip.lastFy = fy;
+    strip.lastMuted = isMuted;
+
+    const canvas = strip.canvas;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const { low, mid, high, pkCol, track, faderCol, muted } = this.readMixerPalette();
+    ctx.clearRect(0, 0, w, h);
+    const barX = strip.kind === "limiter" ? 10 : 7;
+    const barW = Math.max(6, w - barX * 2);
+    const cellGap = 2;
+    const cellH = Math.max(2, (h - cellGap * (cells - 1)) / cells);
+
+    let lastFill = "";
+    if (strip.kind === "limiter") {
+      for (let row = 0; row < cells; row += 1) {
+        const y = row * (cellH + cellGap);
+        const frac = (row + 0.5) / cells;
+        const col = row < litCells ? (frac > 0.65 ? pkCol : high) : track;
+        if (col !== lastFill) {
+          lastFill = col;
+          ctx.fillStyle = col;
+        }
+        ctx.fillRect(barX, y, barW, cellH);
+      }
+      ctx.fillStyle = prefs.limiterBypass ? muted : faderCol;
+      ctx.fillRect(1, fy, w - 2, 3);
+      return;
+    }
+
+    for (let row = 0; row < cells; row += 1) {
+      const y = h - (row + 1) * cellH - row * cellGap;
+      const frac = (row + 0.5) / cells;
+      const col =
+        row < litCells
+          ? frac > 0.86
+            ? pkCol
+            : frac > 0.7
+              ? high
+              : frac > 0.52
+                ? mid
+                : low
+          : track;
+      if (col !== lastFill) {
+        lastFill = col;
+        ctx.fillStyle = col;
+      }
+      ctx.fillRect(barX, y, barW, cellH);
+    }
+
+    // Only MASTER has a volume fader cap (orbit levels live in code via .gain())
+    if (strip.kind === "master") {
+      ctx.fillStyle = prefs.masterMuted ? muted : faderCol;
+      ctx.fillRect(1, fy, w - 2, 3);
+    }
+  }
+
+  private drawAllMixerStrips(): void {
+    for (let i = 0; i < this.mixerStrips.length; i += 1) {
+      const s = this.mixerStrips[i];
+      if (s.kind === "master") {
+        this.drawMixerStrip(s, this.mixerPeaks[0], this.mixerGains[0]);
+      } else if (s.kind === "limiter") {
+        this.drawMixerStrip(s, this.limitGrDb, 0);
+      } else {
+        this.drawMixerStrip(s, this.mixerPeaks[s.index + 1], 1.0);
+      }
+    }
+  }
+
+  private renderMixer(): void {
+    const body = this.hostForBottom("mixer");
+    body.replaceChildren();
+    this.mixerStrips = [];
+    const st = this.host.getMixerState();
+    const prefs = this.host.getPrefs();
+    let master = st.master;
+    this.mixerGains[0] = master;
+
+    const emitMaster = () => {
+      this.mixerGains[0] = master;
+      this.host.onMixerChange(master, st.orbits, st.muted, st.solo);
+      this.drawAllMixerStrips();
+    };
+
+    const top = document.createElement("div");
+    top.className = "panel-row";
+
+    const limToggleBtn = document.createElement("button");
+    limToggleBtn.type = "button";
+    limToggleBtn.className = prefs.limiterOn ? "tui-act is-accent" : "tui-act";
+    limToggleBtn.textContent = prefs.limiterOn ? "[remove limiter]" : "[+ add limiter]";
+    limToggleBtn.addEventListener("click", () => {
+      this.host.onUpdatePrefs({ limiterOn: !this.host.getPrefs().limiterOn });
+      this.renderMixer();
+    });
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "tui-act";
+    resetBtn.textContent = "[reset 0dB]";
+    resetBtn.addEventListener("click", () => {
+      master = 1.0;
+      this.host.onUpdatePrefs({ masterMuted: false, limiterCeilingDb: -1.0, limiterBypass: false });
+      emitMaster();
+      this.renderMixer();
+    });
+
+    const hint = document.createElement("span");
+    hint.className = "panel-muted";
+    hint.textContent = "master & limiter faders · orbit meters (set orbit levels with .gain())";
+    top.append(limToggleBtn, resetBtn, hint);
+
+    const desk = document.createElement("div");
+    desk.className = "mixer-desk";
+
+    // 1. MASTER strip (level meter + draggable fader + mute)
+    {
+      const col = document.createElement("div");
+      col.className = "mixer-col is-master";
+      const lbl = document.createElement("span");
+      lbl.className = "mixer-lbl";
+      lbl.textContent = "MASTER";
+      const cv = document.createElement("canvas");
+      cv.className = "mixer-strip-cv";
+      cv.width = 36;
+      cv.height = 82;
+      cv.tabIndex = 0;
+      cv.setAttribute("role", "slider");
+      cv.setAttribute("aria-label", "Master volume fader");
+      cv.setAttribute("aria-valuemin", "-60");
+      cv.setAttribute("aria-valuemax", "6");
+      cv.setAttribute(
+        "aria-valuenow",
+        prefs.masterMuted ? "MUTE" : formatGainDb(master).replace("dB", ""),
+      );
+      cv.title = "Drag vertically for master volume · double-click for 0.0 dB";
+      const dbEl = document.createElement("span");
+      dbEl.className = "mixer-db";
+      dbEl.textContent = prefs.masterMuted ? "MUTE" : formatGainDb(master).replace("dB", "");
+
+      let dragging = false;
+      const setFromY = (clientY: number) => {
+        const rect = cv.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        const frac = 1 - (clientY - rect.top) / rect.height;
+        const db = travelDb(frac);
+        master = db <= -59.9 ? 0 : 10 ** (db / 20);
+        emitMaster();
+      };
+      const endDrag = (e: PointerEvent) => {
+        if (!dragging) return;
+        dragging = false;
+        this.mixerDragging = false;
+        if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+      };
+      cv.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        this.mixerDragging = true;
+        cv.setPointerCapture(e.pointerId);
+        setFromY(e.clientY);
+      });
+      cv.addEventListener("pointermove", (e) => {
+        if (dragging) setFromY(e.clientY);
+      });
+      cv.addEventListener("pointerup", endDrag);
+      cv.addEventListener("pointercancel", endDrag);
+      cv.addEventListener("dblclick", () => {
+        master = 1.0;
+        this.host.onUpdatePrefs({ masterMuted: false });
+        emitMaster();
+      });
+      cv.addEventListener("keydown", (e) => {
+        const curDb = master > 1e-4 ? 20 * Math.log10(master) : -60;
+        let nextDb: number | null = null;
+        if (e.key === "ArrowUp" || e.key === "ArrowRight") nextDb = curDb + (e.shiftKey ? 0.5 : 1);
+        else if (e.key === "ArrowDown" || e.key === "ArrowLeft")
+          nextDb = curDb - (e.shiftKey ? 0.5 : 1);
+        else if (e.key === "Home") nextDb = 0;
+        if (nextDb === null) return;
+        e.preventDefault();
+        const clamped = Math.max(-60, Math.min(6, nextDb));
+        master = clamped <= -59.9 ? 0 : 10 ** (clamped / 20);
+        emitMaster();
+      });
+
+      const ms = document.createElement("div");
+      ms.className = "mixer-ms";
+      const mBtn = document.createElement("button");
+      mBtn.type = "button";
+      mBtn.className = prefs.masterMuted ? "ms-btn is-mute" : "ms-btn";
+      mBtn.textContent = "M";
+      mBtn.title = "Mute master output";
+      mBtn.setAttribute("aria-label", "Mute master output");
+      mBtn.setAttribute("aria-pressed", String(prefs.masterMuted));
+      mBtn.addEventListener("click", () => {
+        const next = !this.host.getPrefs().masterMuted;
+        this.host.onUpdatePrefs({ masterMuted: next });
+        mBtn.className = next ? "ms-btn is-mute" : "ms-btn";
+        mBtn.setAttribute("aria-pressed", String(next));
+        this.drawAllMixerStrips();
+      });
+      ms.append(mBtn);
+      col.append(lbl, cv, dbEl, ms);
+      this.mixerStrips.push({
+        canvas: cv,
+        ctx: cv.getContext("2d"),
+        w: 36,
+        h: 82,
+        lastLit: -1,
+        lastFy: -1,
+        lastMuted: prefs.masterMuted,
+        lastDbText: dbEl.textContent,
+        dbEl,
+        kind: "master",
+        index: -1,
+      });
+      desk.append(col);
+    }
+
+    // 2. LIMIT strip (optional real master brickwall limiter with top-down GR meter)
+    if (prefs.limiterOn) {
+      const col = document.createElement("div");
+      col.className = "mixer-col is-limiter";
+      const lbl = document.createElement("span");
+      lbl.className = "mixer-lbl";
+      lbl.textContent = "LIMIT";
+      const cv = document.createElement("canvas");
+      cv.className = "mixer-strip-cv";
+      cv.width = 36;
+      cv.height = 82;
+      cv.tabIndex = 0;
+      cv.setAttribute("role", "slider");
+      cv.setAttribute("aria-label", "Limiter ceiling dB");
+      cv.setAttribute("aria-valuemin", "-24");
+      cv.setAttribute("aria-valuemax", "0");
+      cv.setAttribute(
+        "aria-valuenow",
+        prefs.limiterBypass ? "byp" : prefs.limiterCeilingDb.toFixed(1),
+      );
+      cv.title = "Drag vertically for limiter ceiling (-24..0 dB) · double-click for -1.0 dB";
+      const dbEl = document.createElement("span");
+      dbEl.className = "mixer-db";
+      dbEl.textContent = prefs.limiterBypass ? "byp" : prefs.limiterCeilingDb.toFixed(1);
+
+      let dragging = false;
+      const setCeilingFromY = (clientY: number) => {
+        const rect = cv.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        const frac = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
+        const db = Math.round((-24 + frac * 24) * 2) / 2;
+        this.host.onUpdatePrefs({ limiterCeilingDb: db });
+        this.drawAllMixerStrips();
+      };
+      const endLimDrag = (e: PointerEvent) => {
+        if (!dragging) return;
+        dragging = false;
+        this.mixerDragging = false;
+        if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+      };
+      cv.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        this.mixerDragging = true;
+        cv.setPointerCapture(e.pointerId);
+        setCeilingFromY(e.clientY);
+      });
+      cv.addEventListener("pointermove", (e) => {
+        if (dragging) setCeilingFromY(e.clientY);
+      });
+      cv.addEventListener("pointerup", endLimDrag);
+      cv.addEventListener("pointercancel", endLimDrag);
+      cv.addEventListener("dblclick", () => {
+        this.host.onUpdatePrefs({ limiterCeilingDb: -1.0 });
+        this.drawAllMixerStrips();
+      });
+      cv.addEventListener("keydown", (e) => {
+        const cur = this.host.getPrefs().limiterCeilingDb;
+        let next: number | null = null;
+        if (e.key === "ArrowUp" || e.key === "ArrowRight") next = cur + 0.5;
+        else if (e.key === "ArrowDown" || e.key === "ArrowLeft") next = cur - 0.5;
+        else if (e.key === "Home") next = -1.0;
+        if (next === null) return;
+        e.preventDefault();
+        this.host.onUpdatePrefs({ limiterCeilingDb: Math.max(-24, Math.min(0, next)) });
+        this.drawAllMixerStrips();
+      });
+
+      const chars: readonly LimiterCharacter[] = ["clean", "punch", "warm", "hard"];
+      const ms = document.createElement("div");
+      ms.className = "mixer-ms";
+      const cBtn = document.createElement("button");
+      cBtn.type = "button";
+      cBtn.className = "ms-btn is-wide";
+      cBtn.textContent = prefs.limiterChar;
+      cBtn.title = "Cycle limiter character (clean / punch / warm / hard)";
+      cBtn.setAttribute("aria-label", "Cycle limiter character");
+      cBtn.addEventListener("click", () => {
+        const cur = this.host.getPrefs().limiterChar;
+        const next = chars[(chars.indexOf(cur) + 1) % chars.length];
+        this.host.onUpdatePrefs({ limiterChar: next });
+        cBtn.textContent = next;
+      });
+      const bBtn = document.createElement("button");
+      bBtn.type = "button";
+      bBtn.className = prefs.limiterBypass ? "ms-btn is-mute" : "ms-btn";
+      bBtn.textContent = prefs.limiterBypass ? "byp" : "on";
+      bBtn.title = "Bypass limiter";
+      bBtn.setAttribute("aria-label", "Bypass limiter");
+      bBtn.setAttribute("aria-pressed", String(prefs.limiterBypass));
+      bBtn.addEventListener("click", () => {
+        const next = !this.host.getPrefs().limiterBypass;
+        this.host.onUpdatePrefs({ limiterBypass: next });
+        bBtn.className = next ? "ms-btn is-mute" : "ms-btn";
+        bBtn.textContent = next ? "byp" : "on";
+        bBtn.setAttribute("aria-pressed", String(next));
+        this.drawAllMixerStrips();
+      });
+      ms.append(cBtn, bBtn);
+      col.append(lbl, cv, dbEl, ms);
+      this.mixerStrips.push({
+        canvas: cv,
+        ctx: cv.getContext("2d"),
+        w: 36,
+        h: 82,
+        lastLit: -1,
+        lastFy: -1,
+        lastMuted: prefs.limiterBypass,
+        lastDbText: dbEl.textContent,
+        dbEl,
+        kind: "limiter",
+        index: -2,
+      });
+      desk.append(col);
+    }
+
+    // 3. ACTIVE ORBITS ONLY (read-only peak meters — no orbit volume faders!)
+    const activeOrbits = this.computeActiveOrbits();
+    this.activeOrbitSig = activeOrbits.join(",");
+    for (const orbitIdx of activeOrbits) {
+      const col = document.createElement("div");
+      col.className = "mixer-col is-orbit";
+      col.title = `orbit ${orbitIdx} peak meter · adjust orbit volume in code with .gain()`;
+
+      const lbl = document.createElement("span");
+      lbl.className = "mixer-lbl";
+      lbl.textContent = `orbit ${orbitIdx}`;
+
+      const cv = document.createElement("canvas");
+      cv.className = "mixer-strip-cv is-meter-only";
+      cv.width = 34;
+      cv.height = 82;
+
+      const dbEl = document.createElement("span");
+      dbEl.className = "mixer-db";
+      dbEl.textContent = "-inf";
+
+      col.append(lbl, cv, dbEl);
+      this.mixerStrips.push({
+        canvas: cv,
+        ctx: cv.getContext("2d"),
+        w: 34,
+        h: 82,
+        lastLit: -1,
+        lastFy: -1,
+        lastMuted: false,
+        lastDbText: "-inf",
+        dbEl,
+        kind: "orbit",
+        index: orbitIdx,
+      });
+      desk.append(col);
+    }
+
+    body.append(top, desk);
+    this.mixerPalette = null;
+    for (const s of this.mixerStrips) {
+      s.w = s.canvas.clientWidth || 34;
+      s.h = s.canvas.clientHeight || 82;
+    }
+    this.drawAllMixerStrips();
+  }
+
+  private renderMemory(): void {
+    const body = this.hostForBottom("memory");
+    body.replaceChildren();
+    const grid = document.createElement("div");
+    grid.className = "mem-grid";
+
+    const makeRow = (label: string, withGauge: boolean) => {
+      const row = document.createElement("div");
+      row.className = "mem-row";
+      const lbl = document.createElement("span");
+      lbl.className = "mem-lbl";
+      lbl.textContent = label;
+      const val = document.createElement("span");
+      val.className = withGauge ? "mem-val" : "mem-val mem-span";
+      val.textContent = "--";
+      let gauge: HTMLElement | null = null;
+      if (withGauge) {
+        gauge = document.createElement("span");
+        gauge.className = "mem-gauge";
+        gauge.textContent = "░".repeat(16);
+        row.append(lbl, gauge, val);
+      } else {
+        row.append(lbl, val);
+      }
+      grid.append(row);
+      return { val, gauge };
+    };
+
+    const total = makeRow("Engine Footprint", false);
+    const wasm = makeRow("Wasm DSP Heap", true);
+    const samples = makeRow("Samples & GM Fonts", true);
+    const reverb = makeRow("Convolution Reverbs", true);
+    const js = makeRow("JS Heap", false);
+    const scenes = makeRow("Scenes in Memory", false);
+    const dsp = makeRow("Real-time Audio", false);
+
+    this.memoryEls = {
+      total: total.val,
+      wasmGauge: wasm.gauge as HTMLElement,
+      wasmVal: wasm.val,
+      sampleGauge: samples.gauge as HTMLElement,
+      sampleVal: samples.val,
+      reverbGauge: reverb.gauge as HTMLElement,
+      reverbVal: reverb.val,
+      jsVal: js.val,
+      sceneVal: scenes.val,
+      dspVal: dsp.val,
+    };
+
+    const actions = document.createElement("div");
+    actions.className = "panel-row";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "tui-act";
+    clearBtn.textContent = "[clear sample cache]";
+    clearBtn.addEventListener("click", () => this.host.onClearSamples());
+    actions.append(clearBtn);
+
+    body.append(grid, actions);
+    const t = this.host.getTelemetry();
+    if (t !== null) this.onTelemetry(t);
+  }
+
+  private async renderExamples(): Promise<void> {
+    const body = this.hostForBottom("examples");
+    body.replaceChildren();
+    if (this.examples === null) {
+      const loading = document.createElement("p");
+      loading.className = "panel-muted";
+      loading.textContent = "Loading examples...";
+      body.append(loading);
+      try {
+        const res = await fetch("examples.json");
+        this.examples = (await res.json()) as ExampleItem[];
+      } catch {
+        loading.textContent = "Failed to load examples.";
+        return;
+      }
+      if (!this.isPanelActive("examples")) return;
+      body.replaceChildren();
+    }
+    const grid = document.createElement("div");
+    grid.className = "card-grid";
+    for (const ex of this.examples) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "card-btn";
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const title = document.createElement("strong");
+      title.textContent = ex.title;
+      const cat = document.createElement("span");
+      cat.className = "tag";
+      cat.textContent = ex.category;
+      head.append(title, cat);
+      const desc = document.createElement("div");
+      desc.className = "card-desc";
+      desc.textContent = ex.description;
+      btn.append(head, desc);
+      btn.addEventListener("click", () => this.host.onLoadExample(ex.code, ex.title));
+      grid.append(btn);
+    }
+    body.append(grid);
+  }
+
+  private renderMidi(): void {
+    const body = this.hostForBottom("midi");
+    body.replaceChildren();
+    const info = this.host.getMidiInfo();
+    const row = document.createElement("div");
+    row.className = "panel-row";
+
+    if (info.state === "unsupported") {
+      const p = document.createElement("p");
+      p.className = "panel-muted";
+      p.textContent = "Web MIDI API is not available in this browser context.";
+      body.append(p);
+      return;
+    }
+
+    if (info.state !== "ready") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tui-act is-accent";
+      btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
+      btn.addEventListener("click", () => this.host.onEnableMidi());
+      row.append(btn);
+      body.append(row);
+      return;
+    }
+
+    const outLabel = document.createElement("label");
+    outLabel.className = "slider-chip";
+    const span = document.createElement("span");
+    span.textContent = "output";
+    const sel = document.createElement("select");
+    sel.className = "act-sel";
+    if (info.outputs.length === 0) {
+      const opt = document.createElement("option");
+      opt.textContent = "no midi outputs";
+      sel.append(opt);
+    } else {
+      for (const out of info.outputs) {
+        const opt = document.createElement("option");
+        opt.value = out.id;
+        opt.textContent = out.name;
+        if (out.id === info.selectedOut) opt.selected = true;
+        sel.append(opt);
+      }
+      sel.addEventListener("change", () => this.host.onSelectMidiOutput(sel.value));
+    }
+    outLabel.append(span, sel);
+
+    const panicBtn = document.createElement("button");
+    panicBtn.type = "button";
+    panicBtn.className = "tui-act";
+    panicBtn.textContent = "[all notes off]";
+    panicBtn.addEventListener("click", () => this.host.onMidiPanic());
+    row.append(outLabel, panicBtn);
+    body.append(row);
+
+    const p = document.createElement("p");
+    p.className = "panel-muted";
+    p.textContent =
+      info.inputs.length > 0
+        ? `Listening for CC input on: ${info.inputs.map((i) => i.name).join(", ")}`
+        : "No MIDI input controllers detected. Connect one to use midin().";
+    body.append(p);
+  }
+
+  private renderProblems(): void {
+    const body = this.hostForBottom("problems");
+    body.replaceChildren();
+    if (this.diagnostics.length === 0) {
+      const ok = document.createElement("p");
+      ok.className = "panel-muted";
+      ok.textContent = "no problems found in the active score";
+      body.append(ok);
+      return;
+    }
+    const list = document.createElement("div");
+    list.className = "prob-list";
+    for (const d of this.diagnostics) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = d.severity === "error" ? "prob-row is-err" : "prob-row is-warn";
+      const icon = document.createElement("span");
+      icon.className = "prob-icon";
+      icon.textContent = d.severity === "error" ? "✕" : "⚠";
+      const loc = document.createElement("span");
+      loc.className = "prob-loc";
+      loc.textContent = `${d.line}:${d.column}`;
+      const msg = document.createElement("span");
+      msg.className = "prob-msg";
+      msg.textContent = d.message;
+      const src = document.createElement("span");
+      src.className = "prob-src";
+      src.textContent = d.source;
+      row.append(icon, loc, msg, src);
+      row.addEventListener("click", () => {
+        this.host.onJumpOffset(d.from, d.to > d.from ? d.to : undefined);
+        this.host.onFocusEditor();
+      });
+      list.append(row);
+    }
+    body.append(list);
+  }
+
+  private renderLog(): void {
+    const body = this.hostForBottom("log");
+    body.replaceChildren();
+    const row = document.createElement("div");
+    row.className = "panel-row";
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "log-search";
+    search.placeholder = "Filter log entries...";
+    search.value = this.logQuery;
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "tui-act";
+    clearBtn.textContent = "[clear]";
+    clearBtn.addEventListener("click", () => {
+      this.host.onClearLogs();
+      this.renderLog();
+    });
+    row.append(search, clearBtn);
+
+    const list = document.createElement("div");
+    list.className = "console-logs";
+    this.logListEl = list;
+
+    const draw = () => {
+      list.replaceChildren();
+      const q = this.logQuery.trim().toLowerCase();
+      for (const line of this.host.getLogs()) {
+        if (q && !line.toLowerCase().includes(q)) continue;
+        const div = document.createElement("div");
+        div.className = "log-entry";
+        div.textContent = line;
+        list.append(div);
+      }
+      list.scrollTop = list.scrollHeight;
+    };
+
+    search.addEventListener("input", () => {
+      this.logQuery = search.value;
+      draw();
+    });
+    body.append(row, list);
+    draw();
+  }
+
+  // ── Inline Find Bar ────────────────────────────────────────────────────────
+
+  openFind(): void {
+    this.findOpen = true;
+    this.findBar.hidden = false;
+    if (this.findInput === null) {
+      this.findBar.replaceChildren();
+      const lbl = document.createElement("span");
+      lbl.className = "find-lbl";
+      lbl.textContent = "find";
+
+      const inp = document.createElement("input");
+      inp.type = "search";
+      inp.className = "find-input";
+      inp.placeholder = "Search in score...";
+      this.findInput = inp;
+
+      const count = document.createElement("span");
+      count.className = "find-count";
+      count.textContent = "0/0";
+      this.findCountEl = count;
+
+      const caseBtn = document.createElement("button");
+      caseBtn.type = "button";
+      caseBtn.className = "tui-btn";
+      caseBtn.textContent = "Aa";
+      caseBtn.title = "Match case";
+      caseBtn.setAttribute("aria-pressed", "false");
+      caseBtn.addEventListener("click", () => {
+        this.findCase = !this.findCase;
+        caseBtn.setAttribute("aria-pressed", String(this.findCase));
+        this.runFind(true);
+      });
+
+      const rxBtn = document.createElement("button");
+      rxBtn.type = "button";
+      rxBtn.className = "tui-btn";
+      rxBtn.textContent = ".*";
+      rxBtn.title = "Regular expression";
+      rxBtn.setAttribute("aria-pressed", "false");
+      rxBtn.addEventListener("click", () => {
+        this.findRegex = !this.findRegex;
+        rxBtn.setAttribute("aria-pressed", String(this.findRegex));
+        this.runFind(true);
+      });
+
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "tui-btn";
+      prevBtn.textContent = "↑";
+      prevBtn.title = "Previous match (Shift+Enter)";
+      prevBtn.addEventListener("click", () => this.stepFind(-1));
+
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "tui-btn";
+      nextBtn.textContent = "↓";
+      nextBtn.title = "Next match (Enter)";
+      nextBtn.addEventListener("click", () => this.stepFind(1));
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "tui-x";
+      closeBtn.textContent = "×";
+      closeBtn.title = "Close (Esc)";
+      closeBtn.addEventListener("click", () => this.closeFind());
+
+      inp.addEventListener("input", () => this.runFind(true));
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          this.closeFind();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          this.stepFind(e.shiftKey ? -1 : 1);
+        }
+      });
+
+      this.findBar.append(lbl, inp, count, caseBtn, rxBtn, prevBtn, nextBtn, closeBtn);
+    }
+    this.findInput.focus();
+    this.findInput.select();
+    this.runFind(false);
+  }
+
+  closeFind(): void {
+    this.findOpen = false;
+    this.findBar.hidden = true;
+    this.host.onFocusEditor();
+  }
+
+  private runFind(jump: boolean): void {
+    const q = this.findInput?.value ?? "";
+    this.findMatches = [];
+    if (q !== "") {
+      const text = this.host.getText();
+      try {
+        const flags = this.findCase ? "g" : "gi";
+        const rx = this.findRegex
+          ? new RegExp(q, flags)
+          : new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
+        for (const m of text.matchAll(rx)) {
+          if (m[0].length === 0) break;
+          const idx = m.index ?? 0;
+          this.findMatches.push([idx, idx + m[0].length]);
+          if (this.findMatches.length >= 2000) break;
+        }
+      } catch {
+        if (this.findCountEl) this.findCountEl.textContent = "bad regex";
+        return;
+      }
+    }
+    if (this.findIdx >= this.findMatches.length) this.findIdx = 0;
+    this.updateFindCounter();
+    if (jump && this.findMatches.length > 0) {
+      const [a, b] = this.findMatches[this.findIdx];
+      this.host.onJumpOffset(a, b);
+    }
+  }
+
+  private stepFind(delta: number): void {
+    if (this.findMatches.length === 0) return;
+    this.findIdx = (this.findIdx + delta + this.findMatches.length) % this.findMatches.length;
+    this.updateFindCounter();
+    const [a, b] = this.findMatches[this.findIdx];
+    this.host.onJumpOffset(a, b);
+  }
+
+  private updateFindCounter(): void {
+    if (!this.findCountEl) return;
+    this.findCountEl.textContent =
+      this.findMatches.length === 0 ? "0/0" : `${this.findIdx + 1}/${this.findMatches.length}`;
+  }
+
+  // ── Modal Sheets ───────────────────────────────────────────────────────────
+
+  closeSheet(): void {
+    if (this.sheetKeyHandler !== null) {
+      window.removeEventListener("keydown", this.sheetKeyHandler, true);
+      this.sheetKeyHandler = null;
+    }
+    const prev = this.previousSheetFocus;
+    this.previousSheetFocus = null;
+    this.modalHost.hidden = true;
+    this.modalHost.replaceChildren();
+    if (prev?.isConnected) prev.focus();
+    else this.host.onFocusEditor();
+  }
+
+  openSheet(sheet: SheetId, focusField?: "theme"): void {
+    if (this.modalHost.hidden) {
+      this.previousSheetFocus = document.activeElement as HTMLElement | null;
+    }
+    if (this.sheetKeyHandler !== null) {
+      window.removeEventListener("keydown", this.sheetKeyHandler, true);
+      this.sheetKeyHandler = null;
+    }
+    this.modalHost.replaceChildren();
+    this.modalHost.hidden = false;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "sheet-backdrop";
+    backdrop.addEventListener("mousedown", (e) => {
+      if (e.target === backdrop) this.closeSheet();
+    });
+
+    const box = document.createElement("div");
+    box.className = sheet === "settings" ? "sheet-box is-wide" : "sheet-box";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "sheet-title");
+    box.tabIndex = -1;
+
+    const head = document.createElement("div");
+    head.className = "sheet-head";
+    const title = document.createElement("span");
+    title.id = "sheet-title";
+    title.className = "sheet-title";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "tui-x";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "Close dialog");
+    closeBtn.addEventListener("click", () => this.closeSheet());
+    head.append(title, closeBtn);
+
+    this.sheetKeyHandler = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeSheet();
+        return;
+      }
+      if (e.key === "Tab") {
+        const focusables = [
+          ...box.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ];
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        } else if (!box.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", this.sheetKeyHandler, true);
+
+    const body = document.createElement("div");
+    body.className = "sheet-body";
+
+    if (sheet === "help") {
+      title.textContent = "keyboard reference";
+      const bindings: [string, string][] = [
+        ["Ctrl+Enter / Alt+Enter / Ctrl+S", "Play / evaluate active score"],
+        ["Ctrl+. / Alt+. / Ctrl+G", "Stop playback immediately"],
+        ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
+        ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
+        ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
+        ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],
+        ["Ctrl+,", "Open Settings"],
+        ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
+        ["Ctrl+D / Alt+D", "Look up function documentation under caret"],
+        ["Ctrl+B / Alt+R", "Toggle Browser / Reference"],
+        ["Ctrl+Shift+K / Alt+K", "Toggle Knobs panel"],
+        ["Alt+O", "Toggle Score Outline"],
+        ["F4 / Alt+M", "Toggle Mixer Desk"],
+        ["F9 / Alt+L", "Toggle Log"],
+        ["Ctrl+P", "Toggle Web MIDI / Devices"],
+        ["Ctrl+E / Ctrl+\\", "Split pane right"],
+        ["F10", "Hop between split panes"],
+        ["Shift+F1 / Shift+F2", "Toggle top visuals / Visuals tab"],
+        ["Ctrl+J", "Toggle bottom dock"],
+        ["Ctrl+K / F11", "Toggle Zen Mode (Esc to exit)"],
+        ["Ctrl+Shift+Up / Down (Ctrl+F12/F11)", "Master volume +1 dB / -1 dB"],
+        ["Alt+N / Alt+W / F3 / F2", "New / Close / Duplicate / Rename scene"],
+        ["Ctrl+[ / Ctrl+] / F6 / F7 / Alt+1-9", "Previous / Next / Jump to scene"],
+        ["Ctrl+O / Ctrl+Shift+O", "Import score / Import set"],
+        ["Ctrl+Shift+X / Shift+F12", "Export WAV"],
+        ["Alt+P", "Toggle Piano Mode (A..L notes · Z/X octave · C tone)"],
+        ["Shift+F3 / F8", "Jump to first error"],
+        ["F1", "Open this keyboard reference"],
+      ];
+      const tbl = document.createElement("div");
+      tbl.className = "help-grid";
+      for (const [k, desc] of bindings) {
+        const kEl = document.createElement("code");
+        kEl.className = "help-key";
+        kEl.textContent = k;
+        const dEl = document.createElement("span");
+        dEl.className = "help-desc";
+        dEl.textContent = desc;
+        tbl.append(kEl, dEl);
+      }
+      body.append(tbl);
+    } else if (sheet === "export") {
+      title.textContent = "export wav (offline render)";
+      const cps = this.host.getCps();
+      const form = document.createElement("div");
+      form.className = "sheet-form";
+
+      const modeRow = document.createElement("div");
+      modeRow.className = "panel-row";
+      const durInput = document.createElement("input");
+      durInput.type = "number";
+      durInput.className = "sheet-input";
+      durInput.min = "1";
+      durInput.max = "120";
+      durInput.value = "8";
+      const unitSel = document.createElement("select");
+      unitSel.className = "act-sel";
+      for (const [val, lbl] of [
+        ["sec", "seconds"],
+        ["cyc", `cycles (${(1 / Math.max(0.01, cps)).toFixed(2)}s each)`],
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        unitSel.append(opt);
+      }
+      modeRow.append(durInput, unitSel);
+
+      const presets = document.createElement("div");
+      presets.className = "chip-list";
+      for (const s of [4, 8, 16, 32]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip";
+        b.textContent = `${s}s`;
+        b.addEventListener("click", () => {
+          unitSel.value = "sec";
+          durInput.value = String(s);
+        });
+        presets.append(b);
+      }
+
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.className = "sheet-input";
+      nameInput.value = `${this.host.getActiveSceneName()}.wav`;
+
+      const goBtn = document.createElement("button");
+      goBtn.type = "button";
+      goBtn.className = "tui-act is-accent";
+      goBtn.textContent = "[render & download wav]";
+      goBtn.addEventListener("click", () => {
+        const raw = Math.max(1, Number(durInput.value) || 8);
+        const seconds =
+          unitSel.value === "cyc"
+            ? Math.min(120, Math.max(1, Math.round(raw / Math.max(0.01, cps))))
+            : Math.min(120, Math.max(1, Math.round(raw)));
+        const fname = `${(nameInput.value.trim() || "rustel-export.wav").replace(/\.wav$/i, "")}.wav`;
+        this.closeSheet();
+        this.host.onExportWav(seconds, fname);
+      });
+
+      form.append(modeRow, presets, nameInput, goBtn);
+      body.append(form);
+    } else if (sheet === "rename") {
+      title.textContent = "rename scene";
+      const form = document.createElement("div");
+      form.className = "sheet-form";
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "sheet-input";
+      inp.value = this.host.getActiveSceneName();
+      const save = () => {
+        const next = inp.value.trim();
+        if (next) this.host.onRenameScene(next);
+        this.closeSheet();
+      };
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          save();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          this.closeSheet();
+        }
+      });
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "tui-act is-accent";
+      okBtn.textContent = "[save name]";
+      okBtn.addEventListener("click", save);
+      form.append(inp, okBtn);
+      body.append(form);
+      setTimeout(() => {
+        inp.focus();
+        inp.select();
+      }, 0);
+    } else if (sheet === "settings") {
+      title.textContent = "settings";
+      const grid = document.createElement("div");
+      grid.className = "settings-grid";
+
+      const section = (label: string) => {
+        const h = document.createElement("div");
+        h.className = "settings-sec";
+        h.textContent = label;
+        grid.append(h);
+      };
+
+      const addRow = (label: string, hint: string, control: HTMLElement): HTMLElement => {
+        const row = document.createElement("div");
+        row.className = "settings-row";
+        const info = document.createElement("div");
+        info.className = "settings-info";
+        const lbl = document.createElement("div");
+        lbl.className = "settings-lbl";
+        lbl.textContent = label;
+        info.append(lbl);
+        if (hint) {
+          const h = document.createElement("div");
+          h.className = "settings-hint";
+          h.textContent = hint;
+          info.append(h);
+        }
+        row.append(info, control);
+        grid.append(row);
+        return row;
+      };
+
+      const makeToggle = (
+        getVal: () => boolean,
+        onSet: (v: boolean) => void,
+      ): HTMLButtonElement => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "settings-toggle";
+        const sync = () => {
+          const v = getVal();
+          b.setAttribute("aria-pressed", String(v));
+          b.textContent = v ? "on" : "off";
+        };
+        sync();
+        b.addEventListener("click", () => {
+          onSet(!getVal());
+          sync();
+        });
+        return b;
+      };
+
+      const makeSeg = <T extends string | number>(
+        options: readonly [T, string][],
+        getVal: () => T,
+        onSet: (v: T) => void,
+      ): HTMLDivElement => {
+        const grp = document.createElement("div");
+        grp.className = "knob-seg";
+        const btns: HTMLButtonElement[] = [];
+        for (const [val, lbl] of options) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "knob-seg-btn";
+          b.textContent = lbl;
+          b.setAttribute("aria-pressed", String(getVal() === val));
+          b.addEventListener("click", () => {
+            onSet(val);
+            for (let i = 0; i < btns.length; i += 1) {
+              btns[i].setAttribute("aria-pressed", String(options[i][0] === val));
+            }
+          });
+          btns.push(b);
+          grp.append(b);
+        }
+        return grp;
+      };
+
+      section("appearance");
+      const themeSel = document.createElement("select");
+      themeSel.className = "act-sel";
+      for (const [id, lbl] of [
+        ["dark", "Rustel Dark"],
+        ["catppuccin-mocha", "Catppuccin Mocha"],
+        ["dracula", "Dracula"],
+        ["tokyo", "Tokyo Night"],
+        ["nord", "Nord"],
+        ["gruvbox", "Gruvbox"],
+        ["ayu-mirage", "Ayu Mirage"],
+        ["one-dark", "One Dark"],
+        ["synthwave", "Synthwave"],
+        ["strudel", "Strudel"],
+        ["ember", "Ember"],
+        ["lavender", "Lavender"],
+        ["solarized", "Solarized Dark"],
+        ["matrix", "Matrix"],
+        ["light", "Light"],
+        ["catppuccin-latte", "Catppuccin Latte"],
+        ["solarized-light", "Solarized Light"],
+      ] as const) {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = lbl;
+        themeSel.append(opt);
+      }
+      const curTheme = this.host.getPrefs().theme;
+      themeSel.value = curTheme === "system" ? "dark" : curTheme;
+      themeSel.addEventListener("change", () => {
+        this.host.onUpdatePrefs({ theme: themeSel.value as ThemeId });
+      });
+      const themeRow = addRow(
+        "Theme",
+        "Applied to editor, panels, mixer, and visualizers",
+        themeSel,
+      );
+      if (focusField === "theme") {
+        themeRow.classList.add("is-highlight");
+        setTimeout(() => {
+          themeRow.scrollIntoView({ block: "nearest" });
+          themeSel.focus();
+        }, 0);
+      }
+      addRow(
+        "Line numbers",
+        "Show gutter line numbers",
+        makeToggle(
+          () => this.host.getPrefs().lineNumbers,
+          (v) => this.host.onUpdatePrefs({ lineNumbers: v }),
+        ),
+      );
+      addRow(
+        "Minimap",
+        "Code overview strip on right edge of editor",
+        makeToggle(
+          () => this.host.getPrefs().minimap,
+          (v) => this.host.onUpdatePrefs({ minimap: v }),
+        ),
+      );
+      addRow(
+        "Master scope in footer",
+        "Live mini oscilloscope next to master meter",
+        makeToggle(
+          () => this.host.getPrefs().showScope,
+          (v) => this.host.onUpdatePrefs({ showScope: v }),
+        ),
+      );
+
+      section("editor & autocomplete");
+      addRow(
+        "Word wrap",
+        "Wrap long score lines to fit the editor width",
+        makeToggle(
+          () => this.host.getPrefs().wordWrap,
+          (v) => this.host.onUpdatePrefs({ wordWrap: v }),
+        ),
+      );
+      addRow(
+        "Auto-suggest (Autocomplete)",
+        "Show completions while typing · manual trigger: Alt+Space or Ctrl+I / Cmd+I",
+        makeToggle(
+          () => this.host.getPrefs().intellisense,
+          (v) => this.host.onUpdatePrefs({ intellisense: v }),
+        ),
+      );
+      addRow(
+        "Vim mode",
+        "Modal normal/insert/visual keybindings",
+        makeToggle(
+          () => this.host.getPrefs().vim,
+          (v) => this.host.onUpdatePrefs({ vim: v }),
+        ),
+      );
+      addRow(
+        "Auto-save scenes",
+        "Automatically save edits to browser storage after a short pause",
+        makeToggle(
+          () => this.host.getPrefs().autoSave,
+          (v) => this.host.onUpdatePrefs({ autoSave: v }),
+        ),
+      );
+      addRow(
+        "Sync scene name from @title",
+        "Rename scene tab from leading // @title metadata (like Rustel Studio)",
+        makeToggle(
+          () => this.host.getPrefs().syncNameFromTitle,
+          (v) => this.host.onUpdatePrefs({ syncNameFromTitle: v }),
+        ),
+      );
+      addRow(
+        "Auto-evaluate while typing",
+        "Re-evaluate live score once typing pauses (like Rustel Studio)",
+        makeToggle(
+          () => this.host.getPrefs().autoEvaluate,
+          (v) => this.host.onUpdatePrefs({ autoEvaluate: v }),
+        ),
+      );
+      addRow(
+        "Typing pause",
+        "Delay before auto-evaluate runs after you stop typing",
+        makeSeg<250 | 500 | 1000 | 2000>(
+          [
+            [250, "250ms"],
+            [500, "500ms"],
+            [1000, "1s"],
+            [2000, "2s"],
+          ],
+          () => this.host.getPrefs().typingPauseMs,
+          (v) => this.host.onUpdatePrefs({ typingPauseMs: v }),
+        ),
+      );
+
+      section("visualizers & highlights");
+      addRow(
+        "Sounding highlights",
+        "Highlight active mini-notation tokens in the editor while playing",
+        makeToggle(
+          () => this.host.getPrefs().highlights,
+          (v) => this.host.onUpdatePrefs({ highlights: v }),
+        ),
+      );
+      addRow(
+        "Highlight fade",
+        "How long sounding marks linger after each event",
+        makeSeg<90 | 300 | 700 | 1500>(
+          [
+            [90, "crisp"],
+            [300, "300ms"],
+            [700, "700ms"],
+            [1500, "1.5s"],
+          ],
+          () => this.host.getPrefs().highlightFadeMs,
+          (v) => this.host.onUpdatePrefs({ highlightFadeMs: v }),
+        ),
+      );
+      addRow(
+        "Evaluation flash",
+        "Flash editor frame when a score evaluates",
+        makeToggle(
+          () => this.host.getPrefs().evalFlash,
+          (v) => this.host.onUpdatePrefs({ evalFlash: v }),
+        ),
+      );
+      addRow(
+        "Spectrum look",
+        "Spectrogram scrolls time-frequency waterfall; Bars shows live FFT",
+        makeSeg<SpectrumStyle>(
+          [
+            ["spectrogram", "spectrogram"],
+            ["bars", "bars"],
+          ],
+          () => this.host.getPrefs().spectrumStyle,
+          (v) => this.host.onUpdatePrefs({ spectrumStyle: v }),
+        ),
+      );
+      addRow(
+        "Scope window",
+        "2048 (~42ms) matches Strudel; shorter zooms into single cycles",
+        makeSeg<512 | 1024 | 2048>(
+          [
+            [2048, "2048"],
+            [1024, "1024"],
+            [512, "512"],
+          ],
+          () => this.host.getPrefs().scopeSamples,
+          (v) => this.host.onUpdatePrefs({ scopeSamples: v }),
+        ),
+      );
+      addRow(
+        "Backdrop visuals",
+        "Render stage visualizer behind the code editor",
+        makeToggle(
+          () => this.host.getPrefs().vizBackdrop,
+          (v) => this.host.onUpdatePrefs({ vizBackdrop: v }),
+        ),
+      );
+
+      section("audio & master limiter");
+      addRow(
+        "Master limiter",
+        "Brickwall lookahead safety limiter on master output",
+        makeToggle(
+          () => this.host.getPrefs().limiterOn,
+          (v) => this.host.onUpdatePrefs({ limiterOn: v }),
+        ),
+      );
+      addRow(
+        "Limiter auto makeup",
+        "Bring ceiling back up to 0 dBFS after limiting (like Rustel Studio)",
+        makeToggle(
+          () => this.host.getPrefs().limiterMakeup,
+          (v) => this.host.onUpdatePrefs({ limiterMakeup: v }),
+        ),
+      );
+      addRow(
+        "Limiter character",
+        "Lookahead and release profile",
+        makeSeg<LimiterCharacter>(
+          [
+            ["clean", "clean"],
+            ["punch", "punch"],
+            ["warm", "warm"],
+            ["hard", "hard"],
+          ],
+          () => this.host.getPrefs().limiterChar,
+          (v) => this.host.onUpdatePrefs({ limiterChar: v }),
+        ),
+      );
+
+      body.append(grid);
+    } else if (sheet === "about") {
+      title.textContent = "about rustel";
+      const p1 = document.createElement("p");
+      p1.className = "panel-muted";
+      p1.textContent = "Live-coding pattern studio powered by rustel (Rust + WebAssembly).";
+      const p2 = document.createElement("p");
+      p2.className = "panel-muted";
+      p2.textContent = "Press F1 for keyboard shortcuts.";
+      body.append(p1, p2);
+    }
+
+    box.append(head, body);
+    backdrop.append(box);
+    this.modalHost.append(backdrop);
+    if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
+  }
+}
+
+export interface FileIngestHost {
+  onCreateScene(name: string, text: string): void;
+  onLoadSet(setName: string, scenes: { id: number; name: string; text: string }[]): void;
+  onUploadSample(sound: string, variant: number, name: string, bytes: ArrayBuffer): Promise<void>;
+  onLog(line: string): void;
+  onToast(text: string): void;
+  onError(text: string): void;
+}
+
+export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    if (ext === "strudel" || ext === "js" || ext === "txt") {
+      try {
+        const text = await file.text();
+        const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
+        host.onCreateScene(baseName, text);
+        host.onToast(`Imported ${file.name}`);
+      } catch (err) {
+        host.onError(err instanceof Error ? err.message : String(err));
+      }
+      continue;
+    }
+    if (ext === "mid" || ext === "midi") {
+      try {
+        const bytes = await file.arrayBuffer();
+        const score = importMidiBytes(bytes, file.name);
+        const baseName = file.name.replace(/\.[^.]+$/, "") || "midi";
+        host.onCreateScene(baseName, score);
+        host.onLog(`Imported MIDI file "${file.name}" into scene "${baseName}".`);
+        host.onToast(`Imported MIDI: ${file.name}`);
+      } catch (err) {
+        host.onError(err instanceof Error ? err.message : String(err));
+      }
+      continue;
+    }
+    if (ext === "json") {
+      try {
+        const parsed = JSON.parse(await file.text()) as {
+          setName?: string;
+          scenes?: { id: number; name: string; text: string }[];
+        };
+        if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
+          host.onLoadSet(parsed.setName || "imported", parsed.scenes);
+        } else {
+          host.onError(`Set file "${file.name}" has no valid scenes.`);
+        }
+      } catch (err) {
+        host.onError(err instanceof Error ? err.message : `Invalid JSON in "${file.name}".`);
+      }
+      continue;
+    }
+    const base =
+      file.name
+        .replace(/\.[^.]+$/, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, "") || "local";
+    const variant = counts.get(base) ?? 0;
+    counts.set(base, variant + 1);
+    try {
+      const bytes = await file.arrayBuffer();
+      await host.onUploadSample(base, variant, file.name, bytes);
+      host.onLog(`Loaded local sample "${base}" from ${file.name}. Use s("${base}").`);
+      host.onToast(`Sample loaded: s("${base}")`);
+    } catch (error) {
+      host.onError(error instanceof Error ? error.message : String(error));
+    }
+  }
+}

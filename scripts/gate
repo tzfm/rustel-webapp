@@ -36,8 +36,8 @@ for (const [path, expected] of wanted) {
 }
 ' "$dsp_wasm" "$engine_wasm" "$transpiler_wasm" || return 1
     for wasm in "$dsp_wasm" "$engine_wasm" "$transpiler_wasm"; do
-        if grep -a -q /home/ "$wasm"; then
-            echo "$wasm holds a /home/ path" >&2
+        if grep -a -E -q '/(home|Users)/' "$wasm"; then
+            echo "$wasm holds a local user path" >&2
             return 1
         fi
     done
@@ -53,8 +53,8 @@ install_node_modules() {
 
 # No built file holds a local path.
 check_dist() {
-    if grep -r -a -l /home/ dist >&2; then
-        echo "dist holds a /home/ path" >&2
+    if grep -r -a -E -l '/(home|Users)/' dist >&2; then
+        echo "dist holds a local user path" >&2
         return 1
     fi
 }

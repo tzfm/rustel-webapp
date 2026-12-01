@@ -3,28 +3,64 @@
     "class": "wrong",
     "reason": "pow of the wasm target gives another last digit: same haps and context, other digest"
   },
-  "corpus/songs/onde": {
+  "corpus/kabelsalat/contemplatron": {
     "class": "missing",
-    "reason": "initHydra is not installed"
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/delaymod": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/detunedsawchords": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/distortedguitar": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/insectbuzzing": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/karplus": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/latenight": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "corpus/kabelsalat/meltinggameboy": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "docs/kabelsalat/modulated-saw-envelopes": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+  },
+  "docs/kabelsalat/nested-saw-feedback": {
+    "class": "missing",
+    "reason": "worklet (Kabelsalat DSP graph) is not installed"
   },
   "docs/learn-xen/tune": {
     "class": "error",
-    "reason": "the scale table is not in the module: tune reports the scale name \"hexany15\" as not valid"
+    "reason": "the scale table is loaded lazily from scales.json.gz rather than embedded in engine.wasm"
   },
   "docs/learn-xen/tune-2": {
     "class": "error",
-    "reason": "the scale table is not in the module: tune reports the scale name \"tranh3\" as not valid"
+    "reason": "the scale table is loaded lazily from scales.json.gz rather than embedded in engine.wasm"
   },
   "docs/learn-xen/xen-3": {
     "class": "error",
-    "reason": "the scale table is not in the module: query: unknown scale name: \"hexany15\""
+    "reason": "the scale table is loaded lazily from scales.json.gz rather than embedded in engine.wasm"
   },
   "docs/learn-xen/xen-4": {
     "class": "error",
-    "reason": "the scale table is not in the module: query: unknown scale name: \"hexany15\""
+    "reason": "the scale table is loaded lazily from scales.json.gz rather than embedded in engine.wasm"
   },
   "docs/tonal/withBase": {
     "class": "error",
-    "reason": "the scale table is not in the module: query: unknown scale name: \"hexany23\""
+    "reason": "the scale table is loaded lazily from scales.json.gz rather than embedded in engine.wasm"
   }
 }

@@ -63,7 +63,7 @@ pub fn call(
         body(registered.function, &items)?
     };
     Ok(if registered.flags & PRESERVE_STEPS != 0 {
-        result.with_steps(pattern.steps)
+        result.with_steps(pattern.steps())
     } else {
         result
     })

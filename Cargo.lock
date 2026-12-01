@@ -548,17 +548,18 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustel-audio"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
+ "rustel-kabel",
  "rustfft",
  "windows-sys",
 ]
 
 [[package]]
 name = "rustel-core"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "dragonbox_ecma",
  "once_cell",
@@ -569,8 +570,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-ext"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -579,17 +580,26 @@ dependencies = [
 
 [[package]]
 name = "rustel-fraction"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "num-bigint",
  "num-traits",
 ]
 
 [[package]]
+name = "rustel-kabel"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rustel-mini"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -597,17 +607,27 @@ dependencies = [
 
 [[package]]
 name = "rustel-scheduler"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
 ]
 
 [[package]]
-name = "rustel-transpiler"
+name = "rustel-score"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+
+[[package]]
+name = "rustel-talkit"
 version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.1#6d6e5cd1bf81ce2def1ebf1a9a5eaa027d7d2c73"
+
+[[package]]
+name = "rustel-transpiler"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -618,15 +638,17 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "rustel-mini",
+ "rustel-score",
 ]
 
 [[package]]
 name = "rustel-voice"
-version = "0.1.1"
-source = "git+https://github.com/tzfm/rustel?rev=1f66ece3c473fbfbe1cd3eb960b3770174577bd4#1f66ece3c473fbfbe1cd3eb960b3770174577bd4"
+version = "0.1.10"
+source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
 dependencies = [
  "rustel-audio",
  "rustel-core",
+ "rustel-talkit",
  "serde_json",
 ]
 

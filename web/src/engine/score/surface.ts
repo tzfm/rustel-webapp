@@ -44,8 +44,12 @@ export function define(target: object, name: string, value: unknown): void {
 }
 
 function setLength(fn: ScoreFunction, name: string, length: number): void {
-  Object.defineProperty(fn, "name", { value: name, configurable: true });
-  Object.defineProperty(fn, "length", { value: length, configurable: true });
+  if (fn.name !== name) {
+    Object.defineProperty(fn, "name", { value: name, configurable: true });
+  }
+  if (fn.length !== length) {
+    Object.defineProperty(fn, "length", { value: length, configurable: true });
+  }
 }
 
 /**
@@ -72,13 +76,28 @@ export function installSurface(binding: Binding): Surface {
     unknown
   >;
   const scope: Record<string, unknown> = {};
+  // Pre-convert large dynamic property bags to dictionary mode so installing
+  // ~1,140 rows skips ~1,000 intermediate V8 hidden-class transitions.
+  proto.__d = 0;
+  delete proto.__d;
+  scope.__d = 0;
+  delete scope.__d;
   const rows = binding.installList();
   // The alignments come before the composers, so a getter lists them.
   const alignments = rows.filter((row) => row.kind === ALIGNMENT);
+  const accessors = new Set<string>();
+
+  function setProto(name: string, value: unknown): void {
+    if (accessors.has(name)) {
+      define(proto, name, value);
+      accessors.delete(name);
+    } else {
+      proto[name] = value;
+    }
+  }
 
   function method(name: string, call: Method): void {
-    setLength(call, name, 0);
-    define(proto, name, call);
+    setProto(name, call);
   }
 
   for (const row of rows) {
@@ -94,7 +113,7 @@ export function installSurface(binding: Binding): Surface {
           const raw = (...args: unknown[]) => binding.callCombinator(index, null, args, true);
           // A compatibility registration curries with no tag, so the function
           // passes as a callback and not as a reference.
-          define(scope, name, curry(raw, row.arity, row.flags & PLAIN_CURRY ? undefined : name));
+          scope[name] = curry(raw, row.arity, row.flags & PLAIN_CURRY ? undefined : name);
         }
         break;
       }
@@ -105,9 +124,11 @@ export function installSurface(binding: Binding): Surface {
           });
         }
         if (row.flags & GLOBAL) {
-          const free = (...args: unknown[]) => binding.callControl(index, null, args, true);
-          setLength(free, name, 1);
-          define(scope, name, free);
+          // Single-parameter arrow gives native `length === 1`, skipping
+          // ~663 `Object.defineProperty(..., "length", ...)` calls at startup.
+          const free: ScoreFunction = (first: unknown) =>
+            binding.callControl(index, null, [first], true);
+          scope[name] = free;
         }
         break;
       }
@@ -115,6 +136,7 @@ export function installSurface(binding: Binding): Surface {
         // `pat.add(x)` and `pat.add.squeeze(x)`: the getter returns a callable
         // which closes over the pattern and carries one member for each
         // alignment.
+        accessors.add(name);
         Object.defineProperty(proto, name, {
           configurable: true,
           get(this: PatternObject) {
@@ -140,7 +162,7 @@ export function installSurface(binding: Binding): Surface {
       case VALUE: {
         const value = (...args: unknown[]) => binding.callValue(index, args);
         setLength(value, name, row.arity);
-        define(scope, name, value);
+        scope[name] = value;
         break;
       }
       case EFFECT: {
@@ -148,7 +170,7 @@ export function installSurface(binding: Binding): Surface {
           binding.callEffect(index, args);
         };
         setLength(effect, name, row.arity);
-        define(scope, name, effect);
+        scope[name] = effect;
         break;
       }
       case FALLBACK: {
@@ -171,11 +193,11 @@ export function installSurface(binding: Binding): Surface {
           }
           return method.apply(receiver, args.slice(0, arity - 1));
         };
-        define(scope, name, curry(raw, arity, undefined));
+        scope[name] = curry(raw, arity, undefined);
         break;
       }
       case READ: {
-        define(scope, name, binding.read(index));
+        scope[name] = binding.read(index);
         break;
       }
       case NATIVE: {
@@ -188,11 +210,7 @@ export function installSurface(binding: Binding): Surface {
           const global = (...args: unknown[]) => binding.callNative(index, null, args);
           setLength(global, name, row.arity);
           // A native curried like the pick family waits for all its arguments.
-          define(
-            scope,
-            name,
-            row.flags & PLAIN_CURRY ? curry(global, row.arity, undefined) : global,
-          );
+          scope[name] = row.flags & PLAIN_CURRY ? curry(global, row.arity, undefined) : global;
         }
         break;
       }

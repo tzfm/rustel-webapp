@@ -1,0 +1,62 @@
+[
+  {
+    "title": "Acid Arp",
+    "category": "Synths",
+    "description": "Filtered sawtooth arpeggio with live cutoff slider and stereo delay.",
+    "code": "setcps(0.55)\n$: note(\"c2 c3 eb3 g3 bb3 g3 eb3 c3\").s(\"sawtooth\")\n  .lpf(slider(1200, 180, 5000, 10))\n  .lpq(6)\n  .lpenv(3).lpd(0.18)\n  .delay(0.35).delaytime(0.22).delayfeedback(0.45)\n  .room(0.4).gain(0.7)\n$: s(\"bd*4\").gain(0.85)"
+  },
+  {
+    "title": "Supersaw Pad",
+    "category": "Synths",
+    "description": "Lush 7-voice detuned supersaw chords with convolution reverb and slow filter sweep.",
+    "code": "setcps(0.35)\nchord(\"<Cm9 Fm9 AbM7 G7alt>\").voicing()\n  .s(\"supersaw\").unison(7).detune(0.28).spread(0.8)\n  .attack(0.35).release(1.4)\n  .lpf(sine.range(450, 3200).slow(8)).lpq(2)\n  .room(0.75).roomsize(3.2).gain(0.55)"
+  },
+  {
+    "title": "FM Bell Poly",
+    "category": "FM",
+    "description": "Polyrhythmic metallic FM bells with Euclidean rhythms.",
+    "code": "setcps(0.5)\nstack(\n  n(\"<0 2 4 7 9 11>(5,8)\").scale(\"D4:minor pentatonic\")\n    .s(\"sine\").fm(slider(3.5, 0, 12, 0.1)).fmh(2.01)\n    .decay(0.45).sustain(0).room(0.6).delay(0.3).pan(sine.slow(4)),\n  note(\"<d2 a1 bb1 c2>\").s(\"triangle\").lpf(420).gain(0.7)\n)"
+  },
+  {
+    "title": "ZzFX Chiptune",
+    "category": "Retro",
+    "description": "Synthesized ZzFX chip percussion and square lead with zero external samples.",
+    "code": "setcps(0.6)\nstack(\n  note(\"c4 e4 g4 b4 c5 b4 g4 e4\").s(\"square\")\n    .lpf(2800).decay(0.15).sustain(0.1).gain(0.35),\n  note(\"<c2 g1 a1 f1>*4\").s(\"triangle\").gain(0.6),\n  s(\"z_sawtooth(3,8), z_noise*8\").gain(\"<0.5 0.25>\").decay(0.06).sustain(0)\n)"
+  },
+  {
+    "title": "Bytebeat Glitch",
+    "category": "Experimental",
+    "description": "Bitwise bytebeat synthesis with stuttered filter modulation.",
+    "code": "setcps(0.5)\ns(\"bytebeat\").n(\"<0 2 5 9>\")\n  .struct(\"t(5,8)\")\n  .lpf(perlin.range(400, 4200))\n  .crush(slider(6, 2, 16, 1))\n  .room(0.3).gain(0.45)"
+  },
+  {
+    "title": "Drum Machine Pack",
+    "category": "Samples",
+    "description": "On-demand Roland TR-909 drums fetched lazily over HTTPS with bassline.",
+    "code": "setcps(0.55)\nstack(\n  s(\"bd*4, [~ sd]*2, hh*8\").bank(\"RolandTR909\").gain(0.85),\n  note(\"<c2 c2 eb2 g1>*4\").s(\"sawtooth\").lpf(750).lpenv(2).decay(0.2).gain(0.6)\n)"
+  },
+  {
+    "title": "Microtonal Bohlen-Pierce",
+    "category": "Xenharmonic",
+    "description": "Lazy-loaded Tune.js microtonal scale with gentle FM shimmer.",
+    "code": "setcps(0.45)\nn(\"0 2 4 6 8 6 4 2\").tune(\"hexany15\")\n  .s(\"triangle\").fm(1.2).fmh(1.5)\n  .attack(0.02).decay(0.4).sustain(0.1)\n  .room(0.65).delay(0.35).gain(0.55)"
+  },
+  {
+    "title": "Live Sliders Lab",
+    "category": "Interactive",
+    "description": "Click-free 5ms ramped live sliders driving cutoff, resonance, FM, and gain.",
+    "code": "setcps(0.5)\nnote(\"c3 eb3 g3 bb3 c4 bb3 g3 eb3\").s(\"sawtooth\")\n  .lpf(slider(900, 120, 6000, 10))\n  .lpq(slider(4, 0.5, 18, 0.1))\n  .fm(slider(1.5, 0, 10, 0.1))\n  .gain(slider(0.6, 0.05, 1, 0.01))\n  .room(0.45)"
+  },
+  {
+    "title": "Sidechain House",
+    "category": "Mixing",
+    "description": "Multi-orbit mix where kick on orbit 0 ducks pad chords on orbit 1.",
+    "code": "setcps(0.54)\nstack(\n  s(\"bd*4\").orbit(0).duckorbit(1).duckdepth(0.85).duckattack(0.18).gain(0.9),\n  chord(\"<Am9 FM7 Dm9 E7>\").voicing().s(\"supersaw\")\n    .orbit(1).lpf(1800).room(0.5).gain(0.55),\n  note(\"a1*8\").s(\"sawtooth\").orbit(1).lpf(420).gain(0.6)\n)"
+  },
+  {
+    "title": "Generative Polyrhythm",
+    "category": "Algorithmic",
+    "description": "Evolving jux/every/degrade pattern with colorful pianoroll trace.",
+    "code": "setcps(0.48)\nn(irand(8).segment(8))\n  .scale(\"F4:lydian\")\n  .s(\"triangle\")\n  .jux(rev)\n  .every(4, x => x.fast(2).color(\"#ffa657\"))\n  .degradeBy(0.15)\n  .color(\"#56d4dd\")\n  .lpf(2600).delay(0.4).room(0.5).gain(0.5)"
+  }
+]

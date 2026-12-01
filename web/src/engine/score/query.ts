@@ -33,6 +33,7 @@ export function installQuery(binding: Binding, surface: Surface): void {
     return pattern;
   }
   construct.prototype = binding.Pattern.prototype;
+  Object.freeze(construct);
   scope.Pattern = construct;
   scope.Fraction = FractionFunction;
   scope.TimeSpan = TimeSpan;

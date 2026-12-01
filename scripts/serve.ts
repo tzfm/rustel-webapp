@@ -15,6 +15,8 @@ const TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".wasm": "application/wasm",
+  ".json": "application/json; charset=utf-8",
+  ".gz": "application/gzip",
 };
 
 export interface Site {

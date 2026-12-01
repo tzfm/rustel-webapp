@@ -5,6 +5,7 @@
 // module half written. The instance goes away and the score which trapped is
 // refused. The next score meets a new instance made from the compiled module.
 
+import type { WidgetInfo } from "../protocol.ts";
 import type { Hints } from "./score/score.ts";
 
 // Made when the module loads. The lockdown (`score/lockdown.ts`) removes these
@@ -33,8 +34,12 @@ export interface Transpiled {
   body: string;
   /** True when the output holds an `await`. */
   awaits: boolean;
+  /** `[from, to]` UTF-8 byte ranges for mini-notation atoms. */
+  mini_locations?: [number, number][];
   /** Empty when the score runs. */
   diagnostics: Diagnostic[];
+  /** Sliders and inline visual painters. */
+  widgets?: WidgetInfo[];
   registrations: Hints;
 }
 

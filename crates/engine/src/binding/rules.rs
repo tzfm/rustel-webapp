@@ -43,6 +43,10 @@ pub fn combinator_method(
             "Invalid argument: .{name}() does not accept a function"
         ));
     }
+    if !bare_osc && !device && expected == 1 && args.len() == 1 {
+        let one = [reify_bridged(&args[0])?];
+        return Ok(registration.call(&one, receiver));
+    }
     let patterns = if bare_osc {
         Vec::new()
     } else if device {
@@ -53,7 +57,8 @@ pub fn combinator_method(
         if args.is_empty() {
             return Err(expects(name, expected, 0));
         }
-        vec![sequence_args(args)?]
+        let one = [sequence_args(args)?];
+        return Ok(registration.call(&one, receiver));
     } else {
         let patterns = args
             .iter()
@@ -134,20 +139,25 @@ pub fn control_method(
     receiver: Pattern,
     args: &[Arg],
 ) -> Result<Pattern, String> {
-    let mut given = args.iter();
-    let first = given.next().filter(|value| !value.is_undefined());
-    let rest: Vec<&Arg> = given.take_while(|value| !value.is_undefined()).collect();
-    if !rest.is_empty() && spec.names.len() > 1 {
-        let parts = first
-            .into_iter()
-            .chain(rest)
-            .map(reify_bridged)
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(spec.apply_positional(&receiver, &parts));
+    let first = args.first().filter(|value| !value.is_undefined());
+    if args.len() > 1 && spec.names.len() > 1 {
+        let rest_len = args[1..].iter().take_while(|v| !v.is_undefined()).count();
+        if rest_len > 0 {
+            let mut parts = Vec::with_capacity(usize::from(first.is_some()) + rest_len);
+            if let Some(value) = first {
+                parts.push(reify_bridged(value)?);
+            }
+            for value in &args[1..1 + rest_len] {
+                parts.push(reify_bridged(value)?);
+            }
+            return Ok(spec.apply_positional(&receiver, &parts));
+        }
     }
     let value = match first {
         None => None,
-        Some(Arg::Str(text)) if literal => Some(pure(rustel_core::Value::Str(text.clone()))),
+        Some(Arg::Str(text)) if literal => {
+            Some(pure(rustel_core::Value::Str(text.as_str().into())))
+        }
         Some(value) => Some(reify_bridged(value)?),
     };
     Ok(spec.apply(&receiver, value))

@@ -26,18 +26,22 @@ const FRAME = 4096;
 
 /** The evaluator on a new host, and the calls made on the engine. */
 async function setup(make?: (module: WebAssembly.Module) => Exports) {
-  const { host } = await open();
+  const { host, binding } = await open();
   const calls: string[] = [];
+  let lastHandle = 0;
   const player: Player = {
     setCps: (cps, frame) => calls.push(`cps ${cps} at ${frame}`),
-    setScore: (_handle, frame) => {
+    setScore: (handle, frame) => {
+      lastHandle = handle;
       calls.push(`score at ${frame}`);
       return null;
     },
   };
   const transpiler = createTranspiler(module, make);
   const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
-  return { evaluate, calls, transpiler };
+  const queryLast = (start: number, end: number) =>
+    binding.query(new binding.Pattern(lastHandle), start, end);
+  return { evaluate, calls, transpiler, queryLast, binding };
 }
 
 function refusal(outcome: Outcome) {
@@ -98,6 +102,10 @@ describe("the position of an exception", () => {
     assert.equal(errorPlace(null, transpiled, transpiler), undefined);
     const glue = { ...fromFunction(0, 0), fileName: "worker.js" };
     assert.equal(errorPlace(glue, transpiled, transpiler), undefined);
+    // V8 stack frames match only genuine `at ... <anonymous>:line:col` stack lines.
+    const v8 = new Error("v8 fail");
+    v8.stack = "Error: ignore <anonymous>:99:99 in message\n    at eval (<anonymous>:5:15)";
+    assert.deepEqual(errorPlace(v8, transpiled, transpiler), { line: 0, column: 5 });
   });
 
   test("is added to the refusal of a score which throws", async () => {
@@ -117,7 +125,9 @@ describe("the position of an exception", () => {
 describe("the tempo of a score", () => {
   test("reaches the engine before the pattern, with the current frame", async () => {
     const { evaluate, calls } = await setup();
-    assert.deepEqual(await evaluate("setcps(1.5)\nnote('c3')"), { ok: true });
+    const out = await evaluate("setcps(1.5)\nnote('c3')");
+    assert.equal(out.ok, true);
+    assert.equal(out.cps, 1.5);
     assert.deepEqual(calls, [`cps 1.5 at ${FRAME}`, `score at ${FRAME}`]);
   });
 
@@ -162,7 +172,133 @@ describe("the transpiler instance", () => {
     assert.match(outcome.error, /^The transpiler stopped on this score/);
     assert.equal(outcome.position, undefined);
     assert.equal(made, 2);
-    assert.deepEqual(await evaluate("note('c3')"), { ok: true });
+    const recovered = await evaluate("note('c3')");
+    assert.equal(recovered.ok, true);
     assert.deepEqual(calls, [`score at ${FRAME}`]);
+  });
+});
+
+describe("all() composition and hush()", () => {
+  test("multiple all() calls compose in declaration order on all lanes", async () => {
+    const { evaluate, queryLast } = await setup();
+    const score = `
+      all(x => x.fast(2))
+      all(x => x.late(1).filterWhen(t => t.gte(1)))
+      $: note("c3").s("sqr")
+    `;
+    const out = await evaluate(score);
+    assert.equal(out.ok, true);
+    const cycle0 = queryLast(0, 1);
+    const cycle1 = queryLast(1, 2);
+    // Second all() suppresses cycle 0 via filterWhen(t => t.gte(1)); first all() doubles density in cycle 1.
+    assert.equal(cycle0.count, 0);
+    assert.equal(cycle1.count, 2);
+  });
+
+  test("all(x => x.crib(...))._scope() followed by all(x => x.late(1).filterWhen(...)) works together", async () => {
+    const { evaluate, queryLast } = await setup();
+    const score = `
+      register('crib', (intro, loop, repeats, end, pat) => stack(
+        pat.filterWhen(t => t.lt(intro)),
+        pat.rib(intro, loop).late(intro).filterWhen(t => t.gte(intro) && t.lt(intro + loop * repeats)),
+        pat.rib(intro + loop, end).late(intro + loop * repeats).filterWhen(t => t.gte(intro + loop * repeats) && t.lt(intro + loop * repeats + end)),
+      ))
+      setCpm(140/4)
+      all(x => x.crib(2, 62, 2, 17.25))._scope()
+      all(x => x.late(1).filterWhen(t => t.gte(1)))
+      $: note("<c3 e3 g3 c4>").s("sqr").color("blue")._punchcard()._scope()
+    `;
+    const out = await evaluate(score);
+    assert.equal(out.ok, true);
+    assert.equal(queryLast(0, 1).count, 0);
+    assert.ok(queryLast(1, 3).count >= 2);
+  });
+
+  test("hush() silences prior lanes and transforms", async () => {
+    const { evaluate, queryLast } = await setup();
+    const out = await evaluate(`
+      $: note("c3 e3").s("sqr")
+      all(x => x.fast(2))
+      hush()
+    `);
+    assert.equal(out.ok, true);
+    assert.equal(queryLast(0, 2).count, 0);
+  });
+});
+
+describe("score callback and registered body reclamation", () => {
+  test("reclaims superseded closures and registered bodies across repeated re-evaluations", async () => {
+    const { evaluate, queryLast, binding } = await setup();
+    const liveBodies = () =>
+      (binding.exports as unknown as { bind_live_bodies: () => number }).bind_live_bodies();
+    for (let i = 0; i < 40; i += 1) {
+      const score = `
+        register('acid', (cut, pat) => pat.lpf(cut))
+        stack(
+          note("c3 e3").every(2, p => p.fast(2)),
+          note("c2 g2").acid("<${400 + i} ${900 + i}>")
+        ).withValue(v => v)
+      `;
+      const out = await evaluate(score);
+      assert.equal(out.ok, true);
+    }
+    assert.ok(
+      binding.liveCallbacks() <= 4,
+      `expected bounded callbacks, got ${binding.liveCallbacks()}`,
+    );
+    assert.ok(liveBodies() <= 2, `expected bounded bodies, got ${liveBodies()}`);
+    assert.ok(queryLast(0, 2).count > 0);
+  });
+
+  test("failed re-evaluation preserves currently playing callbacks and discards failed ones", async () => {
+    const { evaluate, queryLast, binding } = await setup();
+    const liveBodies = () =>
+      (binding.exports as unknown as { bind_live_bodies: () => number }).bind_live_bodies();
+    const ok1 = await evaluate(`
+      register('bump', (n, pat) => pat.fast(n))
+      note("c3 e3").bump("<1 2>").withValue(v => v)
+    `);
+    assert.equal(ok1.ok, true);
+    const cbBefore = binding.liveCallbacks();
+    const bodiesBefore = liveBodies();
+
+    const fail = await evaluate(`
+      note("g3").withValue(v => v);
+      throw new Error("bad edit");
+    `);
+    assert.equal(fail.ok, false);
+    assert.equal(binding.liveCallbacks(), cbBefore);
+    assert.equal(liveBodies(), bodiesBefore);
+    // Previously committed pattern still queries cleanly through its callbacks and body.
+    assert.equal(queryLast(0, 2).count, 6);
+  });
+
+  test("persistent register() stays live across scores and reclaims once overwritten", async () => {
+    const { evaluate, queryLast, binding } = await setup();
+    const ok1 = await evaluate(`
+      const saved = note("c4").withValue(v => v);
+      register('plusSaved', (n, pat) => stack(pat.fast(n), saved));
+      note("c3").plusSaved("<1 2>")
+    `);
+    assert.equal(ok1.ok, true);
+    const count1 = queryLast(0, 2).count;
+    assert.ok(count1 >= 5);
+
+    // Score 2 reuses Score 1's persistent register (which captures `saved` + its closure!).
+    const ok2 = await evaluate(`note("e3").plusSaved("<1 2>")`);
+    assert.equal(ok2.ok, true);
+    assert.equal(queryLast(0, 2).count, count1);
+
+    // Score 3 overwrites 'plusSaved', releasing Score 1's closure generation.
+    const ok3 = await evaluate(`
+      register('plusSaved', (n, pat) => pat.fast(n));
+      note("g3").plusSaved("<1 2>")
+    `);
+    assert.equal(ok3.ok, true);
+    assert.equal(queryLast(0, 2).count, 3);
+    assert.ok(
+      binding.liveCallbacks() <= 2,
+      `expected reclaimed callbacks, got ${binding.liveCallbacks()}`,
+    );
   });
 });

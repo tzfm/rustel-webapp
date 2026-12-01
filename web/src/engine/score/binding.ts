@@ -38,6 +38,7 @@ interface Exports {
   bind_scratch: (bytes: number) => number;
   bind_intern: (bytes: number) => number;
   bind_atom_name: (atom: number) => number;
+  bind_atom_names?: (from: number) => number;
   bind_last_error: () => number;
   bind_free: (handle: number) => void;
   bind_live: () => number;
@@ -62,6 +63,8 @@ interface Exports {
   bind_call_effect: (index: number, cells: number) => number;
   bind_call_value: (index: number, cells: number) => number;
   bind_begin_score: () => void;
+  bind_reclaim_gen: (gen: number) => void;
+  bind_live_bodies: () => number;
   bind_query: (handle: number, begin: number, end: number) => number;
   bind_scratch_len: () => number;
   bind_query_context: () => number;
@@ -150,6 +153,12 @@ export interface Binding {
   callValue: (index: number, args: unknown[]) => unknown;
   /** Start a score: the timeline offsets and the default alignment start again. */
   beginScore: () => void;
+  /** Pins the current generation as owner of a persistent custom `register()` name. */
+  pin: (name: string) => void;
+  /** Commits (`commit=true`) or discards (`commit=false`) the current score and reclaims unreachable generations. */
+  endScore: (commit: boolean) => void;
+  /** Number of live JS score callbacks retained in the binding table. */
+  liveCallbacks: () => number;
   query: (pattern: PatternObject, begin: number, end: number) => QueryResult;
   /** How many handles are live in the module. */
   live: () => number;
@@ -178,8 +187,17 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   if (imports.length !== 1 || imports[0] !== "binding.host_call") {
     throw new Error(`the module must import binding.host_call only, not ${imports.join(", ")}`);
   }
-  const functions: ScoreFunction[] = []; // callback id to score function
+  const functions: (ScoreFunction | undefined)[] = []; // callback id to score function
+  const fnGens: number[] = [];
+  const freeFnIds: number[] = [];
   const ids = new Map<ScoreFunction, number>();
+  let currentGen = 0;
+  let committedGen = 0;
+  const liveGens = new Set<number>();
+  const currentRefs = new Set<number>();
+  const pinnedNames = new Map<string, number>();
+  const pendingPins: string[] = [];
+  let committedRefs = new Set<number>();
   let poisoned = false;
   let crossings = 0;
   let firstThrow: string | undefined;
@@ -223,11 +241,16 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     },
     idOf(value: ScoreFunction) {
       let id = ids.get(value);
-      if (id === undefined) {
-        id = functions.length;
-        functions.push(value);
-        ids.set(value, id);
+      if (id !== undefined) {
+        const ownerGen = fnGens[id];
+        if (ownerGen !== currentGen) currentRefs.add(ownerGen);
+        return id;
       }
+      id = freeFnIds.pop() ?? functions.length;
+      functions[id] = value;
+      fnGens[id] = currentGen;
+      ids.set(value, id);
+      liveGens.add(currentGen);
       return id;
     },
     tagOf(value: ScoreFunction) {
@@ -246,17 +269,23 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     crossings += 1;
     try {
       const argument = tape.read(address, cells);
+      const fn = hooks.functionAt(id);
       // A body gets the list on the tape as its arguments.
-      const result =
-        kind === KIND_BODY ? functions[id](...(argument as unknown[])) : functions[id](argument);
+      const result = kind === KIND_BODY ? fn(...(argument as unknown[])) : fn(argument);
       if (kind === KIND_PATTERN && !(result instanceof Pattern)) {
         throw new TypeError("pattern transformer did not return a pattern");
       }
       return tape.write(result);
     } catch (error) {
       if (poisoned || error instanceof Wasm.RuntimeError) throw error;
-      const message = String((error as Error | undefined)?.message ?? error);
-      firstThrow ??= `${(error as Error | undefined)?.name ?? "Error"}: ${message}`;
+      let message = "thrown";
+      try {
+        const e = error as { name?: unknown; message?: unknown } | undefined;
+        message = String(e?.message ?? error);
+        firstThrow ??= `${e?.name ?? "Error"}: ${message}`;
+      } catch {
+        firstThrow ??= `Error: ${message}`;
+      }
       return -(tape.writeMessage(address, message) + 1);
     }
   }
@@ -291,6 +320,36 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     return receiver === null ? NO_RECEIVER : patternOf(receiver).handle;
   }
 
+  const callPat = (call: () => number) => made(guarded(call));
+  const readBack = (call: () => number) => {
+    const back = guarded(call) >>> 0;
+    if (back === FAILED) throw new TypeError(lastError());
+    return tape.read(tape.address, back);
+  };
+
+  function isPinned(g: number): boolean {
+    for (const pg of pinnedNames.values()) {
+      if (pg === g) return true;
+    }
+    return false;
+  }
+
+  function reclaim(): void {
+    for (const g of liveGens) {
+      if (g === committedGen || committedRefs.has(g) || isPinned(g)) continue;
+      for (let i = 0; i < functions.length; i += 1) {
+        const fn = functions[i];
+        if (fn !== undefined && fnGens[i] === g) {
+          ids.delete(fn);
+          functions[i] = undefined;
+          freeFnIds.push(i);
+        }
+      }
+      wasm.bind_reclaim_gen(g);
+      liveGens.delete(g);
+    }
+  }
+
   return {
     exports: instance.exports,
     Pattern,
@@ -298,84 +357,95 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     installList() {
       const cells = guarded(() => wasm.bind_install_list()) >>> 0;
       if (cells === FAILED) throw new Error(lastError());
+      tape.syncAtoms();
       const list = tape.read(tape.address, cells) as (number | string)[];
-      const rows: InstallRow[] = [];
-      for (let at = 0; at < list.length; at += 5) {
-        rows.push({
+      const count = list.length / 5;
+      const rows = new Array<InstallRow>(count);
+      for (let i = 0, at = 0; i < count; i += 1, at += 5) {
+        rows[i] = {
           kind: list[at] as number,
           name: list[at + 1] as string,
           arity: list[at + 2] as number,
           flags: list[at + 3] as number,
           index: list[at + 4] as number,
-        });
+        };
       }
       return rows;
     },
     callCombinator(index, receiver, args, free) {
       const cells = tape.write(args);
-      return made(
-        guarded(() => wasm.bind_call_combinator(index, receiverOf(receiver), cells, free ? 1 : 0)),
+      return callPat(() =>
+        wasm.bind_call_combinator(index, receiverOf(receiver), cells, free ? 1 : 0),
       );
     },
     callControl(index, receiver, args, free) {
       const cells = tape.write(args);
-      return made(
-        guarded(() => wasm.bind_call_control(index, receiverOf(receiver), cells, free ? 1 : 0)),
+      return callPat(() =>
+        wasm.bind_call_control(index, receiverOf(receiver), cells, free ? 1 : 0),
       );
     },
     callComposer(op, alignment, receiver, args) {
       const cells = tape.write(args);
-      return made(
-        guarded(() => wasm.bind_call_composer(op, alignment, receiverOf(receiver), cells)),
-      );
+      return callPat(() => wasm.bind_call_composer(op, alignment, receiverOf(receiver), cells));
     },
     callShortcut(index, receiver, args) {
       const cells = tape.write(args);
-      return made(guarded(() => wasm.bind_call_shortcut(index, receiverOf(receiver), cells)));
+      return callPat(() => wasm.bind_call_shortcut(index, receiverOf(receiver), cells));
     },
     callNative(index, receiver, args) {
       const cells = tape.write(args);
-      return made(guarded(() => wasm.bind_call_native(index, receiverOf(receiver), cells)));
+      return callPat(() => wasm.bind_call_native(index, receiverOf(receiver), cells));
     },
-    read: (index) => made(guarded(() => wasm.bind_read(index))),
+    read: (index) => callPat(() => wasm.bind_read(index)),
     queryState(pattern, state) {
       const cells = tape.write([state]);
-      const back = guarded(() => wasm.bind_query_state(patternOf(pattern).handle, cells)) >>> 0;
-      if (back === FAILED) throw new TypeError(lastError());
-      return tape.read(tape.address, back) as unknown[];
+      return readBack(() => wasm.bind_query_state(patternOf(pattern).handle, cells)) as unknown[];
     },
     patternFromQuery(query, steps) {
       const cells = tape.write([steps]);
-      return made(guarded(() => wasm.bind_pattern_from_query(hooks.idOf(query), cells)));
+      return callPat(() => wasm.bind_pattern_from_query(hooks.idOf(query), cells));
     },
     callRegistered(registered, receiver, args) {
       const cells = tape.write(args);
       const flags = (registered.patternify ? 1 : 0) | (registered.preserveSteps ? 2 : 0);
       const join = registered.join === undefined ? FAILED : hooks.idOf(registered.join);
-      return made(
-        guarded(() =>
-          wasm.bind_call_registered(
-            hooks.idOf(registered.fn),
-            Number(registered.fn.length),
-            flags,
-            join,
-            tape.atom(registered.name),
-            receiverOf(receiver),
-            cells,
-          ),
+      return callPat(() =>
+        wasm.bind_call_registered(
+          hooks.idOf(registered.fn),
+          Number(registered.fn.length),
+          flags,
+          join,
+          tape.atom(registered.name),
+          receiverOf(receiver),
+          cells,
         ),
       );
     },
     callValue(index, args) {
       const cells = tape.write(args);
-      const back = guarded(() => wasm.bind_call_value(index, cells)) >>> 0;
-      if (back === FAILED) throw new TypeError(lastError());
-      return tape.read(tape.address, back);
+      return readBack(() => wasm.bind_call_value(index, cells));
     },
     beginScore: () => {
       firstThrow = undefined;
+      currentGen += 1;
+      currentRefs.clear();
+      pendingPins.length = 0;
+      liveGens.add(currentGen);
       guarded(() => wasm.bind_begin_score());
     },
+    pin(name) {
+      pendingPins.push(name);
+    },
+    endScore(commit) {
+      if (commit) {
+        committedGen = currentGen;
+        committedRefs = new Set(currentRefs);
+        for (const name of pendingPins) pinnedNames.set(name, currentGen);
+      }
+      pendingPins.length = 0;
+      reclaim();
+    },
+    liveCallbacks: () => ids.size,
     callEffect(index, args) {
       const cells = tape.write(args);
       if (guarded(() => wasm.bind_call_effect(index, cells)) >>> 0 === FAILED)
@@ -393,9 +463,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     live: () => wasm.bind_live(),
     echo(value) {
       const cells = tape.write(value);
-      const back = guarded(() => wasm.bind_echo(cells)) >>> 0;
-      if (back === FAILED) throw new TypeError(lastError());
-      return tape.read(tape.address, back);
+      return readBack(() => wasm.bind_echo(cells));
     },
     crossings: () => crossings,
     firstThrow: () => firstThrow,

@@ -28,14 +28,19 @@ export interface Registrations {
     preserveSteps?: unknown,
     join?: unknown,
   ) => unknown;
-  /** Give back the names the last score took from the engine. */
+  /** Commit the current score's registrations (promoting extensions to restore on next score). */
+  commit: () => void;
+  /** Revert any registrations made in the current unsuccessful score. */
+  rollback: () => void;
+  /** Give back the names the last committed score took from the engine. */
   restore: () => void;
 }
 
 /**
  * Define `register` on the surface. A name the engine installed is refused,
  * except the names of its extensions. A name which a score took from the
- * engine goes back at the start of the next score. A new name stays.
+ * engine goes back at the start of the next score. A new name stays once
+ * committed, and rolls back if the score fails.
  */
 export function installRegister(binding: Binding, surface: Surface): Registrations {
   const { proto } = surface;
@@ -43,12 +48,13 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     surface.rows.filter((row) => row.flags & EXTENSION).map((row) => row.name),
   );
   const sealed = new Set(Object.getOwnPropertyNames(proto).filter((name) => !extensions.has(name)));
-  // What each name meant before this score took the name, taken once.
+  // Extension descriptors replaced by the last committed score, restored before the next score.
   const displaced = new Map<string, PropertyDescriptor | undefined>();
+  // Any descriptors touched during the in-progress score before commit.
+  const staged = new Map<string, PropertyDescriptor | undefined>();
 
   function remember(name: string): void {
-    if (displaced.has(name)) return;
-    displaced.set(name, Object.getOwnPropertyDescriptor(proto, name));
+    if (!staged.has(name)) staged.set(name, Object.getOwnPropertyDescriptor(proto, name));
   }
 
   function one(name: unknown, options: Options): unknown {
@@ -63,12 +69,13 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
       return Object.fromEntries(name.map((item) => [String(item), one(item, options)]));
     }
     const text = String(name);
-    if (sealed.has(text)) {
+    if (sealed.has(text) || text in Object.prototype) {
       throw new Error(
         `register('${text}') would replace the existing built-in '${text}'. Pick a different name.`,
       );
     }
     remember(text);
+    if (!extensions.has(text)) binding.pin(text);
     const registered = { name: text, ...options };
     const arity = Number(options.fn.length);
     define(proto, text, function (this: PatternObject, ...args: unknown[]) {
@@ -80,6 +87,14 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
       undefined,
     );
   }
+
+  const applyMap = (map: Map<string, PropertyDescriptor | undefined>, del: boolean) => {
+    for (const [name, before] of map) {
+      if (before !== undefined) Object.defineProperty(proto, name, before);
+      else if (del) Reflect.deleteProperty(proto, name);
+    }
+    map.clear();
+  };
 
   return {
     register(name, fn, patternify, preserveSteps, join) {
@@ -94,14 +109,14 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
         throw new TypeError("join is not a function");
       return one(name, options);
     },
-    restore() {
-      for (const [name, before] of displaced) {
-        // A name nothing answered to stays: a helper declared by one score
-        // is there for the next.
-        if (before !== undefined) Object.defineProperty(proto, name, before);
+    commit() {
+      for (const [name, before] of staged) {
+        if (extensions.has(name) && !displaced.has(name)) displaced.set(name, before);
       }
-      displaced.clear();
+      staged.clear();
     },
+    rollback: () => applyMap(staged, true),
+    restore: () => applyMap(displaced, false),
   };
 }
 

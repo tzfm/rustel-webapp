@@ -65,4 +65,24 @@ describe("a registered name", () => {
     assert.equal(lines(silent), "");
     await assert.rejects(host.evaluate("return 42;", false), /does not end in a pattern/);
   });
+
+  test("failed score rolls back newly added registrations and protects Object.prototype keys", async () => {
+    const { host, scope } = await open();
+    assert.throws(() => scope.register("toString", (() => 1) as never), {
+      message:
+        "register('toString') would replace the existing built-in 'toString'. Pick a different name.",
+    });
+    // Failed evaluation registers a helper, then throws; helper must NOT leak into next score.
+    await assert.rejects(
+      host.evaluate(
+        "register('leakedHelper', pat => pat.fast(2)); throw new Error('abort score');",
+        false,
+      ),
+      /abort score/,
+    );
+    await assert.rejects(
+      host.evaluate("return s(m('bd', 0)).leakedHelper();", false),
+      /leakedHelper is not a function/,
+    );
+  });
 });

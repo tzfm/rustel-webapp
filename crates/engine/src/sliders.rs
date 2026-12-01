@@ -1,0 +1,169 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustel_core::{Pattern, Value, pure};
+
+use crate::binding::tape::Fnv;
+use crate::trace::push_json_str;
+
+const SLIDER_REF_BASE: usize = 1 << 29;
+const MIDI_CC_REF_BASE: usize = SLIDER_REF_BASE + (1 << 20);
+const MAX_SLIDERS: usize = 256;
+static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
+
+struct Entry {
+    id: String,
+    binding: u64,
+    value: f64,
+    active: bool,
+    last_score: u64,
+}
+
+#[derive(Default)]
+struct SliderStore {
+    entries: Vec<Entry>,
+    by_id: HashMap<String, usize, BuildHasherDefault<Fnv>>,
+    score_seq: u64,
+}
+
+thread_local! {
+    static SLIDERS: RefCell<SliderStore> = RefCell::new(SliderStore::default());
+}
+
+pub fn begin_score() {
+    SLIDERS.with_borrow_mut(|store| {
+        store.score_seq = store.score_seq.wrapping_add(1);
+        for entry in &mut store.entries {
+            entry.active = false;
+        }
+    });
+}
+
+pub fn register(id: &str, value: f64) -> Pattern {
+    let slot = SLIDERS.with_borrow_mut(|store| {
+        let seq = store.score_seq;
+        if let Some(&index) = store.by_id.get(id) {
+            store.entries[index].value = value;
+            store.entries[index].active = true;
+            store.entries[index].last_score = seq;
+            return Some((SLIDER_REF_BASE + index, store.entries[index].binding));
+        }
+        if store.entries.len() >= MAX_SLIDERS {
+            // Recycle the stalest inactive slider slot when normal edits shift byte-offset IDs.
+            let recycle = store
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.active)
+                .min_by_key(|(_, e)| e.last_score)
+                .map(|(idx, _)| idx);
+            if let Some(index) = recycle {
+                let old_id = store.entries[index].id.clone();
+                store.by_id.remove(&old_id);
+                let binding = NEXT_BINDING.fetch_add(1, Ordering::Relaxed);
+                store.entries[index] = Entry {
+                    id: id.to_owned(),
+                    binding,
+                    value,
+                    active: true,
+                    last_score: seq,
+                };
+                store.by_id.insert(id.to_owned(), index);
+                return Some((SLIDER_REF_BASE + index, binding));
+            }
+            return None;
+        }
+        let index = store.entries.len();
+        let binding = NEXT_BINDING.fetch_add(1, Ordering::Relaxed);
+        store.entries.push(Entry {
+            id: id.to_owned(),
+            binding,
+            value,
+            active: true,
+            last_score: seq,
+        });
+        store.by_id.insert(id.to_owned(), index);
+        Some((SLIDER_REF_BASE + index, binding))
+    });
+    match slot {
+        Some((ref_id, binding)) => rustel_core::ref_pattern(ref_id).with_slider_binding(binding),
+        None => pure(Value::F64(value)),
+    }
+}
+
+pub fn midi_cc_pattern(cc: i32, channel: i32) -> Pattern {
+    let c = cc.clamp(0, 127) as usize;
+    let ch = channel.clamp(0, 16) as usize;
+    rustel_core::ref_pattern(MIDI_CC_REF_BASE + ((ch << 7) | c))
+}
+
+pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
+    if let Some(packed) = callback_id.checked_sub(MIDI_CC_REF_BASE)
+        && packed < (17 << 7)
+    {
+        let ch = (packed >> 7) as i32;
+        let cc = (packed & 0x7f) as i32;
+        let value = crate::midi_input_port().read_cc(cc, ch);
+        return Some(pure(Value::F64(value)));
+    }
+    let index = callback_id.checked_sub(SLIDER_REF_BASE)?;
+    SLIDERS.with_borrow(|store| {
+        store
+            .entries
+            .get(index)
+            .map(|entry| pure(Value::F64(entry.value)))
+    })
+}
+
+/// Updates the slider value and returns its live DSP binding token (0 if unknown).
+pub fn set_value(id: &str, value: f64) -> u64 {
+    SLIDERS.with_borrow_mut(|store| {
+        let Some(&index) = store.by_id.get(id) else {
+            return 0;
+        };
+        store.entries[index].value = value;
+        store.entries[index].binding
+    })
+}
+
+pub fn bindings_json() -> String {
+    SLIDERS.with_borrow(|store| {
+        let mut out = String::from("{");
+        let mut first = true;
+        for entry in store.entries.iter().filter(|e| e.active) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            push_json_str(&mut out, &entry.id);
+            let lo = entry.binding as u32;
+            let hi = (entry.binding >> 32) as u32;
+            let _ = write!(out, ":[{lo},{hi}]");
+        }
+        out.push('}');
+        out
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_control_chars_and_recycles_inactive_slots() {
+        begin_score();
+        for i in 0..300 {
+            begin_score();
+            let id = format!("s\n\t{i}");
+            let _ = register(&id, f64::from(i));
+            let json = bindings_json();
+            assert!(json.contains(&format!("\"s\\n\\t{i}\"")));
+        }
+        // Must still register new IDs and allow live updates beyond MAX_SLIDERS edits.
+        let binding = set_value("s\n\t299", 0.75);
+        assert_ne!(binding, 0);
+    }
+}

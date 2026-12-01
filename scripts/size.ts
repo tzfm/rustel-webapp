@@ -1,7 +1,5 @@
-// Measures the brotli size (quality 11) of each file in dist, adds the sizes
-// by group, and compares each group with size-budget.json. Fails when a
-// group is over its budget. The first load row adds all groups: the page
-// fetches every file on the first visit, the transpiler module too.
+// Measures brotli-11 size of every file in dist, groups first-load assets vs
+// lazy on-demand assets, and checks first-load groups against size-budget.json.
 //
 //     node scripts/size.ts
 
@@ -20,6 +18,18 @@ const GROUPS: Record<string, string[]> = {
   "engine.wasm": ["engine/engine.wasm"],
   "transpiler.wasm": ["engine/transpiler.wasm"],
 };
+const LAZY = new Set([
+  "app/hydra.js",
+  "app/vim.js",
+  "app/studio-tools.js",
+  "app/workstation.js",
+  "app/tools.css",
+  "app/examples.json",
+  "app/reference.json",
+  "app/theory.json",
+  "engine/scales.json.gz",
+  "engine/gm-fonts.json",
+]);
 const OTHER = "other";
 
 function files(dir: string): string[] {
@@ -38,6 +48,8 @@ function brotli(path: string): number {
 }
 
 function groupOf(name: string): string {
+  if (LAZY.has(name) || (name.startsWith("app/hydra-") && name.endsWith(".js"))) return "lazy";
+  if (name.startsWith("app/chunk-") && name.endsWith(".js")) return "app script";
   return Object.keys(GROUPS).find((group) => GROUPS[group].includes(name)) ?? OTHER;
 }
 
@@ -70,6 +82,9 @@ console.log(
   String(firstLoad).padStart(10),
   String(firstLoadBudget).padStart(10),
 );
+if ((sizes.lazy ?? 0) > 0) {
+  console.log("lazy (on-demand)".padEnd(16), String(sizes.lazy).padStart(10), "-".padStart(10));
+}
 if (failed) {
   console.error("a group is over its size budget");
   process.exitCode = 1;

@@ -33,56 +33,11 @@ export interface ScoreHost {
 }
 
 /** Names a function does not accept as parameters. */
-const RESERVED = new Set([
-  "arguments",
-  "await",
-  "break",
-  "case",
-  "catch",
-  "class",
-  "const",
-  "continue",
-  "debugger",
-  "default",
-  "delete",
-  "do",
-  "else",
-  "enum",
-  "eval",
-  "export",
-  "extends",
-  "false",
-  "finally",
-  "for",
-  "function",
-  "if",
-  "implements",
-  "import",
-  "in",
-  "instanceof",
-  "interface",
-  "let",
-  "new",
-  "null",
-  "package",
-  "private",
-  "protected",
-  "public",
-  "return",
-  "static",
-  "super",
-  "switch",
-  "this",
-  "throw",
-  "true",
-  "try",
-  "typeof",
-  "var",
-  "void",
-  "while",
-  "with",
-  "yield",
-]);
+const RESERVED = new Set(
+  "arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield".split(
+    " ",
+  ),
+);
 
 function isParameter(name: string): boolean {
   return /^[A-Za-z_$][\w$]*$/.test(name) && !RESERVED.has(name);
@@ -92,20 +47,35 @@ function isParameter(name: string): boolean {
 export const WRAPPER_LINES = 2;
 
 /** A console which keeps the output of a score out of the host. */
-const quietConsole = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+const quietConsole = Object.freeze({ log() {}, warn() {}, error() {}, info() {}, debug() {} });
+
+const IDENT_RE = /[A-Za-z_$][\w$]*/g;
 
 export async function openScoreHost(module: WebAssembly.Module): Promise<ScoreHost> {
   const binding = await openBinding(module);
   const surface = installSurface(binding);
-  const names = installNames(surface);
-  const registrations = installRegister(binding, surface);
+  const names = installNames(surface, binding);
   installQuery(binding, surface);
+  const registrations = installRegister(binding, surface);
   surface.scope.register = registrations.register;
-  const scope: Record<string, unknown> = { ...surface.scope, console: quietConsole };
-  const parameters = Object.keys(scope).filter(isParameter);
-  const values = parameters.map((name) => scope[name]);
+  const finishScore = binding.endScore;
+  binding.endScore = (commit: boolean) => {
+    if (commit) registrations.commit();
+    else registrations.rollback();
+    finishScore(commit);
+  };
+
+  const paramMap = new Map<string, unknown>();
+  for (const name in surface.scope) {
+    if (isParameter(name)) paramMap.set(name, surface.scope[name]);
+  }
+  paramMap.set("console", quietConsole);
+
+  let allParamList: string | undefined;
+  let allValues: unknown[] | undefined;
 
   async function evaluate(body: string, awaits: boolean, hints?: Hints): Promise<PatternObject> {
+    registrations.rollback();
     registrations.restore();
     names.reset();
     binding.beginScore();
@@ -116,8 +86,37 @@ export async function openScoreHost(module: WebAssembly.Module): Promise<ScoreHo
     const wrapped = awaits
       ? `return (async function () {\n"use strict";\n${body}\n})();`
       : `return (function () {\n"use strict";\n${body}\n})();`;
-    const run = new Function(...parameters, wrapped) as (...values: unknown[]) => unknown;
-    const returned = await run(...values);
+    let paramHeader: string;
+    let callValues: unknown[];
+    // Pass only identifiers referenced in `body` (typically 5-25 vs ~1,150 globals),
+    // falling back to the full scope if dynamic `eval` or unicode escapes appear.
+    if (body.includes("eval") || body.includes("\\u")) {
+      if (allParamList === undefined || allValues === undefined) {
+        allParamList = [...paramMap.keys()].join(",");
+        allValues = [...paramMap.values()];
+      }
+      paramHeader = allParamList;
+      callValues = allValues;
+    } else {
+      const usedNames: string[] = [];
+      const usedValues: unknown[] = [];
+      const seen = new Set<string>();
+      IDENT_RE.lastIndex = 0;
+      let match = IDENT_RE.exec(body);
+      while (match !== null) {
+        const id = match[0];
+        if (!seen.has(id) && paramMap.has(id)) {
+          seen.add(id);
+          usedNames.push(id);
+          usedValues.push(paramMap.get(id));
+        }
+        match = IDENT_RE.exec(body);
+      }
+      paramHeader = usedNames.join(",");
+      callValues = usedValues;
+    }
+    const run = new Function(paramHeader, wrapped) as (...values: unknown[]) => unknown;
+    const returned = await run(...callValues);
     const result = names.finish(returned);
     if (result instanceof binding.Pattern) return result;
     // A score with nothing to play yet is silence: an empty score, and a score

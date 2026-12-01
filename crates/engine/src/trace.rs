@@ -1,0 +1,358 @@
+use rustel_core::Value;
+use rustel_scheduler::{Event, ScheduleTraceEvent};
+
+use crate::frames::onset_frame_at;
+
+/// Hard per-turn cap so dense scores apply backpressure and never flood UI memory.
+pub const MAX_TRACE_PER_TURN: usize = 128;
+
+pub enum MidiPort<'a> {
+    Str(&'a str),
+    Int(i64),
+}
+
+pub struct MidiData<'a> {
+    pub port: Option<MidiPort<'a>>,
+    pub channel: u8,
+    pub note: Option<f32>,
+    pub velocity: f32,
+    pub ccn: Option<u8>,
+    pub ccv: Option<f32>,
+}
+
+pub fn extract_midi(value: &Value) -> Option<MidiData<'_>> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let port_val = map.get("midiport")?;
+    let port = match port_val {
+        Value::Str(text) if !text.is_empty() => Some(MidiPort::Str(text)),
+        Value::F64(n) if n.is_finite() => Some(MidiPort::Int(*n as i64)),
+        _ => None,
+    };
+    let channel = map
+        .get("midichan")
+        .and_then(Value::as_f64)
+        .map_or(1, |n| (n.round() as i64).clamp(1, 16) as u8);
+    let velocity = map
+        .get("velocity")
+        .and_then(Value::as_f64)
+        .or_else(|| map.get("gain").and_then(Value::as_f64))
+        .map_or(0.8, |n| n.clamp(0.0, 1.0) as f32);
+    let note = map.get("note").and_then(|v| match v {
+        Value::F64(n) if n.is_finite() => Some(*n as f32),
+        Value::Str(s) => rustel_core::util::note_to_midi(s, 3).ok().map(|m| m as f32),
+        _ => None,
+    });
+    let ccn = map
+        .get("ccn")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| (n.round() as i64).clamp(0, 127) as u8);
+    let ccv = map
+        .get("ccv")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| n.clamp(0.0, 1.0) as f32);
+    if note.is_none() && ccn.is_none() {
+        return None;
+    }
+    Some(MidiData {
+        port,
+        channel,
+        note,
+        velocity,
+        ccn,
+        ccv,
+    })
+}
+
+fn push_u64(out: &mut String, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains ASCII digits only.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+fn push_i64(out: &mut String, value: i64) {
+    if value < 0 {
+        out.push('-');
+    }
+    push_u64(out, value.unsigned_abs());
+}
+
+fn push_fixed(out: &mut String, value: f64, scale: u64, digits: usize) {
+    let digits = digits.min(4);
+    let scaled = (value * scale as f64).round() as i64;
+    if scaled < 0 {
+        out.push('-');
+    }
+    let abs = scaled.unsigned_abs();
+    push_u64(out, abs / scale);
+    out.push('.');
+    let mut rem = abs % scale;
+    let mut buf = [b'0'; 4];
+    for i in (0..digits).rev() {
+        buf[i] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+    }
+    // SAFETY: `buf[..digits]` contains ASCII digits only.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..digits]) });
+}
+
+pub(crate) fn push_json_str(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        if let Some(s) = esc {
+            out.push_str(s);
+        } else {
+            out.push_str("\\u00");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+        start = i + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
+    }
+    out.push('"');
+}
+
+/// Encodes scheduled traces, log lines, and MIDI events into compact JSON.
+pub fn encode_turn_traces(
+    traces: &[ScheduleTraceEvent],
+    events: &[Event],
+    sample_rate: u32,
+    cps: f64,
+    generation_base: u64,
+    out: &mut String,
+) {
+    out.clear();
+    if !cps.is_finite() || cps <= 0.0 || (traces.is_empty() && events.is_empty()) {
+        return;
+    }
+    let count = traces.len().min(MAX_TRACE_PER_TURN);
+    let est = count * 96 + 2;
+    if out.capacity() < est {
+        out.reserve(est - out.capacity());
+    }
+    out.push('[');
+    let sr = f64::from(sample_rate);
+    let inv_cps = 1.0 / cps;
+    let any_event_extra = events.iter().any(|e| {
+        e.log_line.is_some()
+            || matches!(&e.value, Value::Object(map) if map.contains_key("midiport"))
+    });
+    let mut ev_cursor = 0usize;
+    for (written, trace) in traces.iter().take(MAX_TRACE_PER_TURN).enumerate() {
+        if written > 0 {
+            out.push(',');
+        }
+        let frame = onset_frame_at(trace.target_time, sample_rate);
+        let dur_secs = (trace.duration.to_f64() * inv_cps).max(0.01);
+        let dur_frames = (dur_secs * sr).round() as u64;
+        let generation = trace.generation.wrapping_add(generation_base);
+        out.push_str("{\"f\":");
+        push_u64(out, frame);
+        out.push_str(",\"d\":");
+        push_u64(out, dur_frames);
+        out.push_str(",\"g\":");
+        push_u64(out, generation);
+        if let Some(freq) = trace.frequency_hz
+            && freq.is_finite()
+            && freq > 0.0
+        {
+            let midi = 69.0 + 12.0 * (f64::from(freq) * (1.0 / 440.0)).log2();
+            out.push_str(",\"n\":");
+            push_fixed(out, midi, 100, 2);
+        }
+        if let Some(sound) = &trace.sound {
+            out.push_str(",\"s\":");
+            push_json_str(out, sound);
+        }
+        if let Some(color) = &trace.color {
+            out.push_str(",\"c\":");
+            push_json_str(out, color);
+        }
+        if let Some(label) = trace.active_label.as_deref().or(trace.label.as_deref()) {
+            out.push_str(",\"l\":");
+            push_json_str(out, label);
+        }
+        if let Some(gain) = trace.gain
+            && gain.is_finite()
+        {
+            out.push_str(",\"a\":");
+            push_fixed(out, f64::from(gain), 1000, 3);
+        }
+        if trace.ui_visuals != 0 {
+            let lo = trace.ui_visuals as u32;
+            let hi = (trace.ui_visuals >> 32) as u32;
+            out.push_str(",\"v\":");
+            push_u64(out, u64::from(lo));
+            if hi != 0 {
+                out.push_str(",\"vh\":");
+                push_u64(out, u64::from(hi));
+            }
+        }
+        if !trace.context.is_empty() {
+            out.push_str(",\"x\":[");
+            for (i, &(from, to)) in trace.context.iter().take(16).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_u64(out, from as u64);
+                out.push(',');
+                push_u64(out, to as u64);
+            }
+            out.push(']');
+        }
+        if let Some(lane) = trace.lane {
+            out.push_str(",\"ln\":");
+            push_u64(out, u64::from(lane));
+        }
+        if let Some(scale) = &trace.scale {
+            out.push_str(",\"edo\":");
+            push_u64(out, u64::from(scale.edo));
+        }
+        if any_event_extra {
+            let matched = if let Some(ev) = events.get(ev_cursor)
+                && ev.onset_id == trace.onset_id
+            {
+                ev_cursor += 1;
+                Some(ev)
+            } else if let Some(pos) = events.iter().position(|e| e.onset_id == trace.onset_id) {
+                ev_cursor = pos + 1;
+                Some(&events[pos])
+            } else {
+                None
+            };
+            if let Some(ev) = matched {
+                if let Some(log) = &ev.log_line {
+                    out.push_str(",\"log\":");
+                    push_json_str(out, log);
+                }
+                if let Some(midi) = extract_midi(&ev.value) {
+                    out.push_str(",\"m\":{\"ch\":");
+                    push_u64(out, u64::from(midi.channel));
+                    out.push_str(",\"v\":");
+                    push_fixed(out, f64::from(midi.velocity), 1000, 3);
+                    if let Some(port) = midi.port {
+                        out.push_str(",\"p\":");
+                        match port {
+                            MidiPort::Str(text) => push_json_str(out, text),
+                            MidiPort::Int(num) => {
+                                out.push('"');
+                                push_i64(out, num);
+                                out.push('"');
+                            }
+                        }
+                    }
+                    if let Some(note) = midi.note {
+                        out.push_str(",\"n\":");
+                        push_fixed(out, f64::from(note), 100, 2);
+                    }
+                    if let Some(ccn) = midi.ccn {
+                        out.push_str(",\"ccn\":");
+                        push_u64(out, u64::from(ccn));
+                    }
+                    if let Some(ccv) = midi.ccv {
+                        out.push_str(",\"ccv\":");
+                        push_fixed(out, f64::from(ccv), 10_000, 4);
+                    }
+                    out.push('}');
+                }
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
+/// Appends a single runtime diagnostic log trace onto `out`, preserving valid JSON array framing.
+pub(crate) fn append_log_trace(out: &mut String, frame: u64, generation: u64, message: &str) {
+    if out.is_empty() {
+        out.push('[');
+    } else if out.ends_with(']') {
+        out.pop();
+        out.push(',');
+    } else {
+        return;
+    }
+    out.push_str("{\"f\":");
+    push_u64(out, frame);
+    out.push_str(",\"d\":0,\"g\":");
+    push_u64(out, generation);
+    out.push_str(",\"log\":");
+    push_json_str(out, message);
+    out.push_str("}]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustel_core::OrderedMap;
+
+    #[test]
+    fn extract_midi_borrows_string_and_numeric_ports_without_allocation() {
+        let mut str_map = OrderedMap::new();
+        str_map.insert("midiport".into(), Value::Str("IAC Bus 1".into()));
+        str_map.insert("midichan".into(), Value::F64(3.0));
+        str_map.insert("note".into(), Value::F64(60.0));
+        str_map.insert("velocity".into(), Value::F64(0.75));
+        let str_val = Value::Object(str_map);
+        let midi = extract_midi(&str_val).expect("midi data");
+        assert!(matches!(midi.port, Some(MidiPort::Str("IAC Bus 1"))));
+        assert_eq!(midi.channel, 3);
+        assert_eq!(midi.note, Some(60.0));
+
+        let mut int_map = OrderedMap::new();
+        int_map.insert("midiport".into(), Value::F64(2.0));
+        int_map.insert("ccn".into(), Value::F64(74.0));
+        int_map.insert("ccv".into(), Value::F64(0.5));
+        let int_val = Value::Object(int_map);
+        let midi_int = extract_midi(&int_val).expect("numeric port midi data");
+        assert!(matches!(midi_int.port, Some(MidiPort::Int(2))));
+        assert_eq!(midi_int.ccn, Some(74));
+        assert_eq!(midi_int.ccv, Some(0.5));
+
+        assert!(extract_midi(&Value::Object(OrderedMap::new())).is_none());
+    }
+
+    #[test]
+    fn push_fixed_and_i64_format_accurately() {
+        let mut out = String::new();
+        push_fixed(&mut out, 60.25, 100, 2);
+        out.push('|');
+        push_fixed(&mut out, -0.125, 1000, 3);
+        out.push('|');
+        push_fixed(&mut out, 0.0004, 10_000, 4);
+        out.push('|');
+        push_i64(&mut out, -42);
+        out.push('|');
+        push_i64(&mut out, 0);
+        assert_eq!(out, "60.25|-0.125|0.0004|-42|0");
+    }
+}

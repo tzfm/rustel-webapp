@@ -38,6 +38,7 @@ const encoder = new TextEncoder();
 const KEYED = 1 << 8;
 const MAX_DEPTH = 64;
 const OWN = { writable: true, enumerable: true, configurable: true };
+const EMPTY_OBJ: Record<string, unknown> = {};
 const I64_MIN = -(2n ** 63n);
 const I64_MAX = 2n ** 63n - 1n;
 
@@ -66,6 +67,7 @@ export interface TapeExports {
   bind_scratch: (bytes: number) => number;
   bind_intern: (bytes: number) => number;
   bind_atom_name: (atom: number) => number;
+  bind_atom_names?: (from: number) => number;
 }
 
 /** What the tape needs to know about the host objects the tape carries. */
@@ -98,6 +100,8 @@ export interface Tape {
   /** The capacity in bytes. */
   bytes: number;
   atomCount: () => number;
+  /** Preloads any newly interned module atoms in a single Wasm call. */
+  syncAtoms: () => void;
   /** The atom of a string, for the names the module reads by atom. */
   atom: (name: string) => number;
 }
@@ -112,6 +116,7 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
   let i64 = new BigInt64Array(0);
   let at = 0; // byte offset of the next cell
   let end = 0; // byte offset one past the tape
+  let writing = false;
   const address = wasm.bind_tape();
   const bytes = wasm.bind_tape_cells() * 16;
 
@@ -128,6 +133,35 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     names[atom] = name;
     atoms.set(name, atom);
     if (name in Object.prototype) shadowed.add(atom);
+  }
+
+  function syncAtoms(): void {
+    if (wasm.bind_atom_names === undefined) return;
+    const start = names.length;
+    const total = wasm.bind_atom_names(start);
+    if (total === 0) return;
+    const pointer = wasm.bind_scratch(0);
+    view();
+    const format = u8[pointer];
+    if (format === 0) {
+      const parts = decoder.decode(u8.subarray(pointer + 1, pointer + total)).split("\0");
+      for (let i = 0; i < parts.length; i += 1) {
+        learn(parts[i], start + i);
+      }
+    } else {
+      let off = pointer + 1;
+      const limit = pointer + total;
+      let atom = start;
+      while (off + 4 <= limit) {
+        const len =
+          (u8[off] | (u8[off + 1] << 8) | (u8[off + 2] << 16) | (u8[off + 3] << 24)) >>> 0;
+        off += 4;
+        const name = decoder.decode(u8.subarray(off, off + len));
+        off += len;
+        learn(name, atom);
+        atom += 1;
+      }
+    }
   }
 
   // A string the module knows and this side does not: ask for its text, once.
@@ -207,17 +241,18 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
       case FRAC: {
         if (u32[(cell >> 2) + 2] === 1) {
           const [numerator, denominator] = (readCell(depth + 1) as string).split("/");
-          return Fraction.of(BigInt(numerator), BigInt(denominator));
+          return Fraction.fromNormalized(BigInt(numerator), BigInt(denominator));
         }
         const numerator = i64[(at >> 3) + 1];
         const denominator = i64[(at >> 3) + 3];
         at += 32;
-        return Fraction.of(numerator, denominator);
+        return Fraction.fromNormalized(numerator, denominator);
       }
       case SPAN: {
-        const begin = readCell(depth + 1) as Fraction;
-        const end = readCell(depth + 1) as Fraction;
-        return Object.assign(Object.create(TimeSpan.prototype) as TimeSpan, { begin, end });
+        const span = Object.create(TimeSpan.prototype) as TimeSpan;
+        span.begin = readCell(depth + 1) as Fraction;
+        span.end = readCell(depth + 1) as Fraction;
+        return span;
       }
       case HAP: {
         const whole = readCell(depth + 1) as TimeSpan | undefined;
@@ -379,24 +414,33 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     key: number,
     depth: number,
   ): void {
-    let fields: unknown[];
+    const nextDepth = depth + 1;
     let tag: number;
+    let count: number;
     if (value instanceof TimeSpan) {
-      [tag, fields] = [SPAN, [value.begin, value.end]];
+      tag = SPAN;
+      count = 2;
+      writeCell(value.begin, 0, 0, nextDepth);
+      writeCell(value.end, 0, 0, nextDepth);
     } else if (value instanceof Hap) {
-      [tag, fields] = [
-        HAP,
-        [value.whole, value.part, value.value, value.context ?? {}, Boolean(value.stateful)],
-      ];
+      tag = HAP;
+      count = 5;
+      writeCell(value.whole, 0, 0, nextDepth);
+      writeCell(value.part, 0, 0, nextDepth);
+      writeCell(value.value, 0, 0, nextDepth);
+      writeCell(value.context ?? EMPTY_OBJ, 0, 0, nextDepth);
+      writeCell(Boolean(value.stateful), 0, 0, nextDepth);
     } else {
-      [tag, fields] = [STATE, [value.span, value.controls ?? {}]];
+      tag = STATE;
+      count = 2;
+      writeCell(value.span, 0, 0, nextDepth);
+      writeCell(value.controls ?? EMPTY_OBJ, 0, 0, nextDepth);
     }
-    u32[word + 2] = fields.length;
-    u32[word + 3] = 0;
-    for (const field of fields) writeCell(field, 0, 0, depth + 1);
     view();
     u32[word] = tag | head;
     u32[word + 1] = key;
+    u32[word + 2] = count;
+    u32[word + 3] = 0;
   }
 
   view();
@@ -404,13 +448,20 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     address,
     bytes,
     atomCount: () => names.length,
+    syncAtoms,
     atom: atomOf,
     write(value) {
-      view();
-      at = address;
-      end = address + bytes;
-      writeCell(value, 0, 0, 0);
-      return (at - address) >> 4;
+      if (writing) throw new RangeError("re-entrant");
+      writing = true;
+      try {
+        view();
+        at = address;
+        end = address + bytes;
+        writeCell(value, 0, 0, 0);
+        return (at - address) >> 4;
+      } finally {
+        writing = false;
+      }
     },
     read(from, cells) {
       view();

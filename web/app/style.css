@@ -1,135 +1,1044 @@
+/* Pure terminal rustel studio aesthetic: exact rustel-dark + themes, zero rounded pills,
+ * zero drop shadows, zero modern browser chrome, spotless desktop + iPhone responsive layout. */
 :root {
-  color-scheme: light dark;
-  --border: #8888;
-  /* The error line: 6.5 to 1 on white. */
-  --accent: #b3261e;
-
-  /* The editor and its colours. The editor reads them through its shadow root.
-     Each text colour holds a contrast of 4.5 to 1 or more on its background. */
-  --focus: #0969da;
-  --editor-bg: #ffffff;
-  --editor-fg: #1f2328;
-  --editor-gutter-bg: #f3f4f6;
-  --editor-gutter-fg: #57606a;
-  --editor-match: #cfe8d9;
-  --editor-mismatch: #f6d3d0;
-  --editor-error: #b3261e;
-  --editor-error-bg: #fde7e5;
-  --tok-comment: #5a6472;
-  --tok-string: #116329;
-  --tok-number: #953800;
-  --tok-punctuation: #57606a;
-  --tok-keyword: #6639ba;
-  --tok-function: #0550ae;
-  --tok-name: #0b6b78;
+  color-scheme: dark;
+  --bg: #121419;
+  --surface: #181b22;
+  --overlay: #1f2430;
+  --rule: #303640;
+  --border: var(--rule);
+  --fg: #e2e7ef;
+  --muted: #7b8495;
+  --accent: #55d6e8;
+  --accent-fg: #121419;
+  --ok: #70d98b;
+  --warn: #ffca28;
+  --error: #ff6b6b;
+  --focus: #55d6e8;
+  --meter-low: #70d98b;
+  --meter-mid: #c8e06a;
+  --meter-high: #ffca28;
+  --meter-peak: #ff6b6b;
+  --meter-track: #242833;
+  --meter-fader: #e2e7ef;
+  --minimap-bg: #15181d;
+  --minimap-vp: rgba(85, 214, 232, 0.16);
+  --editor-bg: #121419;
+  --editor-fg: #e2e7ef;
+  --editor-gutter-bg: #121419;
+  --editor-gutter-fg: #5b6371;
+  --editor-match: #2a3140;
+  --editor-mismatch: #4c232d;
+  --editor-error: #ff6b6b;
+  --editor-error-bg: rgba(255, 107, 107, 0.18);
+  --editor-selection: #37465e;
+  --editor-hl: #ffca28;
+  --tok-comment: #5b6371;
+  --tok-string: #70d98b;
+  --tok-number: #ffca28;
+  --tok-punctuation: #d986ff;
+  --tok-keyword: #d986ff;
+  --tok-function: #7491d2;
+  --tok-name: #70d98b;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    /* 7.7 to 1 on the dark canvas of Firefox. */
-    --accent: #ff8f87;
-    --focus: #58a6ff;
-    --editor-bg: #161b22;
-    --editor-fg: #e6edf3;
-    --editor-gutter-bg: #0d1117;
-    --editor-gutter-fg: #8f98a3;
-    --editor-match: #253f57;
-    --editor-mismatch: #5a2c2c;
-    --editor-error: #ff8f87;
-    --editor-error-bg: #3b2221;
-    --tok-comment: #8f98a3;
-    --tok-string: #7ee787;
-    --tok-number: #ffa657;
-    --tok-punctuation: #a8b1bc;
-    --tok-keyword: #d2a8ff;
-    --tok-function: #79c0ff;
-    --tok-name: #56d4dd;
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --overlay: #eef1f5;
+  --rule: #d0d7de;
+  --fg: #1f2328;
+  --muted: #656d76;
+  --accent: #0969da;
+  --accent-fg: #ffffff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --error: #cf222e;
+  --focus: #0969da;
+  --meter-low: #1a7f37;
+  --meter-mid: #57ab5a;
+  --meter-high: #bf8700;
+  --meter-peak: #cf222e;
+  --meter-track: #e6ebf1;
+  --meter-fader: #1f2328;
+  --minimap-bg: #eef1f5;
+  --minimap-vp: rgba(9, 105, 218, 0.14);
+  --editor-bg: #ffffff;
+  --editor-fg: #1f2328;
+  --editor-gutter-bg: #ffffff;
+  --editor-gutter-fg: #6e7781;
+  --editor-match: #cfe8d9;
+  --editor-mismatch: #f6d3d0;
+  --editor-error: #cf222e;
+  --editor-error-bg: #fde7e5;
+  --editor-selection: rgba(9, 105, 218, 0.2);
+  --editor-hl: #0969da;
+  --tok-comment: #6e7781;
+  --tok-string: #116329;
+  --tok-number: #953800;
+  --tok-punctuation: #8250df;
+  --tok-keyword: #8250df;
+  --tok-function: #0550ae;
+  --tok-name: #116329;
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-color: var(--rule) transparent;
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--rule);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    13px / 1.35 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  -webkit-text-size-adjust: 100%;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  padding-top: env(safe-area-inset-top);
+}
+
+.app.is-booting {
+  opacity: 0;
+  pointer-events: none;
+  animation: boot-reveal 0s 1.6s forwards;
+}
+
+.app.is-revealed {
+  animation: app-snap-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.app.is-revealed::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  background-image:
+    radial-gradient(circle, var(--bg) 1.05px, transparent 1.15px),
+    radial-gradient(circle, var(--surface) 0.95px, transparent 1.05px);
+  background-size: 4px 4px;
+  background-position:
+    0 0,
+    2px 2px;
+  animation: stipple-dissolve 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes boot-reveal {
+  to {
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 
-body {
-  font:
-    16px / 1.5 system-ui,
-    sans-serif;
-  margin: 0;
+@keyframes app-snap-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-main {
-  max-width: 40rem;
-  margin: 0 auto;
-  padding: 1rem;
+@keyframes stipple-dissolve {
+  0% {
+    opacity: 0.92;
+    clip-path: inset(0 0 0 0);
+  }
+  50% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0;
+    clip-path: inset(100% 0 0 0);
+    visibility: hidden;
+  }
 }
 
-h1 {
-  font-size: 1.25rem;
-  margin: 0 0 1rem;
+@media (prefers-reduced-motion: reduce) {
+  .app.is-revealed {
+    animation: none;
+    opacity: 1;
+  }
+  .app.is-revealed::after {
+    display: none;
+  }
 }
 
-.label {
-  margin: 0;
-}
-
-.editor {
-  margin: 0.25rem 0 1rem;
-}
-
-/* The score as text, before the editor arrives. The box has the height the
-   editor has at the start, so the page does not jump. */
-.editor pre {
-  box-sizing: border-box;
-  min-height: calc(6 * 1.4em + 10px);
-  margin: 0;
-  padding: 4px 6px 4px 36px;
-  overflow: hidden;
-  font:
-    1rem / 1.4 ui-monospace,
-    monospace;
-  color: var(--editor-fg);
-  background: var(--editor-bg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1rem;
-  margin-bottom: 1rem;
+button,
+select,
+input {
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
 }
 
 button {
-  font: inherit;
-  min-width: 5rem;
-  padding: 0.4rem 1rem;
+  cursor: pointer;
+  padding: 0 5px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.hint {
-  margin: 0 0 1rem;
-  font-size: 0.875rem;
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
+
+/* ── Top 3 Pure Terminal Studio Rows ─────────────────────────────────────── */
+
+.studio-top {
+  background: var(--surface);
+  flex: 0 0 auto;
+  user-select: none;
+}
+
+.menu-row,
+.header-row,
+.scene-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 6px;
+  height: 22px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.menu-row {
+  border-bottom: 1px solid var(--rule);
+  overflow: visible;
+}
+
+.header-row {
+  overflow: hidden;
+}
+
+.scene-row {
+  background: var(--bg);
+  border-bottom: 1px solid var(--rule);
+}
+
+.menu-bar,
+.hdr-left,
+.hdr-right,
+.scene-tabs,
+.f1-left,
+.f1-right,
+.footer-row2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.menu-bar {
+  gap: 2px;
+}
+
+.menu-slot {
+  position: relative;
+}
+
+.menu-trigger {
+  padding: 1px 6px;
+  color: var(--fg);
+}
+
+.menu-trigger:hover,
+.menu-trigger.is-open {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.menu-mnemonic {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* ── Header Row ──────────────────────────────────────────────────────────── */
+
+.transport-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.transport-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 3px;
+}
+
+.transport-btn:hover:not(:disabled) {
+  background: var(--overlay);
+}
+
+.tui-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border: 1px solid var(--rule);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.tui-tag.is-play {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.transport-btn:hover:not(:disabled) .tui-tag.is-play {
+  background: var(--ok);
+  color: var(--accent-fg);
+}
+
+.tui-tag.is-stop {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.tui-tag.is-stop:hover:not(:disabled) {
+  background: var(--error);
+  color: var(--accent-fg);
+}
+
+.tui-tag.is-stop:disabled {
+  border-color: var(--rule);
+  color: var(--muted);
+}
+
+.pulse-dot {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.pulse-dot.is-beat {
+  color: var(--ok);
+}
+
+.pulse-dot.is-downbeat {
+  color: var(--warn);
+}
+
+.pulse-dot.is-broken {
+  color: var(--error);
+}
+
+.brand {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.state-word {
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.state-word.playing {
+  color: var(--ok);
+}
+
+.go-chip {
+  padding: 0 3px;
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.go-chip.is-ok {
+  color: var(--ok);
+}
+
+.go-chip.is-err {
+  color: var(--error);
+}
+
+.warn-chip {
+  padding: 0 3px;
+  color: var(--warn);
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.meta {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.hdr-tempo {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stats-btn {
+  padding: 0 3px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.stats-btn:hover {
+  color: var(--fg);
+}
+
+.scene-crumb {
+  padding: 0 3px;
+  color: var(--muted);
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.scene-crumb.is-dirty {
+  color: var(--warn);
+}
+
+/* ── Scene Strip ─────────────────────────────────────────────────────────── */
+
+.scene-tabs {
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 2px;
+  flex: 1 1 auto;
+}
+
+.scene-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 6px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.scene-tab:hover {
+  color: var(--fg);
+  background: var(--overlay);
+}
+
+.scene-tab.is-active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 700;
+}
+
+.scene-close {
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+  color: inherit;
   opacity: 0.75;
 }
 
-#error {
-  min-height: 1.5em;
-  margin: 0;
+.scene-close:hover {
+  opacity: 1;
+}
+
+.scene-add {
+  padding: 0 6px;
+  color: var(--muted);
+}
+
+.scene-add:hover {
+  color: var(--fg);
+}
+
+/* ── Inline TUI Slider Rail Bar (#sliders) ───────────────────────────────── */
+
+.sliders-bar,
+.find-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--rule);
+  flex: 0 0 auto;
+}
+
+.slider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.slider-name {
+  color: var(--muted);
+}
+
+.slider-val {
+  min-width: 3rem;
+  text-align: right;
   color: var(--accent);
 }
 
-#status {
-  margin: 0;
-  font:
-    0.875rem / 1.4 ui-monospace,
-    monospace;
+/* ── Main Workspace ──────────────────────────────────────────────────────── */
+
+.workspace {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
-/* The engine frame has no content. Its size stays above 0 and the frame stays
-   in the viewport, so the browser keeps running its animation frames. A frame
-   outside the viewport is throttled. */
+.main-split {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.split-root {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.preset-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.activity-rail {
+  width: 30px;
+  flex: 0 0 30px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 0;
+  background: var(--surface);
+  border-right: 1px solid var(--rule);
+  user-select: none;
+}
+
+.rail-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.rail-spacer {
+  flex: 1 1 auto;
+}
+
+.stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.viz-canvas {
+  width: 100%;
+  height: var(--viz-h, 96px);
+  flex: 0 0 auto;
+  display: block;
+  background: var(--bg);
+  border-bottom: 1px solid var(--rule);
+}
+
+.viz-canvas.viz-hidden {
+  display: none;
+}
+
+.editor {
+  flex: 1 1 auto;
+  min-height: 6rem;
+  overflow: hidden;
+}
+
+.stage-wrap.viz-backdrop {
+  background: var(--bg);
+}
+
+.stage-wrap.viz-backdrop .viz-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  opacity: 0.65;
+  background: transparent;
+  border: 0;
+  pointer-events: none;
+}
+
+.stage-wrap.viz-backdrop .editor {
+  position: relative;
+  z-index: 1;
+  --editor-bg: transparent;
+  --editor-gutter-bg: color-mix(in srgb, var(--bg) 58%, transparent);
+}
+
+.editor pre {
+  margin: 0;
+  padding: 6px 10px 6px 38px;
+  font: inherit;
+  color: var(--editor-fg);
+  background: var(--editor-bg);
+}
+
+.tui-x,
+.tui-btn {
+  padding: 0 4px;
+  color: var(--muted);
+}
+
+.tui-x:hover,
+.tui-btn:hover {
+  color: var(--fg);
+  background: var(--overlay);
+}
+
+.tui-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 700;
+}
+
+/* ── 2-Row Authentic Terminal Studio Footer ──────────────────────────────── */
+
+.studio-footer {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 2px 6px max(2px, env(safe-area-inset-bottom));
+  background: var(--surface);
+  border-top: 1px solid var(--rule);
+  flex: 0 0 auto;
+  font-size: 12px;
+  user-select: none;
+}
+
+.footer-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 1px;
+}
+
+.footer-row1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 16px;
+}
+
+.f1-left {
+  overflow: hidden;
+}
+
+.err-btn {
+  padding: 0;
+  color: var(--error);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.piano-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.piano-text {
+  padding: 0 4px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 700;
+}
+
+.vim-badge {
+  color: var(--accent);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.status-text {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orbit-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.orbit-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.orbit-idx {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.orbit-segs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.orbit-seg {
+  display: inline-block;
+  width: 3px;
+  height: 9px;
+  border-radius: 1px;
+  background: var(--rule);
+  opacity: 0.55;
+}
+
+.orbit-seg.is-on {
+  background: var(--ok);
+  opacity: 1;
+}
+
+.orbit-seg.is-high {
+  background: var(--warn);
+  opacity: 1;
+}
+
+.orbit-seg.is-peak {
+  background: var(--error);
+  opacity: 1;
+}
+
+.chip-link {
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.chip-link:hover {
+  color: var(--fg);
+}
+
+.chip-link.is-accent {
+  color: var(--accent);
+}
+
+.chip-link[aria-pressed="true"] {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.mini-scope {
+  width: 88px;
+  height: 28px;
+  align-self: center;
+  flex: 0 0 auto;
+  display: block;
+}
+
+.master-dock {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 1px;
+}
+
+.md-row1,
+.md-row2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.master-canvas {
+  width: 184px;
+  height: 13px;
+  display: block;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.master-db {
+  min-width: 42px;
+  text-align: right;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.master-lbl {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.md-num {
+  min-width: 54px;
+  text-align: right;
+}
+
+.md-num.is-clip {
+  color: var(--error);
+  font-weight: 700;
+}
+
+/* ── Toast, Drop Banner & Cross-Origin Engine Iframe ─────────────────────── */
+
+.toast {
+  position: fixed;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  padding: 2px 10px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.drop-banner {
+  position: absolute;
+  inset: 6px;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  border: 1px dashed var(--accent);
+  font-weight: 700;
+  pointer-events: none;
+}
+
 #engine {
+  border: 0;
+  background: transparent;
+}
+
+/* Sits invisibly over the header Play target before audio unlocks so iOS Safari taps directly into engine origin. */
+#engine.engine-cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 5;
+  opacity: 0;
+}
+
+/* Parked 2x2 frame inside viewport once audio is unlocked so rAF stays unthrottled. */
+#engine.engine-parked {
   position: fixed;
   width: 2px;
   height: 2px;
-  border: 0;
   right: 0;
   bottom: 0;
+  z-index: 1;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Visible TUI unlock strip when iOS suspends or interrupts audio after play started indirectly. */
+#engine.engine-banner {
+  position: fixed;
+  top: calc(66px + env(safe-area-inset-top));
+  left: 0;
+  width: 100%;
+  height: 28px;
+  z-index: 75;
+  opacity: 1;
+}
+
+/* ── Responsive Terminal Layout (Matches view/header.rs & view/footer.rs) ── */
+
+@media (max-width: 920px) {
+  .stats-btn,
+  .mini-scope,
+  .md-keys {
+    display: none;
+  }
+  .master-canvas {
+    width: 124px;
+  }
+}
+
+@media (max-width: 640px) {
+  .menu-row,
+  .header-row,
+  .scene-row {
+    padding: 0 4px;
+    gap: 4px;
+  }
+  .menu-trigger {
+    padding: 1px 4px;
+    font-size: 11px;
+  }
+  .state-word,
+  .scene-crumb,
+  .orbit-chips,
+  #midi-chip {
+    display: none;
+  }
+  .hdr-tempo {
+    font-size: 11px;
+  }
+  .master-canvas {
+    width: 82px;
+  }
+  .master-db {
+    min-width: 36px;
+    font-size: 11px;
+  }
+  .md-num {
+    min-width: 42px;
+    font-size: 11px;
+  }
+  .master-lbl {
+    font-size: 11px;
+  }
+  .main-split {
+    flex-direction: column;
+  }
+}
+
+@media (pointer: coarse) {
+  .editor {
+    --editor-font-size: 16px;
+  }
+}
+
+.app.is-zen .studio-top,
+.app.is-zen .studio-footer,
+.app.is-zen .sliders-bar,
+.app.is-zen .stage-wrap:not(.viz-backdrop) > .viz-canvas,
+.app.is-zen #viz-splitter,
+.app [hidden] {
+  display: none;
+}
+
+.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) {
+  display: flex;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+}
+
+.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .f1-right,
+.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .footer-row2,
+.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .mini-scope,
+.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .master-dock,
+.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .status-text {
+  display: none;
+}
+
+/* Mobile virtual keyboard open: dedicate viewport above keyboard to the code editor */
+@media (max-width: 760px), (pointer: coarse) {
+  html.is-kbd .menu-row,
+  html.is-kbd .scene-row,
+  html.is-kbd .activity-rail,
+  html.is-kbd .sliders-bar,
+  html.is-kbd .viz-canvas,
+  html.is-kbd .side-dock,
+  html.is-kbd .bottom-dock,
+  html.is-kbd .splitter,
+  html.is-kbd .studio-footer {
+    display: none;
+  }
+  html.is-kbd .studio-top {
+    flex: 0 0 auto;
+  }
+  html.is-kbd .workspace,
+  html.is-kbd .main-split,
+  html.is-kbd .split-root,
+  html.is-kbd .stage-wrap,
+  html.is-kbd .editor {
+    min-height: 0;
+    flex: 1 1 auto;
+  }
 }

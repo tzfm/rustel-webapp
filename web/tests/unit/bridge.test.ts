@@ -19,7 +19,10 @@ import {
   lockWrite,
   openBridge,
   P_COVERED,
+  P_CPS,
+  P_CYCLE,
   P_PLAYING,
+  P_SECOND,
   POSITION,
   POSITION_SEQ,
   POSITION_WORDS,
@@ -35,11 +38,19 @@ import {
   ringPending,
   ringPush,
   ringRelease,
+  SLOT_TAP_FLOATS,
+  SLOT_TAP_FRAMES,
+  SLOT_TAP_WRITE,
   STOP,
   setStop,
+  slotTapReadLatest,
+  TAP_FLOATS,
   TELEMETRY_SEQ,
   TURNS,
+  tapReadLatestStereo,
+  tapWriteQuantum,
   turnCount,
+  wordsFloat64,
   wordsValue,
   writePosition,
 } from "../../src/engine/bridge.ts";
@@ -180,13 +191,57 @@ test("the position and the turn count sit in a line of the Worker alone", () => 
   for (const other of [CONTROL_SEQ, RING_TAIL, STOP, RING_HEAD, QUANTA, TELEMETRY_SEQ]) {
     assert.notEqual(line(other), line(POSITION_SEQ));
   }
-  assert.equal(bridgeBytes(8), 80 * 4 + RING_SLOTS * 8);
+  assert.equal(bridgeBytes(8), (320 + TAP_FLOATS + SLOT_TAP_FLOATS) * 4 + RING_SLOTS * 8);
+});
+
+test("stereo master tap and per-slot visual taps round-trip across wrap", () => {
+  const bridge = open();
+  const q = new Float32Array(QUANTUM * 2);
+  for (let i = 0; i < QUANTUM; i += 1) {
+    q[i * 2] = 0.25 + i * 0.001;
+    q[i * 2 + 1] = -0.5 - i * 0.001;
+  }
+  tapWriteQuantum(bridge, q);
+  const mono = new Float32Array(QUANTUM);
+  const left = new Float32Array(QUANTUM);
+  const right = new Float32Array(QUANTUM);
+  tapReadLatestStereo(bridge, mono, left, right);
+  assert.ok(Math.abs(left[0] - 0.25) < 1e-6);
+  assert.ok(Math.abs(right[0] - -0.5) < 1e-6);
+  assert.ok(Math.abs(mono[0] - -0.125) < 1e-6);
+
+  const monoOnly = new Float32Array(QUANTUM);
+  tapReadLatestStereo(bridge, monoOnly);
+  assert.ok(Math.abs(monoOnly[0] - -0.125) < 1e-6);
+  assert.ok(Math.abs(monoOnly[QUANTUM - 1] - mono[QUANTUM - 1]) < 1e-6);
+
+  const slotIdx = 2;
+  const base = slotIdx * SLOT_TAP_FRAMES;
+  for (let i = 0; i < SLOT_TAP_FRAMES; i += 1) {
+    bridge.slotTap[base + i] = i * 0.01;
+  }
+  Atomics.store(bridge.words, SLOT_TAP_WRITE, SLOT_TAP_FRAMES + 10);
+  const out = new Float32Array(16);
+  slotTapReadLatest(bridge, slotIdx, out);
+  assert.ok(Math.abs(out[0] - (SLOT_TAP_FRAMES - 6) * 0.01) < 1e-5);
+  assert.ok(Math.abs(out[15] - 9 * 0.01) < 1e-5);
 });
 
 test("a 64 bit word of the position reads as a number", () => {
   const words = Int32Array.from([5, 2]);
   assert.equal(wordsValue(words, 0), 2 * 2 ** 32 + 5);
   assert.equal(wordsValue(Int32Array.from([-1, 0]), 0), 2 ** 32 - 1);
+});
+
+test("float64 clock anchors round-trip through position words", () => {
+  const words = new Int32Array(POSITION_WORDS);
+  const view = new DataView(words.buffer);
+  view.setFloat64(P_SECOND * 4, 12.75, true);
+  view.setFloat64(P_CYCLE * 4, 4.125, true);
+  view.setFloat64(P_CPS * 4, 140 / 4 / 60, true);
+  assert.equal(wordsFloat64(words, P_SECOND), 12.75);
+  assert.equal(wordsFloat64(words, P_CYCLE), 4.125);
+  assert.equal(wordsFloat64(words, P_CPS), 140 / 4 / 60);
 });
 
 test("the playing flag and the covered frame come from the position", () => {
@@ -258,21 +313,23 @@ test("a hand over waits for a publish in progress", async () => {
   const buffer = new SharedArrayBuffer(bridgeBytes(RECORD));
   const bridge = openBridge(buffer, RECORD);
   handOver(bridge, 0, 1);
-  // A thread enters for 3 ms, as a Worker does in the middle of a turn.
+  // A thread enters and holds the producer lock, as a Worker does mid-turn.
   const thread = new Worker(
     `const { workerData: { buffer, producer, flag } } = require("node:worker_threads");
      const words = new Int32Array(buffer);
      Atomics.compareExchange(words, producer, 1, 1 | 0x40000000);
      Atomics.store(words, flag, 1);
-     const until = Date.now() + 3;
-     while (Date.now() < until);
+     Atomics.wait(words, flag, 1);
+     Atomics.wait(words, flag, 2, 15);
+     Atomics.store(words, flag, 3);
      Atomics.compareExchange(words, producer, 1 | 0x40000000, 1);`,
     { eval: true, workerData: { buffer, producer: PRODUCER, flag: 63 } },
   );
   while (Atomics.load(bridge.words, 63) === 0);
-  const began = Date.now();
-  assert.equal(handOver(bridge, 1, 2), true);
-  assert.ok(Date.now() - began >= 1, "the hand over waited");
+  Atomics.store(bridge.words, 63, 2);
+  Atomics.notify(bridge.words, 63);
+  assert.equal(handOver(bridge, 1, 2, 200_000_000), true);
+  assert.equal(Atomics.load(bridge.words, 63), 3, "the hand over waited");
   assert.equal(enter(bridge, 1), false);
   await new Promise((resolve) => thread.once("exit", resolve));
 });

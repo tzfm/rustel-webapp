@@ -30,7 +30,7 @@ fn lookup_of(arg: &Arg) -> Result<PickLookup, String> {
         Arg::Object(members) => {
             let entries = members
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), reify_bridged(value)?)))
+                .map(|(key, value)| Ok((key.as_str().into(), reify_bridged(value)?)))
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(PickLookup::Object {
                 enumerable_len: entries.len(),
@@ -43,8 +43,8 @@ fn lookup_of(arg: &Arg) -> Result<PickLookup, String> {
                 .enumerate()
                 .map(|(index, character)| {
                     (
-                        index.to_string(),
-                        rustel_core::pure(Value::Str(character.to_string())),
+                        index.to_string().into(),
+                        rustel_core::pure(Value::Str(character.to_string().into())),
                     )
                 })
                 .collect::<Vec<_>>();

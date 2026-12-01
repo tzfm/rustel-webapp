@@ -1,35 +1,36 @@
 // Evaluates one score text for the Worker: transpile, run the body in the score
-// host, apply the tempo, give the pattern to the engine. A score which fails is
-// a refusal. The refusal is a value, so the Worker answers the refusal and the
-// sound goes on. The file looks up no global name, so Node runs the file in the
-// unit tests.
+// host, apply the tempo, give the pattern to the engine. Supports both Firefox
+// error metadata and Chrome V8 stack frames for source error locations.
 
-import type { Position } from "../protocol.ts";
+import type { Position, WidgetInfo } from "../protocol.ts";
 import type { PatternObject } from "./score/binding.ts";
+import type { SampleSpec } from "./score/names.ts";
 import { type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
 import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
 
 /** Lines the `Function` constructor puts before the body: `function anonymous(` and `) {`. */
 const FUNCTION_LINES = 2;
 
-/** What the evaluator asks of the engine. */
 export interface Player {
-  /** Sets the tempo. While playing, the tempo takes over after the lead of the engine. */
   setCps(cps: number, frame: number): void;
-  /** Makes the pattern behind a handle the playing pattern. Returns the message of a refusal, or null. */
   setScore(handle: number, frame: number): string | null;
 }
 
 export type Outcome =
-  | { ok: true }
-  /** The position is in the score text. A refusal has none when the browser gives none. */
+  | {
+      ok: true;
+      widgets: WidgetInfo[];
+      miniLocations: [number, number][];
+      cps?: number;
+      sampleSpecs: SampleSpec[];
+      transpiled: Transpiled;
+    }
   | { ok: false; error: string; position?: Position };
 
 export interface Parts {
-  transpiler: Transpiler;
+  transpiler: Transpiler | (() => Transpiler);
   host: ScoreHost;
   player: Player;
-  /** The audio frame of the next quantum. */
   frame: () => number;
 }
 
@@ -46,7 +47,6 @@ function messageOf(error: unknown): string {
   }
 }
 
-/** The place of a UTF-8 byte offset in a text. */
 export function placeOfByte(text: string, offset: number): Place {
   let line = 0;
   let column = 0;
@@ -66,7 +66,6 @@ export function placeOfByte(text: string, offset: number): Place {
   return { line, column };
 }
 
-/** The offset of a place in a text, or -1 when the text has no such place. */
 function offsetOf(text: string, place: Place): number {
   let start = 0;
   for (let line = 0; line < place.line; line += 1) {
@@ -83,36 +82,32 @@ function placeOf(text: string, offset: number): Place {
   return { line: before.split("\n").length - 1, column: offset - (before.lastIndexOf("\n") + 1) };
 }
 
-/**
- * The place in `output` of a place in `body`. The body is the output with the
- * final return added, so one run of text is new. A place inside the run moves
- * to the start of the run.
- */
 function outputPlace(transpiled: Transpiled, place: Place): Place | undefined {
   const { output, body } = transpiled;
   const added = body.length - output.length;
-  let start = 0;
-  while (start < output.length && output[start] === body[start]) start += 1;
-  if (added < 0 || body.slice(start + added) !== output.slice(start)) return undefined;
+  let start = output.length;
+  while (start > 0 && output[start - 1] === body[start - 1 + added]) start -= 1;
+  while (start < output.length && body[start] === " ") start += 1;
+  if (added < 0 || body.slice(0, start) !== output.slice(0, start)) return undefined;
   const offset = offsetOf(body, place);
   if (offset < 0) return undefined;
   return placeOf(output, offset < start ? offset : offset < start + added ? start : offset - added);
 }
 
-/** What Firefox adds to an error object. */
 interface Located {
   fileName?: unknown;
   lineNumber?: unknown;
   columnNumber?: unknown;
+  stack?: unknown;
 }
 
+/** Matches V8/Chromium dynamic Function frames: `    at ... (<anonymous>:line:col)` or `    at <anonymous>:line:col`. */
+const V8_FRAME = /^\s*at\s.*<anonymous>:(\d+):(\d+)/;
+
 /**
- * The place in the score text of an error from the score code, or undefined.
- * Firefox gives `fileName`, `lineNumber` and `columnNumber` on an error, both
- * numbers from 1, counted in the source of the `Function` which holds the
- * score. An error from the glue names another file and gets no place. The
- * mapping goes from the line of the `Function` to the line of the body, then
- * through the final return, then through the line map of the transpiler.
+ * The place in the score text of an error from score code, or undefined.
+ * Reads Firefox `fileName`/`lineNumber`/`columnNumber` first, then falls back
+ * to Chrome V8 `<anonymous>:line:col` stack frames.
  */
 export function errorPlace(
   error: unknown,
@@ -121,35 +116,57 @@ export function errorPlace(
 ): Place | undefined {
   let found: Located;
   try {
-    const { fileName, lineNumber, columnNumber } = error as Located;
-    found = { fileName, lineNumber, columnNumber };
+    const { fileName, lineNumber, columnNumber, stack } = error as Located;
+    found = { fileName, lineNumber, columnNumber, stack };
   } catch {
     return undefined;
   }
-  const { fileName, lineNumber, columnNumber } = found;
+  let rawLine: number | undefined;
+  let rawCol: number | undefined;
+
   if (
-    typeof fileName !== "string" ||
-    !fileName.endsWith("> Function") ||
-    typeof lineNumber !== "number" ||
-    typeof columnNumber !== "number"
+    typeof found.fileName === "string" &&
+    found.fileName.endsWith("> Function") &&
+    typeof found.lineNumber === "number" &&
+    typeof found.columnNumber === "number"
   ) {
+    rawLine = found.lineNumber;
+    rawCol = found.columnNumber;
+  } else if (typeof found.stack === "string") {
+    for (const line of found.stack.split("\n")) {
+      const m = V8_FRAME.exec(line);
+      if (m !== null) {
+        rawLine = Number(m[1]);
+        rawCol = Number(m[2]);
+        break;
+      }
+    }
+  }
+
+  if (rawLine === undefined || rawCol === undefined) {
     return undefined;
   }
-  const line = lineNumber - 1 - FUNCTION_LINES - WRAPPER_LINES;
-  const printed = outputPlace(transpiled, { line, column: columnNumber - 1 });
+  const line = rawLine - 1 - FUNCTION_LINES - WRAPPER_LINES;
+  const printed = outputPlace(transpiled, { line, column: Math.max(0, rawCol - 1) });
   return printed && transpiler.original(printed.line, printed.column);
 }
 
-/** Returns a function which evaluates score text. Two calls must not overlap. */
-export function createEvaluator(parts: Parts): (text: string) => Promise<Outcome> {
+export function createEvaluator(
+  parts: Parts,
+): (text: string, pre?: Transpiled) => Promise<Outcome> {
   const { transpiler, host, player, frame } = parts;
+  const getTp = () => (typeof transpiler === "function" ? transpiler() : transpiler);
 
-  return async function evaluate(text) {
+  return async function evaluate(text, pre) {
     let transpiled: Transpiled;
-    try {
-      transpiled = transpiler.run(text);
-    } catch (error) {
-      return refused(messageOf(error));
+    if (pre !== undefined) {
+      transpiled = pre;
+    } else {
+      try {
+        transpiled = getTp().run(text);
+      } catch (error) {
+        return refused(messageOf(error));
+      }
     }
     const [first] = transpiled.diagnostics;
     if (first !== undefined) {
@@ -163,14 +180,23 @@ export function createEvaluator(parts: Parts): (text: string) => Promise<Outcome
     try {
       pattern = await host.evaluate(transpiled.body, transpiled.awaits, transpiled.registrations);
     } catch (error) {
-      // An exception out of a wasm frame is no exception of the score.
       if (host.binding.poisoned()) throw error;
-      return refused(messageOf(error), errorPlace(error, transpiled, transpiler));
+      host.binding.endScore(false);
+      return refused(messageOf(error), pre ? undefined : errorPlace(error, transpiled, getTp()));
     }
 
-    const { cps } = host.names.effects;
+    const { cps, sampleSpecs } = host.names.effects;
     if (cps !== undefined) player.setCps(cps, frame());
     const failure = player.setScore(pattern.handle, frame());
-    return failure === null ? { ok: true } : refused(failure);
+    host.binding.endScore(failure === null);
+    if (failure !== null) return refused(failure);
+    return {
+      ok: true,
+      widgets: transpiled.widgets ?? [],
+      miniLocations: transpiled.mini_locations ?? [],
+      cps,
+      sampleSpecs: [...sampleSpecs],
+      transpiled,
+    };
   };
 }

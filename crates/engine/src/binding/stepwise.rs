@@ -38,7 +38,7 @@ fn tour_of(receiver: &Arg, many: &[Arg]) -> Result<Pattern, String> {
     let pattern = stepcat_args(&expanded)?;
     // A singleton `stepcat` keeps the absence of a step count.
     Ok(match receiver {
-        Arg::Pattern(source) if many.is_empty() && source.steps.is_none() => {
+        Arg::Pattern(source) if many.is_empty() && source.steps().is_none() => {
             pattern.with_steps(None)
         }
         _ => pattern,
@@ -61,7 +61,7 @@ fn tour_global(call: &Call) -> Result<Pattern, String> {
 fn with_steps(args: &[Arg]) -> Vec<Pattern> {
     args.iter()
         .filter_map(|arg| match arg {
-            Arg::Pattern(pattern) if pattern.steps.is_some() => Some(pattern.clone()),
+            Arg::Pattern(pattern) if pattern.steps().is_some() => Some(pattern.clone()),
             _ => None,
         })
         .collect()
@@ -74,7 +74,7 @@ fn zip(call: &Call) -> Result<Pattern, String> {
     let patterns = with_steps(call.args);
     if patterns
         .iter()
-        .any(|pattern| pattern.steps.is_some_and(|steps| steps.numer() == 0))
+        .any(|pattern| pattern.steps().is_some_and(|steps| steps.numer() == 0))
     {
         return Err("Division by Zero".into());
     }
@@ -92,7 +92,7 @@ fn refusal(operation: &'static str) -> Pattern {
 ///
 /// Source: `checked_polymeter_raw_fast`.
 fn paced(pattern: Pattern, factor: Fraction) -> Pattern {
-    let steps = pattern.steps;
+    let steps = pattern.steps();
     let refuse = || {
         mark_stepwise_refusal(QueryLimit::NativeFraction {
             operation: "polymeter",
@@ -132,9 +132,9 @@ fn polymeter(call: &Call) -> Result<Pattern, String> {
         return Ok(silence());
     };
     // The lcm starts with the last pattern, as the engine does.
-    let mut steps = last.steps.expect("a pattern with steps");
+    let mut steps = last.steps().expect("a pattern with steps");
     for pattern in rest {
-        let source = pattern.steps.expect("a pattern with steps");
+        let source = pattern.steps().expect("a pattern with steps");
         match steps.checked_lcm(source) {
             Some(next) => steps = next,
             None => return Ok(refusal("polymeter")),
@@ -145,7 +145,7 @@ fn polymeter(call: &Call) -> Result<Pattern, String> {
     }
     let mut lanes = Vec::with_capacity(patterns.len());
     for pattern in patterns {
-        let source = pattern.steps.expect("a pattern with steps");
+        let source = pattern.steps().expect("a pattern with steps");
         let Some(ratio) = steps.checked_div(source) else {
             return Ok(refusal("polymeter"));
         };
@@ -188,7 +188,7 @@ fn stepalt(call: &Call) -> Result<Pattern, String> {
     for cycle in 0..cycles {
         for group in &groups {
             let pattern = &group[cycle % group.len()];
-            if let Some(steps) = pattern.steps
+            if let Some(steps) = pattern.steps()
                 && steps > Fraction::ZERO
             {
                 let Some(next) = total.checked_add(steps) else {
@@ -208,7 +208,7 @@ fn stepalt(call: &Call) -> Result<Pattern, String> {
     let mut begin = Fraction::ZERO;
     let mut compressed = Vec::with_capacity(items.len());
     for item in items {
-        let steps = item.steps.expect("a retained item has steps");
+        let steps = item.steps().expect("a retained item has steps");
         let planned = (|| {
             let end = begin.checked_add(steps)?;
             let from = begin.checked_div(total)?;

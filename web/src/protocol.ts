@@ -1,33 +1,133 @@
-// The messages between the app page and the engine frame, and the handle of
-// the app page for scripted runs. Both sides import this file. The page never
-// sends the SharedArrayBuffer, since a buffer does not cross into a frame on
-// another site.
+// Messages between the app page and the engine frame, plus the scripted bench handle.
 
-/** A place in the score text. Both numbers count from 1, the column in UTF-16 code units. */
+/** A place in the score text. Both numbers count from 1, column in UTF-16 code units. */
 export interface Position {
   line: number;
   column: number;
 }
 
-/** App page to frame. Each message carries an id, and the frame answers the id.
- * The text is a score: the JavaScript of the pattern language. */
+/** A slider or inline visual widget reported by the transpiler. */
+export interface WidgetInfo {
+  id: string;
+  widget_type: string;
+  from: number;
+  to: number;
+  call_from: number;
+  call_to: number;
+  index: number;
+  visual_slot: number | null;
+  value: string | null;
+  min: number | null;
+  max: number | null;
+  step: number | null;
+  label: string | null;
+  options: Record<string, unknown> | null;
+  frequency?: boolean;
+}
+
+export interface MidiTrace {
+  ch: number;
+  v: number;
+  p?: string;
+  n?: number;
+  ccn?: number;
+  ccv?: number;
+}
+
+/** Compact scheduled hap trace from the engine Worker. */
+export interface TraceEvent {
+  /** Onset frame on the audio clock. */
+  f: number;
+  /** Duration in frames. */
+  d: number;
+  /** Generation. */
+  g: number;
+  /** MIDI note number (may be fractional for microtonal). */
+  n?: number;
+  /** Sound name. */
+  s?: string;
+  /** Color string. */
+  c?: string;
+  /** Display label. */
+  l?: string;
+  /** Gain / amplitude. */
+  a?: number;
+  /** UI visuals bitmask low 32 bits. */
+  v?: number;
+  /** UI visuals bitmask high 32 bits. */
+  vh?: number;
+  /** Flat source UTF-8 byte ranges `[from0, to0, from1, to1, ...]`. */
+  x?: number[];
+  /** `.log()` text if present. */
+  log?: string;
+  /** `.midi()` payload if present. */
+  m?: MidiTrace;
+}
+
+export interface SampleCatalogEntry {
+  name: string;
+  count: number;
+  kind: "local" | "sample" | "gm";
+}
+
+/** App page to frame. Each request carries an id. */
 export type ToFrame =
   | { type: "play"; id: number; text: string }
   | { type: "set"; id: number; text: string }
   | { type: "stop"; id: number }
-  | { type: "allocations"; id: number };
+  | { type: "allocations"; id: number }
+  | { type: "slider"; id: number; sliderId: string; value: number }
+  | {
+      type: "mixer";
+      id: number;
+      master: number;
+      orbits: number[];
+      limitFlags?: number;
+      limitCeiling?: number;
+    }
+  | { type: "visuals"; id: number; maskLo: number; maskHi: number; tap: boolean; stereo?: boolean }
+  | {
+      type: "lane";
+      id: number;
+      action: "mute" | "solo" | "transpose" | "clear";
+      lane?: number;
+      value?: number;
+    }
+  | { type: "midiCc"; id: number; channel: number; cc: number; value: number }
+  | {
+      type: "audition";
+      id: number;
+      sound: string;
+      variant?: number;
+      notes?: number[];
+      stepMs?: number;
+      durationMs?: number;
+      gain?: number;
+      choke?: boolean;
+    }
+  | { type: "auditionStop"; id: number }
+  | { type: "auditionGain"; id: number; gain: number }
+  | { type: "getSampleCatalog"; id: number }
+  | {
+      type: "uploadSample";
+      id: number;
+      sound: string;
+      variant: number;
+      name: string;
+      bytes: ArrayBuffer;
+    }
+  | { type: "clearSamples"; id: number }
+  | { type: "exportWav"; id: number; text: string; seconds: number };
 
-/** One snapshot of the engine, sent once for each animation frame. */
+/** One snapshot of the engine, sent once per animation frame. */
 export interface Telemetry {
   type: "telemetry";
-  /** The frame reports `crossOriginIsolated`. */
   isolated: boolean;
-  /** State of the AudioContext. */
   audio: string;
   sampleRate: number;
-  /** Frames rendered: quanta times 128. */
   frame: number;
-  /** Low 32 bits of the generation the renderer plays. */
+  playing?: boolean;
+  cycle?: number | null;
   generation: number;
   accepted: number;
   stale: number;
@@ -36,31 +136,36 @@ export interface Telemetry {
   ringRefused: number;
   roleConflicts: number;
   flushed: number;
-  /** Highest absolute sample of the last blocks, 0 to 1. */
   peak: number;
-  /** Frames the event ring covers past the audio frame, from the position of
-   * the engine. 0 while the engine does not play. */
+  peakL?: number;
+  peakR?: number;
+  lufs?: number;
+  auditionPeak?: number;
+  /** Master limiter gain reduction in dB (>= 0). */
+  limitGr?: number;
   ahead: number;
+  orbitPeaks?: number[];
+  audioTap?: Float32Array;
+  audioTapL?: Float32Array;
+  audioTapR?: Float32Array;
+  slotTaps?: Record<number, Float32Array>;
+  sampleBytes?: number;
+  reverbBytes?: number;
+  dspLoad?: number;
+  dspPeakLoad?: number;
+  dspMemBytes?: number;
 }
 
-/** Why the engine ended its Worker. */
 export type Reason = "hang" | "trap" | "death";
 
-/** A score stopped the Worker. The engine ended the Worker and promoted the
- * standby, and the sound goes on when `kept` is true. */
 export interface Recovered {
   type: "recovered";
   reason: Reason;
-  /** True when a score plays on after the recovery. */
   kept: boolean;
-  /** Milliseconds from the last turn of the old Worker to the decision to end
-   * the Worker. 0 for a trap or a death. */
   detectMs: number;
-  /** Milliseconds from the decision to the first turn of the new Worker. */
   promoteMs: number;
 }
 
-/** The line the page shows after a recovery. */
 export function recoveryText(reason: Reason, kept: boolean): string {
   const cause = {
     hang: "did not end",
@@ -70,33 +175,51 @@ export function recoveryText(reason: Reason, kept: boolean): string {
   return `A score ${cause}. ${kept ? "The earlier score plays on." : "No score plays."}`;
 }
 
+export interface SampleStatusEvent {
+  type: "sampleStatus";
+  sound: string;
+  variant: number;
+  state: "loading" | "ready" | "failed" | "evicted";
+  detail?: string;
+}
+
 /** Frame to app page. */
 export type FromFrame =
-  | { type: "done"; id: number; generation: number }
-  /** The engine refused the message. The position is in the score text, when the refusal has one. */
+  | {
+      type: "done";
+      id: number;
+      generation: number;
+      widgets?: WidgetInfo[];
+      miniLocations?: [number, number][];
+      cps?: number;
+    }
   | { type: "failed"; id: number; error: string; position?: Position }
   | { type: "allocations"; id: number; count: number }
+  | { type: "traces"; events: TraceEvent[] }
+  | SampleStatusEvent
+  | { type: "sampleCatalog"; id: number; items: SampleCatalogEntry[] }
+  | {
+      type: "sampleWaveform";
+      sound: string;
+      variant: number;
+      peaks: number[];
+      durationSecs: number;
+    }
+  | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
+  | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  | { type: "audioGesture"; state: string; tapped?: boolean }
   | Recovered
-  /** The engine cannot run. The page stops. */
   | { type: "fatal"; error: string }
   | Telemetry;
 
-/** The error of a refused message. The position is set when the answer has one. */
 export type Refusal = Error & { position?: Position };
 
-/** The handle of the app page for scripted runs: `window.__rustelBench`. */
 export interface Bench {
-  /** Puts the score text in the editor and sets the score. Resolves with the
-   * generation, or rejects with the refusal. */
   evaluate(text: string): Promise<number>;
-  /** Plays the text of the editor, or puts the text in the editor first. */
   play(text?: string): Promise<void>;
   stop(): Promise<void>;
-  /** The latest telemetry object, or null before the engine runs. */
   telemetry(): Telemetry | null;
-  /** The latest recovery, or null when none happened. */
   recovery(): Recovered | null;
-  /** Resolves with the count of allocations the renderer made while rendering. */
   allocations(): Promise<number>;
 }
 

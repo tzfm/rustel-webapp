@@ -1,0 +1,622 @@
+// CSP-safe lazy WebGL2 Hydra audio-reactive shader synthesizer (0 first-load bytes).
+// Zero eval / zero new Function: parses Hydra-style method chains (`osc().kaleid().color().out()`)
+// into typed shader uniforms driven at 60 FPS by live 4-band audio FFT + peak + cycle.
+// Gracefully falls back to Canvas 2D rendering if WebGL2 is unavailable.
+
+export type HydraPresetId = "kaleid" | "plasma" | "voronoi" | "tunnel" | "waves" | "score";
+
+export interface HydraUniformState {
+  preset: number;
+  oscFreq: number;
+  oscSync: number;
+  oscOffset: number;
+  kaleid: number;
+  rotate: number;
+  scale: number;
+  colorR: number;
+  colorG: number;
+  colorB: number;
+  noiseScale: number;
+  voronoiScale: number;
+  modulate: number;
+  pixelate: number;
+  invert: number;
+  contrast: number;
+  saturate: number;
+}
+
+const PRESET_MAP: Record<HydraPresetId, number> = {
+  kaleid: 0,
+  plasma: 1,
+  voronoi: 2,
+  tunnel: 3,
+  waves: 4,
+  score: 5,
+};
+
+export const HYDRA_PRESETS: readonly [HydraPresetId, string][] = [
+  ["kaleid", "kaleid"],
+  ["plasma", "plasma"],
+  ["voronoi", "voronoi"],
+  ["tunnel", "tunnel"],
+  ["waves", "waves"],
+  ["score", "score"],
+];
+
+function defaultUniforms(): HydraUniformState {
+  return {
+    preset: 0,
+    oscFreq: 14,
+    oscSync: 0.12,
+    oscOffset: 0.8,
+    kaleid: 5,
+    rotate: 0.18,
+    scale: 1.0,
+    colorR: 0.45,
+    colorG: 0.92,
+    colorB: 1.05,
+    noiseScale: 3.5,
+    voronoiScale: 6.0,
+    modulate: 0.28,
+    pixelate: 0,
+    invert: 0,
+    contrast: 1.12,
+    saturate: 1.15,
+  };
+}
+
+function stripCommentsAndStrings(src: string): string {
+  return src.replace(
+    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`/g,
+    " ",
+  );
+}
+
+function extractCallArgs(code: string, headRe: RegExp): string | null {
+  const m = headRe.exec(code);
+  if (!m) return null;
+  let depth = 1;
+  let i = (m.index ?? 0) + m[0].length;
+  const start = i;
+  while (i < code.length && depth > 0) {
+    const ch = code.charCodeAt(i);
+    if (ch === 40) depth += 1;
+    else if (ch === 41) {
+      depth -= 1;
+      if (depth === 0) return code.slice(start, i);
+    }
+    i += 1;
+  }
+  return code.slice(start, i);
+}
+
+/** Parses Strudel/Hydra source chains safely without eval into uniform parameters. */
+export function parseHydraFromScore(source: string): {
+  hasHydra: boolean;
+  state: HydraUniformState;
+} {
+  const s = defaultUniforms();
+  const code = stripCommentsAndStrings(source);
+  const hasHydra =
+    /\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code) &&
+    /\.out\s*\(/.test(code);
+  if (!hasHydra) return { hasHydra: false, state: s };
+
+  s.preset = 5;
+  const nums = (headRe: RegExp): number[] | null => {
+    const raw = extractCallArgs(code, headRe);
+    if (raw === null) return null;
+    const out: number[] = [];
+    let depth = 0;
+    let tok = "";
+    for (let i = 0; i <= raw.length; i += 1) {
+      const ch = i < raw.length ? raw[i] : ",";
+      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+      else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      if (ch === "," && depth === 0) {
+        const numMatch = /-?(?:\d+\.?\d*|\.\d+)/.exec(tok);
+        if (numMatch) {
+          const n = Number.parseFloat(numMatch[0]);
+          if (Number.isFinite(n)) out.push(n);
+        }
+        tok = "";
+      } else {
+        tok += ch;
+      }
+    }
+    return out;
+  };
+
+  const osc = nums(/\bosc\s*\(/);
+  if (osc) {
+    if (osc[0] !== undefined) s.oscFreq = Math.max(1, Math.min(80, osc[0]));
+    if (osc[1] !== undefined) s.oscSync = Math.max(-4, Math.min(4, osc[1]));
+    if (osc[2] !== undefined) s.oscOffset = Math.max(0, Math.min(4, osc[2]));
+  }
+  const kaleid = nums(/\.kaleid\s*\(/);
+  if (kaleid?.[0] !== undefined) s.kaleid = Math.max(0, Math.min(24, kaleid[0]));
+  else s.kaleid = 0;
+
+  const rot = nums(/\.rotate\s*\(/);
+  if (rot?.[0] !== undefined) s.rotate = Math.max(-6, Math.min(6, rot[0]));
+  else s.rotate = 0.08;
+
+  const sc = nums(/\.scale\s*\(/);
+  if (sc?.[0] !== undefined) s.scale = Math.max(0.15, Math.min(8, sc[0]));
+
+  const col = nums(/\.color\s*\(/);
+  if (col) {
+    if (col[0] !== undefined) s.colorR = Math.max(0, Math.min(2.5, col[0]));
+    if (col[1] !== undefined) s.colorG = Math.max(0, Math.min(2.5, col[1]));
+    if (col[2] !== undefined) s.colorB = Math.max(0, Math.min(2.5, col[2]));
+  }
+  const ns = nums(/\bnoise\s*\(/);
+  if (ns?.[0] !== undefined) s.noiseScale = Math.max(0.5, Math.min(30, ns[0]));
+
+  const vor = nums(/\bvoronoi\s*\(/);
+  if (vor?.[0] !== undefined) s.voronoiScale = Math.max(1, Math.min(30, vor[0]));
+
+  const mod = nums(/\.modulate(?:Kaleid|Rotate|Scale)?\s*\(/);
+  if (mod)
+    s.modulate =
+      mod[1] !== undefined
+        ? Math.max(0, Math.min(2, mod[1]))
+        : mod[0] !== undefined
+          ? Math.max(0, Math.min(2, mod[0]))
+          : 0.35;
+
+  const pix = nums(/\.pixelate\s*\(/);
+  if (pix?.[0] !== undefined) s.pixelate = Math.max(4, Math.min(256, pix[0]));
+
+  if (/\.invert\s*\(/.test(code)) s.invert = 1;
+  const ct = nums(/\.contrast\s*\(/);
+  if (ct?.[0] !== undefined) s.contrast = Math.max(0.2, Math.min(4, ct[0]));
+  const sat = nums(/\.saturate\s*\(/);
+  if (sat?.[0] !== undefined) s.saturate = Math.max(0, Math.min(4, sat[0]));
+
+  return { hasHydra: true, state: s };
+}
+
+const VERT_SRC = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+
+uniform vec2 u_res;
+uniform float u_time;
+uniform vec4 u_fft;
+uniform float u_peak;
+uniform int u_preset;
+uniform vec4 u_osc;     // freq, sync, offset, kaleid
+uniform vec4 u_xform;   // rotate, scale, modulate, pixelate
+uniform vec4 u_color;   // r, g, b, invert
+uniform vec4 u_extra;   // noiseScale, voronoiScale, contrast, saturate
+
+vec2 hash2(vec2 p) {
+  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+  return fract(sin(p) * 43758.5453123);
+}
+
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453);
+  float b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
+  float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+  float d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float voronoi(vec2 x, float t) {
+  vec2 n = floor(x);
+  vec2 f = fract(x);
+  float md = 8.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 o = hash2(n + g);
+      o = 0.5 + 0.45 * sin(t + 6.2831 * o);
+      vec2 r = g + o - f;
+      float d = dot(r, r);
+      md = min(md, d);
+    }
+  }
+  return sqrt(md);
+}
+
+vec2 kaleidUv(vec2 p, float sides) {
+  if (sides < 1.5) return p;
+  float r = length(p);
+  float a = atan(p.y, p.x);
+  float seg = 6.2831853 / sides;
+  a = mod(a, seg);
+  a = abs(a - seg * 0.5);
+  return vec2(cos(a), sin(a)) * r;
+}
+
+vec2 rot2(vec2 p, float a) {
+  float c = cos(a), s = sin(a);
+  return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+void main() {
+  vec2 uv = v_uv;
+  if (u_xform.w > 2.0) {
+    uv = floor(uv * u_xform.w) / u_xform.w;
+  }
+  vec2 p = (uv - 0.5) * vec2(u_res.x / max(1.0, u_res.y), 1.0);
+  float t = u_time;
+  float bass = u_fft.x;
+  float lowMid = u_fft.y;
+  float hiMid = u_fft.z;
+  float treble = u_fft.w;
+
+  vec3 col = vec3(0.0);
+
+  if (u_preset == 0) {
+    // Audio Kaleid
+    vec2 k = kaleidUv(rot2(p, t * 0.2 + bass * 0.4), 6.0);
+    float n = vnoise(k * 3.5 + t * 0.4);
+    float w = k.x * (12.0 + bass * 10.0) + n * (2.5 + lowMid * 3.0) - t * 2.2;
+    col = 0.5 + 0.5 * cos(vec3(w, w + 1.1 + hiMid, w + 2.3 + treble * 1.4));
+    col *= vec3(0.38, 0.92, 1.08) * (0.65 + u_peak * 0.65);
+  } else if (u_preset == 1) {
+    // Neon Plasma
+    vec2 q = rot2(p, t * 0.14);
+    float v = sin(q.x * 7.0 + t * 1.5) + sin(q.y * 6.0 - t * 1.2);
+    v += sin((q.x + q.y) * 5.0 + t * 1.8 + bass * 2.5);
+    v += sin(length(q) * (10.0 + lowMid * 8.0) - t * 2.4);
+    col = 0.5 + 0.5 * sin(vec3(v * 0.9, v * 0.9 + 2.1, v * 0.9 + 4.2));
+    col *= 0.72 + hiMid * 0.5;
+  } else if (u_preset == 2) {
+    // Voronoi Pulse
+    vec2 q = rot2(p * (3.8 + bass * 1.6), t * 0.12);
+    float d = voronoi(q, t * 1.1 + lowMid * 2.0);
+    float edge = smoothstep(0.04, 0.22, d);
+    vec3 glow = mix(vec3(0.35, 0.88, 0.96), vec3(0.84, 0.45, 0.98), d + treble * 0.4);
+    col = glow * (1.15 - edge * 0.72) * (0.7 + u_peak * 0.55);
+  } else if (u_preset == 3) {
+    // Tunnel Warp
+    float r = max(0.05, length(p));
+    float a = atan(p.y, p.x);
+    float z = 0.65 / r + t * (1.3 + bass * 0.9);
+    float stripes = 0.5 + 0.5 * sin(z * 10.0 + sin(a * 6.0 + t));
+    float spokes = 0.5 + 0.5 * cos(a * 8.0 - t * 1.4 + lowMid * 3.0);
+    col = mix(vec3(0.10, 0.14, 0.24), vec3(0.34, 0.84, 0.94), stripes * spokes);
+    col += vec3(0.95, 0.45, 0.75) * pow(stripes, 4.0) * (0.3 + hiMid * 0.8);
+    col *= smoothstep(0.03, 0.22, r);
+  } else if (u_preset == 4) {
+    // Feedback Waves
+    vec2 q = p;
+    for (int i = 0; i < 4; i++) {
+      float fi = float(i + 1);
+      q.x += (0.28 / fi) * sin(fi * 3.0 * q.y + t * (0.9 + 0.2 * fi) + bass * 2.0);
+      q.y += (0.28 / fi) * cos(fi * 3.0 * q.x - t * (0.8 + 0.15 * fi) + lowMid * 2.0);
+    }
+    col = 0.5 + 0.5 * cos(vec3(q.x * 3.2, q.y * 3.2 + 1.4, (q.x + q.y) * 2.5 + 2.8));
+    col *= 0.68 + treble * 0.5 + u_peak * 0.35;
+  } else {
+    // Score-parsed Hydra chain
+    vec2 q = rot2(p * u_xform.y, t * u_xform.x + bass * 0.35);
+    q = kaleidUv(q, u_osc.w);
+    float n = vnoise(q * u_extra.x + vec2(t * 0.35, -t * 0.25));
+    float v = voronoi(q * u_extra.y, t * 0.9);
+    q += (n - 0.5) * u_xform.z * (1.0 + lowMid * 1.4);
+    float ph = q.x * (u_osc.x + bass * 6.0) - t * u_osc.y * 8.0 + v * u_xform.z * 2.0;
+    col = vec3(
+      0.5 + 0.5 * sin(ph),
+      0.5 + 0.5 * sin(ph + u_osc.z * 2.09),
+      0.5 + 0.5 * sin(ph + u_osc.z * 4.18)
+    );
+    col *= u_color.rgb * (0.72 + u_peak * 0.45);
+    if (u_color.a > 0.5) col = 1.0 - col;
+  }
+
+  // Contrast & saturation
+  col = (col - 0.5) * u_extra.z + 0.5;
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));
+  col = mix(vec3(luma), col, u_extra.w);
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {
+  const sh = gl.createShader(type);
+  if (!sh) return null;
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    gl.deleteShader(sh);
+    return null;
+  }
+  return sh;
+}
+
+export class HydraEngine {
+  private readonly canvas: HTMLCanvasElement;
+  private gl: WebGL2RenderingContext | null = null;
+  private ctx2d: CanvasRenderingContext2D | null = null;
+  private program: WebGLProgram | null = null;
+  private vao: WebGLVertexArrayObject | null = null;
+  private vbo: WebGLBuffer | null = null;
+  private locs: Record<string, WebGLUniformLocation | null> = {};
+  private preset: HydraPresetId = "kaleid";
+  private state: HydraUniformState = defaultUniforms();
+  private uniformsDirty = true;
+  private lastPw = 0;
+  private lastPh = 0;
+  private readonly fft = new Float32Array(4);
+  private startMs = performance.now();
+  private cachedW = 0;
+  private cachedH = 0;
+  private ro: ResizeObserver | null = null;
+  private contextLost = false;
+  private readonly onContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.gl = null;
+    this.program = null;
+    this.vao = null;
+    this.vbo = null;
+  };
+  private readonly onContextRestored = (): void => {
+    this.contextLost = false;
+    this.initContext();
+  };
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    this.cachedW = canvas.clientWidth;
+    this.cachedH = canvas.clientHeight;
+    if (typeof ResizeObserver !== "undefined") {
+      this.ro = new ResizeObserver((entries) => {
+        const cr = entries[0]?.contentRect;
+        if (cr) {
+          this.cachedW = Math.round(cr.width);
+          this.cachedH = Math.round(cr.height);
+        }
+      });
+      this.ro.observe(canvas);
+    }
+    canvas.addEventListener("webglcontextlost", this.onContextLost);
+    canvas.addEventListener("webglcontextrestored", this.onContextRestored);
+    this.initContext();
+  }
+
+  private initContext(): void {
+    try {
+      const gl = this.canvas.getContext("webgl2", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        powerPreference: "low-power",
+      });
+      if (gl) {
+        const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+        const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+        if (vs && fs) {
+          const prog = gl.createProgram();
+          if (prog) {
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.linkProgram(prog);
+            if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+              gl.deleteShader(vs);
+              gl.deleteShader(fs);
+              const vao = gl.createVertexArray();
+              const buf = gl.createBuffer();
+              gl.bindVertexArray(vao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+                gl.STATIC_DRAW,
+              );
+              const aPos = gl.getAttribLocation(prog, "a_pos");
+              gl.enableVertexAttribArray(aPos);
+              gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+              gl.useProgram(prog);
+              this.gl = gl;
+              this.program = prog;
+              this.vao = vao;
+              this.vbo = buf;
+              this.uniformsDirty = true;
+              this.lastPw = 0;
+              this.lastPh = 0;
+              for (const name of [
+                "u_res",
+                "u_time",
+                "u_fft",
+                "u_peak",
+                "u_preset",
+                "u_osc",
+                "u_xform",
+                "u_color",
+                "u_extra",
+              ]) {
+                this.locs[name] = gl.getUniformLocation(prog, name);
+              }
+              return;
+            }
+            gl.deleteProgram(prog);
+          }
+          gl.deleteShader(vs);
+          gl.deleteShader(fs);
+        }
+      }
+    } catch {
+      // Fall back to Canvas 2D renderer.
+    }
+    this.ctx2d = this.canvas.getContext("2d");
+  }
+
+  getPreset(): HydraPresetId {
+    return this.preset;
+  }
+
+  setPreset(preset: HydraPresetId): void {
+    this.preset = preset;
+    this.state.preset = PRESET_MAP[preset];
+    this.uniformsDirty = true;
+  }
+
+  syncScore(source: string): boolean {
+    const parsed = parseHydraFromScore(source);
+    if (parsed.hasHydra) {
+      this.state = parsed.state;
+      this.preset = "score";
+      this.uniformsDirty = true;
+      return true;
+    }
+    if (this.preset === "score") {
+      this.state = defaultUniforms();
+      this.preset = "kaleid";
+      this.uniformsDirty = true;
+    }
+    return false;
+  }
+
+  private updateAudioBands(audioTap?: Float32Array): number {
+    if (!audioTap || audioTap.length < 32) {
+      for (let i = 0; i < 4; i += 1) this.fft[i] *= 0.88;
+      return 0;
+    }
+    // Fast 4-band energy estimate via zero-crossing / diff filters (0 allocations!)
+    const n = Math.min(audioTap.length, 256);
+    let lp = 0;
+    let eSub = 0;
+    let eLow = 0;
+    let eMid = 0;
+    let eHi = 0;
+    let peak = 0;
+    let prev = audioTap[0];
+    let prevDiff = 0;
+    for (let i = 0; i < n; i += 1) {
+      const s = audioTap[i];
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+      lp = lp * 0.92 + s * 0.08;
+      const diff = s - prev;
+      const diff2 = diff - prevDiff;
+      prev = s;
+      prevDiff = diff;
+      eSub += lp * lp;
+      eLow += (s - lp) * (s - lp);
+      eMid += diff * diff;
+      eHi += diff2 * diff2;
+    }
+    const inv = 1 / n;
+    const raw0 = Math.min(1, Math.sqrt(eSub * inv) * 4.5);
+    const raw1 = Math.min(1, Math.sqrt(eLow * inv) * 3.2);
+    const raw2 = Math.min(1, Math.sqrt(eMid * inv) * 2.8);
+    const raw3 = Math.min(1, Math.sqrt(eHi * inv) * 2.2);
+    this.fft[0] = Math.max(raw0, this.fft[0] * 0.85);
+    this.fft[1] = Math.max(raw1, this.fft[1] * 0.85);
+    this.fft[2] = Math.max(raw2, this.fft[2] * 0.85);
+    this.fft[3] = Math.max(raw3, this.fft[3] * 0.85);
+    return peak;
+  }
+
+  render(audioTap?: Float32Array): void {
+    if (this.cachedW <= 0 || this.cachedH <= 0) {
+      this.cachedW = this.canvas.clientWidth;
+      this.cachedH = this.canvas.clientHeight;
+    }
+    const w = this.cachedW;
+    const h = this.cachedH;
+    if (w <= 0 || h <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+    const peak = this.updateAudioBands(audioTap);
+    const t = (performance.now() - this.startMs) * 0.001;
+
+    if (!this.contextLost && this.gl && this.program && this.vao && !this.gl.isContextLost()) {
+      const gl = this.gl;
+      if (pw !== this.lastPw || ph !== this.lastPh) {
+        this.lastPw = pw;
+        this.lastPh = ph;
+        gl.viewport(0, 0, pw, ph);
+        gl.uniform2f(this.locs.u_res, pw, ph);
+      }
+      if (this.uniformsDirty) {
+        const st = this.state;
+        gl.uniform1i(this.locs.u_preset, PRESET_MAP[this.preset]);
+        gl.uniform4f(this.locs.u_osc, st.oscFreq, st.oscSync, st.oscOffset, st.kaleid);
+        gl.uniform4f(this.locs.u_xform, st.rotate, st.scale, st.modulate, st.pixelate);
+        gl.uniform4f(this.locs.u_color, st.colorR, st.colorG, st.colorB, st.invert);
+        gl.uniform4f(this.locs.u_extra, st.noiseScale, st.voronoiScale, st.contrast, st.saturate);
+        this.uniformsDirty = false;
+      }
+      gl.uniform1f(this.locs.u_time, t);
+      gl.uniform4f(this.locs.u_fft, this.fft[0], this.fft[1], this.fft[2], this.fft[3]);
+      gl.uniform1f(this.locs.u_peak, peak);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
+    // Canvas 2D graceful fallback when WebGL2 is disabled
+    const ctx = this.ctx2d;
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const grd = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.5,
+      4,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.65,
+    );
+    const hue = (t * 42 + this.fft[0] * 120) % 360;
+    grd.addColorStop(0, `hsl(${hue}, 82%, ${38 + peak * 26}%)`);
+    grd.addColorStop(0.55, `hsl(${(hue + 65) % 360}, 70%, 24%)`);
+    grd.addColorStop(1, "#0d1117");
+    ctx.fillStyle = grd;
+    ctx.fillRect(0, 0, w, h);
+    const rings = 7;
+    ctx.lineWidth = 2;
+    for (let i = 0; i < rings; i += 1) {
+      const r = ((i + ((t * 0.6) % 1)) / rings) * Math.min(w, h) * 0.55;
+      ctx.strokeStyle = `hsla(${(hue + i * 32) % 360}, 85%, 64%, 0.5)`;
+      ctx.beginPath();
+      ctx.arc(w * 0.5, h * 0.5, r * (1 + this.fft[i & 3] * 0.35), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  destroy(): void {
+    this.ro?.disconnect();
+    this.ro = null;
+    this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
+    this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
+    if (this.gl) {
+      if (this.vbo) {
+        this.gl.deleteBuffer(this.vbo);
+        this.vbo = null;
+      }
+      if (this.vao) {
+        this.gl.deleteVertexArray(this.vao);
+        this.vao = null;
+      }
+      if (this.program) {
+        this.gl.deleteProgram(this.program);
+        this.program = null;
+      }
+    }
+    this.gl = null;
+    this.ctx2d = null;
+  }
+}

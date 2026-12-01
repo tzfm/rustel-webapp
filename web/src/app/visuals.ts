@@ -1,0 +1,1368 @@
+// Pure Canvas 2D HiDPI visualizers and active mini-notation highlight tracker.
+// Modes: pianoroll, punchcard, scope, spectrum (pure radix-2 FFT), spiral,
+// pitchwheel, wordfall, and off. Zero external libraries, zero DOM mutations per frame.
+
+import type { TraceEvent } from "../protocol.ts";
+import type { HighlightSpan } from "./editor.ts";
+import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
+
+export type VisualMode =
+  | "pianoroll"
+  | "punchcard"
+  | "scope"
+  | "spectrum"
+  | "vectorscope"
+  | "spiral"
+  | "pitchwheel"
+  | "wordfall"
+  | "events"
+  | "hydra"
+  | "off";
+
+export function hasVisualSlot(ev: TraceEvent, slot: number): boolean {
+  if (slot < 0 || slot > 62) return false;
+  if (slot < 32) return (((ev.v ?? 0) >>> slot) & 1) !== 0;
+  return (((ev.vh ?? 0) >>> (slot - 32)) & 1) !== 0;
+}
+
+const MAX_EVENTS = 600;
+const FFT_N = 512;
+const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const MIDI_NOTE_NAMES: readonly string[] = Array.from(
+  { length: 128 },
+  (_, m) => `${PITCH_NAMES[m % 12]}${Math.floor(m / 12) - 1}`,
+);
+
+function midiNoteName(n: number): string {
+  const rn = Math.round(n);
+  if (rn >= 0 && rn < 128) return MIDI_NOTE_NAMES[rn];
+  return `${PITCH_NAMES[((rn % 12) + 12) % 12]}${Math.floor(n / 12) - 1}`;
+}
+
+function parseRgbTuple(css: string): readonly [number, number, number] {
+  const rgba = colorWithAlpha(css, 1);
+  let r = 85;
+  let g = 214;
+  let b = 232;
+  if (rgba.startsWith("rgba(")) {
+    const p1 = rgba.indexOf(",", 5);
+    const p2 = p1 > 0 ? rgba.indexOf(",", p1 + 1) : -1;
+    const p3 = p2 > 0 ? rgba.indexOf(",", p2 + 1) : -1;
+    if (p3 > 0) {
+      r = Number(rgba.slice(5, p1)) | 0;
+      g = Number(rgba.slice(p1 + 1, p2)) | 0;
+      b = Number(rgba.slice(p2 + 1, p3)) | 0;
+    }
+  }
+  return [r, g, b];
+}
+
+function pushRectBucket(
+  buckets: Map<string, number[]>,
+  key: string,
+  x: number,
+  y: number,
+  w: number,
+): void {
+  let buf = buckets.get(key);
+  if (buf === undefined) {
+    if (buckets.size >= 32) buckets.clear();
+    buf = [];
+    buckets.set(key, buf);
+  }
+  buf.push(x, y, w);
+}
+
+const PALETTE_DARK = [
+  "#56d4dd",
+  "#79c0ff",
+  "#7ee787",
+  "#ffa657",
+  "#d2a8ff",
+  "#ff7b72",
+  "#f2cc60",
+  "#a5d6ff",
+];
+
+const PALETTE_LIGHT = [
+  "#0969da",
+  "#0e7c86",
+  "#1a7f37",
+  "#bc4c00",
+  "#8250df",
+  "#cf222e",
+  "#9a6700",
+  "#0550ae",
+];
+
+interface VizTheme {
+  bg: string;
+  surface: string;
+  rule: string;
+  fg: string;
+  muted: string;
+  accent: string;
+  accentFill16: string;
+  accentGlow25: string;
+  ok: string;
+  warn: string;
+  error: string;
+  rgbAccent: readonly [number, number, number];
+  rgbOk: readonly [number, number, number];
+  rgbWarn: readonly [number, number, number];
+  rgbError: readonly [number, number, number];
+  isLight: boolean;
+  palette: readonly string[];
+}
+
+function readVizTheme(): VizTheme {
+  if (typeof document === "undefined") {
+    return {
+      bg: "#121419",
+      surface: "#181b22",
+      rule: "#303640",
+      fg: "#e2e7ef",
+      muted: "#5b6371",
+      accent: "#55d6e8",
+      accentFill16: colorWithAlpha("#55d6e8", 0.16),
+      accentGlow25: colorWithAlpha("#55d6e8", 0.25),
+      ok: "#70d98b",
+      warn: "#ffca28",
+      error: "#ff6b6b",
+      rgbAccent: [85, 214, 232],
+      rgbOk: [112, 217, 139],
+      rgbWarn: [255, 202, 40],
+      rgbError: [255, 107, 107],
+      isLight: false,
+      palette: PALETTE_DARK,
+    };
+  }
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb;
+  const dt = document.documentElement.getAttribute("data-theme");
+  const isLight = dt === "light" || dt === "catppuccin-latte" || dt === "solarized-light";
+  const accent = v("--accent", isLight ? "#0969da" : "#55d6e8");
+  const ok = v("--ok", isLight ? "#1a7f37" : "#70d98b");
+  const warn = v("--warn", isLight ? "#9a6700" : "#ffca28");
+  const error = v("--error", isLight ? "#cf222e" : "#ff6b6b");
+  const tokFn = v("--tok-function", isLight ? "#0550ae" : "#7491d2");
+  const tokKw = v("--tok-keyword", isLight ? "#8250df" : "#d986ff");
+  const tokNum = v("--tok-number", isLight ? "#953800" : "#ffca28");
+  const tokStr = v("--tok-string", isLight ? "#116329" : "#70d98b");
+  return {
+    bg: v("--bg", isLight ? "#f6f8fa" : "#121419"),
+    surface: v("--surface", isLight ? "#ffffff" : "#181b22"),
+    rule: v("--rule", isLight ? "#d0d7de" : "#303640"),
+    fg: v("--fg", isLight ? "#1f2328" : "#e2e7ef"),
+    muted: v("--muted", isLight ? "#656d76" : "#5b6371"),
+    accent,
+    accentFill16: colorWithAlpha(accent, 0.16),
+    accentGlow25: colorWithAlpha(accent, 0.25),
+    ok,
+    warn,
+    error,
+    rgbAccent: parseRgbTuple(accent),
+    rgbOk: parseRgbTuple(ok),
+    rgbWarn: parseRgbTuple(warn),
+    rgbError: parseRgbTuple(error),
+    isLight,
+    palette: isLight ? PALETTE_LIGHT : [accent, tokFn, ok, tokNum, tokKw, error, warn, tokStr],
+  };
+}
+
+function colorFor(ev: TraceEvent, palette: readonly string[]): string {
+  if (ev.c) return ev.c;
+  if (ev.n !== undefined) {
+    const pc = ((Math.round(ev.n) % 12) + 12) % 12;
+    return palette[pc % palette.length];
+  }
+  if (ev.s) {
+    let h = 0;
+    for (let i = 0; i < ev.s.length; i += 1) h = (h * 31 + ev.s.charCodeAt(i)) | 0;
+    return palette[Math.abs(h) % palette.length];
+  }
+  return palette[0];
+}
+
+// Precomputed Hann window, bit-reversal, twiddle, log-spectrum bins, and pitchwheel trig tables.
+const SPEC_BINS = 64;
+const SPEC_MAX_BIN = FFT_N / 2 - 1;
+const SPEC_INV_NORM_SQ = 1 / (FFT_N * 0.25 * (FFT_N * 0.25));
+const HANN = new Float32Array(FFT_N);
+const BITREV = new Uint16Array(FFT_N);
+const COS_TAB = new Float32Array(FFT_N / 2);
+const SIN_TAB = new Float32Array(FFT_N / 2);
+const SPEC_F0 = new Uint16Array(SPEC_BINS);
+const SPEC_F1 = new Uint16Array(SPEC_BINS);
+const PC_COS = new Float32Array(12);
+const PC_SIN = new Float32Array(12);
+for (let i = 0; i < FFT_N; i += 1) {
+  HANN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_N - 1)));
+  let rev = 0;
+  let x = i;
+  for (let b = 0; b < 9; b += 1) {
+    rev = (rev << 1) | (x & 1);
+    x >>= 1;
+  }
+  BITREV[i] = rev;
+}
+for (let i = 0; i < FFT_N / 2; i += 1) {
+  const a = (-2 * Math.PI * i) / FFT_N;
+  COS_TAB[i] = Math.cos(a);
+  SIN_TAB[i] = Math.sin(a);
+}
+for (let b = 0; b < SPEC_BINS; b += 1) {
+  const f0 = Math.floor(SPEC_MAX_BIN ** (b / SPEC_BINS));
+  const f1 = Math.min(
+    SPEC_MAX_BIN + 1,
+    Math.max(f0 + 1, Math.floor(SPEC_MAX_BIN ** ((b + 1) / SPEC_BINS))),
+  );
+  SPEC_F0[b] = f0;
+  SPEC_F1[b] = f1;
+}
+for (let pc = 0; pc < 12; pc += 1) {
+  const angle = (pc / 12) * Math.PI * 2 - Math.PI / 2;
+  PC_COS[pc] = Math.cos(angle);
+  PC_SIN[pc] = Math.sin(angle);
+}
+
+const EMPTY_HIGHLIGHTS: readonly HighlightSpan[] = [];
+const TWO_PI = Math.PI * 2;
+const HALF_PI = Math.PI * 0.5;
+const SPEC_DB_SCALE = 10 / 72;
+const ACTIVE_BG_CACHE = new Map<string, string>();
+const HL_COLOR_CACHE = new Map<string, string>();
+
+function cachedActiveBg(col: string): string {
+  let out = ACTIVE_BG_CACHE.get(col);
+  if (out === undefined) {
+    out = colorWithAlpha(col, 0.14);
+    if (ACTIVE_BG_CACHE.size < 256) ACTIVE_BG_CACHE.set(col, out);
+  }
+  return out;
+}
+
+function cachedHighlightColor(col: string | undefined): string {
+  const key = col ?? "";
+  let out = HL_COLOR_CACHE.get(key);
+  if (out === undefined) {
+    out = colorWithAlpha(col, 0.34);
+    if (HL_COLOR_CACHE.size < 256) HL_COLOR_CACHE.set(key, out);
+  }
+  return out;
+}
+
+export class VisualEngine {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D | null;
+  private cachedW = 0;
+  private cachedH = 0;
+  private mode: VisualMode = "pianoroll";
+  private events: TraceEvent[] = [];
+  private eventColors: string[] = [];
+  private locCount = 0;
+  private cps = 0.5;
+  private fftRe = new Float32Array(FFT_N);
+  private fftIm = new Float32Array(FFT_N);
+  private spectrumHold = new Float32Array(SPEC_BINS);
+  private scopeEnv = 0;
+  private theme: VizTheme = readVizTheme();
+  private spectrumStyle: "spectrogram" | "bars" = "spectrogram";
+  private scopeSamples: 512 | 1024 | 2048 = 2048;
+  private waterfallCanvas: HTMLCanvasElement | null = null;
+  private waterfallCtx: CanvasRenderingContext2D | null = null;
+  private waterfallStrip: ImageData | null = null;
+  private ro: ResizeObserver | null = null;
+  private lastSource = "";
+  private byteMap: Int32Array<ArrayBuffer> | null = null;
+  private readonly laneMap = new Map<string, number>();
+  private lanesDirty = true;
+  private readonly hlBufs: [HighlightSpan[], HighlightSpan[]] = [[], []];
+  private hlFlip = 0;
+  private readonly rollIdle = new Map<string, number[]>();
+  private readonly rollActive = new Map<string, number[]>();
+  private readonly rollEdges: number[] = [];
+  private readonly wordBuckets = new Map<string, number[]>();
+  private readonly spiralInactive = new Map<string, number[]>();
+  private readonly spiralActive = new Map<string, number[]>();
+  private readonly eventRowIdx = new Int32Array(64);
+  private readonly eventRowActive = new Uint8Array(64);
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.cachedW = canvas.clientWidth;
+    this.cachedH = canvas.clientHeight;
+    if (typeof ResizeObserver !== "undefined") {
+      this.ro = new ResizeObserver((entries) => {
+        const cr = entries[0]?.contentRect;
+        if (cr) {
+          this.cachedW = Math.round(cr.width);
+          this.cachedH = Math.round(cr.height);
+        }
+      });
+      this.ro.observe(canvas);
+    }
+  }
+
+  destroy(): void {
+    this.ro?.disconnect();
+    this.ro = null;
+    this.clear();
+  }
+
+  getMode(): VisualMode {
+    return this.mode;
+  }
+
+  setMode(mode: VisualMode): void {
+    this.mode = mode;
+    if (mode === "off" && this.ctx !== null) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+  }
+
+  needsAudioTap(): boolean {
+    return (
+      this.mode === "scope" ||
+      this.mode === "spectrum" ||
+      this.mode === "vectorscope" ||
+      this.mode === "hydra"
+    );
+  }
+
+  setCps(cps: number): void {
+    if (Number.isFinite(cps) && cps > 0) this.cps = cps;
+  }
+
+  private resetWaterfall(): void {
+    this.waterfallCanvas = null;
+    this.waterfallCtx = null;
+    this.waterfallStrip = null;
+  }
+
+  refreshTheme(): void {
+    this.theme = readVizTheme();
+    this.resetWaterfall();
+    for (let i = 0; i < this.events.length; i += 1) {
+      this.eventColors[i] = colorFor(this.events[i], this.theme.palette);
+    }
+  }
+
+  setSpectrumStyle(style: "spectrogram" | "bars"): void {
+    if (this.spectrumStyle === style) return;
+    this.spectrumStyle = style;
+    this.resetWaterfall();
+  }
+
+  setScopeSamples(n: 512 | 1024 | 2048): void {
+    this.scopeSamples = n;
+  }
+
+  clear(): void {
+    this.events.length = 0;
+    this.eventColors.length = 0;
+    this.laneMap.clear();
+    this.lanesDirty = true;
+    this.rollIdle.clear();
+    this.rollActive.clear();
+    this.rollEdges.length = 0;
+    this.wordBuckets.clear();
+    this.spiralInactive.clear();
+    this.spiralActive.clear();
+    this.locCount = 0;
+    this.spectrumHold.fill(0);
+    this.scopeEnv = 0;
+    this.resetWaterfall();
+    if (this.ctx !== null && this.canvas.width > 0 && this.canvas.height > 0) {
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+  }
+
+  pushTraces(batch: readonly TraceEvent[]): void {
+    let added = false;
+    const pal = this.theme.palette;
+    for (let i = 0; i < batch.length; i += 1) {
+      const ev = batch[i];
+      if (
+        ev.log !== undefined &&
+        ev.d === 0 &&
+        ev.n === undefined &&
+        ev.s === undefined &&
+        ev.x === undefined &&
+        ev.l === undefined
+      ) {
+        continue;
+      }
+      if (ev.x !== undefined && ev.x.length >= 2) this.locCount += 1;
+      this.events.push(ev);
+      this.eventColors.push(colorFor(ev, pal));
+      added = true;
+    }
+    if (this.events.length > MAX_EVENTS) {
+      const drop = this.events.length - MAX_EVENTS;
+      for (let i = 0; i < drop; i += 1) {
+        const ev = this.events[i];
+        if (ev.x !== undefined && ev.x.length >= 2) this.locCount -= 1;
+      }
+      this.events.splice(0, drop);
+      this.eventColors.splice(0, drop);
+    }
+    if (added) this.lanesDirty = true;
+  }
+
+  prune(nowFrame: number, sampleRate: number): void {
+    const keepFrom = nowFrame - sampleRate * 6;
+    let drop = 0;
+    while (drop < this.events.length) {
+      const ev = this.events[drop];
+      if (ev.f + ev.d >= keepFrom) break;
+      if (ev.x !== undefined && ev.x.length >= 2) this.locCount -= 1;
+      drop += 1;
+    }
+    if (drop > 0) {
+      this.events.splice(0, drop);
+      this.eventColors.splice(0, drop);
+      this.lanesDirty = true;
+    }
+  }
+
+  /** Computes active editor highlight ranges at the current audio frame. */
+  activeHighlights(nowFrame: number, sourceText: string): readonly HighlightSpan[] {
+    if (this.locCount <= 0 || this.events.length === 0 || sourceText.length === 0) {
+      return EMPTY_HIGHLIGHTS;
+    }
+    if (sourceText !== this.lastSource) {
+      this.lastSource = sourceText;
+      this.byteMap = buildByteToUtf16(sourceText);
+    }
+    const map = this.byteMap;
+    const textLen = sourceText.length;
+    const maxByte = map === null ? textLen : map.length - 1;
+    this.hlFlip ^= 1;
+    const spans = this.hlBufs[this.hlFlip];
+    let outLen = 0;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      const locs = ev.x;
+      if (locs === undefined || locs.length < 2) continue;
+      if (nowFrame < ev.f || nowFrame > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
+      const color = cachedHighlightColor(ev.c);
+      for (let j = 0; j + 1 < locs.length; j += 2) {
+        const bFrom = locs[j];
+        const bTo = locs[j + 1];
+        const cFrom = bFrom < 0 ? 0 : bFrom > maxByte ? maxByte : bFrom;
+        const cTo = bTo < 0 ? 0 : bTo > maxByte ? maxByte : bTo;
+        const from = map === null ? cFrom : map[cFrom];
+        const to = map === null ? cTo : map[cTo];
+        if (to > from) {
+          const slot = spans[outLen];
+          if (slot !== undefined) {
+            slot.from = from;
+            slot.to = to;
+            slot.color = color;
+          } else {
+            spans.push({ from, to, color });
+          }
+          outLen += 1;
+        }
+      }
+    }
+    spans.length = outLen;
+    return outLen === 0 ? EMPTY_HIGHLIGHTS : spans;
+  }
+
+  render(
+    nowFrame: number,
+    sampleRate: number,
+    audioTap?: Float32Array,
+    audioTapL?: Float32Array,
+    audioTapR?: Float32Array,
+  ): void {
+    if (this.mode === "off" || this.mode === "hydra") return;
+    this.prune(nowFrame, sampleRate);
+    if (this.cachedW <= 0 || this.cachedH <= 0) {
+      this.cachedW = this.canvas.clientWidth;
+      this.cachedH = this.canvas.clientHeight;
+    }
+    const w = this.cachedW;
+    const h = this.cachedH;
+    const ctx = this.ctx;
+    if (w <= 0 || h <= 0 || ctx === null) return;
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(rawDpr, w * h > 500_000 ? 1.5 : 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    switch (this.mode) {
+      case "pianoroll":
+        this.drawPianoroll(ctx, w, h, nowFrame, sampleRate);
+        break;
+      case "punchcard":
+        this.drawPunchcard(ctx, w, h, nowFrame, sampleRate);
+        break;
+      case "scope":
+        this.drawScope(ctx, w, h, audioTap);
+        break;
+      case "spectrum":
+        this.drawSpectrum(ctx, w, h, audioTap);
+        break;
+      case "vectorscope":
+        this.drawVectorscope(ctx, w, h, audioTapL ?? audioTap, audioTapR ?? audioTap);
+        break;
+      case "spiral":
+        this.drawSpiral(ctx, w, h, nowFrame, sampleRate);
+        break;
+      case "pitchwheel":
+        this.drawPitchwheel(ctx, w, h, nowFrame);
+        break;
+      case "wordfall":
+        this.drawWordfall(ctx, w, h, nowFrame, sampleRate);
+        break;
+      case "events":
+        this.drawEvents(ctx, w, h, nowFrame, sampleRate);
+        break;
+    }
+  }
+
+  private flushRectBuckets(
+    ctx: CanvasRenderingContext2D,
+    buckets: Map<string, number[]>,
+    alpha: number,
+    rectH: number,
+  ): void {
+    let styled = false;
+    for (const [col, buf] of buckets) {
+      const len = buf.length;
+      if (len === 0) continue;
+      if (!styled) {
+        ctx.globalAlpha = alpha;
+        styled = true;
+      }
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      for (let k = 0; k < len; k += 3) {
+        ctx.rect(buf[k], buf[k + 1], buf[k + 2], rectH);
+      }
+      ctx.fill();
+      buf.length = 0;
+    }
+  }
+
+  private drawPianoroll(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    nowFrame: number,
+    sr: number,
+  ): void {
+    const windowSecs = 4.0;
+    const playheadX = w * 0.72;
+    const pxPerFrame = w / (windowSecs * sr);
+
+    let minMidi = 48;
+    let maxMidi = 84;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const n = this.events[i].n;
+      if (n !== undefined) {
+        if (n - 3 < minMidi) minMidi = Math.floor(n - 3);
+        if (n + 3 > maxMidi) maxMidi = Math.ceil(n + 3);
+      }
+    }
+    const span = Math.max(12, maxMidi - minMidi);
+    const invSpan = (h - 14) / span;
+
+    // Subtle octave grid lines (single batched stroke)
+    ctx.strokeStyle = this.theme.rule;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let m = Math.ceil(minMidi / 12) * 12; m <= maxMidi; m += 12) {
+      const y = h - (m - minMidi) * invSpan - 7;
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+    }
+    ctx.stroke();
+
+    // Playhead
+    ctx.strokeStyle = this.theme.fg;
+    ctx.globalAlpha = 0.4;
+    ctx.beginPath();
+    ctx.moveTo(playheadX, 0);
+    ctx.lineTo(playheadX, h);
+    ctx.stroke();
+
+    const noteH = Math.max(4, Math.min(14, invSpan));
+    const yBase = h - 7 - noteH * 0.5;
+    const edges = this.rollEdges;
+    edges.length = 0;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      const x = playheadX + (ev.f - nowFrame) * pxPerFrame;
+      const bw = Math.max(3, ev.d * pxPerFrame);
+      if (x + bw < 0 || x > w) continue;
+      const midi = ev.n ?? 60;
+      const y = yBase - (midi - minMidi) * invSpan;
+      const active = nowFrame >= ev.f && nowFrame <= ev.f + ev.d;
+      pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+      if (active) edges.push(x, y, bw < 3 ? bw : 3);
+    }
+    this.flushRectBuckets(ctx, this.rollIdle, 0.42, noteH);
+    this.flushRectBuckets(ctx, this.rollActive, 0.95, noteH);
+    if (edges.length > 0) {
+      ctx.fillStyle = this.theme.fg;
+      ctx.globalAlpha = 0.3;
+      ctx.beginPath();
+      for (let k = 0; k < edges.length; k += 3) {
+        ctx.rect(edges[k], edges[k + 1], edges[k + 2], noteH);
+      }
+      ctx.fill();
+      edges.length = 0;
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private drawPunchcard(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    nowFrame: number,
+    sr: number,
+  ): void {
+    const windowSecs = 4.0;
+    const playheadX = w * 0.72;
+    const pxPerFrame = w / (windowSecs * sr);
+
+    const lanes = this.laneMap;
+    if (this.lanesDirty) {
+      lanes.clear();
+      for (let i = 0; i < this.events.length; i += 1) {
+        const key = this.events[i].s ?? this.events[i].l ?? "note";
+        if (!lanes.has(key)) lanes.set(key, lanes.size);
+      }
+      this.lanesDirty = false;
+    }
+    const laneCount = Math.max(1, lanes.size);
+    const rowH = Math.max(8, Math.min(26, (h - 12) / laneCount));
+
+    ctx.strokeStyle = this.theme.fg;
+    ctx.globalAlpha = 0.38;
+    ctx.beginPath();
+    ctx.moveTo(playheadX, 0);
+    ctx.lineTo(playheadX, h);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = this.theme.muted;
+    for (const [name, row] of lanes) {
+      const y = 6 + row * rowH;
+      ctx.fillText(name, 8, y + rowH * 0.5);
+    }
+
+    const rectH = Math.max(4, rowH - 4);
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      const x = playheadX + (ev.f - nowFrame) * pxPerFrame;
+      const bw = Math.max(4, ev.d * pxPerFrame);
+      if (x + bw < 0 || x > w) continue;
+      const key = ev.s ?? ev.l ?? "note";
+      const row = lanes.get(key) ?? 0;
+      const y = 6 + row * rowH + 2;
+      const active = nowFrame >= ev.f && nowFrame <= ev.f + ev.d;
+      pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+    }
+    this.flushRectBuckets(ctx, this.rollIdle, 0.45, rectH);
+    this.flushRectBuckets(ctx, this.rollActive, 0.95, rectH);
+    ctx.globalAlpha = 1;
+  }
+
+  private drawScope(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    audioTap?: Float32Array,
+  ): void {
+    const mid = h * 0.5;
+    ctx.strokeStyle = this.theme.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, mid);
+    ctx.lineTo(w, mid);
+    ctx.stroke();
+
+    if (audioTap === undefined || audioTap.length < 4) return;
+    // Rising zero-crossing trigger for stable waveform lock
+    let trigger = 0;
+    const searchMax = Math.min(256, Math.floor(audioTap.length * 0.25));
+    for (let i = 1; i < searchMax; i += 1) {
+      if (audioTap[i - 1] <= 0 && audioTap[i] > 0) {
+        trigger = i;
+        break;
+      }
+    }
+    const drawLen = Math.min(this.scopeSamples, audioTap.length - trigger);
+    let peak = 0;
+    for (let i = 0; i < drawLen; i += 1) {
+      const a = Math.abs(audioTap[trigger + i]);
+      if (a > peak) peak = a;
+    }
+    this.scopeEnv = peak > this.scopeEnv ? peak : this.scopeEnv * 0.94;
+    if (this.scopeEnv < 0.001) this.scopeEnv = 0;
+    const gain = peak > 0.002 ? Math.min(12.0, 0.86 / Math.max(this.scopeEnv, 0.002)) : 1.0;
+    const scaleY = h * 0.45 * gain;
+    const maxY = h - 1;
+    ctx.strokeStyle = this.theme.accent;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    const maxCols = Math.max(2, Math.floor(w));
+    if (drawLen > maxCols * 2) {
+      const step = drawLen / maxCols;
+      const scaleX = w / (maxCols - 1);
+      for (let c = 0; c < maxCols; c += 1) {
+        const s0 = trigger + Math.floor(c * step);
+        const s1 = Math.min(trigger + drawLen, trigger + Math.floor((c + 1) * step));
+        let lo = audioTap[s0];
+        let hi = lo;
+        for (let k = s0 + 1; k < s1; k += 1) {
+          const v = audioTap[k];
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        const x = c * scaleX;
+        const rHi = mid - hi * scaleY;
+        const yHi = rHi < 1 ? 1 : rHi > maxY ? maxY : rHi;
+        const rLo = mid - lo * scaleY;
+        const yLo = rLo < 1 ? 1 : rLo > maxY ? maxY : rLo;
+        if (c === 0) ctx.moveTo(x, yHi);
+        else ctx.lineTo(x, yHi);
+        if (yLo !== yHi) ctx.lineTo(x, yLo);
+      }
+    } else {
+      const scaleX = w / Math.max(1, drawLen - 1);
+      for (let i = 0; i < drawLen; i += 1) {
+        const x = i * scaleX;
+        const rawY = mid - audioTap[trigger + i] * scaleY;
+        const y = rawY < 1 ? 1 : rawY > maxY ? maxY : rawY;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
+  }
+
+  private drawSpectrum(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    audioTap?: Float32Array,
+  ): void {
+    if (audioTap === undefined || audioTap.length < FFT_N) return;
+    const re = this.fftRe;
+    const im = this.fftIm;
+    const startIdx = Math.max(0, audioTap.length - FFT_N);
+    for (let i = 0; i < FFT_N; i += 1) {
+      re[BITREV[i]] = audioTap[startIdx + i] * HANN[i];
+      im[i] = 0;
+    }
+    // Iterative radix-2 Cooley-Tukey FFT
+    for (let size = 2; size <= FFT_N; size <<= 1) {
+      const half = size >> 1;
+      const step = FFT_N / size;
+      for (let i = 0; i < FFT_N; i += size) {
+        for (let j = 0; j < half; j += 1) {
+          const k = j * step;
+          const wr = COS_TAB[k];
+          const wi = SIN_TAB[k];
+          const u = i + j;
+          const v = u + half;
+          const tr = wr * re[v] - wi * im[v];
+          const ti = wr * im[v] + wi * re[v];
+          re[v] = re[u] - tr;
+          im[v] = im[u] - ti;
+          re[u] += tr;
+          im[u] += ti;
+        }
+      }
+    }
+
+    const hold = this.spectrumHold;
+    for (let b = 0; b < SPEC_BINS; b += 1) {
+      const f0 = SPEC_F0[b];
+      const f1 = SPEC_F1[b];
+      let magSq = 0;
+      for (let k = f0; k < f1; k += 1) {
+        const rk = re[k];
+        const ik = im[k];
+        const sq = rk * rk + ik * ik;
+        if (sq > magSq) magSq = sq;
+      }
+      const normSq = magSq * SPEC_INV_NORM_SQ;
+      const raw = normSq > 1e-12 ? Math.log10(normSq) * SPEC_DB_SCALE + 1 : 0;
+      const db = raw > 0 ? raw : 0;
+      if (this.spectrumStyle === "bars" || typeof document === "undefined") {
+        const prev = hold[b] * 0.9;
+        hold[b] = db > prev ? db : prev;
+      } else {
+        hold[b] = db;
+      }
+    }
+
+    if (this.spectrumStyle === "bars" || typeof document === "undefined") {
+      const barW = w / SPEC_BINS;
+      const drawW = Math.max(2, barW - 2);
+      const barMaxH = h - 10;
+      const pal = this.theme.palette;
+      ctx.globalAlpha = 0.88;
+      let lastColor = "";
+      let pathOpen = false;
+      let bx = 1;
+      for (let b = 0; b < SPEC_BINS; b += 1, bx += barW) {
+        const bh = hold[b] * barMaxH;
+        if (bh < 0.5) continue;
+        const col = pal[Math.floor((b / SPEC_BINS) * pal.length) % pal.length];
+        if (col !== lastColor) {
+          if (pathOpen) ctx.fill();
+          lastColor = col;
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          pathOpen = true;
+        }
+        ctx.rect(bx, h - bh, drawW, bh);
+      }
+      if (pathOpen) ctx.fill();
+      ctx.globalAlpha = 1;
+      return;
+    }
+
+    // Rolling spectrogram waterfall (time scrolling left, log frequency bottom -> top).
+    // Cap the offscreen backing texture (SPEC_BINS=64 -> 2px/bin at 128px tall) so full-viewport
+    // backdrop spectrum uses ~184 KB instead of 4 MB and shifts 22x fewer pixels per frame.
+    const wfW = Math.min(360, Math.max(16, Math.round(w)));
+    const wfH = Math.min(128, Math.max(16, Math.round(h)));
+    const stepPx = wfW < w * 0.5 ? 1 : 2;
+    if (
+      this.waterfallCanvas === null ||
+      this.waterfallCanvas.width !== wfW ||
+      this.waterfallCanvas.height !== wfH ||
+      (this.waterfallStrip !== null && this.waterfallStrip.width !== stepPx)
+    ) {
+      const next = document.createElement("canvas");
+      next.width = wfW;
+      next.height = wfH;
+      this.waterfallCanvas = next;
+      this.waterfallCtx = next.getContext("2d");
+      this.waterfallStrip =
+        this.waterfallCtx !== null && typeof this.waterfallCtx.createImageData === "function"
+          ? this.waterfallCtx.createImageData(stepPx, wfH)
+          : null;
+    }
+    const wf = this.waterfallCanvas;
+    const wCtx = this.waterfallCtx;
+    if (!wCtx) return;
+    wCtx.globalCompositeOperation = "copy";
+    wCtx.drawImage(wf, -stepPx, 0);
+    wCtx.globalCompositeOperation = "source-over";
+
+    const cellH = wfH / SPEC_BINS;
+    const strip = this.waterfallStrip;
+    if (strip !== null) {
+      const data = strip.data;
+      data.fill(0);
+      const rgbErr = this.theme.rgbError;
+      const rgbWarn = this.theme.rgbWarn;
+      const rgbOk = this.theme.rgbOk;
+      const rgbAcc = this.theme.rgbAccent;
+      for (let b = 0; b < SPEC_BINS; b += 1) {
+        const norm = hold[b];
+        if (norm < 0.04) continue;
+        const rgb = norm > 0.78 ? rgbErr : norm > 0.52 ? rgbWarn : norm > 0.28 ? rgbOk : rgbAcc;
+        const alpha = Math.min(255, Math.round((0.14 + norm * 0.92) * 255));
+        const y0 = Math.max(0, Math.floor(wfH - (b + 1) * cellH));
+        const y1 = Math.min(wfH, Math.max(y0 + 1, Math.ceil(wfH - b * cellH)));
+        for (let row = y0; row < y1; row += 1) {
+          let off = row * stepPx * 4;
+          for (let col = 0; col < stepPx; col += 1) {
+            data[off] = rgb[0];
+            data[off + 1] = rgb[1];
+            data[off + 2] = rgb[2];
+            data[off + 3] = alpha;
+            off += 4;
+          }
+        }
+      }
+      wCtx.putImageData(strip, wfW - stepPx, 0);
+    } else {
+      wCtx.clearRect(wfW - stepPx, 0, stepPx, wfH);
+      for (let b = 0; b < SPEC_BINS; b += 1) {
+        const norm = hold[b];
+        if (norm < 0.04) continue;
+        wCtx.fillStyle =
+          norm > 0.78
+            ? this.theme.error
+            : norm > 0.52
+              ? this.theme.warn
+              : norm > 0.28
+                ? this.theme.ok
+                : this.theme.accent;
+        wCtx.globalAlpha = Math.min(1, 0.14 + norm * 0.92);
+        const cy = wfH - (b + 1) * cellH;
+        wCtx.fillRect(wfW - stepPx, cy, stepPx, Math.max(1, cellH + 0.5));
+      }
+      wCtx.globalAlpha = 1;
+    }
+    ctx.drawImage(wf, 0, 0, w, h);
+
+    // Subtle log-frequency guide ticks with legible backing chips (batched state switches)
+    const y10k = h * 0.14;
+    const y1k = h * 0.52;
+    const y100 = h * 0.86;
+    ctx.fillStyle = this.theme.bg;
+    ctx.globalAlpha = 0.72;
+    ctx.beginPath();
+    ctx.rect(2, y10k - 6, 22, 12);
+    ctx.rect(2, y1k - 6, 22, 12);
+    ctx.rect(2, y100 - 6, 22, 12);
+    ctx.fill();
+    ctx.font = "9px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = this.theme.fg;
+    ctx.globalAlpha = 0.82;
+    ctx.fillText("10k", 4, y10k);
+    ctx.fillText("1k", 4, y1k);
+    ctx.fillText("100", 4, y100);
+    ctx.globalAlpha = 1;
+  }
+
+  private drawSpiral(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    nowFrame: number,
+    sr: number,
+  ): void {
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const maxR = Math.min(w, h) * 0.44;
+    const invCycle = Math.max(0.05, this.cps) / sr;
+    const phase = (((nowFrame * invCycle) % 1) + 1) % 1;
+    const handAngle = phase * TWO_PI - HALF_PI;
+
+    ctx.strokeStyle = this.theme.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let ring = 1; ring <= 4; ring += 1) {
+      const rr = maxR * ring * 0.25;
+      ctx.moveTo(cx + rr, cy);
+      ctx.arc(cx, cy, rr, 0, TWO_PI);
+    }
+    ctx.stroke();
+
+    // Playhead hand
+    ctx.strokeStyle = this.theme.fg;
+    ctx.globalAlpha = 0.6;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(handAngle) * maxR, cy + Math.sin(handAngle) * maxR);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    for (const buf of this.spiralInactive.values()) buf.length = 0;
+    for (const buf of this.spiralActive.values()) buf.length = 0;
+
+    let hasInactive = false;
+    let hasActive = false;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      const ageCycles = (nowFrame - ev.f) * invCycle;
+      if (ageCycles < -1 || ageCycles > 3) continue;
+      const shrink = 1 - (ageCycles > 0 ? ageCycles : 0) * 0.25;
+      const r = maxR * (shrink > 0.15 ? shrink : 0.15);
+      const a0 = ((ev.f * invCycle) % 1) * TWO_PI - HALF_PI;
+      const sweep = ev.d * invCycle * TWO_PI;
+      const a1 = a0 + (sweep > Math.PI * 1.5 ? Math.PI * 1.5 : sweep < 0.08 ? 0.08 : sweep);
+      const active = nowFrame >= ev.f && nowFrame <= ev.f + ev.d;
+      const col = this.eventColors[i];
+      const map = active ? this.spiralActive : this.spiralInactive;
+      if (active) hasActive = true;
+      else hasInactive = true;
+      let buf = map.get(col);
+      if (buf === undefined) {
+        buf = [];
+        map.set(col, buf);
+      }
+      buf.push(r, a0, a1);
+    }
+
+    const strokeBuckets = (buckets: Map<string, number[]>, width: number, alpha: number) => {
+      ctx.lineWidth = width;
+      ctx.globalAlpha = alpha;
+      for (const [col, buf] of buckets) {
+        const len = buf.length;
+        if (len === 0) continue;
+        ctx.strokeStyle = col;
+        ctx.beginPath();
+        for (let k = 0; k < len; k += 3) {
+          const r = buf[k];
+          const a0 = buf[k + 1];
+          const a1 = buf[k + 2];
+          ctx.moveTo(cx + Math.cos(a0) * r, cy + Math.sin(a0) * r);
+          ctx.arc(cx, cy, r, a0, a1);
+        }
+        ctx.stroke();
+      }
+    };
+    if (hasInactive) strokeBuckets(this.spiralInactive, 2.5, 0.35);
+    if (hasActive) strokeBuckets(this.spiralActive, 5, 0.95);
+    if (hasInactive || hasActive) ctx.globalAlpha = 1;
+  }
+
+  private drawPitchwheel(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    nowFrame: number,
+  ): void {
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const r = Math.min(w, h) * 0.38;
+
+    ctx.strokeStyle = this.theme.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, TWO_PI);
+    ctx.stroke();
+
+    let seenMask = 0;
+    let activeCount = 0;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      if (ev.n === undefined) continue;
+      if (nowFrame < ev.f || nowFrame > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
+      const pc = ((Math.round(ev.n) % 12) + 12) % 12;
+      const bit = 1 << pc;
+      if ((seenMask & bit) === 0) {
+        seenMask |= bit;
+        activeCount += 1;
+      }
+    }
+
+    if (activeCount >= 2) {
+      ctx.strokeStyle = this.theme.accent;
+      ctx.fillStyle = this.theme.accentFill16;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      let first = true;
+      for (let pc = 0; pc < 12; pc += 1) {
+        if ((seenMask & (1 << pc)) === 0) continue;
+        const x = cx + PC_COS[pc] * r;
+        const y = cy + PC_SIN[pc] * r;
+        if (first) {
+          ctx.moveTo(x, y);
+          first = false;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    const labelR = r + 16;
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    // Batch all inactive dots in one path and all inactive labels under one fillStyle.
+    if (activeCount < 12) {
+      ctx.fillStyle = this.theme.rule;
+      ctx.beginPath();
+      for (let pc = 0; pc < 12; pc += 1) {
+        if ((seenMask & (1 << pc)) !== 0) continue;
+        const x = cx + PC_COS[pc] * r;
+        const y = cy + PC_SIN[pc] * r;
+        ctx.moveTo(x + 4, y);
+        ctx.arc(x, y, 4, 0, TWO_PI);
+      }
+      ctx.fill();
+
+      ctx.fillStyle = this.theme.muted;
+      for (let pc = 0; pc < 12; pc += 1) {
+        if ((seenMask & (1 << pc)) !== 0) continue;
+        ctx.fillText(PITCH_NAMES[pc], cx + PC_COS[pc] * labelR, cy + PC_SIN[pc] * labelR);
+      }
+    }
+
+    if (activeCount > 0) {
+      const pal = this.theme.palette;
+      for (let pc = 0; pc < 12; pc += 1) {
+        if ((seenMask & (1 << pc)) === 0) continue;
+        ctx.fillStyle = pal[pc % pal.length];
+        ctx.beginPath();
+        ctx.arc(cx + PC_COS[pc] * r, cy + PC_SIN[pc] * r, 7, 0, TWO_PI);
+        ctx.fill();
+      }
+      ctx.fillStyle = this.theme.fg;
+      for (let pc = 0; pc < 12; pc += 1) {
+        if ((seenMask & (1 << pc)) === 0) continue;
+        ctx.fillText(PITCH_NAMES[pc], cx + PC_COS[pc] * labelR, cy + PC_SIN[pc] * labelR);
+      }
+    }
+  }
+
+  private drawWordfall(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    nowFrame: number,
+    sr: number,
+  ): void {
+    const windowFrames = 3.5 * sr;
+    const invWindow = 1 / windowFrames;
+    const pxPerFrame = h * invWindow;
+    const buckets = this.wordBuckets;
+    for (const buf of buckets.values()) buf.length = 0;
+
+    let any = false;
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      const age = nowFrame - ev.f;
+      if (age < 0 || age > windowFrames) continue;
+      if (!ev.l && ev.n === undefined && !ev.s) continue;
+      const fill = this.eventColors[i];
+      let buf = buckets.get(fill);
+      if (buf === undefined) {
+        if (buckets.size >= 32) buckets.clear();
+        buf = [];
+        buckets.set(fill, buf);
+      }
+      buf.push(i);
+      any = true;
+    }
+    if (!any) return;
+
+    ctx.font = "13px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    const spanX = w - 80;
+    let lastAlpha = -1;
+    for (const [fill, idxs] of buckets) {
+      const len = idxs.length;
+      if (len === 0) continue;
+      ctx.fillStyle = fill;
+      for (let k = 0; k < len; k += 1) {
+        const i = idxs[k];
+        const ev = this.events[i];
+        const age = nowFrame - ev.f;
+        const y = 18 + age * pxPerFrame;
+        const label = ev.l ?? (ev.n !== undefined ? midiNoteName(ev.n) : (ev.s ?? ""));
+        const laneHash = ev.n !== undefined ? (ev.n - 36) / 60 : (i * 0.6180339887) % 1;
+        const x = 40 + (laneHash < 0 ? 0 : laneHash > 1 ? 1 : laneHash) * spanX;
+        const alpha = Math.round(Math.max(0.1, 1 - age * invWindow) * 10) * 0.1;
+        if (alpha !== lastAlpha) {
+          lastAlpha = alpha;
+          ctx.globalAlpha = alpha;
+        }
+        ctx.fillText(label, x, y);
+      }
+      idxs.length = 0;
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private drawVectorscope(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    tapL?: Float32Array,
+    tapR?: Float32Array,
+  ): void {
+    const corrBarH = 14;
+    const plotH = Math.max(32, h - corrBarH - 6);
+    const cx = w * 0.5;
+    const cy = plotH * 0.5;
+    const rad = Math.min(w, plotH) * 0.44;
+    const diag = rad * Math.SQRT1_2;
+
+    // Stereo goniometer graticule (M/S axes + 45deg L/R diagonals)
+    ctx.strokeStyle = this.theme.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.arc(cx, cy, rad * 0.5, 0, Math.PI * 2);
+    ctx.moveTo(cx, cy - rad);
+    ctx.lineTo(cx, cy + rad);
+    ctx.moveTo(cx - rad, cy);
+    ctx.lineTo(cx + rad, cy);
+    ctx.moveTo(cx - diag, cy - diag);
+    ctx.lineTo(cx + diag, cy + diag);
+    ctx.moveTo(cx + diag, cy - diag);
+    ctx.lineTo(cx - diag, cy + diag);
+    ctx.stroke();
+
+    ctx.font = "10px ui-monospace, monospace";
+    ctx.fillStyle = this.theme.muted;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("+M", cx, cy - rad - 6);
+    ctx.fillText("L", cx - diag - 7, cy - diag - 3);
+    ctx.fillText("R", cx + diag + 7, cy - diag - 3);
+
+    let corr = 0;
+    if (tapL && tapR && tapL.length >= 8) {
+      const n = Math.min(tapL.length, tapR.length);
+      let sumLR = 0;
+      let sumLL = 0;
+      let sumRR = 0;
+      // Build goniometer path once, then stroke glow + sharp core (2x faster than dual path build).
+      const scale = rad * 0.75;
+      ctx.beginPath();
+      for (let i = 0; i < n; i += 1) {
+        const l = tapL[i];
+        const r = tapR[i];
+        sumLR += l * r;
+        sumLL += l * l;
+        sumRR += r * r;
+        const x = cx + (r - l) * scale;
+        const y = cy - (l + r) * scale;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = this.theme.accentGlow25;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+      ctx.strokeStyle = this.theme.accent;
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      const denom = Math.sqrt(sumLL * sumRR);
+      corr = denom > 1e-8 ? Math.max(-1, Math.min(1, sumLR / denom)) : 0;
+    }
+
+    // Phase correlation meter bar (-1 .. +1)
+    const barW = Math.min(220, w - 36);
+    const barX = (w - barW) * 0.5;
+    const barY = h - corrBarH + 2;
+    ctx.fillStyle = this.theme.rule;
+    ctx.fillRect(barX, barY, barW, 6);
+    const midX = barX + barW * 0.5;
+    ctx.fillStyle = corr < -0.1 ? this.theme.error : corr < 0.25 ? this.theme.warn : this.theme.ok;
+    const fillW = Math.abs(corr) * (barW * 0.5);
+    ctx.fillRect(corr >= 0 ? midX : midX - fillW, barY, Math.max(2, fillW), 6);
+    ctx.fillStyle = this.theme.muted;
+    ctx.textAlign = "left";
+    ctx.fillText("-1", barX - 16, barY + 3);
+    ctx.textAlign = "right";
+    ctx.fillText("+1", barX + barW + 18, barY + 3);
+  }
+
+  private drawEvents(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    nowFrame: number,
+    sr: number,
+  ): void {
+    const rowH = 16;
+    const hdrH = 18;
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = this.theme.muted;
+    ctx.fillText("TIME", 10, 9);
+    ctx.fillText("SOUND", 72, 9);
+    ctx.fillText("NOTE", 174, 9);
+    ctx.fillText("GAIN", 232, 9);
+    if (w > 320) ctx.fillText("LABEL", 282, 9);
+
+    ctx.strokeStyle = this.theme.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, hdrH);
+    ctx.lineTo(w, hdrH);
+    ctx.stroke();
+
+    const safeSr = Math.max(1, sr);
+    const maxRows = Math.min(64, Math.max(1, Math.floor((h - hdrH - 4) / rowH)));
+    const cutoff = nowFrame + safeSr * 0.25;
+    let drawn = 0;
+    let hasActive = false;
+    let hasInactive = false;
+    for (let i = this.events.length - 1; i >= 0 && drawn < maxRows; i -= 1) {
+      const ev = this.events[i];
+      if (ev.f > cutoff) continue;
+      const active = nowFrame >= ev.f && nowFrame <= ev.f + (ev.d > 2400 ? ev.d : 2400) ? 1 : 0;
+      this.eventRowIdx[drawn] = i;
+      this.eventRowActive[drawn] = active;
+      if (active) hasActive = true;
+      else hasInactive = true;
+      drawn += 1;
+    }
+    if (drawn === 0) return;
+
+    const showLabel = w > 320;
+    const invSr = 1 / safeSr;
+
+    // Pass 1: active row highlight backgrounds.
+    if (hasActive) {
+      let lastBg = "";
+      for (let r = 0; r < drawn; r += 1) {
+        if (this.eventRowActive[r] === 0) continue;
+        const bg = cachedActiveBg(this.eventColors[this.eventRowIdx[r]]);
+        if (bg !== lastBg) {
+          lastBg = bg;
+          ctx.fillStyle = bg;
+        }
+        ctx.fillRect(0, hdrH + 4 + r * rowH, w, rowH);
+      }
+    }
+
+    // Pass 2: left color bars grouped by alpha.
+    const drawBars = (activeFlag: number, alpha: number) => {
+      ctx.globalAlpha = alpha;
+      let lastCol = "";
+      for (let r = 0; r < drawn; r += 1) {
+        if (this.eventRowActive[r] !== activeFlag) continue;
+        const col = this.eventColors[this.eventRowIdx[r]];
+        if (col !== lastCol) {
+          lastCol = col;
+          ctx.fillStyle = col;
+        }
+        ctx.fillRect(2, hdrH + 4 + r * rowH + rowH * 0.5 - 4, 4, 8);
+      }
+    };
+    if (hasInactive) drawBars(0, 0.45);
+    if (hasActive) drawBars(1, 1);
+
+    // Pass 3: on-demand formatted text columns grouped by active vs inactive fillStyle.
+    const drawText = (activeFlag: number, alpha: number, color: string) => {
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color;
+      for (let r = 0; r < drawn; r += 1) {
+        if (this.eventRowActive[r] !== activeFlag) continue;
+        const ev = this.events[this.eventRowIdx[r]];
+        const y = hdrH + 4 + r * rowH + rowH * 0.5;
+        ctx.fillText(`${(ev.f * invSr).toFixed(2)}s`, 10, y);
+        ctx.fillText(ev.s ? (ev.s.length > 13 ? ev.s.slice(0, 13) : ev.s) : "—", 72, y);
+        ctx.fillText(ev.n !== undefined ? midiNoteName(ev.n) : "—", 174, y);
+        ctx.fillText(ev.a !== undefined ? ev.a.toFixed(2) : "—", 232, y);
+        if (showLabel && ev.l) {
+          ctx.fillText(ev.l.length > 22 ? ev.l.slice(0, 22) : ev.l, 282, y);
+        }
+      }
+    };
+    if (hasInactive) drawText(0, 0.65, this.theme.muted);
+    if (hasActive) drawText(1, 1, this.theme.fg);
+    ctx.globalAlpha = 1;
+  }
+}

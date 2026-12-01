@@ -1,21 +1,22 @@
 //! Drives the exports on the host as the glue drives them in the browser.
 
+use std::ptr::NonNull;
 use std::slice;
 
-use rustel_audio::{AudioEvent, OscillatorControls};
+use rustel_audio::OscillatorControls;
 use rustel_web_dsp::{
     ACCEPTED, DspLayout, GENERATION, QUANTUM, TELEMETRY_WORDS, dsp_allocations, dsp_init,
     dsp_render,
 };
-use rustel_web_wire::CONTROL_WORDS;
+use rustel_web_wire::{CONTROL_WORDS, WireEvent};
 
 const RATE: u32 = 48_000;
 /// The stop ramp is 10 ms.
 const RAMP_FRAMES: usize = RATE as usize / 100;
 
 /// One sine note with the generation of the first flip, due on frame 256.
-fn sine() -> AudioEvent {
-    AudioEvent {
+fn sine() -> WireEvent {
+    WireEvent {
         onset_id: 1,
         generation: 1,
         ui_visuals: 0,
@@ -39,11 +40,12 @@ fn control(stopped: bool) -> [u32; CONTROL_WORDS] {
 
 /// Renders `quanta` quanta from `*frame` and returns every output float.
 fn render(layout: &DspLayout, frame: &mut u64, quanta: usize, records: u32) -> Vec<f32> {
+    let output = NonNull::new(layout.output.cast_mut()).expect("the output buffer is allocated");
     let mut heard = Vec::new();
     for quantum in 0..quanta {
         dsp_render(*frame as f64, if quantum == 0 { records } else { 0 });
         // SAFETY: the layout points at the output area of the module.
-        heard.extend_from_slice(unsafe { slice::from_raw_parts(layout.output, QUANTUM * 2) });
+        heard.extend_from_slice(unsafe { slice::from_raw_parts(output.as_ptr(), QUANTUM * 2) });
         *frame += QUANTUM as u64;
     }
     heard
@@ -59,17 +61,20 @@ fn peak(samples: &[f32]) -> f32 {
 fn sine_plays_stops_and_allocates_nothing() {
     // SAFETY: the layout lives in the module state until the next init.
     let layout = unsafe { dsp_init(RATE, 64).as_ref() }.expect("the renderer starts");
+    let inbox = NonNull::new(layout.inbox.cast::<WireEvent>()).expect("the inbox is allocated");
+    let control_ptr = NonNull::new(layout.control).expect("the control block is allocated");
+    let telemetry_ptr =
+        NonNull::new(layout.telemetry.cast_mut()).expect("the telemetry block is allocated");
     // SAFETY: the areas hold the sizes the layout documents.
-    let (inbox, words, telemetry) = unsafe {
+    let (words, telemetry) = unsafe {
         (
-            layout.inbox.cast::<AudioEvent>(),
-            slice::from_raw_parts_mut(layout.control, CONTROL_WORDS),
-            slice::from_raw_parts(layout.telemetry, TELEMETRY_WORDS),
+            slice::from_raw_parts_mut(control_ptr.as_ptr(), CONTROL_WORDS),
+            slice::from_raw_parts(telemetry_ptr.as_ptr(), TELEMETRY_WORDS),
         )
     };
     let mut frame = 0;
     words.copy_from_slice(&control(false));
-    // SAFETY: the inbox holds 64 records.
+    // SAFETY: the inbox holds 64 aligned WireEvent records.
     unsafe { inbox.write(sine()) };
 
     // The note starts on frame 256, so the first two quanta stay silent.

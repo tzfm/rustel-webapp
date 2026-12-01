@@ -65,6 +65,38 @@ export interface EditorReport {
   /** The keys, with Ctrl and with Cmd. */
   ctrl: KeyPeaks;
   meta: KeyPeaks;
+  /** Vim modal edit + undo worked. */
+  vimWorked: boolean;
+  /** Slider + reverb score rendered sliders and sounded with peak > 0. */
+  sliderReverbPeak: number;
+  sliderCount: number;
+  /** P0 verification: cycle clock, LED orbit meter, multi-all(), and active highlight pixels. */
+  playingCycle: number;
+  stoppedCycleSame: boolean;
+  orbitLedCount: number;
+  orbitHasTofuGlyph: boolean;
+  multiAllPeak: number;
+  highlightPainted: boolean;
+  /** P1 verification: resizable panels, presets, and VS Code split-tree panes with 0 CSP errors. */
+  workstationMounted: boolean;
+  sideResized: boolean;
+  splitPaneCount: number;
+  inlineStyleCount: number;
+  /** P2 verification: interactive browser scales/piano, stopped WASM audition peak, and Enter insert. */
+  browserScaleCount: number;
+  pianoKeyCount: number;
+  auditionPeakWhileStopped: number;
+  enterInsertedScale: boolean;
+  /** P3 verification: inline _scope/_punchcard pixels, vectorscope/events/hydra sub-tabs. */
+  p3InlineVizPainted: boolean;
+  p3VisualTabsReady: boolean;
+  p3HydraPresetsCount: number;
+  /** P4 verification: inline slider Alt+Up rewrite, background lint Problems dock, context autocomplete. */
+  p4InlineSliderStepped: boolean;
+  p4LintProblemFound: boolean;
+  p4ContextAutocomplete: boolean;
+  /** Horizontal scroll snaps back to the left caret when typing while scrolled right. */
+  horizScrollFollowsTyping: boolean;
 }
 
 /** What the hostile score reported for one capability. */
@@ -228,19 +260,19 @@ async function refusalOfPlay(text: string): Promise<Refused | undefined> {
 async function editorRoot(): Promise<ShadowRoot> {
   for (let waited = 0; waited < 5000; waited += 10) {
     const root = document.getElementById("editor")?.shadowRoot;
-    if (root?.querySelector(".cm-content")) return root;
+    if (root?.querySelector(".ed-input")) return root;
     await sleep(10);
   }
   throw new Error("The editor did not arrive.");
 }
 
 function editorText(root: ShadowRoot): string {
-  return [...root.querySelectorAll(".cm-line")].map((line) => line.textContent).join("\n");
+  return [...root.querySelectorAll(".ed-line")].map((line) => line.textContent).join("\n");
 }
 
 /** The computed colour of the first token with this text. */
 function tokenColour(root: ShadowRoot, text: string): string {
-  const token = [...root.querySelectorAll(".cm-line span")].find(
+  const token = [...root.querySelectorAll(".ed-line span")].find(
     (span) => span.children.length === 0 && span.textContent === text,
   );
   if (token === undefined) {
@@ -263,13 +295,13 @@ function propertyColour(name: string): string {
  * after the text in front of the mark. Null when the editor shows no mark. */
 function markAt(root: ShadowRoot): Position | null {
   const mark = root.querySelector(".score-error, .score-error-tick");
-  const line = mark?.closest(".cm-line");
+  const line = mark?.closest(".ed-line");
   if (!mark || !line) return null;
   const front = document.createRange();
   front.setStart(line, 0);
   front.setEndBefore(mark);
   return {
-    line: [...root.querySelectorAll(".cm-line")].indexOf(line) + 1,
+    line: [...root.querySelectorAll(".ed-line")].indexOf(line) + 1,
     column: front.toString().length + 1,
   };
 }
@@ -277,7 +309,7 @@ function markAt(root: ShadowRoot): Position | null {
 /** True when the error mark is inside the box of the editor scroller, and the scroller moved. */
 function markInView(root: ShadowRoot): boolean {
   const mark = root.querySelector(".score-error, .score-error-tick")?.getBoundingClientRect();
-  const scroller = root.querySelector(".cm-scroller");
+  const scroller = root.querySelector(".ed-scroller");
   if (!mark || !scroller) return false;
   const view = scroller.getBoundingClientRect();
   return scroller.scrollTop > 0 && mark.top >= view.top && mark.bottom <= view.bottom;
@@ -285,7 +317,7 @@ function markInView(root: ShadowRoot): boolean {
 
 /** Sends one key event to the editor, as a key press would. */
 function press(root: ShadowRoot, key: string, modifier: "ctrlKey" | "metaKey" | null): void {
-  const content = root.querySelector(".cm-content");
+  const content = root.querySelector(".ed-input");
   if (content === null) throw new Error("The editor has no content element.");
   const modifiers = modifier === null ? {} : { [modifier]: true };
   content.dispatchEvent(
@@ -570,18 +602,249 @@ async function scores(result: Result): Promise<void> {
   await sleep(200);
   const longMarkInView = markInView(root);
 
+  // P0 checks: multi-all() composition, active blue mini-notation highlights, CSS LED orbit meter, and stopped cycle freeze.
+  const MULTI_ALL =
+    'setCpm(120)\nall(x => x.fast(2))\nall(x => x.gain(0.7))\n$: note("c3 e3 g3 c4").s("sqr").o(1).color("blue")';
+  const multiAllPeak = await playFromSilence(MULTI_ALL);
+  const playingSnap = bench.telemetry();
+  const playingCycle =
+    playingSnap?.playing === true && playingSnap.cycle != null ? playingSnap.cycle : 0;
+  const orbitStripEl = document.getElementById("orbit-strip");
+  const orbitLedCount = orbitStripEl?.querySelectorAll(".orbit-seg").length ?? 0;
+  const orbitText = orbitStripEl?.textContent ?? "";
+  const orbitHasTofuGlyph = orbitText.includes("▯") || orbitText.includes("▮");
+  let highlightPainted = false;
+  const overlayCanvas = root.querySelector(".ed-hl") as HTMLCanvasElement | null;
+  if (overlayCanvas && overlayCanvas.width > 0 && overlayCanvas.height > 0) {
+    const ctx2d = overlayCanvas.getContext("2d");
+    if (ctx2d) {
+      const px = ctx2d.getImageData(0, 0, overlayCanvas.width, overlayCanvas.height).data;
+      for (let i = 0; i < px.length; i += 4) {
+        // Blue highlight fill has blue channel strictly higher than red with visible alpha.
+        if (px[i + 3] > 20 && px[i + 2] > px[i] + 40) {
+          highlightPainted = true;
+          break;
+        }
+      }
+    }
+  }
+  await bench.stop();
+  await sleep(300);
+  const tempoAfterStop1 = document.getElementById("tempo")?.textContent ?? "";
+  const stopTelemetry1 = bench.telemetry();
+  await sleep(600);
+  const tempoAfterStop2 = document.getElementById("tempo")?.textContent ?? "";
+  const stopTelemetry2 = bench.telemetry();
+  const stoppedCycleSame =
+    tempoAfterStop1 === tempoAfterStop2 &&
+    tempoAfterStop1.includes("cycle 0.00") &&
+    stopTelemetry1?.playing === false &&
+    stopTelemetry1?.cycle === null &&
+    stopTelemetry2?.playing === false &&
+    stopTelemetry2?.cycle === null;
+
+  // P1 checks: workstation split-tree, resizable side dock splitter, and layout presets (zero inline styles).
+  const workstationMounted = document.querySelectorAll("#split-root .pane-leaf").length >= 1;
+  const studioPreset = document.querySelector<HTMLButtonElement>('[data-preset="studio"]');
+  studioPreset?.click();
+  await sleep(250);
+  const sideDockEl = document.getElementById("side-dock");
+  const sideSplitterEl = document.getElementById("side-splitter");
+  let sideResized = false;
+  if (sideDockEl && !sideDockEl.hidden && sideSplitterEl && !sideSplitterEl.hidden) {
+    const wBefore = sideDockEl.getBoundingClientRect().width;
+    sideSplitterEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    sideSplitterEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    await sleep(60);
+    const wAfter = sideDockEl.getBoundingClientRect().width;
+    sideResized = wAfter > wBefore + 20;
+  }
+  const visualPreset = document.querySelector<HTMLButtonElement>('[data-preset="visual"]');
+  visualPreset?.click();
+  await sleep(200);
+  const splitPaneCount = document.querySelectorAll("#split-root .pane-leaf").length;
+  const codePreset = document.querySelector<HTMLButtonElement>('[data-preset="code"]');
+  codePreset?.click();
+  await sleep(100);
+
+  // P2 checks: Interactive Browser (Scales tab + 2-octave piano + real WASM audition while stopped + Enter insert).
+  await bench.stop();
+  await sleep(250);
+  const browserBtn = document.querySelector<HTMLButtonElement>('[data-rail="reference"]');
+  browserBtn?.click();
+  await sleep(300);
+  const scalesTab = [
+    ...document.querySelectorAll<HTMLButtonElement>(".browser-tabs .sub-tab"),
+  ].find((b) => b.textContent === "Scales");
+  scalesTab?.click();
+  await sleep(250);
+  const browserScaleCount = document.querySelectorAll(".browser-list .b-row").length;
+  const pianoKeyCount = document.querySelectorAll(".mini-piano .pk").length;
+  const firstScaleRow = document.querySelector<HTMLElement>(".browser-list .b-row");
+  firstScaleRow?.click();
+  let auditionPeakWhileStopped = 0;
+  for (let waited = 0; waited < 900; waited += 40) {
+    await sleep(40);
+    auditionPeakWhileStopped = Math.max(
+      auditionPeakWhileStopped,
+      bench.telemetry()?.auditionPeak ?? 0,
+    );
+  }
+  // Clear editor to blank line, press Enter in Browser -> context-smart `.scale(...)` insert!
+  const inputForInsert = root.querySelector(".ed-input") as HTMLTextAreaElement;
+  inputForInsert.value = "";
+  inputForInsert.setSelectionRange(0, 0);
+  inputForInsert.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(50);
+  const browserWrap = document.querySelector<HTMLElement>(".browser-wrap");
+  browserWrap?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await sleep(100);
+  const enterInsertedScale = editorText(root).includes('.scale("');
+  // Close browser cleanly before remaining checks
+  browserBtn?.click();
+  await sleep(80);
+
+  // P3 checks: inline _scope/_punchcard + Hydra score, vectorscope/events/hydra sub-tabs, zero inline styles.
+  const P3_VIZ =
+    'await initHydra()\nosc(10, 0.1, 0.8).kaleid(4).out()\n$: note("c3 e3 g3 c4").s("sawtooth").o(1)._punchcard()._scope()\n\n$: s("bd sd hh sd").o(2)._scope()';
+  await playFromSilence(P3_VIZ);
+  await sleep(300);
+  let p3InlineVizPainted = false;
+  const vizCanvases = [...root.querySelectorAll<HTMLCanvasElement>(".ed-viz-canvas")];
+  let nonZero = 0;
+  for (const cv of vizCanvases) {
+    if (cv.width <= 0 || cv.height <= 0) continue;
+    const ctx2d = cv.getContext("2d");
+    if (!ctx2d) continue;
+    const px = ctx2d.getImageData(0, 0, cv.width, cv.height).data;
+    for (let i = 3; i < px.length; i += 4) {
+      if (px[i] > 20) nonZero += 1;
+    }
+  }
+  p3InlineVizPainted = vizCanvases.length >= 2 && nonZero > 200;
+  visualPreset?.click();
+  await sleep(300);
+  const vizTabs = [...document.querySelectorAll<HTMLButtonElement>(".pane-viz-bar .sub-tab")];
+  const vecTab = vizTabs.find((b) => b.textContent === "xy");
+  const evtTab = vizTabs.find((b) => b.textContent === "events");
+  const hydTab = vizTabs.find((b) => b.textContent === "hydra");
+  const p3VisualTabsReady = vecTab !== undefined && evtTab !== undefined && hydTab !== undefined;
+  vecTab?.click();
+  await sleep(150);
+  evtTab?.click();
+  await sleep(150);
+  hydTab?.click();
+  await sleep(300);
+  const p3HydraPresetsCount = document.querySelectorAll(".hydra-bar .chip").length;
+  codePreset?.click();
+  await bench.stop();
+  await sleep(120);
+  const inlineStyleCount = document.querySelectorAll("[style]").length;
+
+  // Slider + convolution reverb verification + P4 inline slider code replace & Alt+Up live rewrite
+  const SLIDER_REVERB = 'note("c3 e3 g3").s("sawtooth").lpf(slider(1200, 200, 4000, 10)).room(0.5)';
+  const sliderReverbPeak = await playFromSilence(SLIDER_REVERB);
+  const sliderCount = document.querySelectorAll("#sliders input[type=range]").length;
+  const inputP4 = root.querySelector(".ed-input") as HTMLTextAreaElement;
+  const sliderNumAt = inputP4.value.indexOf("1200");
+  inputP4.setSelectionRange(sliderNumAt, sliderNumAt);
+  inputP4.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }),
+  );
+  await sleep(60);
+  const p4InlineSliderStepped = inputP4.value.includes("slider(1210, 200, 4000, 10)");
+  await bench.stop();
+  await sleep(400);
+
+  // P4 background linter + Problems dock + context-aware fuzzy autocomplete
+  inputP4.value = 's("gm_synth_bass").orbit(16)';
+  inputP4.setSelectionRange(0, 0);
+  inputP4.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(420);
+  const problemsBtn = document.querySelector<HTMLButtonElement>('[data-rail="problems"]');
+  problemsBtn?.click();
+  await sleep(160);
+  const probRowsText = [...document.querySelectorAll(".prob-row")]
+    .map((el) => el.textContent ?? "")
+    .join(" | ");
+  const p4LintProblemFound =
+    probRowsText.includes("outside the orbits 0 to 15") && probRowsText.includes("did you mean");
+  problemsBtn?.click();
+  await sleep(80);
+
+  inputP4.value = 'n("0 2").scale("g:gian")';
+  const acCaret = inputP4.value.lastIndexOf('")');
+  inputP4.setSelectionRange(acCaret, acCaret);
+  inputP4.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(60);
+  inputP4.dispatchEvent(
+    new KeyboardEvent("keydown", { key: " ", ctrlKey: true, bubbles: true, cancelable: true }),
+  );
+  await sleep(80);
+  const firstAc = root.querySelector(".ed-ac.ed-ac-open .ed-ac-item")?.textContent ?? "";
+  const p4ContextAutocomplete = firstAc.startsWith("phrygian");
+  inputP4.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await sleep(40);
+
+  // Word wrap is enabled by default; toggle off to verify horizontal caret follow, then restore.
+  const toggleWordWrap = async (): Promise<void> => {
+    const viewTrigger = document.querySelector<HTMLButtonElement>('.menu-trigger[data-m="4"]');
+    viewTrigger?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await sleep(40);
+    const wrapItem = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")].find((b) =>
+      b.textContent?.includes("Word Wrap"),
+    );
+    wrapItem?.click();
+    await sleep(40);
+  };
+  const wrappedByDefault = root.querySelector(".ed-root")?.classList.contains("ed-wrap") ?? false;
+  await toggleWordWrap();
+  const longLine = `note("c3 e3 g3").s("sawtooth") // ${"x".repeat(260)}`;
+  inputP4.value = longLine;
+  inputP4.setSelectionRange(longLine.length, longLine.length);
+  inputP4.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(40);
+  const scrollerEl = root.querySelector(".ed-scroller") as HTMLElement;
+  scrollerEl.scrollLeft = 600;
+  const scrolledRight = scrollerEl.scrollLeft;
+  inputP4.value = ` ${longLine}`;
+  inputP4.setSelectionRange(1, 1);
+  inputP4.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(40);
+  const horizScrollFollowsTyping =
+    wrappedByDefault && scrolledRight > 100 && scrollerEl.scrollLeft === 0;
+  await toggleWordWrap();
+
+  // Vim modal editing verification (lazy-loaded app/vim.js)
+  await bench.evaluate(UPDATE);
+  const vimBtn = document.getElementById("vim-toggle") as HTMLButtonElement | null;
+  let vimWorked = false;
+  if (vimBtn !== null) {
+    vimBtn.click();
+    await sleep(120);
+    const before = editorText(root);
+    const inputEl = root.querySelector(".ed-input") as HTMLTextAreaElement;
+    inputEl.setSelectionRange(0, 0);
+    press(root, "x", null);
+    const afterX = editorText(root);
+    press(root, "u", null);
+    const afterUndo = editorText(root);
+    vimBtn.click();
+    vimWorked = afterX === before.slice(1) && afterUndo === before;
+  }
+
   // The keys of the editor. The score is UPDATE, and the session stays silent.
   await bench.evaluate(UPDATE);
   const ctrl = await keys(root, "ctrlKey");
   const meta = await keys(root, "metaKey");
-  const content = getComputedStyle(root.querySelector(".cm-content") as Element);
+  const content = getComputedStyle(root.querySelector(".ed-code") as Element);
   result.editor = {
     initial,
     replaced,
     adoptedSheets: root.adoptedStyleSheets.length,
     styleElements:
       root.querySelectorAll("style").length + document.querySelectorAll("style").length,
-    gutterBackground: getComputedStyle(root.querySelector(".cm-gutters") as Element)
+    gutterBackground: getComputedStyle(root.querySelector(".ed-gutters") as Element)
       .backgroundColor,
     expectedGutterBackground: propertyColour("--editor-gutter-bg"),
     contentColour: content.color,
@@ -595,6 +858,30 @@ async function scores(result: Result): Promise<void> {
     longMarkInView,
     ctrl,
     meta,
+    vimWorked,
+    sliderReverbPeak,
+    sliderCount,
+    playingCycle,
+    stoppedCycleSame,
+    orbitLedCount,
+    orbitHasTofuGlyph,
+    multiAllPeak,
+    highlightPainted,
+    workstationMounted,
+    sideResized,
+    splitPaneCount,
+    inlineStyleCount,
+    browserScaleCount,
+    pianoKeyCount,
+    auditionPeakWhileStopped,
+    enterInsertedScale,
+    p3InlineVizPainted,
+    p3VisualTabsReady,
+    p3HydraPresetsCount,
+    p4InlineSliderStepped,
+    p4LintProblemFound,
+    p4ContextAutocomplete,
+    horizScrollFollowsTyping,
   };
 }
 

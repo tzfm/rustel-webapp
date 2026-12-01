@@ -1,0 +1,801 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  type CompletionCatalog,
+  computeCompletions,
+  detectStringContext,
+  fuzzyScore,
+  lookupSignatureDoc,
+  resolveDocTarget,
+} from "../../src/app/complete.ts";
+import {
+  formatSliderValue,
+  InlineSliderManager,
+  parseSlidersFromText,
+  remapSlidersOnEdit,
+  sliderTravelAt,
+  sliderTravelRatio,
+  snapSliderValue,
+} from "../../src/app/inline-sliders.ts";
+import { InlineVizManager } from "../../src/app/inline-viz.ts";
+import {
+  type LintCatalog,
+  lintScore,
+  paintDiagnosticSquiggles,
+  suggestClosest,
+} from "../../src/app/lint.ts";
+import { SampleManager } from "../../src/engine/samples.ts";
+import type { WidgetInfo } from "../../src/protocol.ts";
+
+function makeWidget(
+  id: string,
+  src: string,
+  needle: string,
+  callNeedle: string,
+  min: number,
+  max: number,
+  step: number,
+): WidgetInfo {
+  const from = src.indexOf(needle);
+  const callFrom = src.indexOf(callNeedle);
+  return {
+    id,
+    widget_type: "slider",
+    from,
+    to: from + needle.length,
+    call_from: callFrom,
+    call_to: callFrom + callNeedle.length,
+    index: 0,
+    visual_slot: null,
+    value: needle,
+    min,
+    max,
+    step,
+    label: null,
+    options: null,
+  };
+}
+
+describe("P4 inline sliders", () => {
+  test("formats and snaps slider values with normal and fine precision", () => {
+    assert.equal(formatSliderValue(4000, 1), "4000");
+    assert.equal(formatSliderValue(0.5, 0.05), "0.5");
+    assert.equal(formatSliderValue(0.25, 0.05), "0.25");
+    assert.equal(formatSliderValue(-0, 0.1), "0");
+    assert.equal(snapSliderValue(0.37, 0, 1, 0.1, false), 0.4);
+    assert.equal(Number(snapSliderValue(0.37, 0, 1, 0.1, true).toFixed(4)), 0.37);
+  });
+
+  test("stepAtCaret updates DSP lock-free, rewrites source, and remaps sibling sliders", () => {
+    const state = {
+      doc: 's("bd").gain(slider(0.5, 0, 1, 0.1)).lpf(slider(400, 100, 4000, 50))',
+    };
+    const liveCalls: [string, number][] = [];
+    const mgr = new InlineSliderManager({
+      onLiveValue(id, val) {
+        liveCalls.push([id, val]);
+      },
+      onRewriteLiteral(from, to, formatted) {
+        state.doc = state.doc.slice(0, from) + formatted + state.doc.slice(to);
+      },
+      onRedraw() {},
+    });
+
+    const w0 = makeWidget("s0", state.doc, "0.5", "slider(0.5, 0, 1, 0.1)", 0, 1, 0.1);
+    const w1 = makeWidget("s1", state.doc, "400", "slider(400, 100, 4000, 50)", 100, 4000, 50);
+    mgr.setWidgets([w0, w1], state.doc);
+
+    // Step first slider with fine=true (0.5 -> 0.51, changing literal length 3 -> 4)
+    const ok = mgr.stepAtCaret(state.doc.indexOf("0.5"), 1, true);
+    assert.equal(ok, true);
+    assert.equal(
+      state.doc,
+      's("bd").gain(slider(0.51, 0, 1, 0.1)).lpf(slider(400, 100, 4000, 50))',
+    );
+    assert.deepEqual(liveCalls.at(-1), ["s0", 0.51]);
+
+    // Sibling slider's offsets shifted by +1 and still steps cleanly!
+    const ok2 = mgr.stepAtCaret(state.doc.indexOf("400"), 1, false);
+    assert.equal(ok2, true);
+    assert.equal(
+      state.doc,
+      's("bd").gain(slider(0.51, 0, 1, 0.1)).lpf(slider(450, 100, 4000, 50))',
+    );
+    assert.deepEqual(liveCalls.at(-1), ["s1", 450]);
+
+    // matchByRange finds live slider for Knobs panel routing
+    const curDoc = `${state.doc}`;
+    const lpfFrom = curDoc.indexOf("450");
+    assert.equal(mgr.matchByRange(lpfFrom, lpfFrom + 3)?.id, "s1");
+
+    // Identical snapped setById skips redundant DSP/source writes
+    const liveBefore = liveCalls.length;
+    assert.equal(mgr.setById("s1", 450, true), true);
+    assert.equal(liveCalls.length, liveBefore);
+
+    // External edit before both sliders shifts both spans
+    const entries = [...mgr.getEntries()];
+    remapSlidersOnEdit(entries, 0, 0, 4);
+    assert.equal(entries[1].from, lpfFrom + 4);
+
+    // Fine setById preserves 10x step resolution
+    assert.equal(mgr.setById("s1", 455, true, true), true);
+    assert.deepEqual(liveCalls.at(-1), ["s1", 455]);
+  });
+
+  test("only spawns sliders when evaluated and valid, detects log travel, and drops invalid/deleted calls", () => {
+    const src = [
+      "// slider(0.5, 0, 1) commented out must be ignored",
+      'const s = "slider(0.2, 0, 1)"',
+      'note("c3").lpf(slider(800, 100, 10000, 10)).gain(slider(0.5, 0, 1, 0.05))',
+    ].join("\n");
+    const parsed = parseSlidersFromText(src);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].value, 800);
+    assert.equal(parsed[0].min, 100);
+    assert.equal(parsed[0].max, 10000);
+    assert.equal(parsed[0].frequency, true);
+    assert.equal(parsed[1].value, 0.5);
+    assert.equal(parsed[1].frequency, false);
+
+    // Invalid bounds (`min >= max`, `value` outside `[min, max]`, `step <= 0`) are strictly rejected
+    const badSrc = 'note("c3").lpf(slider(1, 0.5, 0.5, 1)).gain(slider(2, 0, 1, 0.1))';
+    assert.equal(parseSlidersFromText(badSrc).length, 0);
+
+    // Logarithmic midpoint between 100 and 10000 is geometric mean 1000 (not linear 5050)
+    assert.ok(Math.abs(sliderTravelAt(0.5, 100, 10000, true) - 1000) < 1e-6);
+    assert.ok(Math.abs(sliderTravelRatio(1000, 100, 10000, true) - 0.5) < 1e-6);
+
+    // Manager NEVER spawns pre-eval sliders from raw text; pills appear ONLY after valid setWidgets()
+    const liveCalls: [string, number][] = [];
+    const mgr = new InlineSliderManager({
+      onLiveValue(id, val) {
+        liveCalls.push([id, val]);
+      },
+      onRewriteLiteral() {},
+      onRedraw() {},
+    });
+    assert.equal(mgr.syncFromText(src), false);
+    assert.equal(mgr.getEntries().length, 0);
+
+    // Invalid transpiler widget (`value=1, min=0.5, max=0.5`) is rejected even on eval
+    mgr.setWidgets([makeWidget("bad", badSrc, "1", "slider(1, 0.5, 0.5, 1)", 0.5, 0.5, 1)], badSrc);
+    assert.equal(mgr.getEntries().length, 0);
+
+    // Bind valid live widgets from transpiler evaluation
+    mgr.setWidgets(
+      [
+        {
+          ...makeWidget("w0", src, "800", "slider(800, 100, 10000, 10)", 100, 10000, 10),
+          frequency: true,
+        },
+        makeWidget("w1", src, "0.5", "slider(0.5, 0, 1, 0.05)", 0, 1, 0.05),
+      ],
+      src,
+    );
+    assert.equal(mgr.getEntries().length, 2);
+    assert.equal(mgr.getEntries()[0].liveId, "w0");
+
+    // Prepending a comment keeps live DSP bindings intact
+    const prepended = `// hi\n${src}`;
+    mgr.onEdit(0, 0, 6, prepended);
+    assert.equal(mgr.getEntries().length, 2);
+    assert.equal(mgr.getEntries()[0].liveId, "w0");
+    assert.equal(mgr.setById("w0", 1000, false), true);
+    assert.deepEqual(liveCalls.at(-1), ["w0", 1000]);
+
+    // Deleting the second slider call immediately removes it (no zombie widget)
+    const cutAt = prepended.indexOf(".gain(");
+    const trimmed = prepended.slice(0, cutAt);
+    assert.equal(mgr.onEdit(cutAt, prepended.length, 0, trimmed), true);
+    assert.equal(mgr.getEntries().length, 1);
+
+    // Editing remaining slider into invalid range (`min >= max`) drops its pill immediately
+    const invalidated = trimmed.replace("100, 10000", "10000, 100");
+    const editAt = trimmed.indexOf("100, 10000");
+    assert.equal(mgr.onEdit(editAt, editAt + 10, 10, invalidated), true);
+    assert.equal(mgr.getEntries().length, 0);
+  });
+});
+
+describe("P4 background linter", () => {
+  const catalog: LintCatalog = {
+    sounds: new Set(["bd", "sd", "hh", "sawtooth", "gm_synth_bass_1", "gm_piano"]),
+    soundList: ["bd", "sd", "hh", "sawtooth", "gm_synth_bass_1", "gm_piano"],
+    banks: new Set(["rolandtr909", "rolandtr808"]),
+    bankList: ["RolandTR909", "RolandTR808"],
+    scales: new Set(["major", "minor", "phrygian", "dorian"]),
+    scaleList: ["major", "minor", "phrygian", "dorian"],
+    chords: new Set(["maj7", "m7", "7", "dim"]),
+    chordList: ["maj7", "m7", "7", "dim"],
+  };
+
+  test("suggests closest sound, bank, scale, and chord names", () => {
+    assert.equal(suggestClosest("gm_synth_bass", catalog.soundList), "gm_synth_bass_1");
+    const src = [
+      's("gm_synth_bass").orbit(16)',
+      'n("0 2 4").scale("e2:phrygan").gain(slider(0.5, 1, 0, 0))',
+    ].join("\n");
+    const diags = lintScore(src, catalog);
+    assert.ok(diags.some((d) => d.message.includes('did you mean "gm_synth_bass_1"')));
+    assert.ok(diags.some((d) => d.message.includes("outside the orbits 0 to 15")));
+    assert.ok(diags.some((d) => d.message.includes('did you mean "phrygian"')));
+    assert.ok(diags.some((d) => d.message.includes("slider min")));
+    assert.ok(diags.some((d) => d.message.includes("slider step")));
+  });
+
+  test("detects unclosed delimiters and mini-notation brackets, passes clean score", () => {
+    const broken = 's("[bd sd")';
+    const diags = lintScore(broken, catalog);
+    assert.ok(diags.some((d) => d.message.includes("unclosed mini-notation '['")));
+
+    const clean = 'note("c3 e3 g3").s("sawtooth").scale("e2:phrygian").orbit(1)';
+    assert.equal(lintScore(clean, catalog).length, 0);
+
+    // Custom samples(...) suppresses unknown-sound false positives
+    const custom = 'samples("github:user/kit")\ns("my_custom_kick")';
+    assert.equal(lintScore(custom, catalog).length, 0);
+
+    // Comments do not trigger false positives; structural errors and bank/chord typos are reported
+    const commented = [
+      '// s("not_a_real_sound")',
+      '/* s("also_ignored").orbit(99) */',
+      's("bd").bank("rolandtr908")',
+      'chord("Cmj7")',
+      's("bd") /* unclosed',
+    ].join("\n");
+    const cDiags = lintScore(commented, catalog);
+    assert.ok(!cDiags.some((d) => d.message.includes("not_a_real_sound")));
+    assert.ok(!cDiags.some((d) => d.message.includes("also_ignored")));
+    assert.ok(cDiags.some((d) => d.message.includes('unknown bank "rolandtr908"')));
+    assert.ok(cDiags.some((d) => d.message.includes('unknown chord "Cmj7"')));
+    assert.ok(cDiags.some((d) => d.message.includes("unclosed block comment")));
+  });
+
+  test("handles digit-prefixed sounds, statement-scoped bank(), regex literals, and templates", () => {
+    const extCatalog: LintCatalog = {
+      ...catalog,
+      sounds: new Set([...catalog.sounds, "808bd"]),
+      soundList: [...catalog.soundList, "808bd"],
+    };
+    // 808bd matches intact; separate statement without .bank() still detects typos; regex/template clean.
+    const score = [
+      "const re = /['\"(]/g;",
+      `const lbl = \`v=\${s("bd")}\`;`,
+      's("808bd").bank("RolandTR909")',
+      "",
+      's("gm_synth_bass")',
+    ].join("\n");
+    const diags = lintScore(score, extCatalog);
+    assert.ok(!diags.some((d) => d.message.includes("unclosed")));
+    assert.ok(!diags.some((d) => d.message.includes("808bd")));
+    assert.ok(diags.some((d) => d.message.includes('unknown sound "gm_synth_bass"')));
+  });
+
+  test("paintDiagnosticSquiggles draws across wrapped row sub-rects when spanRects is provided", () => {
+    const moveYs: number[] = [];
+    const ctx = {
+      save() {},
+      restore() {},
+      beginPath() {},
+      stroke() {},
+      moveTo(_x: number, y: number) {
+        moveYs.push(y);
+      },
+      lineTo() {},
+      lineWidth: 1,
+      strokeStyle: "",
+    } as unknown as CanvasRenderingContext2D;
+    paintDiagnosticSquiggles(
+      {
+        ctx,
+        width: 500,
+        height: 200,
+        gutterW: 0,
+        ox: 0,
+        oy: 0,
+        padX: 10,
+        padY: 6,
+        charW: 9,
+        lineH: 20,
+        lineCount: 1,
+        lineStart: () => 0,
+        lineText: () => 's("wrapped_unknown_sound_name")',
+        lineForOffset: () => 0,
+        visualCol: (_ln, col) => col,
+        spanRects: () => [200, 6, 80, 20, 10, 26, 70, 20],
+      },
+      [
+        {
+          severity: "warning",
+          message: "unknown sound",
+          line: 1,
+          column: 4,
+          from: 3,
+          to: 29,
+          source: "lint",
+        },
+      ],
+    );
+    assert.deepEqual(moveYs, [23.5, 43.5]);
+  });
+});
+
+describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
+  const refs = [
+    {
+      name: "lpf",
+      summary: "Low-pass filter cutoff frequency.",
+      synonyms: ["cutoff"],
+      params: ["freq"],
+    },
+    { name: "apitchbend", summary: "Pitch bend curve." },
+    { name: "euclid", summary: "Euclidean rhythm.", params: ["pulses", "steps"] },
+  ];
+  const refByName = new Map(refs.map((r) => [r.name, r]));
+  const catalog: CompletionCatalog = {
+    refs,
+    refByName,
+    sounds: [
+      { name: "sawtooth", kind: "synth" },
+      { name: "gm_piano", kind: "gm" },
+      { name: "bd", kind: "sample" },
+    ],
+    banks: ["RolandTR909", "RolandTR808"],
+    scales: [
+      { name: "dorian", semis: [0, 2, 3, 5, 7, 9, 10] },
+      { name: "phrygian", semis: [0, 1, 3, 5, 7, 8, 10] },
+    ],
+    chords: [
+      { symbol: "maj7", semis: [0, 4, 7, 11] },
+      { symbol: "m7", semis: [0, 3, 7, 10] },
+    ],
+  };
+
+  test("detects string roles and ranks scale names without tonic interference", () => {
+    const s = 'n("0 2").scale("g:gian")';
+    const caret = s.lastIndexOf('")');
+    assert.equal(detectStringContext(s, caret)?.role, "scale");
+    const res = computeCompletions(s, caret, catalog);
+    assert.ok(res !== null);
+    assert.equal(res.items[0].label, "phrygian");
+    assert.equal(s.slice(0, res.replaceFrom), 'n("0 2").scale("g:');
+  });
+
+  test("fuzzy matches mid-name (3+ chars), local register() names, and lookupSignatureDoc", () => {
+    assert.ok(fuzzyScore("pitch", "apitchbend") > 0);
+    const code = 'register("crib", x => x)\ns("bd").cr';
+    const res = computeCompletions(code, code.length, catalog);
+    assert.ok(res !== null);
+    assert.equal(res.items[0].label, "crib");
+    assert.equal(res.items[0].kind, "local");
+
+    const callCode = 's("bd").lpf(1200)';
+    const docInside = lookupSignatureDoc(callCode, callCode.indexOf("1200"), refByName);
+    assert.ok(docInside?.startsWith("lpf(freq) — Low-pass filter"));
+
+    // Top-K completion respects maxItems cap and exact ordering without dropping best matches
+    assert.equal(detectStringContext("note(60).lpf(400)", 10), null);
+    const soundRes = computeCompletions('s("p', 4, catalog, 2);
+    assert.ok(soundRes !== null && soundRes.items.length === 1);
+    assert.equal(soundRes.items[0].label, "gm_piano");
+  });
+
+  test("scores exact matches highest, supports multi-word scales, chord root defaults, and dot filtering", () => {
+    assert.ok(fuzzyScore("lpf", "lpf") > fuzzyScore("lp", "lpf"));
+
+    const mwCatalog: CompletionCatalog = {
+      ...catalog,
+      scales: [...catalog.scales, { name: "minor pentatonic", semis: [0, 3, 5, 7, 10] }],
+      chords: [{ symbol: "m", semis: [0, 3, 7] }, ...catalog.chords],
+    };
+    const scaleCode = 'n("0").scale("D4:minor p")';
+    const scaleCaret = scaleCode.lastIndexOf('")');
+    const scaleRes = computeCompletions(scaleCode, scaleCaret, mwCatalog);
+    assert.equal(scaleRes?.items[0].label, "minor pentatonic");
+    assert.equal(scaleCode.slice(0, scaleRes?.replaceFrom), 'n("0").scale("D4:');
+
+    // Empty chord("") inserts root + quality ("Cm"), not quality alone.
+    const emptyChord = 'chord("")';
+    const emptyRes = computeCompletions(emptyChord, emptyChord.indexOf('")'), mwCatalog);
+    assert.equal(emptyRes?.items[0].label, "Cm");
+    assert.equal(emptyRes?.items[0].insert, "Cm");
+
+    // Typing after '.' excludes plain const variables (only shows register() extensions & methods).
+    const dotCode = 'const bass = note("c2")\nregister("acid", x => x)\nnote("c3").';
+    const dotRes = computeCompletions(dotCode, dotCode.length, mwCatalog);
+    const dotLabels = dotRes?.items.map((x) => x.label) ?? [];
+    assert.ok(dotLabels.includes("acid"));
+    assert.ok(!dotLabels.includes("bass"));
+  });
+
+  test("matches Rustel Studio autocomplete rules: decimals blocked, no scales in JS, _ prefix, Landing::Call, and resolveDocTarget", () => {
+    const richRefs = [
+      {
+        name: "lpf",
+        summary: "Low-pass filter cutoff frequency.",
+        synonyms: ["lp", "cutoff"],
+        params: ["frequency"],
+        tags: ["control", "filter"],
+      },
+      {
+        name: "slider",
+        summary: "Creates an interactive slider.",
+        params: ["value", "min", "max", "step"],
+        tags: ["widget"],
+      },
+      { name: "sine", summary: "Sine wave signal.", valueOnly: true, tags: ["signal"] },
+      { name: "fm01", summary: "FM matrix 0->1.", tags: ["control"] },
+      { name: "pianoroll", summary: "Full-canvas piano roll.", tags: ["visualizer"] },
+      { name: "_pianoroll", summary: "Inline piano roll.", tags: ["visualizer"] },
+      { name: "_punchcard", summary: "Inline punchcard.", tags: ["visualizer"] },
+      { name: "_scope", summary: "Inline scope.", tags: ["visualizer"] },
+      { name: "egyptian", summary: "the egyptian scale", tags: ["scale"] },
+      { name: "note", summary: "Pitch pattern.", params: ["pattern"], tags: ["control"] },
+    ];
+    const richMap = new Map<string, (typeof richRefs)[number]>();
+    for (const r of richRefs) {
+      richMap.set(r.name, r);
+      for (const s of r.synonyms ?? []) richMap.set(s, r);
+    }
+    const richCat: CompletionCatalog = { ...catalog, refs: richRefs, refByName: richMap };
+
+    // 1. Decimal numbers & comments NEVER trigger bogus completions (e.g. `0.01` must NOT suggest `fm01`)
+    assert.equal(computeCompletions("slider(0.5, 0, 1, 0.01", 22, richCat), null);
+    assert.equal(computeCompletions("slider(0.", 9, richCat), null);
+    assert.equal(computeCompletions("slider(.5", 9, richCat), null);
+    assert.equal(computeCompletions("// .lpf", 7, richCat), null);
+
+    // 2. `.pian` suggests `pianoroll` & `_pianoroll` and NEVER leaks scale names (`egyptian`)
+    const pianRes = computeCompletions('note("c3").pian', 15, richCat);
+    const pianLabels = pianRes?.items.map((x) => x.label) ?? [];
+    assert.ok(pianLabels.includes("pianoroll"));
+    assert.ok(pianLabels.includes("_pianoroll"));
+    assert.ok(!pianLabels.includes("egyptian"));
+
+    // 3. Leading `_` lists ONLY `_`-prefixed functions; `._p` filters strictly to `_p*`
+    const underAll = computeCompletions('note("c3")._', 12, richCat);
+    const underLabels = underAll?.items.map((x) => x.label) ?? [];
+    assert.ok(underLabels.includes("_pianoroll"));
+    assert.ok(underLabels.includes("_punchcard"));
+    assert.ok(underLabels.includes("_scope"));
+    assert.ok(underLabels.every((l) => l.startsWith("_")));
+
+    const underP = computeCompletions('note("c3")._p', 13, richCat);
+    const underPLabels = underP?.items.map((x) => x.label) ?? [];
+    assert.ok(underPLabels.includes("_pianoroll"));
+    assert.ok(underPLabels.includes("_punchcard"));
+    assert.ok(!underPLabels.includes("_scope"));
+    assert.ok(!underPLabels.includes("pianoroll"));
+
+    // 4. Inside `.lpf(sli` -> suggests `slider()` with caret inside parens; `sine` inserts bare
+    const sliRes = computeCompletions('note("c3").lpf(sli)', 18, richCat);
+    assert.equal(sliRes?.items[0].label, "slider");
+    assert.equal(sliRes?.items[0].insert, "slider()");
+    assert.equal(sliRes?.items[0].cursorBack, 1);
+
+    const sineRes = computeCompletions('note("c3").lpf(sin)', 18, richCat);
+    assert.equal(sineRes?.items[0].label, "sine");
+    assert.equal(sineRes?.items[0].insert, "sine");
+    assert.equal(sineRes?.items[0].cursorBack, undefined);
+
+    // 5. `resolveDocTarget` works on identifier AND inside nested/string/empty call arguments
+    const nested = 'note("c3 e3").lpf(slider(800, 100, 10000))';
+    assert.equal(resolveDocTarget(nested, nested.indexOf("lpf") + 1, richMap)?.name, "lpf");
+    assert.equal(resolveDocTarget(nested, nested.indexOf("800") + 1, richMap)?.name, "slider");
+    assert.equal(resolveDocTarget(nested, nested.indexOf("c3") + 1, richMap)?.name, "note");
+    assert.equal(resolveDocTarget("note().lpf()", 11, richMap)?.name, "lpf");
+    assert.equal(resolveDocTarget("note().lp(400)", 11, richMap)?.name, "lpf");
+  });
+});
+
+describe("P4 inline visual widget batching", () => {
+  test("batches spectrum, pianoroll, punchcard, and spiral draw calls per color/state", () => {
+    const mgr = new InlineVizManager();
+    const lines = [
+      's("bd*4")._spectrum()',
+      'note("c3 e3 g3")._pianoroll()',
+      'note("c3 g3")._spiral()',
+      'note("c3 e3")._wordfall()',
+    ];
+    const src = lines.join("\n");
+    const starts: number[] = [];
+    let pos = 0;
+    const types = ["_spectrum", "_pianoroll", "_spiral", "_wordfall"];
+    mgr.setWidgets(
+      types.map((wt, i) => {
+        starts.push(pos);
+        const callTo = pos + lines[i].length;
+        const w: WidgetInfo = {
+          id: `v${i}`,
+          widget_type: wt,
+          from: pos,
+          to: callTo,
+          call_from: pos,
+          call_to: callTo,
+          index: i,
+          visual_slot: i,
+          value: null,
+          min: null,
+          max: null,
+          step: null,
+          label: null,
+          options: null,
+        };
+        pos = callTo + 1;
+        return w;
+      }),
+      src,
+    );
+    mgr.pushTraces(
+      Array.from({ length: 48 }, (_, i) => ({
+        f: 48_000 + i * 400,
+        d: 1200,
+        g: 1,
+        n: 60 + (i % 12),
+        c: i % 2 === 0 ? "#56d4dd" : "#ffa657",
+        v0: 0x0f,
+        v1: 0,
+      })),
+    );
+    const tap = new Float32Array(256);
+    for (let i = 0; i < tap.length; i += 1) tap[i] = Math.sin(i * 0.2) * 0.5;
+    mgr.updateFrame(55_000, 48_000, tap, undefined);
+    let fills = 0;
+    let strokes = 0;
+    const texts: string[] = [];
+    const ctx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+      textBaseline: "top",
+      save() {},
+      restore() {},
+      clip() {},
+      beginPath() {},
+      rect() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      fill() {
+        fills += 1;
+      },
+      stroke() {
+        strokes += 1;
+      },
+      fillRect() {},
+      strokeRect() {},
+      fillText(t: string) {
+        texts.push(t);
+      },
+    } as unknown as CanvasRenderingContext2D;
+    mgr.paintEditorOverlay({
+      ctx,
+      width: 900,
+      height: 400,
+      gutterW: 40,
+      ox: 40,
+      oy: 0,
+      padX: 10,
+      padY: 6,
+      charW: 9,
+      lineH: 22,
+      lineCount: lines.length,
+      lineStart: (l) => starts[l] ?? 0,
+      lineText: (l) => lines[l] ?? "",
+      lineForOffset: () => 0,
+      visualCol: (_l, c) => c,
+    });
+    // Batched: spectrum (1 fill) + pianoroll (<=4 fills for 2 colors x active/idle)
+    assert.ok(fills > 0 && fills <= 6, `expected batched fills <= 6, got ${fills}`);
+    // Batched: pianoroll playhead (1) + spiral ring/hand (2) + spiral arcs (<=4)
+    assert.ok(strokes > 0 && strokes <= 8, `expected batched strokes <= 8, got ${strokes}`);
+    assert.ok(
+      texts.includes("_spectrum") && texts.includes("_spiral") && texts.includes("_wordfall"),
+    );
+    // Block widget descriptors & line remapping on newline edits
+    assert.deepEqual(
+      mgr.getBlockWidgets().map((b) => [b.id, b.line, b.kind]),
+      [
+        ["v0", 0, "spectrum"],
+        ["v1", 1, "pianoroll"],
+        ["v2", 2, "spiral"],
+        ["v3", 3, "wordfall"],
+      ],
+    );
+    const shiftedText = `\n\n${src}`;
+    assert.equal(mgr.onEdit(0, 0, 2, shiftedText), true);
+    assert.deepEqual(
+      mgr.getBlockWidgets().map((b) => b.line),
+      [2, 3, 4, 5],
+    );
+  });
+
+  test("routes _-prefixed painters inline and non-_ painters to full-canvas stage backdrop", () => {
+    const mgr = new InlineVizManager();
+    const src = '$: note("c3 e3").pianoroll()\n$: s("bd")._scope()\n$: s("hh").punchcard()';
+    const mk = (id: string, wt: string, needle: string, slot: number): WidgetInfo => {
+      const i = src.indexOf(needle);
+      return {
+        id,
+        widget_type: wt,
+        from: i,
+        to: i + needle.length,
+        call_from: i,
+        call_to: i + needle.length,
+        index: slot,
+        visual_slot: slot,
+        value: null,
+        min: null,
+        max: null,
+        step: null,
+        label: null,
+        options: null,
+      };
+    };
+    mgr.setWidgets(
+      [
+        mk("g0", "pianoroll", ".pianoroll()", 0),
+        mk("i1", "_scope", "._scope()", 1),
+        mk("g2", "punchcard", ".punchcard()", 2),
+      ],
+      src,
+    );
+    // Only `_scope` becomes an inline block widget under its code line
+    assert.deepEqual(
+      mgr.getBlockWidgets().map((b) => [b.id, b.kind]),
+      [["i1", "scope"]],
+    );
+    // Non-`_` `pianoroll` & `punchcard` go to full-canvas stage; plain `punchcard` sees whole stack (slot=null)
+    assert.equal(mgr.hasStageWidgets(), true);
+    assert.deepEqual(
+      mgr.getStageWidgets().map((w) => [w.id, w.kind, w.slot]),
+      [
+        ["g0", "pianoroll", 0],
+        ["g2", "punchcard", null],
+      ],
+    );
+  });
+});
+
+describe("SampleManager waveform preview", () => {
+  test("computes non-zero peaks even when installToWorklet transfers and detaches pcm.buffer", async () => {
+    let peaks: number[] = [];
+    const sm = new SampleManager({
+      decode: async () =>
+        ({
+          length: 2048,
+          numberOfChannels: 1,
+          sampleRate: 48_000,
+          duration: 2048 / 48_000,
+          getChannelData: () => {
+            const a = new Float32Array(2048);
+            for (let i = 0; i < 2048; i += 1) a[i] = Math.sin(i * 0.1) * 0.8;
+            return a;
+          },
+        }) as unknown as AudioBuffer,
+      installToWorklet(_id, _sr, _ch, pcm, chunkSize) {
+        if (pcm.length <= chunkSize) {
+          structuredClone(pcm, { transfer: [pcm.buffer] });
+        }
+      },
+      evictFromWorklet() {},
+      clearWorkletSamples() {},
+      notifyWorkersVariantsBatch() {},
+      notifyWorkersReady() {},
+      notifyWorkersFontReady() {},
+      notifyWorkersState() {},
+      onStatus() {},
+      onWaveform(_s, _v, p) {
+        peaks = p;
+      },
+    });
+    await sm.installLocalFile("kick", 0, new ArrayBuffer(16));
+    assert.equal(peaks.length, 96);
+    assert.ok(
+      Math.max(...peaks) >= 190,
+      `expected non-zero waveform peak, got ${Math.max(...peaks)}`,
+    );
+  });
+
+  test("lookupSignatureDoc derives signature from paramDocs when params array is omitted", () => {
+    const refMap = new Map([
+      [
+        "lpf",
+        {
+          name: "lpf",
+          summary: "Low-pass filter cutoff in Hz.",
+          paramDocs: [{ name: "freq", type: "number" }],
+        },
+      ],
+    ]);
+    assert.equal(
+      lookupSignatureDoc('s("saw").lpf(800)', 14, refMap),
+      "lpf(freq) — Low-pass filter cutoff in Hz.",
+    );
+  });
+
+  test("InlineVizManager caps full-canvas waterfall texture and backdrop DPR on HiDPI viewports", () => {
+    const createdCanvases: { width: number; height: number }[] = [];
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const makeCtx = () => ({
+      globalCompositeOperation: "source-over",
+      globalAlpha: 1,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      setTransform() {},
+      clearRect() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      rect() {},
+      clip() {},
+      fill() {},
+      fillRect() {},
+      drawImage() {},
+      createImageData(w: number, h: number) {
+        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      },
+      putImageData() {},
+    });
+    const mgr = new InlineVizManager();
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement(tag: string) {
+        assert.equal(tag, "canvas");
+        const c = { width: 0, height: 0, getContext: () => makeCtx() };
+        createdCanvases.push(c);
+        return c;
+      },
+    };
+    (globalThis as unknown as { window: unknown }).window = { devicePixelRatio: 2 };
+    try {
+      mgr.setWidgets(
+        [
+          {
+            id: "w-spec",
+            widget_type: "spectrum",
+            from: 9,
+            to: 19,
+            call_from: 9,
+            call_to: 19,
+            index: 0,
+            visual_slot: 0,
+            value: null,
+            min: null,
+            max: null,
+            step: null,
+            label: null,
+            options: null,
+          },
+        ],
+        's("saw").spectrum()',
+      );
+      const tap = new Float32Array(512);
+      for (let i = 0; i < tap.length; i += 1) tap[i] = Math.sin(i * 0.2) * 0.5;
+      mgr.updateFrame(48000, 48000, tap);
+      const stageCanvas = {
+        clientWidth: 1330,
+        clientHeight: 754,
+        width: 0,
+        height: 0,
+        getContext: () => makeCtx(),
+      };
+      mgr.paintStage(stageCanvas as unknown as HTMLCanvasElement);
+      // Full-viewport backdrop caps DPR at 1.5x instead of 2x (-44% GPU texture RAM)
+      assert.equal(stageCanvas.width, Math.round(1330 * 1.5));
+      assert.equal(stageCanvas.height, Math.round(754 * 1.5));
+      // Offscreen waterfall canvas is capped at 360x120 instead of 1330x754 (-95% RAM)
+      assert.equal(createdCanvases.length, 1);
+      assert.equal(createdCanvases[0].width, 360);
+      assert.equal(createdCanvases[0].height, 120);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDoc;
+      (globalThis as unknown as { window: unknown }).window = origWin;
+    }
+  });
+});

@@ -1,0 +1,934 @@
+// Inline Rustel Studio-parity draggable sliders covering only the `slider(` prefix
+// while leaving `val, min, max, step)` visible, syntax-highlighted, and directly
+// editable in place.
+//
+// Zero first-load bytes (lazy loaded alongside studio-tools), zero inline styles
+// (`style-src 'self'` CSP compliant), HiDPI theme-aware Canvas 2D fader pills with
+// pointer-captured drag, logarithmic travel for frequency parameters, live pre-eval
+// parsing, instant removal on edit, and lock-free DSP updates without re-evaluation.
+
+import type { WidgetInfo } from "../protocol.ts";
+import type { EditorInlineWidget } from "./editor.ts";
+import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
+
+/** Total inline horizontal footprint of `.ed-inline-slot` (`88px` + `4px` margin). */
+export const INLINE_SLIDER_WIDTH = 92;
+
+const FREQ_CALLEES = new Set([
+  "lpf",
+  "hpf",
+  "bpf",
+  "lp",
+  "hp",
+  "bp",
+  "cutoff",
+  "freq",
+  "lpfreq",
+  "hpfreq",
+]);
+
+interface SliderTheme {
+  track: string;
+  fill: string;
+  accent: string;
+  knob: string;
+  muted: string;
+}
+
+function readSliderTheme(): SliderTheme {
+  if (typeof document === "undefined") {
+    return {
+      track: "#242833",
+      fill: "rgba(85, 214, 232, 0.34)",
+      accent: "#55d6e8",
+      knob: "#e2e7ef",
+      muted: "#7b8495",
+    };
+  }
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb;
+  const accent = v("--accent", "#55d6e8");
+  return {
+    track: v("--meter-track", "#242833"),
+    fill: colorWithAlpha(accent, 0.36),
+    accent,
+    knob: v("--meter-fader", v("--fg", "#e2e7ef")),
+    muted: v("--muted", "#7b8495"),
+  };
+}
+
+interface DomSliderSlot {
+  wrap: HTMLSpanElement;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D | null;
+  id: string;
+  hovered: boolean;
+  dragging: boolean;
+  focused: boolean;
+}
+
+export interface InlineSliderEntry {
+  id: string;
+  /** Bound live DSP slider ID from the last evaluation, or null before evaluation. */
+  liveId: string | null;
+  label: string;
+  /** UTF-16 range of the value literal inside `slider(val, ...)`. */
+  from: number;
+  to: number;
+  /** UTF-16 range of the whole `slider(...)` call. */
+  callFrom: number;
+  callTo: number;
+  value: number;
+  initial: number;
+  min: number;
+  max: number;
+  step: number;
+  /** True when the slider feeds a frequency parameter (logarithmic travel when min > 0). */
+  frequency: boolean;
+  formatted: string;
+}
+
+export interface InlineSliderCallbacks {
+  onLiveValue(sliderId: string, value: number): void;
+  onRewriteLiteral(from: number, to: number, formatted: string, coalesceKey?: string): void;
+  onRedraw(): void;
+  onEditCode?(from: number, to: number): void;
+}
+
+function isLogTravel(frequency: boolean, min: number, max: number): boolean {
+  return frequency && min > 0 && max > min && Number.isFinite(min) && Number.isFinite(max);
+}
+
+function isValidSliderParams(value: number, min: number, max: number, step: number): boolean {
+  return (
+    Number.isFinite(min) &&
+    Number.isFinite(max) &&
+    max > min &&
+    Number.isFinite(value) &&
+    value >= min &&
+    value <= max &&
+    Number.isFinite(step) &&
+    step > 0
+  );
+}
+
+function logRange(min: number, max: number): number {
+  const rel = (max - min) / min;
+  return Number.isFinite(rel) ? Math.log1p(rel) : Math.log(max) - Math.log(min);
+}
+
+/** Maps a normalized rail position `[0..1]` to its slider value (linear or logarithmic). */
+export function sliderTravelAt(ratio: number, min: number, max: number, log: boolean): number {
+  const r = Math.max(0, Math.min(1, ratio));
+  if (r === 0) return min;
+  if (r === 1) return max;
+  if (!log || min <= 0 || max <= min) return min + r * (max - min);
+  const exp = r * logRange(min, max);
+  const rel = (max - min) / min;
+  const val = Number.isFinite(rel) ? min + min * Math.expm1(exp) : Math.exp(Math.log(min) + exp);
+  return Math.max(min, Math.min(max, val));
+}
+
+/** Maps a slider value into normalized rail position `[0..1]` (linear or logarithmic). */
+export function sliderTravelRatio(value: number, min: number, max: number, log: boolean): number {
+  if (max <= min) return 0;
+  const v = Math.max(min, Math.min(max, value));
+  if (!log || min <= 0) return Math.max(0, Math.min(1, (v - min) / (max - min)));
+  return Math.max(0, Math.min(1, logRange(min, v) / logRange(min, max)));
+}
+
+function decimalPlaces(value: number): number {
+  if (!Number.isFinite(value) || value === 0) return 0;
+  const sci = Math.abs(value).toExponential();
+  const eIdx = sci.indexOf("e");
+  const mantissa = sci.slice(0, eIdx);
+  const exp = Number.parseInt(sci.slice(eIdx + 1), 10);
+  const dot = mantissa.indexOf(".");
+  const frac = dot >= 0 ? mantissa.length - dot - 1 : 0;
+  return Math.max(0, Math.min(6, frac - exp));
+}
+
+/** Formats a slider number cleanly to match its step precision without float noise. */
+export function formatSliderValue(value: number, step: number): string {
+  if (!Number.isFinite(value)) return "0";
+  let decimals = 2;
+  if (step > 0 && Number.isFinite(step)) {
+    if (step >= 1 && Math.abs(step - Math.round(step)) < 1e-9) {
+      decimals = 0;
+    } else {
+      decimals = Math.min(4, decimalPlaces(step));
+    }
+  }
+  const fixed = value.toFixed(decimals);
+  if (decimals === 0) return fixed === "-0" ? "0" : fixed;
+  const trimmed = fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+  return trimmed === "-0" ? "0" : trimmed;
+}
+
+/** Clamps and snaps `raw` into `[min, max]` starting from `min` (10x finer when `fine` is true). */
+export function snapSliderValue(
+  raw: number,
+  min: number,
+  max: number,
+  step: number,
+  fine: boolean,
+): number {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  const clamped = Number.isFinite(raw) ? Math.max(lo, Math.min(hi, raw)) : lo;
+  const effStep = step > 0 ? (fine ? step * 0.1 : step) : 0;
+  if (effStep <= 0) return clamped;
+  const pos = (clamped - lo) / effStep;
+  if (!Number.isFinite(pos)) return clamped;
+  const lower = Math.floor(pos);
+  const frac = pos - lower;
+  const roundoff = Math.min(0.125, Number.EPSILON * Math.max(1, Math.abs(pos)) * 4);
+  let steps = frac >= 0.5 || Math.abs(frac - 0.5) <= roundoff ? lower + 1 : lower;
+  const dec = Math.min(6, Math.max(decimalPlaces(lo), decimalPlaces(effStep)));
+  let snapped = Number((lo + steps * effStep).toFixed(dec));
+  if (snapped > hi) {
+    steps = Math.max(0, steps - 1);
+    snapped = Number((lo + steps * effStep).toFixed(dec));
+  }
+  return Math.max(lo, Math.min(hi, snapped));
+}
+
+/** Remaps UTF-16 ranges of tracked sliders after an editor splice `[editFrom, editTo) -> insertLen`. */
+export function remapSlidersOnEdit(
+  entries: InlineSliderEntry[],
+  editFrom: number,
+  editTo: number,
+  insertLen: number,
+  skipIndex = -1,
+): void {
+  const delta = insertLen - (editTo - editFrom);
+  if (delta === 0) return;
+  for (let i = 0; i < entries.length; i += 1) {
+    if (i === skipIndex) continue;
+    const e = entries[i];
+    if (editTo <= e.callFrom) {
+      e.from += delta;
+      e.to += delta;
+      e.callFrom += delta;
+      e.callTo += delta;
+    } else if (editTo <= e.from) {
+      e.from += delta;
+      e.to += delta;
+      if (editFrom < e.callTo) e.callTo += delta;
+    } else if (editFrom >= e.to && editTo <= e.callTo) {
+      e.callTo += delta;
+    }
+  }
+}
+
+function isIdentChar(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36
+  );
+}
+
+const NUM_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/y;
+
+export interface ParsedSliderCall {
+  callFrom: number;
+  callTo: number;
+  from: number;
+  to: number;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  frequency: boolean;
+}
+
+/** Parses well-formed `slider(val[, min[, max[, step]]])` calls directly from score text. */
+export function parseSlidersFromText(text: string): ParsedSliderCall[] {
+  if (!text.includes("slider")) return [];
+  const out: ParsedSliderCall[] = [];
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    // Skip comments and strings cleanly so commented-out sliders never spawn pills.
+    if (ch === 47) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = text.indexOf("\n", i + 2);
+        i = nl < 0 ? len : nl + 1;
+        continue;
+      }
+      if (next === 42) {
+        const end = text.indexOf("*/", i + 2);
+        i = end < 0 ? len : end + 2;
+        continue;
+      }
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      i += 1;
+      while (i < len) {
+        const sc = text.charCodeAt(i);
+        if (sc === 92) {
+          i += 2;
+          continue;
+        }
+        if (sc === ch || (sc === 10 && ch !== 96)) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Match word `slider` followed by `(`
+    if (
+      ch === 115 &&
+      text.startsWith("slider", i) &&
+      (i === 0 || !isIdentChar(text.charCodeAt(i - 1))) &&
+      (i + 6 >= len || !isIdentChar(text.charCodeAt(i + 6)))
+    ) {
+      const callFrom = i;
+      let p = i + 6;
+      while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
+      if (p >= len || text.charCodeAt(p) !== 40) {
+        i += 6;
+        continue;
+      }
+      p += 1; // past `(`
+      // Parse up to 4 numeric literal arguments inside single-line `slider(...)`.
+      const nums: { from: number; to: number; val: number }[] = [];
+      let valid = true;
+      let closePos = -1;
+      while (p < len) {
+        while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
+        if (p < len && text.charCodeAt(p) === 41) {
+          closePos = p;
+          break;
+        }
+        NUM_RE.lastIndex = p;
+        const m = NUM_RE.exec(text);
+        if (m === null) {
+          valid = false;
+          break;
+        }
+        const val = Number(m[0]);
+        if (!Number.isFinite(val)) {
+          valid = false;
+          break;
+        }
+        nums.push({ from: p, to: p + m[0].length, val });
+        p += m[0].length;
+        while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
+        if (p < len && text.charCodeAt(p) === 44) {
+          p += 1;
+          if (nums.length >= 4) {
+            valid = false;
+            break;
+          }
+          continue;
+        }
+        if (p < len && text.charCodeAt(p) === 41) {
+          closePos = p;
+          break;
+        }
+        valid = false;
+        break;
+      }
+
+      if (valid && closePos > callFrom && nums.length >= 1) {
+        const value = nums[0].val;
+        const min = nums.length >= 2 ? nums[1].val : 0;
+        const max = nums.length >= 3 ? nums[2].val : 1;
+        const hasStep = nums.length >= 4;
+        const step = hasStep ? nums[3].val : (max - min) / 100;
+        if (!isValidSliderParams(value, min, max, step)) {
+          i = closePos + 1;
+          continue;
+        }
+        // Detect enclosing frequency callee (e.g. `.lpf(slider(...))`) for logarithmic travel.
+        let b = callFrom - 1;
+        while (b >= 0 && text.charCodeAt(b) <= 32) b -= 1;
+        let frequency = false;
+        if (b >= 0 && text.charCodeAt(b) === 40) {
+          b -= 1;
+          while (b >= 0 && text.charCodeAt(b) <= 32) b -= 1;
+          const endName = b + 1;
+          while (b >= 0 && isIdentChar(text.charCodeAt(b))) b -= 1;
+          const callee = text.slice(b + 1, endName).toLowerCase();
+          frequency = FREQ_CALLEES.has(callee);
+        }
+        out.push({
+          callFrom,
+          callTo: closePos + 1,
+          from: nums[0].from,
+          to: nums[0].to,
+          value,
+          min,
+          max,
+          step,
+          frequency,
+        });
+        i = closePos + 1;
+        continue;
+      }
+      i += 6;
+      continue;
+    }
+    i += 1;
+  }
+
+  return out;
+}
+
+export class InlineSliderManager {
+  private entries: InlineSliderEntry[] = [];
+  private readonly domSlots = new Map<string, DomSliderSlot>();
+  private internalRewrite = false;
+  private theme: SliderTheme = readSliderTheme();
+  private readonly cb: InlineSliderCallbacks;
+
+  constructor(cb: InlineSliderCallbacks) {
+    this.cb = cb;
+  }
+
+  isRewriting(): boolean {
+    return this.internalRewrite;
+  }
+
+  refreshTheme(): void {
+    this.theme = readSliderTheme();
+    for (let i = 0; i < this.entries.length; i += 1) {
+      this.paintSlot(this.entries[i]);
+    }
+  }
+
+  private entryIndexById(id: string): number {
+    for (let i = 0; i < this.entries.length; i += 1) {
+      if (this.entries[i].id === id) return i;
+    }
+    return -1;
+  }
+
+  private ratioOf(e: InlineSliderEntry): number {
+    return sliderTravelRatio(e.value, e.min, e.max, isLogTravel(e.frequency, e.min, e.max));
+  }
+
+  private paintSlot(entry: InlineSliderEntry): void {
+    const slot = this.domSlots.get(entry.id);
+    if (slot === undefined) return;
+    const isLog = isLogTravel(entry.frequency, entry.min, entry.max);
+    const label = entry.label ? `${entry.label}: ` : "";
+    const scaleHint = isLog ? " · log" : "";
+    slot.wrap.title = `${label}${entry.formatted} [${entry.min}..${entry.max}${scaleHint}] · drag · Shift fine · wheel · dbl-click reset`;
+    slot.wrap.setAttribute("aria-valuemin", String(entry.min));
+    slot.wrap.setAttribute("aria-valuemax", String(entry.max));
+    slot.wrap.setAttribute("aria-valuenow", entry.formatted);
+    slot.wrap.classList.toggle("is-drag", slot.dragging);
+
+    const ctx = slot.ctx;
+    if (ctx === null) return;
+    const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    const w = 86;
+    const h = 15;
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (slot.canvas.width !== pw || slot.canvas.height !== ph) {
+      slot.canvas.width = pw;
+      slot.canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const ratio = this.ratioOf(entry);
+    const padX = 5;
+    const trackW = w - padX * 2;
+    const midY = h * 0.5;
+    const knobX = padX + ratio * trackW;
+
+    // Subtle track rail
+    ctx.fillStyle = this.theme.muted;
+    ctx.globalAlpha = 0.35;
+    ctx.fillRect(padX, midY - 1, trackW, 2);
+
+    // Subtle log-scale tick dots on frequency sliders
+    if (isLog) {
+      ctx.globalAlpha = 0.4;
+      for (const frac of [0.25, 0.5, 0.75]) {
+        ctx.fillRect(Math.round(padX + frac * trackW), midY - 3, 1, 6);
+      }
+    }
+
+    // Active filled range up to knob
+    const fillW = Math.max(0, knobX - padX);
+    if (fillW > 0.5) {
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = this.theme.fill;
+      ctx.fillRect(1, 1, knobX - 1, h - 2);
+      ctx.fillStyle = this.theme.accent;
+      ctx.fillRect(padX, midY - 1.5, fillW, 3);
+    }
+
+    // Crisp vertical knob bar (widens slightly when hovered/dragged/focused)
+    const active = slot.dragging || slot.hovered || slot.focused;
+    const kw = active ? 4 : 3;
+    const kh = active ? h - 3 : h - 5;
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = active ? this.theme.knob : this.theme.accent;
+    ctx.fillRect(Math.round(knobX - kw * 0.5), Math.round(midY - kh * 0.5), kw, kh);
+  }
+
+  private ensureDomSlot(entry: InlineSliderEntry): DomSliderSlot {
+    const existing = this.domSlots.get(entry.id);
+    if (existing !== undefined) {
+      this.paintSlot(entry);
+      return existing;
+    }
+
+    const wrap = document.createElement("span");
+    wrap.className = "ed-inline-slot";
+    wrap.dataset.sliderId = entry.id;
+    wrap.setAttribute("contenteditable", "false");
+    wrap.setAttribute("role", "slider");
+    wrap.setAttribute("aria-label", entry.label || "slider");
+    wrap.tabIndex = 0;
+
+    const canvas = document.createElement("canvas");
+    canvas.className = "ed-slider-cv";
+    wrap.append(canvas);
+
+    const slot: DomSliderSlot = {
+      wrap,
+      canvas,
+      ctx: canvas.getContext("2d"),
+      id: entry.id,
+      hovered: false,
+      dragging: false,
+      focused: false,
+    };
+
+    let trackLeft = 0;
+    let trackW = 76;
+    let fineAnchorX = 0;
+    let fineAnchorRatio = 0;
+    let wasFine = false;
+
+    const ratioFromClientX = (clientX: number, fine: boolean, cur: InlineSliderEntry): number => {
+      if (fine !== wasFine) {
+        fineAnchorX = clientX;
+        fineAnchorRatio = this.ratioOf(cur);
+        wasFine = fine;
+      }
+      if (fine) {
+        const dx = (clientX - fineAnchorX) / Math.max(1, trackW);
+        return Math.max(0, Math.min(1, fineAnchorRatio + dx * 0.1));
+      }
+      return Math.max(0, Math.min(1, (clientX - trackLeft) / Math.max(1, trackW)));
+    };
+
+    wrap.addEventListener("pointerenter", () => {
+      slot.hovered = true;
+      const idx = this.entryIndexById(slot.id);
+      if (idx >= 0) this.paintSlot(this.entries[idx]);
+    });
+    wrap.addEventListener("pointerleave", () => {
+      slot.hovered = false;
+      const idx = this.entryIndexById(slot.id);
+      if (idx >= 0) this.paintSlot(this.entries[idx]);
+    });
+    wrap.addEventListener("focus", () => {
+      slot.focused = true;
+      const idx = this.entryIndexById(slot.id);
+      if (idx >= 0) this.paintSlot(this.entries[idx]);
+    });
+    wrap.addEventListener("blur", () => {
+      slot.focused = false;
+      const idx = this.entryIndexById(slot.id);
+      if (idx >= 0) this.paintSlot(this.entries[idx]);
+    });
+    wrap.addEventListener("mousedown", (e) => e.stopPropagation());
+    wrap.addEventListener("click", (e) => e.stopPropagation());
+
+    wrap.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = this.entryIndexById(slot.id);
+      if (idx < 0) return;
+      const cur = this.entries[idx];
+      // Snapshot track geometry once on press so digit length edits never shift the drag rail.
+      const rect = wrap.getBoundingClientRect();
+      trackLeft = rect.left + 5;
+      trackW = Math.max(12, rect.width - 10);
+      slot.dragging = true;
+      wasFine = e.shiftKey || e.altKey;
+      fineAnchorX = e.clientX;
+      fineAnchorRatio = this.ratioOf(cur);
+      try {
+        wrap.setPointerCapture(e.pointerId);
+      } catch {}
+      wrap.focus({ preventScroll: true });
+      const ratio = wasFine
+        ? fineAnchorRatio
+        : Math.max(0, Math.min(1, (e.clientX - trackLeft) / trackW));
+      const log = isLogTravel(cur.frequency, cur.min, cur.max);
+      const target = sliderTravelAt(ratio, cur.min, cur.max, log);
+      this.applyValue(idx, target, wasFine, true);
+      this.paintSlot(cur);
+    });
+
+    wrap.addEventListener("pointermove", (e) => {
+      if (!slot.dragging) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = this.entryIndexById(slot.id);
+      if (idx < 0) return;
+      const cur = this.entries[idx];
+      const fine = e.shiftKey || e.altKey;
+      const ratio = ratioFromClientX(e.clientX, fine, cur);
+      const log = isLogTravel(cur.frequency, cur.min, cur.max);
+      const target = sliderTravelAt(ratio, cur.min, cur.max, log);
+      this.applyValue(idx, target, fine, true);
+    });
+
+    const endDrag = (e: PointerEvent) => {
+      if (!slot.dragging) return;
+      slot.dragging = false;
+      if (wrap.hasPointerCapture(e.pointerId)) wrap.releasePointerCapture(e.pointerId);
+      const idx = this.entryIndexById(slot.id);
+      if (idx >= 0) this.paintSlot(this.entries[idx]);
+    };
+    wrap.addEventListener("pointerup", endDrag);
+    wrap.addEventListener("pointercancel", endDrag);
+
+    wrap.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = this.entryIndexById(slot.id);
+      if (idx < 0) return;
+      this.applyValue(idx, this.entries[idx].initial, false, true);
+    });
+
+    wrap.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = this.entryIndexById(slot.id);
+        if (idx < 0) return;
+        this.nudgeIndex(idx, e.deltaY < 0 ? 1 : -1, e.shiftKey || e.altKey);
+      },
+      { passive: false },
+    );
+
+    wrap.addEventListener("keydown", (e) => {
+      const idx = this.entryIndexById(slot.id);
+      if (idx < 0) return;
+      const cur = this.entries[idx];
+      if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.nudgeIndex(idx, -1, e.shiftKey || e.altKey);
+      } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.nudgeIndex(idx, 1, e.shiftKey || e.altKey);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.applyValue(idx, cur.min, false, true);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.applyValue(idx, cur.max, false, true);
+      } else if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.cb.onEditCode?.(cur.from, cur.to);
+      }
+    });
+
+    this.domSlots.set(entry.id, slot);
+    this.paintSlot(entry);
+    return slot;
+  }
+
+  private nudgeIndex(idx: number, dir: 1 | -1, fine: boolean): void {
+    const e = this.entries[idx];
+    if (e === undefined) return;
+    const log = isLogTravel(e.frequency, e.min, e.max);
+    if (!fine && log) {
+      const curRatio = this.ratioOf(e);
+      const nextRatio = Math.max(0, Math.min(1, curRatio + dir * 0.02));
+      const nextRaw = sliderTravelAt(nextRatio, e.min, e.max, true);
+      const minDelta = e.step > 0 ? e.step : 0;
+      const target =
+        dir > 0 ? Math.max(e.value + minDelta, nextRaw) : Math.min(e.value - minDelta, nextRaw);
+      this.applyValue(idx, target, false, true);
+      return;
+    }
+    const span = Math.abs(e.max - e.min) || 1;
+    const step = (e.step > 0 ? e.step : span / 50) * (fine ? 0.1 : 1);
+    this.applyValue(idx, e.value + dir * step, fine, true);
+  }
+
+  /** Renders fallback top-bar sliders (mobile / narrow screens when inline sliders are hidden). */
+  renderFallbackBar(
+    slidersBar: HTMLElement,
+    widgets: readonly WidgetInfo[],
+    onDirectValue: (sliderId: string, value: number) => void,
+  ): void {
+    const sliders = widgets.filter((w) => w.widget_type === "slider");
+    slidersBar.replaceChildren();
+    slidersBar.hidden = sliders.length === 0 || window.innerWidth > 720;
+    for (const w of sliders) {
+      const min = w.min ?? 0;
+      const max = w.max ?? 1;
+      const step = w.step ?? (max - min) / 200;
+      const initial = Number(w.value ?? (min + max) / 2);
+      const group = document.createElement("label");
+      group.className = "slider-chip";
+      const title = document.createElement("span");
+      title.className = "slider-name";
+      title.textContent = w.label || w.id;
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step > 0 ? step : "any");
+      input.value = String(Number.isFinite(initial) ? initial : min);
+      const readout = document.createElement("span");
+      readout.className = "slider-val";
+      readout.textContent = Number(input.value).toFixed(step >= 1 ? 0 : 2);
+      input.addEventListener("input", () => {
+        const val = Number(input.value);
+        readout.textContent = val.toFixed(step >= 1 ? 0 : 2);
+        if (!this.setById(w.id, val, true)) onDirectValue(w.id, val);
+      });
+      group.append(title, input, readout);
+      slidersBar.append(group);
+    }
+  }
+
+  /** Returns live DOM pills covering only `slider(` so `val, min, max, step)` stay editable text. */
+  getEditorWidgets(): EditorInlineWidget[] {
+    if (typeof document === "undefined") return [];
+    const alive = new Set<string>();
+    const out: EditorInlineWidget[] = [];
+    for (let i = 0; i < this.entries.length; i += 1) {
+      const e = this.entries[i];
+      alive.add(e.id);
+      const slot = this.ensureDomSlot(e);
+      out.push({
+        id: e.id,
+        offset: e.callFrom,
+        endOffset: e.from,
+        deleteEndOffset: e.callTo,
+        el: slot.wrap,
+        widthPx: INLINE_SLIDER_WIDTH,
+      });
+    }
+    for (const id of this.domSlots.keys()) {
+      if (!alive.has(id)) this.domSlots.delete(id);
+    }
+    return out;
+  }
+
+  /** Syncs ONLY already-evaluated sliders against edited text; drops deleted or invalid calls immediately. */
+  syncFromText(sourceText: string): boolean {
+    if (this.entries.length === 0) return false;
+    const parsed = parseSlidersFromText(sourceText);
+    if (parsed.length === 0) {
+      this.entries = [];
+      return true;
+    }
+    const parsedByCall = new Map<number, ParsedSliderCall>();
+    for (let i = 0; i < parsed.length; i += 1) {
+      parsedByCall.set(parsed[i].callFrom, parsed[i]);
+    }
+    const next: InlineSliderEntry[] = [];
+    let changed = false;
+    for (let i = 0; i < this.entries.length; i += 1) {
+      const prev = this.entries[i];
+      const p = parsedByCall.get(prev.callFrom);
+      if (p === undefined || !isValidSliderParams(p.value, p.min, p.max, p.step)) {
+        changed = true;
+        continue;
+      }
+      const formatted =
+        prev.value === p.value && prev.step === p.step
+          ? prev.formatted
+          : formatSliderValue(p.value, p.step);
+      const entry: InlineSliderEntry = {
+        id: prev.id,
+        liveId: prev.liveId,
+        label: prev.label,
+        from: p.from,
+        to: p.to,
+        callFrom: p.callFrom,
+        callTo: p.callTo,
+        value: p.value,
+        initial: prev.initial,
+        min: p.min,
+        max: p.max,
+        step: p.step,
+        frequency: prev.frequency || p.frequency,
+        formatted,
+      };
+      if (
+        prev.callFrom !== entry.callFrom ||
+        prev.from !== entry.from ||
+        prev.callTo !== entry.callTo
+      ) {
+        changed = true;
+      }
+      if (
+        prev.value !== entry.value ||
+        prev.min !== entry.min ||
+        prev.max !== entry.max ||
+        prev.step !== entry.step ||
+        prev.frequency !== entry.frequency ||
+        prev.formatted !== entry.formatted
+      ) {
+        this.paintSlot(entry);
+      }
+      next.push(entry);
+    }
+    if (next.length !== this.entries.length) changed = true;
+    this.entries = next;
+    return changed;
+  }
+
+  setWidgets(rawWidgets: readonly WidgetInfo[], sourceText: string): void {
+    const map = buildByteToUtf16(sourceText);
+    const maxByte = map === null ? sourceText.length : map.length - 1;
+    const toUtf16 = (b: number) => {
+      const clamped = Math.max(0, Math.min(b, maxByte));
+      return map === null ? clamped : map[clamped];
+    };
+
+    const next: InlineSliderEntry[] = [];
+    for (let i = 0; i < rawWidgets.length; i += 1) {
+      const w = rawWidgets[i];
+      if (w.widget_type !== "slider") continue;
+      const min = w.min ?? 0;
+      const max = w.max ?? 1;
+      const step = w.step !== null ? w.step : (max - min) / 100;
+      const initial = Number(w.value);
+      if (!isValidSliderParams(initial, min, max, step)) continue;
+      const from = toUtf16(w.from);
+      const to = toUtf16(w.to);
+      const callFrom = toUtf16(w.call_from || w.from);
+      const callTo = toUtf16(w.call_to || w.to);
+      const entry: InlineSliderEntry = {
+        id: w.id,
+        liveId: w.id,
+        label: w.label || "",
+        from,
+        to,
+        callFrom,
+        callTo,
+        value: initial,
+        initial,
+        min,
+        max,
+        step,
+        frequency: Boolean(w.frequency),
+        formatted: formatSliderValue(initial, step),
+      };
+      next.push(entry);
+      this.paintSlot(entry);
+    }
+    this.entries = next;
+  }
+
+  hasSliders(): boolean {
+    return this.entries.length > 0;
+  }
+
+  getEntries(): readonly InlineSliderEntry[] {
+    return this.entries;
+  }
+
+  /** Keeps evaluated slider UTF-16 spans synced on user edits and drops deleted/invalid sliders immediately. */
+  onEdit(from: number, to: number, insertLen: number, newText?: string): boolean {
+    if (this.internalRewrite || this.entries.length === 0) return false;
+    remapSlidersOnEdit(this.entries, from, to, insertLen);
+    if (newText !== undefined) {
+      return this.syncFromText(newText);
+    }
+    return false;
+  }
+
+  /** Matches a Knobs panel literal range to an active live slider cell. */
+  matchByRange(from: number, to: number): InlineSliderEntry | null {
+    for (let i = 0; i < this.entries.length; i += 1) {
+      const e = this.entries[i];
+      if (e.from === from && e.to === to) return e;
+      if (from >= e.callFrom && to <= e.callTo) return e;
+    }
+    return null;
+  }
+
+  /** Updates a live slider by ID (e.g., from the Knobs panel or mobile fallback bar). */
+  setById(sliderId: string, nextValue: number, rewriteSource: boolean, fine = false): boolean {
+    const idx = this.entries.findIndex((e) => e.id === sliderId || e.liveId === sliderId);
+    if (idx < 0) return false;
+    this.applyValue(idx, nextValue, fine, rewriteSource);
+    return true;
+  }
+
+  /** Steps the slider whose `slider(...)` call contains `caret` (Alt+Up / Alt+Down). */
+  stepAtCaret(caret: number, dir: 1 | -1, fine: boolean): boolean {
+    for (let i = 0; i < this.entries.length; i += 1) {
+      const e = this.entries[i];
+      if (caret >= e.callFrom && caret <= e.callTo) {
+        const span = Math.abs(e.max - e.min) || 1;
+        const delta = (e.step > 0 ? e.step : span / 50) * (fine ? 0.1 : 1) * dir;
+        this.applyValue(i, e.value + delta, fine, true);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Returns the total horizontal space reserved on `line` by inline sliders (for inline-viz). */
+  reservedWidthOnLine(line: number, lineForOffset: (off: number) => number): number {
+    let count = 0;
+    for (let i = 0; i < this.entries.length; i += 1) {
+      if (lineForOffset(this.entries[i].callFrom) === line) count += 1;
+    }
+    return count > 0 ? count * INLINE_SLIDER_WIDTH : 0;
+  }
+
+  private applyValue(index: number, raw: number, fine: boolean, rewriteSource: boolean): void {
+    const e = this.entries[index];
+    if (e === undefined) return;
+    const next = snapSliderValue(raw, e.min, e.max, e.step, fine);
+    const formatted = formatSliderValue(next, fine ? e.step * 0.1 : e.step);
+    const numVal = Number(formatted);
+    const finalVal = Number.isFinite(numVal) ? numVal : next;
+    if (finalVal === e.value && formatted === e.formatted) return;
+    e.value = finalVal;
+    e.formatted = formatted;
+    this.paintSlot(e);
+    if (e.liveId !== null) this.cb.onLiveValue(e.liveId, e.value);
+
+    if (rewriteSource && e.to >= e.from) {
+      const oldLen = e.to - e.from;
+      const newLen = formatted.length;
+      const editFrom = e.from;
+      const editTo = e.to;
+      e.to = editFrom + newLen;
+      e.callTo += newLen - oldLen;
+      remapSlidersOnEdit(this.entries, editFrom, editTo, newLen, index);
+      this.internalRewrite = true;
+      try {
+        this.cb.onRewriteLiteral(editFrom, editTo, formatted, `slider:${e.id}`);
+      } finally {
+        this.internalRewrite = false;
+      }
+    }
+    this.cb.onRedraw();
+  }
+}
