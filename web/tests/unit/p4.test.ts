@@ -977,4 +977,42 @@ describe("SampleManager waveform preview", () => {
       (globalThis as unknown as { window: unknown }).window = origWin;
     }
   });
+
+  test("SampleManager preserves note-keyed manifest keys for engine pitch resolution", async () => {
+    const batches: [string, number][][] = [];
+    const mgr = new SampleManager({
+      decode: async () => ({}) as AudioBuffer,
+      installToWorklet: () => true,
+      evictFromWorklet() {},
+      clearWorkletSamples() {},
+      notifyWorkersVariantsBatch: (entries) => batches.push(entries),
+      notifyWorkersReady() {},
+      notifyWorkersFontReady() {},
+      notifyWorkersState() {},
+      onStatus() {},
+    });
+    await mgr.registerSpecs([
+      {
+        source: {
+          _base: "https://example.com/samples/",
+          piano: { A0: "A0.mp3", C4: "C4.mp3", Fs4: "Fs4.mp3" },
+          bd: ["bd0.wav", "bd1.wav"],
+        },
+        baseUrl: "https://example.com/samples/",
+      },
+    ]);
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0], [
+      ["piano\0A0,C4,Fs4", 3],
+      ["bd", 2],
+    ]);
+    // Worker restart sync must also preserve the note-key mapping.
+    batches.length = 0;
+    mgr.syncWorker();
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0], [
+      ["piano\0A0,C4,Fs4", 3],
+      ["bd", 2],
+    ]);
+  });
 });

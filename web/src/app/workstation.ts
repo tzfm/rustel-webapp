@@ -5,6 +5,7 @@
 // - Dock drag-out (side/bottom headers -> split-tree) & drag-in
 // - Activity rail, 1-click Layout Presets (Code / Studio / Visual / Live), and localStorage persistence
 
+import type { Editor } from "./editor.ts";
 import {
   endExternalDrag,
   isTabDragEvent,
@@ -84,6 +85,10 @@ export interface WorkstationHost {
   getPlayingSceneId(): number | null;
   onPrimarySceneChanged?(sceneId: number | null): void;
   isPlaying(): boolean;
+  getEditor?(): Editor | undefined;
+  onPlay?(): void;
+  onStop?(): void;
+  onToast?(text: string): void;
   getSidePanel(): string;
   getBottomPanel(): string;
   onActivateScene(sceneId: number): void;
@@ -109,6 +114,8 @@ export class Workstation {
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private restoreSeq = 0;
   private restoring = false;
+  private mobilePlayBtn: HTMLButtonElement | null = null;
+  private mobileStopBtn: HTMLButtonElement | null = null;
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
@@ -145,6 +152,7 @@ export class Workstation {
     this.wireDockDragHandles();
     this.wireActivityRail();
     this.wirePresetBar();
+    this.mountMobileBar();
 
     // Restore persisted side & bottom docks on boot (before first paint).
     const tasks: Promise<void>[] = [];
@@ -484,6 +492,7 @@ export class Workstation {
       }
     });
     this.syncRailAndPresets();
+    this.syncMobileTransport();
   }
 
   syncScenes(): void {
@@ -526,6 +535,7 @@ export class Workstation {
       }
     }
     this.syncRailAndPresets();
+    this.syncMobileTransport();
   }
 
   openPanelAsTab(panelId: PanelTabId, splitDir: "row" | "col" = "row"): void {
@@ -578,6 +588,218 @@ export class Workstation {
     const tree = this.dock.getTree();
     if (findTab(tree, `panel:${panelId}`) !== null) {
       this.dock.setTree(removeTab(tree, `panel:${panelId}`));
+    }
+  }
+
+  private syncMobileTransport(): void {
+    if (this.mobilePlayBtn === null || this.mobileStopBtn === null) return;
+    const playing = this.host.isPlaying();
+    this.mobilePlayBtn.textContent = playing ? "▶ eval" : "▶ play";
+    this.mobilePlayBtn.classList.toggle("is-live", playing);
+    this.mobileStopBtn.disabled = !playing;
+  }
+
+  private mountMobileBar(): void {
+    if (typeof document === "undefined") return;
+    const app = document.getElementById("app");
+    if (app === null || document.getElementById("mobile-bar") !== null) return;
+
+    const bar = document.createElement("div");
+    bar.id = "mobile-bar";
+    bar.className = "mobile-bar";
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", "Mobile editor actions");
+
+    const mkBtn = (
+      label: string,
+      id: string,
+      cls: string,
+      aria: string,
+      onClick: () => void,
+    ): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = cls;
+      btn.dataset.mb = id;
+      btn.textContent = label;
+      btn.setAttribute("aria-label", aria);
+      btn.tabIndex = -1;
+      // Preserve editor focus & iOS keyboard on tap while leaving touch scrolling unimpeded.
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", onClick);
+      return btn;
+    };
+
+    const transport = document.createElement("div");
+    transport.className = "mb-transport";
+    const playBtn = mkBtn("▶ play", "play", "mb-btn mb-play", "Play or evaluate score", () => {
+      if (this.host.onPlay) this.host.onPlay();
+      else document.getElementById("play")?.click();
+    });
+    const stopBtn = mkBtn("■", "stop", "mb-btn mb-stop", "Stop playback", () => {
+      if (this.host.onStop) this.host.onStop();
+      else document.getElementById("stop")?.click();
+    });
+    stopBtn.disabled = !this.host.isPlaying();
+    this.mobilePlayBtn = playBtn;
+    this.mobileStopBtn = stopBtn;
+    transport.append(playBtn, stopBtn);
+
+    const strip = document.createElement("div");
+    strip.className = "mb-strip";
+
+    const copyToClip = async (payload: string): Promise<boolean> => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(payload);
+          return true;
+        }
+      } catch {}
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = payload;
+        ta.className = "sr-only";
+        ta.setAttribute("readonly", "");
+        document.body.append(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+
+    const addSep = () => {
+      const sep = document.createElement("span");
+      sep.className = "mb-sep";
+      sep.setAttribute("aria-hidden", "true");
+      strip.append(sep);
+    };
+
+    strip.append(
+      mkBtn("paste", "paste", "mb-btn", "Paste from clipboard", () => {
+        const ed = this.host.getEditor?.();
+        if (!ed) return;
+        if (navigator.clipboard?.readText) {
+          navigator.clipboard
+            .readText()
+            .then((txt) => {
+              if (txt) {
+                ed.insertSnippet(txt);
+                this.host.onToast?.("Pasted");
+              } else {
+                this.host.onToast?.("Clipboard is empty");
+              }
+            })
+            .catch(() => {
+              ed.focus();
+              this.host.onToast?.("Tap & hold editor to paste");
+            });
+        } else {
+          ed.focus();
+          this.host.onToast?.("Tap & hold editor to paste");
+        }
+      }),
+      mkBtn("copy", "copy", "mb-btn", "Copy selection or score", () => {
+        const ed = this.host.getEditor?.();
+        if (!ed) return;
+        const [a, b] = ed.selection?.() ?? [0, 0];
+        const hasSel = b > a;
+        const payload = hasSel ? ed.text().slice(a, b) : ed.text();
+        void copyToClip(payload).then((ok) => {
+          this.host.onToast?.(
+            ok ? (hasSel ? "Copied selection" : "Copied score") : "Tap & hold editor to copy",
+          );
+        });
+      }),
+      mkBtn("all", "all", "mb-btn", "Select all", () => {
+        const ed = this.host.getEditor?.();
+        if (!ed) return;
+        ed.focus();
+        ed.selectRange(0, ed.text().length);
+      }),
+      mkBtn("↺", "undo", "mb-btn mb-ico", "Undo", () => {
+        const ed = this.host.getEditor?.();
+        ed?.undo();
+        ed?.focus();
+      }),
+      mkBtn("↻", "redo", "mb-btn mb-ico", "Redo", () => {
+        const ed = this.host.getEditor?.();
+        ed?.redo();
+        ed?.focus();
+      }),
+      mkBtn("//", "comment", "mb-btn", "Toggle line comment", () => {
+        const ed = this.host.getEditor?.();
+        ed?.toggleComment();
+        ed?.focus();
+      }),
+    );
+
+    addSep();
+
+    const syms: readonly [string, string, string, number, string][] = [
+      ["$:", "stack", "$: ", 0, "Insert stack voice"],
+      ['""', "quote", '""', 1, "Insert quotes"],
+      ["()", "paren", "()", 1, "Insert parentheses"],
+      ["[]", "brack", "[]", 1, "Insert brackets"],
+      ["<>", "angle", "<>", 1, "Insert angle brackets"],
+      [".", "dot", ".", 0, "Insert dot"],
+      [":", "colon", ":", 0, "Insert colon"],
+      ["*", "star", "*", 0, "Insert asterisk"],
+      ["/", "slash", "/", 0, "Insert slash"],
+      ["⇥", "tab", "  ", 0, "Insert indent"],
+    ];
+    for (const [label, key, snippet, back, aria] of syms) {
+      strip.append(
+        mkBtn(label, `sym-${key}`, "mb-btn mb-sym", aria, () => {
+          this.host.getEditor?.()?.insertSnippet(snippet, back);
+        }),
+      );
+    }
+
+    const doneBtn = mkBtn("done", "done", "mb-kbd", "Hide keyboard", () => {
+      this.host.getEditor?.()?.blur?.();
+    });
+
+    bar.append(transport, strip, doneBtn);
+    const footer = document.getElementById("studio-footer");
+    if (footer !== null && footer.parentNode === app) footer.before(bar);
+    else app.append(bar);
+    this.syncMobileTransport();
+
+    // Keep the code editor + mobile action bar pinned above iOS/Android virtual keyboards.
+    if (typeof window !== "undefined" && window.visualViewport) {
+      const vv = window.visualViewport;
+      const vpSheet = new CSSStyleSheet();
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, vpSheet];
+      let baseW = window.innerWidth;
+      let baseH = Math.max(window.innerHeight, vv.height);
+      let lastRule = "";
+      const syncVp = () => {
+        if (Math.abs(window.innerWidth - baseW) > 40) {
+          baseW = window.innerWidth;
+          baseH = Math.max(window.innerHeight, vv.height);
+        } else if (vv.height > baseH) {
+          baseH = vv.height;
+        }
+        const zoomed = vv.scale > 1.05;
+        const kbd = !zoomed && baseH - vv.height > 120;
+        document.documentElement.classList.toggle("is-kbd", kbd);
+        const pin = !zoomed && (window.innerHeight - vv.height > 40 || vv.offsetTop > 1);
+        const rule = pin
+          ? `.app{position:fixed;left:0;right:0;top:${Math.round(vv.offsetTop)}px;height:${Math.round(vv.height)}px}`
+          : "";
+        if (rule !== lastRule) {
+          lastRule = rule;
+          vpSheet.replaceSync(rule);
+        }
+        if (pin && window.scrollY !== 0) window.scrollTo(0, 0);
+      };
+      vv.addEventListener("resize", syncVp);
+      vv.addEventListener("scroll", syncVp);
+      window.addEventListener("resize", syncVp);
+      syncVp();
     }
   }
 }

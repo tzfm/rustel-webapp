@@ -975,17 +975,21 @@ async function initWorkstation(): Promise<void> {
       syncVizVisibility();
     },
     isPlaying: () => phase.get() === "playing",
+    getEditor: activeEditor,
+    onPlay: sendScore,
+    onStop: stopScore,
+    onToast: showToast,
     getSidePanel: () => toolsInstance?.getSidePanel() ?? "closed",
     getBottomPanel: () => toolsInstance?.getBottomPanel() ?? "closed",
     onActivateScene: (id) => switchScene(id, true),
-    onCloseScene: (id) => closeScene(id),
+    onCloseScene: closeScene,
     onNewScene: () => createScene(),
     onRenameScene: (id) => {
       switchScene(id);
       void openSheet("rename");
     },
-    onToggleSide: (p) => setSide(p),
-    onToggleBottom: (p) => setBottom(p),
+    onToggleSide: setSide,
+    onToggleBottom: setBottom,
     onOpenVizMode: () => {
       if (vizMode === "off") setVizMode("pianoroll");
     },
@@ -1004,7 +1008,7 @@ async function initWorkstation(): Promise<void> {
           set.activeId = scene.id;
           sendScore();
         },
-        onStop: () => show(stop()),
+        onStop: stopScore,
         onChange(text) {
           clearStaleHash();
           const wasDirty = scene.text !== scene.savedText;
@@ -1598,6 +1602,8 @@ function sendScore(): void {
   show(task, text);
 }
 
+const stopScore = (): Promise<void> => show(stop());
+
 const focusedText = (): string => (activeEditor() ?? theEditor()).text();
 
 async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<void> {
@@ -1786,7 +1792,7 @@ const ACTIONS: Record<string, () => void> = {
   "scene:prev": () => stepScene(-1),
   "scene:next": () => stepScene(1),
   "transport:play": sendScore,
-  "transport:stop": () => show(stop()),
+  "transport:stop": stopScore,
   "transport:export-wav": () => void openSheet("export"),
   "master:up": () => masterDock.nudgeDb(1),
   "master:down": () => masterDock.nudgeDb(-1),
@@ -1854,7 +1860,7 @@ menuBarEl.addEventListener("pointerdown", (e) => {
 
 for (const [node, fn] of [
   [playBtn, sendScore],
-  [stopBtn, () => show(stop())],
+  [stopBtn, stopScore],
   [vimToggleBtn, () => handleAction("opt:vim")],
   [problemBadge, jumpToError],
   [errorBtn, jumpToError],
@@ -2080,7 +2086,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     text: initialText,
     label: el("score-label").textContent ?? "Score",
     onPlay: sendScore,
-    onStop: () => show(stop()),
+    onStop: stopScore,
     onChange(text) {
       clearStaleHash();
       const owner = set.scenes.find((s) => s.id === primarySceneId) ?? activeScene();
@@ -2272,39 +2278,6 @@ editorReady.catch((error: Error) => {
   appRoot.classList.remove("is-booting");
 });
 
-// Keep the code editor visible above mobile virtual keyboards (iOS Safari visualViewport + Android).
-if (window.visualViewport) {
-  const vv = window.visualViewport;
-  const vpSheet = new CSSStyleSheet();
-  document.adoptedStyleSheets = [...document.adoptedStyleSheets, vpSheet];
-  let baseW = window.innerWidth;
-  let baseH = Math.max(window.innerHeight, vv.height);
-  let lastRule = "";
-  const syncVp = () => {
-    if (Math.abs(window.innerWidth - baseW) > 40) {
-      baseW = window.innerWidth;
-      baseH = Math.max(window.innerHeight, vv.height);
-    } else if (vv.height > baseH) {
-      baseH = vv.height;
-    }
-    const zoomed = vv.scale > 1.05;
-    const kbd = !zoomed && baseH - vv.height > 120;
-    document.documentElement.classList.toggle("is-kbd", kbd);
-    const pin = !zoomed && (window.innerHeight - vv.height > 40 || vv.offsetTop > 1);
-    const rule = pin
-      ? `.app{position:fixed;left:0;right:0;top:${Math.round(vv.offsetTop)}px;height:${Math.round(vv.height)}px}`
-      : "";
-    if (rule !== lastRule) {
-      lastRule = rule;
-      vpSheet.replaceSync(rule);
-    }
-    if (pin && window.scrollY !== 0) window.scrollTo(0, 0);
-  };
-  vv.addEventListener("resize", syncVp);
-  vv.addEventListener("scroll", syncVp);
-  window.addEventListener("resize", syncVp);
-}
-
 // ── Reactive Chrome Effects ──────────────────────────────────────────────────
 
 effect(() => {
@@ -2373,7 +2346,7 @@ const bench: Bench = {
     const sent = current.text();
     return show(play(sent), sent);
   },
-  stop: () => show(stop()),
+  stop: stopScore,
   telemetry: () => latest.get(),
   recovery: () => recovered.get(),
   allocations,

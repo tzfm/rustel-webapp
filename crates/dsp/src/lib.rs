@@ -37,7 +37,7 @@ pub const FLUSHED: usize = 6;
 pub const GENERATION: usize = 7;
 
 const RING_RECORDS: usize = 64;
-const DEFAULT_WEB_POLYPHONY: usize = 64;
+const DEFAULT_WEB_POLYPHONY: usize = 128;
 const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;

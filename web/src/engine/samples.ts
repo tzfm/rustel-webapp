@@ -2,14 +2,14 @@
 // the isolated engine frame (never in the score Worker). Validates HTTPS URLs,
 // parses webaudiofontdata zone tables without eval, decodes via AudioContext,
 // releases AudioBuffers immediately, streams PCM in <=256 KiB chunks to the
-// AudioWorklet, and enforces a 24 MiB LRU resident memory ceiling.
+// AudioWorklet, and enforces a 64 MiB LRU resident memory ceiling.
 
 import type { SampleCatalogEntry } from "../protocol.ts";
 import { errText } from "./bridge.ts";
 import type { SampleSpec } from "./score/names.ts";
 
-/** Hard resident PCM memory ceiling across all loaded samples and soundfonts (24 MiB). */
-const MAX_RESIDENT_BYTES = 24 * 1024 * 1024;
+/** Hard resident PCM memory ceiling across all loaded samples and soundfonts (64 MiB). */
+const MAX_RESIDENT_BYTES = 64 * 1024 * 1024;
 /** Maximum single decoded sample PCM size matching dsp.wasm MAX_SAMPLE_FLOATS (16 MiB). */
 const MAX_SINGLE_BYTES = 16 * 1024 * 1024;
 /** Maximum single audio or soundfont fetch size (8 MiB). */
@@ -306,6 +306,7 @@ export class SampleManager {
 
   constructor(cb: SampleManagerCallbacks) {
     const catalog = new Map<string, string[]>();
+    const noteKeys = new Map<string, string>();
     const gmFonts = new Map<string, string[]>();
     let gmBase = "";
     let gmFontsPromise: Promise<void> | null = null;
@@ -323,8 +324,13 @@ export class SampleManager {
     let tick = 0;
     let epoch = 0;
 
-    const emitVariantsBatch = (entries: [string, number][]): void => {
-      if (entries.length > 0) cb.notifyWorkersVariantsBatch(entries);
+    const emitVariantsBatch = (entries: Iterable<[string, number]>): void => {
+      const out: [string, number][] = [];
+      for (const [k, n] of entries) {
+        const nk = noteKeys.get(k);
+        out.push([nk ? `${k}\0${nk}` : k, n]);
+      }
+      if (out.length > 0) cb.notifyWorkersVariantsBatch(out);
     };
 
     const fetchManifest = async (url: string): Promise<Record<string, unknown> | null> => {
@@ -358,8 +364,8 @@ export class SampleManager {
       for (const [key, value] of Object.entries(map)) {
         if (key.startsWith("_")) continue;
         const list: string[] = [];
-        const add = (item: unknown) => {
-          if (typeof item !== "string") return;
+        const add = (item: unknown): boolean => {
+          if (typeof item !== "string") return false;
           if (
             fastBase !== "" &&
             SIMPLE_REL_RE.test(item) &&
@@ -367,24 +373,33 @@ export class SampleManager {
             !item.includes("//")
           ) {
             list.push(fastBase + (item.includes(" ") ? item.replace(/ /g, "%20") : item));
-            return;
+            return true;
           }
           const u = joinUrl(base, item);
-          if (isAllowedSampleUrl(u)) list.push(u);
+          if (!isAllowedSampleUrl(u)) return false;
+          list.push(u);
+          return true;
         };
+        let keysCsv = "";
         if (typeof value === "string") {
           add(value);
         } else if (Array.isArray(value)) {
           for (const item of value) add(item);
         } else if (value !== null && typeof value === "object") {
-          for (const item of Object.values(value as Record<string, unknown>)) add(item);
+          const ks: string[] = [];
+          for (const [nk, item] of Object.entries(value as Record<string, unknown>)) {
+            if (add(item)) ks.push(nk);
+          }
+          if (ks.length === list.length) keysCsv = ks.join(",");
         }
         if (list.length > 0) {
           catalog.set(key, list);
+          if (keysCsv) noteKeys.set(key, keysCsv);
+          else noteKeys.delete(key);
           target.set(key, list.length);
         }
       }
-      if (outBatch === undefined) emitVariantsBatch([...target]);
+      if (outBatch === undefined) emitVariantsBatch(target);
     };
 
     const ingestFetched = (
@@ -402,7 +417,7 @@ export class SampleManager {
           maps.forEach((m, i) => {
             ingestFetched(DEFAULT_PACKS[i], m, merged);
           });
-          emitVariantsBatch([...merged]);
+          emitVariantsBatch(merged);
           if (fetchedManifests.size === 0) defaultsPromise = null;
         });
       }

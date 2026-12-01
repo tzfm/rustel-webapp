@@ -555,17 +555,21 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const dataBytes = totalSamples * 2;
   const wav = new ArrayBuffer(44 + dataBytes);
   const hdr = new DataView(wav);
-  hdr.setUint32(0, 0x52494646); // RIFF
-  hdr.setUint32(4, 36 + dataBytes, true);
-  hdr.setUint32(8, 0x57415645); // WAVE
-  hdr.setUint32(12, 0x666d7420); // fmt
-  hdr.setUint32(16, 16, true);
-  hdr.setUint32(20, 1 | (2 << 16), true);
-  hdr.setUint32(24, sr, true);
-  hdr.setUint32(28, sr * 4, true);
-  hdr.setUint32(32, 4 | (16 << 16), true);
-  hdr.setUint32(36, 0x64617461); // data
-  hdr.setUint32(40, dataBytes, true);
+  [
+    0x46464952,
+    36 + dataBytes,
+    0x45564157,
+    0x20746d66,
+    16,
+    0x20001,
+    sr,
+    sr * 4,
+    0x100004,
+    0x61746164,
+    dataBytes,
+  ].forEach((v, i) => {
+    hdr.setUint32(i * 4, v, true);
+  });
   const pcm16 = new Int16Array(wav, 44, totalSamples);
 
   // Hoist TypedArray views out of the inner quantum loop (rebuild only if wasm grows).

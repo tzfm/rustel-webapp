@@ -680,7 +680,10 @@ export class InlineSliderManager {
   ): void {
     const sliders = widgets.filter((w) => w.widget_type === "slider");
     slidersBar.replaceChildren();
-    slidersBar.hidden = sliders.length === 0 || window.innerWidth > 720;
+    const touchOnly =
+      typeof matchMedia === "function" &&
+      (matchMedia("(pointer: coarse)").matches || matchMedia("(hover: none)").matches);
+    slidersBar.hidden = sliders.length === 0 || (!touchOnly && window.innerWidth > 720);
     for (const w of sliders) {
       const min = w.min ?? 0;
       const max = w.max ?? 1;

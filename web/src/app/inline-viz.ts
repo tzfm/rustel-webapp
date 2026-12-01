@@ -169,6 +169,7 @@ interface WaterfallSurface {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   strip: ImageData | null;
+  cursor: number;
 }
 
 interface InlineTheme {
@@ -572,8 +573,23 @@ export class InlineVizManager {
       }
       this.events.push(ev);
     }
-    if (this.events.length > 520) {
-      this.events.splice(0, this.events.length - 520);
+    if (this.events.length > 4096 && this.nowFrame > 0) {
+      const keepFrom = this.nowFrame - this.sampleRate * 3.5;
+      let drop = 0;
+      while (drop < this.events.length && this.events[drop].f + this.events[drop].d < keepFrom) {
+        drop += 1;
+      }
+      if (drop > 0) this.events.splice(0, drop);
+    }
+    if (this.events.length > 4096) {
+      let write = 0;
+      const len = this.events.length;
+      const keepEvery = Math.ceil(len / 3072);
+      for (let i = 0; i < len; i += 1) {
+        if (i % keepEvery !== 0) continue;
+        this.events[write++] = this.events[i];
+      }
+      this.events.length = write;
     }
   }
 
@@ -587,7 +603,7 @@ export class InlineVizManager {
     this.sampleRate = sampleRate;
     this.masterTap = masterTap;
     this.slotTaps = slotTaps;
-    const keepFrom = nowFrame - sampleRate * 5;
+    const keepFrom = nowFrame - sampleRate * 3.5;
     let drop = 0;
     while (drop < this.events.length && this.events[drop].f + this.events[drop].d < keepFrom) {
       drop += 1;
@@ -1031,16 +1047,14 @@ export class InlineVizManager {
       if (!wCtx) return;
       const strip =
         typeof wCtx.createImageData === "function" ? wCtx.createImageData(stepPx, wfH) : null;
-      surf = { canvas, ctx: wCtx, strip };
+      surf = { canvas, ctx: wCtx, strip, cursor: 0 };
       this.waterfallCache.set(widgetId, surf);
     }
     const { canvas: wf, ctx: wCtx, strip } = surf;
-    wCtx.globalCompositeOperation = "copy";
-    wCtx.drawImage(wf, -stepPx, 0);
-    wCtx.globalCompositeOperation = "source-over";
-
+    const writeX = surf.cursor;
+    const drawCols = Math.min(stepPx, wfW - writeX);
     const cellH = wfH / SPEC_BINS;
-    if (strip !== null) {
+    if (strip !== null && drawCols === stepPx) {
       const data = strip.data;
       data.fill(0);
       const rgbAccent = parseRgbTuple(accent);
@@ -1075,9 +1089,9 @@ export class InlineVizManager {
           }
         }
       }
-      wCtx.putImageData(strip, wfW - stepPx, 0);
+      wCtx.putImageData(strip, writeX, 0);
     } else {
-      wCtx.clearRect(wfW - stepPx, 0, stepPx, wfH);
+      wCtx.clearRect(writeX, 0, drawCols, wfH);
       for (let b = 0; b < SPEC_BINS; b += 1) {
         const c = SPEC_COEFF[b];
         let s1 = 0;
@@ -1095,11 +1109,16 @@ export class InlineVizManager {
         wCtx.fillStyle = norm > 0.8 ? this.theme.error : norm > 0.55 ? this.theme.warn : accent;
         wCtx.globalAlpha = Math.min(1, 0.14 + norm * 0.92);
         const cy = wfH - (b + 1) * cellH;
-        wCtx.fillRect(wfW - stepPx, cy, stepPx, Math.max(1, cellH + 0.5));
+        wCtx.fillRect(writeX, cy, drawCols, Math.max(1, cellH + 0.5));
       }
       wCtx.globalAlpha = 1;
     }
-    ctx.drawImage(wf, x, y, w, h);
+    surf.cursor = (writeX + drawCols) % wfW;
+    const split = surf.cursor;
+    const tailW = wfW - split;
+    const dstTailW = (tailW / wfW) * w;
+    if (tailW > 0) ctx.drawImage(wf, split, 0, tailW, wfH, x, y, dstTailW, h);
+    if (split > 0) ctx.drawImage(wf, 0, 0, split, wfH, x + dstTailW, y, w - dstTailW, h);
   }
 
   private flushRectBuckets(

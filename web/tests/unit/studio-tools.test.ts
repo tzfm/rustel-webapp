@@ -299,3 +299,118 @@ test("extractOutline ignores comments/strings, parseHydra handles nested parens,
   bridge.dispose();
   assert.equal((bridge as unknown as { access: unknown }).access, null);
 });
+
+test("VisualEngine retains playhead history under dense 5000-event bursts and avoids waterfall self-blit", () => {
+  const fillRectCalls: [number, number, number, number][] = [];
+  let selfBlits = 0;
+  let waterfallDrawCalls = 0;
+  let wfCanvas: unknown = null;
+  const makeCtx = (owner: unknown) => ({
+    globalCompositeOperation: "source-over",
+    globalAlpha: 1,
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    textAlign: "left",
+    setTransform() {},
+    clearRect() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    rect(x: number, y: number, w: number, h: number) {
+      if (owner === mainCanvas) fillRectCalls.push([x, y, w, h]);
+    },
+    clip() {},
+    fill() {},
+    fillText() {},
+    fillRect() {},
+    drawImage(src: unknown) {
+      if (owner === wfCanvas && src === wfCanvas) selfBlits += 1;
+      if (owner === mainCanvas && src === wfCanvas) waterfallDrawCalls += 1;
+    },
+    createImageData(w: number, h: number) {
+      return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+    },
+    putImageData() {},
+  });
+  const mainCanvas = {
+    clientWidth: 400,
+    clientHeight: 120,
+    width: 0,
+    height: 0,
+    getContext() {
+      return makeCtx(mainCanvas);
+    },
+  };
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origGcs = globalThis.getComputedStyle;
+  (globalThis as unknown as { document: unknown }).document = {
+    documentElement: { getAttribute: () => null },
+    createElement() {
+      const c = {
+        width: 0,
+        height: 0,
+        getContext() {
+          return makeCtx(c);
+        },
+      };
+      wfCanvas = c;
+      return c;
+    },
+  };
+  (globalThis as unknown as { window: unknown }).window = { devicePixelRatio: 1 };
+  (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = () => ({
+    getPropertyValue: () => "",
+  });
+  try {
+    const engine = new VisualEngine(mainCanvas as unknown as HTMLCanvasElement);
+    engine.setMode("pianoroll");
+    engine.setCps(0.5);
+    // Flood 7,200 events evenly spanning 4 seconds around playhead frame 96,000 (2.0s @ 48kHz)
+    const batch = [];
+    for (let i = 0; i < 7200; i += 1) {
+      batch.push({
+        f: Math.round((i / 7200) * 192_000),
+        d: 1200,
+        n: 48 + (i % 24),
+        g: 0.7,
+        o: i % 4,
+      });
+    }
+    engine.pushTraces(batch);
+    fillRectCalls.length = 0;
+    engine.render(96_000, 48_000);
+    // Playhead sits at x = 0.72 * 400 = 288. Verify notes draw on BOTH past (x < 280) and future (x > 296) sides!
+    const noteRects = fillRectCalls.filter(
+      ([_x, _y, w, h]) => w > 0 && w < 400 && h >= 2 && h <= 16,
+    );
+    assert.ok(
+      noteRects.some(([x]) => x < 280),
+      "expected past-history notes left of playhead",
+    );
+    assert.ok(
+      noteRects.some(([x]) => x > 296),
+      "expected future notes right of playhead",
+    );
+
+    // Spectrum spectrogram waterfall mode: must never self-blit waterfallCanvas onto itself.
+    engine.setMode("spectrum");
+    engine.setSpectrumStyle("spectrogram");
+    const tap = new Float32Array(512);
+    for (let i = 0; i < tap.length; i += 1) tap[i] = Math.sin(i * 0.15) * 0.6;
+    for (let frame = 0; frame < 5; frame += 1) {
+      engine.render(96_000 + frame * 1024, 48_000, tap);
+    }
+    assert.equal(selfBlits, 0, "waterfall must not self-blit offscreen canvas");
+    assert.ok(waterfallDrawCalls >= 5, "waterfall must composite slices onto main canvas");
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = origDoc;
+    (globalThis as unknown as { window: unknown }).window = origWin;
+    (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = origGcs;
+  }
+});

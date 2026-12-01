@@ -150,9 +150,7 @@ function scoreNeedsNamedScales(text: string): boolean {
 
 async function bringUp(context: AudioContext): Promise<Session> {
   if (!crossOriginIsolated) {
-    throw new Error(
-      "The engine frame is not cross-origin isolated. Check the COOP and COEP headers.",
-    );
+    throw new Error("Engine frame requires cross-origin isolation (COOP/COEP).");
   }
   // Load worklet script in parallel with Wasm streaming compilation and active Worker startup.
   const workletAdded = context.audioWorklet.addModule(new URL("worklet.js", import.meta.url));
@@ -262,9 +260,7 @@ async function bringUp(context: AudioContext): Promise<Session> {
   const verdict = next<Extract<FromWorklet, { type: "canonical" }>>(node.port, "canonical");
   node.port.postMessage({ type: "canonical", bytes: canonical } satisfies ToWorklet);
   if (!(await verdict).ok) {
-    throw new Error(
-      "The engine module and the renderer module disagree on the event layout. Build both from one source.",
-    );
+    throw new Error("Engine and renderer event layout mismatch.");
   }
   node.connect(context.destination);
 

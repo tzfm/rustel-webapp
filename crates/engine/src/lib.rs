@@ -887,10 +887,28 @@ fn scratch_str(scratch: &[u8], len: u32) -> Option<&str> {
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_set_sample_variants(name_len: u32, count: u32) {
     let Some(engine) = engine() else { return };
-    let Some(name) = scratch_str(&engine.scratch, name_len) else {
+    let Some(raw) = scratch_str(&engine.scratch, name_len) else {
         return;
     };
-    engine.catalog.set_variant_count(name, count);
+    if let Some((name, csv)) = raw.split_once('\0') {
+        let mut keys = Vec::new();
+        let mut all_valid = true;
+        for part in csv.split(',') {
+            if let Some(midi) = samples::parse_note_key(part) {
+                keys.push(midi);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if all_valid && !keys.is_empty() {
+            engine.catalog.set_note_keys(name, keys);
+            return;
+        }
+        engine.catalog.set_variant_count(name, count);
+        return;
+    }
+    engine.catalog.set_variant_count(raw, count);
 }
 
 #[unsafe(no_mangle)]

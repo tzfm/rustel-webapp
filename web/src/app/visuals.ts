@@ -25,7 +25,7 @@ export function hasVisualSlot(ev: TraceEvent, slot: number): boolean {
   return (((ev.vh ?? 0) >>> (slot - 32)) & 1) !== 0;
 }
 
-const MAX_EVENTS = 600;
+const MAX_EVENTS = 6144;
 const FFT_N = 512;
 const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const MIDI_NOTE_NAMES: readonly string[] = Array.from(
@@ -261,6 +261,8 @@ export class VisualEngine {
   private events: TraceEvent[] = [];
   private eventColors: string[] = [];
   private locCount = 0;
+  private lastNowFrame = 0;
+  private lastSampleRate = 48_000;
   private cps = 0.5;
   private fftRe = new Float32Array(FFT_N);
   private fftIm = new Float32Array(FFT_N);
@@ -272,6 +274,7 @@ export class VisualEngine {
   private waterfallCanvas: HTMLCanvasElement | null = null;
   private waterfallCtx: CanvasRenderingContext2D | null = null;
   private waterfallStrip: ImageData | null = null;
+  private waterfallCursor = 0;
   private ro: ResizeObserver | null = null;
   private lastSource = "";
   private byteMap: Int32Array<ArrayBuffer> | null = null;
@@ -339,6 +342,7 @@ export class VisualEngine {
     this.waterfallCanvas = null;
     this.waterfallCtx = null;
     this.waterfallStrip = null;
+    this.waterfallCursor = 0;
   }
 
   refreshTheme(): void {
@@ -371,6 +375,7 @@ export class VisualEngine {
     this.spiralInactive.clear();
     this.spiralActive.clear();
     this.locCount = 0;
+    this.lastNowFrame = 0;
     this.spectrumHold.fill(0);
     this.scopeEnv = 0;
     this.resetWaterfall();
@@ -400,20 +405,35 @@ export class VisualEngine {
       this.eventColors.push(colorFor(ev, pal));
       added = true;
     }
+    if (this.events.length > MAX_EVENTS && this.lastNowFrame > 0) {
+      this.prune(this.lastNowFrame, this.lastSampleRate);
+    }
     if (this.events.length > MAX_EVENTS) {
-      const drop = this.events.length - MAX_EVENTS;
-      for (let i = 0; i < drop; i += 1) {
+      // Compact evenly across the buffer instead of chopping the front so dense
+      // 2s-ahead scores never evict playhead & recent-history events before nowFrame.
+      let write = 0;
+      let nextLocs = 0;
+      const len = this.events.length;
+      const keepEvery = Math.ceil(len / (MAX_EVENTS * 0.75));
+      for (let i = 0; i < len; i += 1) {
+        if (i % keepEvery !== 0) continue;
         const ev = this.events[i];
-        if (ev.x !== undefined && ev.x.length >= 2) this.locCount -= 1;
+        this.events[write] = ev;
+        this.eventColors[write] = this.eventColors[i];
+        if (ev.x !== undefined && ev.x.length >= 2) nextLocs += 1;
+        write += 1;
       }
-      this.events.splice(0, drop);
-      this.eventColors.splice(0, drop);
+      this.events.length = write;
+      this.eventColors.length = write;
+      this.locCount = nextLocs;
     }
     if (added) this.lanesDirty = true;
   }
 
   prune(nowFrame: number, sampleRate: number): void {
-    const keepFrom = nowFrame - sampleRate * 6;
+    this.lastNowFrame = nowFrame;
+    this.lastSampleRate = sampleRate;
+    const keepFrom = nowFrame - sampleRate * 3.5;
     let drop = 0;
     while (drop < this.events.length) {
       const ev = this.events[drop];
@@ -844,6 +864,7 @@ export class VisualEngine {
       next.height = wfH;
       this.waterfallCanvas = next;
       this.waterfallCtx = next.getContext("2d");
+      this.waterfallCursor = 0;
       this.waterfallStrip =
         this.waterfallCtx !== null && typeof this.waterfallCtx.createImageData === "function"
           ? this.waterfallCtx.createImageData(stepPx, wfH)
@@ -852,13 +873,13 @@ export class VisualEngine {
     const wf = this.waterfallCanvas;
     const wCtx = this.waterfallCtx;
     if (!wCtx) return;
-    wCtx.globalCompositeOperation = "copy";
-    wCtx.drawImage(wf, -stepPx, 0);
-    wCtx.globalCompositeOperation = "source-over";
 
+    // Circular ring write: avoids WebKit/Metal self-blit drawImage glitches and shifts 0 pixels.
+    const writeX = this.waterfallCursor;
+    const drawCols = Math.min(stepPx, wfW - writeX);
     const cellH = wfH / SPEC_BINS;
     const strip = this.waterfallStrip;
-    if (strip !== null) {
+    if (strip !== null && drawCols === stepPx) {
       const data = strip.data;
       data.fill(0);
       const rgbErr = this.theme.rgbError;
@@ -883,9 +904,9 @@ export class VisualEngine {
           }
         }
       }
-      wCtx.putImageData(strip, wfW - stepPx, 0);
+      wCtx.putImageData(strip, writeX, 0);
     } else {
-      wCtx.clearRect(wfW - stepPx, 0, stepPx, wfH);
+      wCtx.clearRect(writeX, 0, drawCols, wfH);
       for (let b = 0; b < SPEC_BINS; b += 1) {
         const norm = hold[b];
         if (norm < 0.04) continue;
@@ -899,11 +920,16 @@ export class VisualEngine {
                 : this.theme.accent;
         wCtx.globalAlpha = Math.min(1, 0.14 + norm * 0.92);
         const cy = wfH - (b + 1) * cellH;
-        wCtx.fillRect(wfW - stepPx, cy, stepPx, Math.max(1, cellH + 0.5));
+        wCtx.fillRect(writeX, cy, drawCols, Math.max(1, cellH + 0.5));
       }
       wCtx.globalAlpha = 1;
     }
-    ctx.drawImage(wf, 0, 0, w, h);
+    this.waterfallCursor = (writeX + drawCols) % wfW;
+    const split = this.waterfallCursor;
+    const tailW = wfW - split;
+    const dstTailW = (tailW / wfW) * w;
+    if (tailW > 0) ctx.drawImage(wf, split, 0, tailW, wfH, 0, 0, dstTailW, h);
+    if (split > 0) ctx.drawImage(wf, 0, 0, split, wfH, dstTailW, 0, w - dstTailW, h);
 
     // Subtle log-frequency guide ticks with legible backing chips (batched state switches)
     const y10k = h * 0.14;

@@ -44,6 +44,55 @@ pub enum SlotState {
 struct SoundEntry {
     variants: FnvMap<u32, SlotState>,
     variant_count: u32,
+    /// Non-empty for note-keyed multi-sample banks (`piano`, VCSL orchestra, etc.):
+    /// `note_keys[i]` is the root MIDI note of variant `i`.
+    note_keys: Vec<f64>,
+}
+
+/// Rounds half-up (`Math.round`) and Euclidean-wraps into `0..len` (matches Rustel Studio).
+fn sound_index(n: f64, len: usize) -> u32 {
+    if len == 0 || !n.is_finite() {
+        return 0;
+    }
+    let rounded = (n + 0.5).floor() as i64;
+    rounded.rem_euclid(len as i64) as u32
+}
+
+/// Parses a Strudel/VCSL note key (`A0`, `Ds1`, `F#3`, `Bb4`, `C8`) into its MIDI number.
+pub fn parse_note_key(key: &str) -> Option<f64> {
+    let b = key.as_bytes();
+    if b.len() < 2 {
+        return None;
+    }
+    let semi: i32 = match b[0].to_ascii_uppercase() {
+        b'C' => 0,
+        b'D' => 2,
+        b'E' => 4,
+        b'F' => 5,
+        b'G' => 7,
+        b'A' => 9,
+        b'B' => 11,
+        _ => return None,
+    };
+    let (acc, rest) = match b[1] {
+        b'#' | b's' => (1, &key[2..]),
+        b'b' => (-1, &key[2..]),
+        _ => (0, &key[1..]),
+    };
+    let oct: i32 = rest.parse().ok()?;
+    Some(f64::from((oct + 1) * 12 + semi + acc))
+}
+
+/// Closest note key index to `midi` (strict `<` keeps first of ties, matching Rustel Studio).
+fn closest_note_key(keys: &[f64], midi: f64) -> Option<usize> {
+    let mut closest: Option<(usize, f64)> = None;
+    for (index, &key) in keys.iter().enumerate() {
+        let dist = (key - midi).abs();
+        if closest.is_none_or(|(_, held)| dist < held) {
+            closest = Some((index, dist));
+        }
+    }
+    closest.map(|(index, _)| index)
 }
 
 #[derive(Default)]
@@ -80,7 +129,15 @@ impl SampleCatalog {
     }
 
     pub fn set_variant_count(&mut self, sound: &str, count: u32) {
-        self.entry_mut(sound).variant_count = count;
+        let entry = self.entry_mut(sound);
+        entry.variant_count = count;
+        entry.note_keys.clear();
+    }
+
+    pub fn set_note_keys(&mut self, sound: &str, keys: Vec<f64>) {
+        let entry = self.entry_mut(sound);
+        entry.variant_count = keys.len() as u32;
+        entry.note_keys = keys;
     }
 
     pub fn register_ready(&mut self, sound: &str, variant: u32, meta: SampleMeta) {
@@ -165,21 +222,30 @@ impl SampleCatalog {
 impl SampleLookup for SampleCatalog {
     fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
         let raw_index = if index.is_finite() && index >= 0.0 {
-            index.floor() as u32
+            (index + 0.5).floor() as u32
         } else {
             0
         };
         if let Some(entry) = self.sounds.get(sound) {
-            let variant = if entry.variant_count > 0 {
-                raw_index % entry.variant_count
+            let (variant, base_transpose) = if !entry.note_keys.is_empty() {
+                let Some(idx) = closest_note_key(&entry.note_keys, midi) else {
+                    return SampleResolution::Failed;
+                };
+                (idx as u32, midi - entry.note_keys[idx])
             } else {
-                raw_index
+                let v = if entry.variant_count > 0 {
+                    sound_index(index, entry.variant_count as usize)
+                } else {
+                    raw_index
+                };
+                // Array banks anchor at C3 = MIDI 36, matching Rustel Studio `pick_from_bank`.
+                (v, midi - 36.0)
             };
             if let Some(state) = entry.variants.get(&variant) {
                 return match state {
                     SlotState::Ready(meta) => SampleResolution::Found {
                         id: meta.id,
-                        transpose: meta.transpose,
+                        transpose: base_transpose + meta.transpose,
                         duration_secs: meta.duration_secs,
                         loop_secs: meta.loop_secs,
                         envelope_peak: meta.envelope_peak,
@@ -213,7 +279,7 @@ impl SampleLookup for SampleCatalog {
         if sound == "bd" && raw_index == 0 {
             return SampleResolution::Found {
                 id: BUNDLED_BD_SAMPLE_ID,
-                transpose: 0.0,
+                transpose: midi - 36.0,
                 duration_secs: 0.3,
                 loop_secs: None,
                 envelope_peak: 1.0,
@@ -297,5 +363,63 @@ mod tests {
             SampleResolution::Unknown
         ));
         assert_eq!(cat.take_requests_json(), "[[\"bad\\n\\t\\\"name\",0]]");
+    }
+
+    #[test]
+    fn note_keyed_banks_pick_closest_key_and_array_banks_transpose_from_c3() {
+        assert_eq!(parse_note_key("A0"), Some(21.0));
+        assert_eq!(parse_note_key("Ds1"), Some(27.0));
+        assert_eq!(parse_note_key("F#3"), Some(54.0));
+        assert_eq!(parse_note_key("Bb3"), Some(58.0));
+        assert_eq!(parse_note_key("C4"), Some(60.0));
+        assert_eq!(parse_note_key("not_a_note"), None);
+
+        let mut cat = SampleCatalog::default();
+        cat.set_note_keys("piano", vec![21.0, 48.0, 57.0, 60.0]);
+        // Requesting A3 (57) selects key index 2 (not 0 = A0)
+        assert!(matches!(
+            cat.resolve("piano", 0.0, 57.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"piano\",2]]");
+        cat.register_ready(
+            "piano",
+            2,
+            SampleMeta {
+                id: SampleId(20),
+                duration_secs: 2.0,
+                transpose: 0.0,
+                loop_secs: None,
+                envelope_peak: 1.0,
+                soundfont: false,
+            },
+        );
+        // MIDI 58 (A#3) is closer to A3 (57) than C4 (60), transposes by +1.0 semitone
+        assert!(matches!(
+            cat.resolve("piano", 0.0, 58.0),
+            SampleResolution::Found { id, transpose, .. }
+                if id == SampleId(20) && (transpose - 1.0).abs() < 1e-6
+        ));
+
+        // Array bank transposes relative to C3 = 36 and rounds/wraps index like Rustel Studio
+        cat.set_variant_count("bd", 4);
+        cat.register_ready(
+            "bd",
+            3,
+            SampleMeta {
+                id: SampleId(33),
+                duration_secs: 0.4,
+                transpose: 0.0,
+                loop_secs: None,
+                envelope_peak: 1.0,
+                soundfont: false,
+            },
+        );
+        // n = -1 wraps Euclidean-mod 4 -> 3; midi = 48 -> transpose = +12.0
+        assert!(matches!(
+            cat.resolve("bd", -1.0, 48.0),
+            SampleResolution::Found { id, transpose, .. }
+                if id == SampleId(33) && (transpose - 12.0).abs() < 1e-6
+        ));
     }
 }
