@@ -31,6 +31,7 @@ export interface Parts {
   engine: WebAssembly.Module;
   transpiler: WebAssembly.Module;
   sampleRate: number;
+  first?: Worker;
   send: (message: FromFrame) => void;
   onSampleSpecs: (specs: SampleSpec[]) => void;
   onSampleRequests: (items: [string, number][]) => void;
@@ -66,6 +67,10 @@ interface Slot {
   waiting: Map<string | number, Waiter>;
 }
 
+export function spawnWorker(tag: string): Worker {
+  return new Worker(new URL(`worker.js?${tag}`, import.meta.url), { type: "module" });
+}
+
 export async function openPair(parts: Parts): Promise<Opened> {
   const { send } = parts;
   let bridge: Bridge;
@@ -83,13 +88,15 @@ export async function openPair(parts: Parts): Promise<Opened> {
   let pulse: Pulse = pulseAt(0, performance.now());
   let ids = 0;
 
-  let spawnSeq = 0;
+  let spawnSeq = parts.first ? 1 : 0;
 
-  function spawn(second: boolean, isStandby: boolean): { slot: Slot; layout: Promise<FromWorker> } {
+  function spawn(
+    second: boolean,
+    isStandby: boolean,
+    pre?: Worker,
+  ): { slot: Slot; layout: Promise<FromWorker> } {
     // Distinct query token avoids a WebKit COEP memory-cache error when spawning a second module worker.
-    const worker = new Worker(new URL(`worker.js?s=${++spawnSeq}`, import.meta.url), {
-      type: "module",
-    });
+    const worker = pre ?? spawnWorker(`s=${++spawnSeq}`);
     const slot: Slot = {
       worker,
       id: ++ids,
@@ -341,7 +348,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
     if (stalledAt > 0) begin("hang", now - stalledAt);
   }
 
-  const { slot: first, layout } = spawn(false, false);
+  const { slot: first, layout } = spawn(false, false, parts.first);
   active = first;
   const { recordBytes, canonical } = (await layout) as Extract<FromWorker, { type: "layout" }>;
   buffer = new SharedArrayBuffer(bridgeBytes(recordBytes));

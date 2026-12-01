@@ -402,65 +402,165 @@ export interface ParsedKnob {
   log: boolean;
 }
 
+function maskSpan(src: string, from: number, to: number): string {
+  let nl = src.indexOf("\n", from);
+  if (nl < 0 || nl >= to) return " ".repeat(to - from);
+  let out = "";
+  let cur = from;
+  while (nl >= 0 && nl < to) {
+    if (nl > cur) out += " ".repeat(nl - cur);
+    out += "\n";
+    cur = nl + 1;
+    nl = src.indexOf("\n", cur);
+  }
+  if (cur < to) out += " ".repeat(to - cur);
+  return out;
+}
+
 /** Replaces comments and string literals with spaces (keeping newlines) to preserve exact UTF-16 indices. */
 function maskCommentsAndStrings(src: string): string {
   const len = src.length;
-  const out = new Array<string>(len);
+  let chunks: string[] | null = null;
+  let segStart = 0;
   let i = 0;
   while (i < len) {
-    const ch = src[i];
-    const next = src[i + 1];
-    if (ch === "/" && next === "/") {
-      while (i < len && src[i] !== "\n") {
-        out[i] = " ";
-        i += 1;
+    const ch = src.charCodeAt(i);
+    if (ch === 47) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = src.indexOf("\n", i + 2);
+        const end = nl < 0 ? len : nl;
+        chunks ??= [];
+        if (i > segStart) chunks.push(src.slice(segStart, i));
+        chunks.push(" ".repeat(end - i));
+        i = end;
+        segStart = end;
+        continue;
       }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      out[i++] = " ";
-      out[i++] = " ";
-      while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
-        out[i] = src[i] === "\n" ? "\n" : " ";
-        i += 1;
+      if (next === 42) {
+        const close = src.indexOf("*/", i + 2);
+        const end = close < 0 ? len : close + 2;
+        chunks ??= [];
+        if (i > segStart) chunks.push(src.slice(segStart, i));
+        chunks.push(maskSpan(src, i, end));
+        i = end;
+        segStart = end;
+        continue;
       }
-      if (i < len) {
-        out[i++] = " ";
-        if (i < len) out[i++] = " ";
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const q = ch;
-      out[i++] = " ";
+    } else if (ch === 34 || ch === 39 || ch === 96) {
+      const start = i;
+      i += 1;
       while (i < len) {
-        const c = src[i];
-        if (c === "\\" && i + 1 < len) {
-          out[i++] = " ";
-          out[i] = src[i] === "\n" ? "\n" : " ";
-          i += 1;
+        const c = src.charCodeAt(i);
+        if (c === 92 && i + 1 < len) {
+          i += 2;
           continue;
         }
-        out[i] = c === "\n" ? "\n" : " ";
         i += 1;
-        if (c === q) break;
+        if (c === ch) break;
       }
+      chunks ??= [];
+      if (start > segStart) chunks.push(src.slice(segStart, start));
+      chunks.push(maskSpan(src, start, i));
+      segStart = i;
       continue;
     }
-    out[i] = ch;
     i += 1;
   }
-  return out.join("");
+  if (chunks === null) return src;
+  if (segStart < len) chunks.push(src.slice(segStart));
+  return chunks.join("");
 }
 
-function lineNumberAt(text: string, offset: number): number {
-  let ln = 1;
-  const lim = Math.min(offset, text.length);
-  for (let i = 0; i < lim; i += 1) {
-    if (text.charCodeAt(i) === 10) ln += 1;
+/** Scans `.orbit(n)` / `.o(n)` literals (0..15) outside comments and strings into a 16-bit mask with zero allocations. */
+export function scanTextOrbitMask(src: string): number {
+  const len = src.length;
+  let mask = 0;
+  let i = 0;
+  while (i < len) {
+    const ch = src.charCodeAt(i);
+    if (ch === 47) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        const nl = src.indexOf("\n", i + 2);
+        if (nl < 0) break;
+        i = nl + 1;
+        continue;
+      }
+      if (next === 42) {
+        const close = src.indexOf("*/", i + 2);
+        if (close < 0) break;
+        i = close + 2;
+        continue;
+      }
+    } else if (ch === 34 || ch === 39 || ch === 96) {
+      i += 1;
+      while (i < len) {
+        const c = src.charCodeAt(i);
+        if (c === 92 && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === ch) break;
+      }
+      continue;
+    } else if (ch === 46 && i + 2 < len && src.charCodeAt(i + 1) === 111) {
+      let p = i + 2;
+      if (
+        p + 4 <= len &&
+        src.charCodeAt(p) === 114 &&
+        src.charCodeAt(p + 1) === 98 &&
+        src.charCodeAt(p + 2) === 105 &&
+        src.charCodeAt(p + 3) === 116
+      ) {
+        p += 4;
+      }
+      while (p < len) {
+        const ws = src.charCodeAt(p);
+        if (ws === 32 || ws === 9 || ws === 10 || ws === 13) p += 1;
+        else break;
+      }
+      if (p < len && src.charCodeAt(p) === 40) {
+        p += 1;
+        while (p < len) {
+          const ws = src.charCodeAt(p);
+          if (ws === 32 || ws === 9 || ws === 10 || ws === 13) p += 1;
+          else break;
+        }
+        const d0 = src.charCodeAt(p);
+        if (d0 >= 48 && d0 <= 57) {
+          let val = d0 - 48;
+          p += 1;
+          const d1 = src.charCodeAt(p);
+          if (d1 >= 48 && d1 <= 57) {
+            val = val * 10 + (d1 - 48);
+            p += 1;
+          }
+          while (p < len) {
+            const ws = src.charCodeAt(p);
+            if (ws === 32 || ws === 9 || ws === 10 || ws === 13) p += 1;
+            else break;
+          }
+          if (p < len && src.charCodeAt(p) === 41) {
+            if (val >= 0 && val < 16) mask |= 1 << val;
+            i = p + 1;
+            continue;
+          }
+        }
+      }
+    }
+    i += 1;
   }
-  return ln;
+  return mask;
 }
+
+const KNOB_CALL_RE = /\b([a-zA-Z_$][\w$]*)\s*\(\s*([^()"'`]+?)\s*\)/g;
+const SLIDER_NUM_RE = /-?(?:\d+\.?\d*|\.\d+)/g;
+const SLIDER_CTX_RE = /\b([a-zA-Z_$][\w$]*)\s*\(\s*$/;
+const NUM_ONLY_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
+const OUTLINE_CHAIN_RE =
+  /\.(s|sound|bank|lpf|hpf|room|delay|orbit|gain|fast|slow|scale|voicing)\s*\(/g;
 
 function statementRangeAt(text: string, caret: number): [number, number] {
   const clamped = Math.max(0, Math.min(caret, text.length));
@@ -478,20 +578,41 @@ function statementRangeAt(text: string, caret: number): [number, number] {
 }
 
 function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number): ParsedKnob[] {
-  const rawSlice = text.slice(rangeStart, rangeEnd);
+  const rawSlice =
+    rangeStart === 0 && rangeEnd === text.length ? text : text.slice(rangeStart, rangeEnd);
   const masked = maskCommentsAndStrings(rawSlice);
   const out: ParsedKnob[] = [];
-  const callRe = /\b([a-zA-Z_$][\w$]*)\s*\(\s*([^()"'`]+?)\s*\)/g;
-  for (const m of masked.matchAll(callRe)) {
+  let lineOff = 0;
+  let lineNum = 1;
+  const lineAt = (target: number): number => {
+    const lim = target < text.length ? target : text.length;
+    while (lineOff < lim) {
+      const nl = text.indexOf("\n", lineOff);
+      if (nl < 0 || nl >= lim) {
+        lineOff = lim;
+        break;
+      }
+      lineNum += 1;
+      lineOff = nl + 1;
+    }
+    return lineNum;
+  };
+  KNOB_CALL_RE.lastIndex = 0;
+  for (let m = KNOB_CALL_RE.exec(masked); m !== null; m = KNOB_CALL_RE.exec(masked)) {
     const name = m[1];
     const argStr = m[2];
-    const matchIdx = m.index ?? 0;
+    const matchIdx = m.index;
     const parenIdx = masked.indexOf("(", matchIdx + name.length);
     if (parenIdx < 0) continue;
 
     // Handle slider(value, min?, max?, step?)
     if (name === "slider") {
-      const nums = [...argStr.matchAll(/-?(?:\d+\.?\d*|\.\d+)/g)];
+      SLIDER_NUM_RE.lastIndex = 0;
+      const nums: RegExpExecArray[] = [];
+      for (let nm = SLIDER_NUM_RE.exec(argStr); nm !== null; nm = SLIDER_NUM_RE.exec(argStr)) {
+        nums.push(nm);
+        if (nums.length >= 4) break;
+      }
       if (nums.length >= 1) {
         const val = Number(nums[0][0]);
         if (!Number.isFinite(val)) continue;
@@ -500,15 +621,15 @@ function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number)
         const span = Math.abs(max - min) || 1;
         const step = nums[3] ? Number(nums[3][0]) : span / 100;
         const innerOffset = masked.indexOf(argStr, parenIdx + 1);
-        const litStart = rangeStart + innerOffset + (nums[0].index ?? 0);
+        const litStart = rangeStart + innerOffset + nums[0].index;
         // Check enclosing call name, e.g. `.lpf(slider(...))` -> context "lpf"
         const before = masked.slice(Math.max(0, matchIdx - 28), matchIdx);
-        const ctxMatch = /\b([a-zA-Z_$][\w$]*)\s*\(\s*$/.exec(before);
+        const ctxMatch = SLIDER_CTX_RE.exec(before);
         const context = ctxMatch?.[1];
         out.push({
           label: "slider",
           context,
-          line: lineNumberAt(text, litStart),
+          line: lineAt(litStart),
           from: litStart,
           to: litStart + nums[0][0].length,
           value: val,
@@ -521,7 +642,7 @@ function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number)
       continue;
     }
 
-    const numMatch = /^-?(?:\d+\.?\d*|\.\d+)$/.exec(argStr.trim());
+    const numMatch = NUM_ONLY_RE.exec(argStr.trim());
     if (!numMatch) continue;
     const val = Number(numMatch[0]);
     if (!Number.isFinite(val)) continue;
@@ -535,7 +656,7 @@ function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number)
     const from = rangeStart + argPos;
     out.push({
       label: name,
-      line: lineNumberAt(text, from),
+      line: lineAt(from),
       from,
       to: from + numMatch[0].length,
       value: val,
@@ -586,6 +707,10 @@ export interface OutlineRow {
   endOffset: number;
 }
 
+const OUTLINE_LABEL_RE = /^(\$|\w+)\s*:/;
+const OUTLINE_DECL_RE = /^(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/;
+const OUTLINE_CALL_RE = /^(setcps|setcpm|samples|register|all|stack|note|s|sound|chord)\s*\(/;
+
 export function extractOutline(text: string): OutlineRow[] {
   const rows: OutlineRow[] = [];
   const rawLines = text.split("\n");
@@ -609,11 +734,9 @@ export function extractOutline(text: string): OutlineRow[] {
       continue;
     }
 
-    const labelMatch = /^(\$|\w+)\s*:/.exec(maskedTrim);
-    const declMatch = /^(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/.exec(maskedTrim);
-    const topCallMatch = /^(setcps|setcpm|samples|register|all|stack|note|s|sound|chord)\s*\(/.exec(
-      maskedTrim,
-    );
+    const labelMatch = OUTLINE_LABEL_RE.exec(maskedTrim);
+    const declMatch = OUTLINE_DECL_RE.exec(maskedTrim);
+    const topCallMatch = OUTLINE_CALL_RE.exec(maskedTrim);
 
     if (labelMatch) {
       const colonAt = trimmed.indexOf(":");
@@ -666,24 +789,29 @@ export function extractOutline(text: string): OutlineRow[] {
     }
 
     // Extract key chained methods on this line using masked code (ignoring comments & strings)
-    for (const cm of masked.matchAll(
-      /\.(s|sound|bank|lpf|hpf|room|delay|orbit|gain|fast|slow|scale|voicing)\s*\(/g,
-    )) {
-      const matchAt = cm.index ?? 0;
-      const openAt = matchAt + cm[0].length - 1;
-      const closeAt = masked.indexOf(")", openAt + 1);
-      if (closeAt < 0 || closeAt - openAt - 1 > 28) continue;
-      rows.push({
-        label: `.${cm[1]}`,
-        detail: raw
-          .slice(openAt + 1, closeAt)
-          .trim()
-          .slice(0, 20),
-        depth: 1,
-        line: i + 1,
-        offset: lineStart + matchAt,
-        endOffset: lineEnd,
-      });
+    if (masked.indexOf(".") >= 0) {
+      OUTLINE_CHAIN_RE.lastIndex = 0;
+      for (
+        let cm = OUTLINE_CHAIN_RE.exec(masked);
+        cm !== null;
+        cm = OUTLINE_CHAIN_RE.exec(masked)
+      ) {
+        const matchAt = cm.index;
+        const openAt = matchAt + cm[0].length - 1;
+        const closeAt = masked.indexOf(")", openAt + 1);
+        if (closeAt < 0 || closeAt - openAt - 1 > 28) continue;
+        rows.push({
+          label: `.${cm[1]}`,
+          detail: raw
+            .slice(openAt + 1, closeAt)
+            .trim()
+            .slice(0, 20),
+          depth: 1,
+          line: i + 1,
+          offset: lineStart + matchAt,
+          endOffset: lineEnd,
+        });
+      }
     }
   }
   if (currentTop !== null) currentTop.endOffset = text.length;
@@ -1291,6 +1419,7 @@ export class StudioTools {
     lastFy: number;
     lastMuted: boolean;
     lastDbText: string;
+    lastDbMs: number;
     dbEl: HTMLElement;
     kind: "master" | "limiter" | "orbit";
     index: number;
@@ -1307,7 +1436,10 @@ export class StudioTools {
   private mixerGains = new Array<number>(17).fill(1.0); // [0]=master, [1..16]=orbits 0..15
   private mixerPeaks = new Array<number>(17).fill(0);
   private orbitSeenAt = new Float64Array(16);
-  private activeOrbitSig = "";
+  private cachedOrbitText: string | null = null;
+  private cachedTextOrbitMask = 0;
+  private cachedTextNonEmpty = false;
+  private activeOrbitMask = 0;
   private mixerDragging = false;
   private limitGrDb = 0;
   private visualsTab: VisualMode | "slots" = "pianoroll";
@@ -2199,8 +2331,7 @@ export class StudioTools {
     if (this.isPanelActive("knobs")) this.renderKnobs(false);
     if (this.isPanelActive("outline")) this.renderOutline();
     if (this.isPanelActive("mixer") && !this.mixerDragging) {
-      const sig = this.computeActiveOrbits().join(",");
-      if (sig !== this.activeOrbitSig) this.renderMixer();
+      if (this.computeActiveOrbitMask() !== this.activeOrbitMask) this.renderMixer();
     }
     if (this.findOpen) this.runFind(false);
   }
@@ -2241,12 +2372,11 @@ export class StudioTools {
         }
       }
       if (!this.mixerDragging) {
-        const sig = this.computeActiveOrbits(now).join(",");
-        if (sig !== this.activeOrbitSig) {
+        if (this.computeActiveOrbitMask(now) !== this.activeOrbitMask) {
           this.renderMixer();
         }
       }
-      if (this.mixerStrips.length > 0) this.drawAllMixerStrips();
+      if (this.mixerStrips.length > 0) this.drawAllMixerStrips(now);
     }
     if (this.isPanelActive("memory") && this.memoryEls !== null) {
       const now = performance.now();
@@ -2262,20 +2392,20 @@ export class StudioTools {
       // dspMemBytes (wasm linear memory) already includes resident samples and reverb spectra.
       setText(m.total, `${wasmMb.toFixed(1)} MiB`);
 
-      const wg = asciiGauge(wasmMb, 64);
+      const wg = asciiGauge(wasmMb, 128);
       setText(m.wasmGauge, wg.text);
       if (m.wasmGauge.className !== wg.cls) m.wasmGauge.className = wg.cls;
       setText(m.wasmVal, `${wasmMb.toFixed(1)} MiB`);
 
-      const sg = asciiGauge(smpMb, 24);
+      const sg = asciiGauge(smpMb, 64);
       setText(m.sampleGauge, sg.text);
       if (m.sampleGauge.className !== sg.cls) m.sampleGauge.className = sg.cls;
-      setText(m.sampleVal, `${smpMb.toFixed(2)} / 24 MiB`);
+      setText(m.sampleVal, `${smpMb.toFixed(2)} / 64 MiB`);
 
-      const rg = asciiGauge(revMb, 8);
+      const rg = asciiGauge(revMb, 24);
       setText(m.reverbGauge, rg.text);
       if (m.reverbGauge.className !== rg.cls) m.reverbGauge.className = rg.cls;
-      setText(m.reverbVal, `${revMb.toFixed(2)} / 8 MiB`);
+      setText(m.reverbVal, `${revMb.toFixed(2)} / 24 MiB`);
 
       const heap = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
         ?.usedJSHeapSize;
@@ -2760,27 +2890,26 @@ export class StudioTools {
     }
   }
 
-  private computeActiveOrbits(now = performance.now()): number[] {
-    const found = new Set<number>();
+  private computeActiveOrbitMask(now = performance.now()): number {
     const rawText = this.host.getText();
-    const text = maskCommentsAndStrings(rawText);
-    const re = /\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
-    for (const m of text.matchAll(re)) {
-      const n = Number(m[1]);
-      if (n >= 0 && n < 16) found.add(n);
+    if (rawText !== this.cachedOrbitText) {
+      this.cachedOrbitText = rawText;
+      this.cachedTextOrbitMask = scanTextOrbitMask(rawText);
+      this.cachedTextNonEmpty = rawText.trim().length > 0;
     }
+    let mask = this.cachedTextOrbitMask;
     for (let i = 0; i < 16; i += 1) {
       if (
         this.mixerPeaks[i + 1] > 1e-4 ||
         (this.orbitSeenAt[i] > 0 && now - this.orbitSeenAt[i] < 4000)
       ) {
-        found.add(i);
+        mask |= 1 << i;
       }
     }
-    if (found.size === 0 && (this.mixerPeaks[0] > 1e-4 || rawText.trim().length > 0)) {
-      found.add(0);
+    if (mask === 0 && (this.mixerPeaks[0] > 1e-4 || this.cachedTextNonEmpty)) {
+      mask = 1;
     }
-    return [...found].sort((a, b) => a - b);
+    return mask;
   }
 
   private readMixerPalette() {
@@ -2803,13 +2932,15 @@ export class StudioTools {
     strip: (typeof this.mixerStrips)[number],
     peak: number,
     gain: number,
+    prefs: UserPrefs,
+    dpr: number,
+    now: number,
   ): void {
     const ctx = strip.ctx;
     if (ctx === null) return;
     const w = strip.w;
     const h = strip.h;
     const cells = 12;
-    const prefs = this.host.getPrefs();
     let litCells = 0;
     let fy = -1;
     let isMuted = false;
@@ -2834,7 +2965,15 @@ export class StudioTools {
       // Active orbit: pure peak meter only (no fader handle)
       const db = peak > 1e-6 ? 20 * Math.log10(peak) : -120;
       litCells = Math.round(dbTravel(db) * cells);
-      dbText = db <= -59.5 ? "-inf" : db.toFixed(1);
+      const silent = db <= -59.5;
+      if (
+        silent !== (strip.lastDbText === "-inf") ||
+        strip.lastDbMs === 0 ||
+        now - strip.lastDbMs >= 80
+      ) {
+        dbText = silent ? "-inf" : db.toFixed(1);
+        strip.lastDbMs = now;
+      }
     }
 
     if (dbText !== strip.lastDbText) {
@@ -2848,7 +2987,6 @@ export class StudioTools {
     strip.lastMuted = isMuted;
 
     const canvas = strip.canvas;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) {
@@ -2863,43 +3001,41 @@ export class StudioTools {
     const barW = Math.max(6, w - barX * 2);
     const cellGap = 2;
     const cellH = Math.max(2, (h - cellGap * (cells - 1)) / cells);
+    const step = cellH + cellGap;
 
-    let lastFill = "";
     if (strip.kind === "limiter") {
-      for (let row = 0; row < cells; row += 1) {
-        const y = row * (cellH + cellGap);
-        const frac = (row + 0.5) / cells;
-        const col = row < litCells ? (frac > 0.65 ? pkCol : high) : track;
-        if (col !== lastFill) {
-          lastFill = col;
-          ctx.fillStyle = col;
-        }
-        ctx.fillRect(barX, y, barW, cellH);
-      }
+      // Draw unlit track cells, then lit high & peak bands in <= 3 batched fills.
+      const fillBand = (from: number, to: number, col: string) => {
+        if (to <= from) return;
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        for (let row = from; row < to; row += 1) ctx.rect(barX, row * step, barW, cellH);
+        ctx.fill();
+      };
+      const pkRow = 8; // (7 + 0.5)/12 = 0.625 <= 0.65, (8 + 0.5)/12 = 0.708 > 0.65
+      fillBand(litCells, cells, track);
+      fillBand(0, Math.min(litCells, pkRow), high);
+      fillBand(pkRow, litCells, pkCol);
       ctx.fillStyle = isMuted ? muted : faderCol;
       ctx.fillRect(1, fy, w - 2, 3);
       return;
     }
 
-    for (let row = 0; row < cells; row += 1) {
-      const y = h - (row + 1) * cellH - row * cellGap;
-      const frac = (row + 0.5) / cells;
-      const col =
-        row < litCells
-          ? frac > 0.86
-            ? pkCol
-            : frac > 0.7
-              ? high
-              : frac > 0.52
-                ? mid
-                : low
-          : track;
-      if (col !== lastFill) {
-        lastFill = col;
-        ctx.fillStyle = col;
+    const fillBottomBand = (from: number, to: number, col: string) => {
+      if (to <= from) return;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      for (let row = from; row < to; row += 1) {
+        ctx.rect(barX, h - (row + 1) * cellH - row * cellGap, barW, cellH);
       }
-      ctx.fillRect(barX, y, barW, cellH);
-    }
+      ctx.fill();
+    };
+    // Thresholds matching (row + 0.5)/12 against 0.52 / 0.70 / 0.86 -> rows 6, 8, 10
+    fillBottomBand(litCells, cells, track);
+    fillBottomBand(0, Math.min(litCells, 6), low);
+    fillBottomBand(6, Math.min(litCells, 8), mid);
+    fillBottomBand(8, Math.min(litCells, 10), high);
+    fillBottomBand(10, litCells, pkCol);
 
     // Only MASTER has a volume fader cap (orbit levels live in code via .gain())
     if (strip.kind === "master") {
@@ -2908,15 +3044,17 @@ export class StudioTools {
     }
   }
 
-  private drawAllMixerStrips(): void {
+  private drawAllMixerStrips(now = performance.now()): void {
+    const prefs = this.host.getPrefs();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     for (let i = 0; i < this.mixerStrips.length; i += 1) {
       const s = this.mixerStrips[i];
       if (s.kind === "master") {
-        this.drawMixerStrip(s, this.mixerPeaks[0], this.mixerGains[0]);
+        this.drawMixerStrip(s, this.mixerPeaks[0], this.mixerGains[0], prefs, dpr, now);
       } else if (s.kind === "limiter") {
-        this.drawMixerStrip(s, this.limitGrDb, 0);
+        this.drawMixerStrip(s, this.limitGrDb, 0, prefs, dpr, now);
       } else {
-        this.drawMixerStrip(s, this.mixerPeaks[s.index + 1], 1.0);
+        this.drawMixerStrip(s, this.mixerPeaks[s.index + 1], 1.0, prefs, dpr, now);
       }
     }
   }
@@ -3045,6 +3183,7 @@ export class StudioTools {
         lastFy: -1,
         lastMuted: prefs.masterMuted,
         lastDbText: dbEl.textContent,
+        lastDbMs: 0,
         dbEl,
         kind: "master",
         index: -1,
@@ -3161,6 +3300,7 @@ export class StudioTools {
         lastFy: -1,
         lastMuted: !limActive,
         lastDbText: dbEl.textContent,
+        lastDbMs: 0,
         dbEl,
         kind: "limiter",
         index: -2,
@@ -3169,9 +3309,10 @@ export class StudioTools {
     }
 
     // 3. ACTIVE ORBITS ONLY (read-only peak meters — no orbit volume faders!)
-    const activeOrbits = this.computeActiveOrbits();
-    this.activeOrbitSig = activeOrbits.join(",");
-    for (const orbitIdx of activeOrbits) {
+    const activeMask = this.computeActiveOrbitMask();
+    this.activeOrbitMask = activeMask;
+    for (let orbitIdx = 0; orbitIdx < 16; orbitIdx += 1) {
+      if ((activeMask & (1 << orbitIdx)) === 0) continue;
       const col = document.createElement("div");
       col.className = "mixer-col is-orbit";
       col.title = `orbit ${orbitIdx} peak meter · adjust orbit volume in code with .gain()`;
@@ -3199,6 +3340,7 @@ export class StudioTools {
         lastFy: -1,
         lastMuted: false,
         lastDbText: "-inf",
+        lastDbMs: 0,
         dbEl,
         kind: "orbit",
         index: orbitIdx,
@@ -3274,6 +3416,7 @@ export class StudioTools {
     actions.append(clearBtn);
 
     body.append(grid, actions);
+    this.lastMemoryMs = 0;
     const t = this.host.getTelemetry();
     if (t !== null) this.onTelemetry(t);
   }

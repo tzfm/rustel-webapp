@@ -69,7 +69,7 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
-import { type Opened, openPair } from "./pair.ts";
+import { type Opened, openPair, spawnWorker } from "./pair.ts";
 import { SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, hasLoadedScales, loadScalesJson } from "./scales.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
@@ -115,12 +115,7 @@ function compile(name: string): Promise<WebAssembly.Module> {
 }
 
 function send(message: FromFrame, transfer?: Transferable[]): void {
-  if (parent === window) return;
-  if (transfer !== undefined) {
-    parent.postMessage(message, APP_ORIGIN, transfer);
-  } else {
-    parent.postMessage(message, APP_ORIGIN);
-  }
+  if (parent !== window) parent.postMessage(message, APP_ORIGIN, transfer);
 }
 
 const fin = (v: unknown, fb = 1): number => (Number.isFinite(v) ? (v as number) : fb);
@@ -148,13 +143,13 @@ function scoreNeedsNamedScales(text: string): boolean {
   return /\btune\s*\(/.test(text);
 }
 
-async function bringUp(context: AudioContext): Promise<Session> {
+async function bringUp(context: AudioContext, first?: Worker): Promise<Session> {
   if (!crossOriginIsolated) {
     throw new Error("Engine frame requires cross-origin isolation (COOP/COEP).");
   }
   // Load worklet script in parallel with Wasm streaming compilation and active Worker startup.
   const workletAdded = context.audioWorklet.addModule(new URL("worklet.js", import.meta.url));
-  const [engineModule, transpilerModule] = await Promise.all([engineModP, transpilerModP]);
+  const [engine, transpiler] = await Promise.all([engineModP, transpilerModP]);
 
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
@@ -213,9 +208,10 @@ async function bringUp(context: AudioContext): Promise<Session> {
 
   const [pair, dspModule] = await Promise.all([
     openPair({
-      engine: engineModule,
-      transpiler: transpilerModule,
+      engine,
+      transpiler,
       sampleRate: context.sampleRate,
+      first,
       send,
       onSampleSpecs: (specs) => void samples.registerSpecs(specs),
       onSampleRequests: samples.requestBatch,
@@ -275,47 +271,40 @@ async function bringUp(context: AudioContext): Promise<Session> {
     sendAudioTap: false,
     sendStereoTap: false,
   };
-  sessionRef = session;
-
-  readySession = session;
+  sessionRef = readySession = session;
   startPump(session);
   return session;
 }
 
 function setPlaybackSession(): void {
-  const nav = navigator as unknown as { audioSession?: { type: string } };
-  if (nav.audioSession !== undefined) {
-    try {
-      nav.audioSession.type = "playback";
-    } catch {
-      // Older WebKit or restricted session.
-    }
-  }
+  try {
+    const s = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+    if (s) s.type = "playback";
+  } catch {}
 }
 
 function kickSilentBuffer(context: AudioContext): void {
   try {
-    const buf = context.createBuffer(1, 1, context.sampleRate);
     const src = context.createBufferSource();
-    src.buffer = buf;
+    src.buffer = context.createBuffer(1, 1, context.sampleRate);
     src.connect(context.destination);
     src.start(0);
-  } catch {
-    // Best-effort iOS CoreAudio wakeup.
-  }
+  } catch {}
 }
 
 function start(): Started {
   if (started === undefined) {
     halted = false;
     setPlaybackSession();
+    const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     const context = new AudioContext({ latencyHint: "interactive" });
     context.addEventListener("statechange", () => {
       send({ type: "audioGesture", state: context.state });
     });
-    const ready = bringUp(context);
+    const ready = bringUp(context, first);
     ready.catch((error) => {
       started = readySession = undefined;
+      first?.terminate();
       void context.close().catch(() => undefined);
       send({ type: "fatal", error: errText(error) });
     });
@@ -380,9 +369,7 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
   if (scalesJson === null && scoreNeedsNamedScales(text)) {
     scalesJson = await loadScalesJson().catch(() => null);
   }
-  const worker = new Worker(new URL(`worker.js?off=${++offlineSeq}`, import.meta.url), {
-    type: "module",
-  });
+  const worker = spawnWorker(`off=${++offlineSeq}`);
   try {
     const result = await new Promise<FromWorker>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Offline render timed out.")), 20_000);

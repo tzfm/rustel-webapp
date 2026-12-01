@@ -132,7 +132,7 @@ const PREVIEW_SYNTHS: readonly [string, string][] = [
 
 interface SoundRow {
   name: string;
-  nameLower: string;
+  search: string;
   count: number;
   kind: "local" | "synth" | "sample" | "gm";
   pitched: boolean;
@@ -172,9 +172,14 @@ export class StudioBrowser {
   private catalogLoaded = false;
   private catalogLoading = false;
   private scales: readonly TheoryScale[] = [];
+  private scaleSearch: string[] = [];
   private chords: readonly TheoryChord[] = [];
+  private chordSymLower: string[] = [];
+  private chordUniquePcs: number[][] = [];
   private theoryLoaded = false;
   private docs: RefItem[] = [];
+  private docSearch: string[] = [];
+  private docSigs: string[] = [];
   private docsLoaded = false;
   private catalogDataLoading = false;
   private focusedDoc: RefItem | null = null;
@@ -184,7 +189,7 @@ export class StudioBrowser {
   private currentRows: {
     key: string;
     payload: InsertPayload;
-    audition?: () => void;
+    sound?: SoundRow;
     variantCount?: number;
     semis?: number[];
     doc?: RefItem;
@@ -228,6 +233,18 @@ export class StudioBrowser {
   private listEl: HTMLElement | null = null;
   private selectedRowEl: HTMLElement | null = null;
   private variantEl: HTMLElement | null = null;
+  private rowPool: {
+    row: HTMLDivElement;
+    nameEl: HTMLSpanElement;
+    detEl: HTMLSpanElement;
+    insBtn: HTMLButtonElement;
+    title: string;
+    detail: string;
+    isDoc: boolean;
+  }[] = [];
+  private attachedCount = 0;
+  private visibleCount = 0;
+  private emptyEl: HTMLParagraphElement | null = null;
 
   constructor(host: BrowserHost) {
     this.host = host;
@@ -368,18 +385,52 @@ export class StudioBrowser {
     }
   }
 
+  private indexTheory(scales: readonly TheoryScale[], chords: readonly TheoryChord[]): void {
+    this.scales = scales;
+    this.scaleSearch = scales.map((s) =>
+      (s.aliases && s.aliases.length > 0
+        ? `${s.name}\0${s.aliases.join("\0")}`
+        : s.name
+      ).toLowerCase(),
+    );
+    this.chords = chords;
+    this.chordSymLower = chords.map((c) => c.symbol.toLowerCase());
+    this.chordUniquePcs = chords.map((c) => {
+      const seen = new Uint8Array(12);
+      const out: number[] = [];
+      for (let i = 0; i < c.semis.length; i += 1) {
+        const pc = ((c.semis[i] % 12) + 12) % 12;
+        if (seen[pc] === 0) {
+          seen[pc] = 1;
+          out.push(pc);
+        }
+      }
+      return out;
+    });
+    this.theoryLoaded = true;
+  }
+
+  private indexDocs(refs: readonly RefItem[]): void {
+    this.docs = refs.filter(
+      (item) => !item.tags?.includes("chord") && !item.tags?.includes("scale"),
+    );
+    this.docSearch = this.docs.map((r) =>
+      (r.synonyms && r.synonyms.length > 0
+        ? `${r.name}\0${r.summary}\0${r.synonyms.join("\0")}`
+        : `${r.name}\0${r.summary}`
+      ).toLowerCase(),
+    );
+    this.docSigs = this.docs.map((r) => this.docSignature(r));
+    this.docsLoaded = true;
+  }
+
   setCatalogData(
     refs: readonly RefItem[],
     scales: readonly TheoryScale[],
     chords: readonly TheoryChord[],
   ): void {
-    this.scales = scales;
-    this.chords = chords;
-    this.theoryLoaded = true;
-    this.docs = refs.filter(
-      (item) => !item.tags?.includes("chord") && !item.tags?.includes("scale"),
-    );
-    this.docsLoaded = true;
+    this.indexTheory(scales, chords);
+    this.indexDocs(refs);
     if (this.container && (this.tab === "scales" || this.tab === "chords" || this.tab === "docs")) {
       this.renderList();
       this.syncPreviewVisual();
@@ -417,9 +468,7 @@ export class StudioBrowser {
       void fetch("theory.json")
         .then((r) => r.json())
         .then((data: { scales?: TheoryScale[]; chords?: TheoryChord[] }) => {
-          this.scales = data.scales ?? [];
-          this.chords = data.chords ?? [];
-          this.theoryLoaded = true;
+          this.indexTheory(data.scales ?? [], data.chords ?? []);
           if (this.container && (this.tab === "scales" || this.tab === "chords")) {
             this.renderList();
             this.syncPreviewVisual();
@@ -431,10 +480,7 @@ export class StudioBrowser {
       void fetch("reference.json")
         .then((r) => r.json())
         .then((items: RefItem[]) => {
-          this.docs = items.filter(
-            (item) => !item.tags?.includes("chord") && !item.tags?.includes("scale"),
-          );
-          this.docsLoaded = true;
+          this.indexDocs(items);
           if (this.container && this.tab === "docs") {
             this.renderList();
             this.syncPreviewVisual();
@@ -452,7 +498,7 @@ export class StudioBrowser {
       seen.add(local);
       rows.push({
         name: local,
-        nameLower: local.toLowerCase(),
+        search: `${local.toLowerCase()}\0local`,
         count: 1,
         kind: "local",
         pitched: false,
@@ -463,7 +509,7 @@ export class StudioBrowser {
       seen.add(synth);
       rows.push({
         name: synth,
-        nameLower: synth.toLowerCase(),
+        search: `${synth.toLowerCase()}\0synth`,
         count: 1,
         kind: "synth",
         pitched: !["white", "pink", "brown", "crackle", "sbd"].includes(synth),
@@ -473,11 +519,12 @@ export class StudioBrowser {
       for (const item of catalog) {
         if (seen.has(item.name)) continue;
         seen.add(item.name);
+        const kind = item.kind === "local" ? "local" : item.kind === "gm" ? "gm" : "sample";
         rows.push({
           name: item.name,
-          nameLower: item.name.toLowerCase(),
+          search: `${item.name.toLowerCase()}\0${kind}`,
           count: Math.max(1, item.count),
-          kind: item.kind === "local" ? "local" : item.kind === "gm" ? "gm" : "sample",
+          kind,
           pitched: item.kind === "gm" || item.name === "piano" || item.name === "arpy",
         });
       }
@@ -487,7 +534,7 @@ export class StudioBrowser {
         seen.add(d);
         rows.push({
           name: d,
-          nameLower: d.toLowerCase(),
+          search: `${d.toLowerCase()}\0sample`,
           count: 1,
           kind: "sample",
           pitched: d === "piano" || d === "arpy" || d === "pluck" || d === "gtr" || d === "bass",
@@ -869,7 +916,7 @@ export class StudioBrowser {
       this.selectedVariant = 0;
       this.highlightSelectedRow();
       this.syncPreviewVisual();
-      if (this.autoPreview) this.currentRows[idx].audition?.();
+      if (this.autoPreview) this.auditionRow(idx);
     });
     list.addEventListener("dblclick", (e) => {
       const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(".b-row");
@@ -906,7 +953,14 @@ export class StudioBrowser {
       }
     });
     this.listEl = list;
-    this.selectedRowEl = null;
+    if (this.selectedRowEl !== null) {
+      this.selectedRowEl.classList.remove("is-selected");
+      this.selectedRowEl.setAttribute("aria-selected", "false");
+      this.selectedRowEl = null;
+    }
+    this.attachedCount = 0;
+    this.visibleCount = 0;
+    this.emptyEl = null;
 
     // 6. Keyboard Navigation Hint Bar
     const hint = document.createElement("div");
@@ -1120,7 +1174,7 @@ export class StudioBrowser {
     if (len === 0) return;
     this.selectedIdx = (this.selectedIdx + delta + len) % len;
     this.selectedVariant = 0;
-    this.highlightSelectedRow();
+    this.highlightSelectedRow(true);
     this.syncPreviewVisual();
     if (this.autoPreview) this.auditionSelected();
   }
@@ -1150,9 +1204,57 @@ export class StudioBrowser {
     if (this.autoPreview) this.auditionSelected();
   }
 
+  private auditionRow(idx: number): void {
+    const row = this.currentRows[idx];
+    if (!row) return;
+    if (row.sound !== undefined) {
+      const s = row.sound;
+      const v = idx === this.selectedIdx ? this.selectedVariant : 0;
+      this.waveSoundKey = `${s.name}:${v}`;
+      this.wavePeaks = null;
+      this.waveLoading = s.kind === "sample" || s.kind === "gm";
+      this.wavePlayStart = performance.now();
+      this.drawWaveform();
+      this.host.onAudition({
+        sound: s.name,
+        variant: s.kind === "synth" ? undefined : v,
+        notes: s.pitched ? [60] : undefined,
+        durationMs: s.pitched ? 480 : 650,
+        gain: this.auditionGain,
+        choke: true,
+      });
+    } else if (row.semis !== undefined) {
+      if (row.payload.kind === "scale") {
+        const base = ROOT_MIDI_BASE + this.rootIdx;
+        const run = new Array<number>(row.semis.length + 1);
+        for (let i = 0; i < row.semis.length; i += 1) run[i] = base + row.semis[i];
+        run[row.semis.length] = base + 12;
+        this.host.onAudition({
+          sound: this.previewSynth,
+          notes: run,
+          stepMs: 140,
+          durationMs: 240,
+          gain: this.auditionGain,
+          choke: true,
+        });
+      } else if (row.payload.kind === "chord") {
+        const base = ROOT_MIDI_BASE - 12 + this.rootIdx; // C3 register for warm voicings
+        const notes = new Array<number>(row.semis.length);
+        for (let i = 0; i < row.semis.length; i += 1) notes[i] = base + row.semis[i];
+        this.host.onAudition({
+          sound: this.previewSynth,
+          notes,
+          stepMs: 22, // subtle strum feel
+          durationMs: 950,
+          gain: this.auditionGain,
+          choke: true,
+        });
+      }
+    }
+  }
+
   private auditionSelected(): void {
-    const row = this.currentRows[this.selectedIdx];
-    row?.audition?.();
+    this.auditionRow(this.selectedIdx);
   }
 
   private insertSelected(keepFocus: boolean): void {
@@ -1163,11 +1265,13 @@ export class StudioBrowser {
     this.host.onInsertItem(payload, keepFocus);
   }
 
-  private highlightSelectedRow(): void {
-    const list = this.listEl;
-    if (!list) return;
+  private highlightSelectedRow(scroll = false): void {
+    if (!this.listEl) return;
     const prev = this.selectedRowEl;
-    const next = (list.children[this.selectedIdx] as HTMLElement | undefined) ?? null;
+    const next =
+      this.selectedIdx >= 0 && this.selectedIdx < this.visibleCount
+        ? (this.rowPool[this.selectedIdx]?.row ?? null)
+        : null;
     if (prev !== null && prev !== next) {
       prev.classList.remove("is-selected");
       prev.setAttribute("aria-selected", "false");
@@ -1176,7 +1280,7 @@ export class StudioBrowser {
     if (next !== null) {
       next.classList.add("is-selected");
       next.setAttribute("aria-selected", "true");
-      next.scrollIntoView({ block: "nearest" });
+      if (scroll) next.scrollIntoView({ block: "nearest" });
     }
   }
 
@@ -1240,150 +1344,156 @@ export class StudioBrowser {
   private renderList(): void {
     const list = this.listEl;
     if (!list) return;
-    const frag = document.createDocumentFragment();
+    if (this.selectedRowEl !== null) {
+      this.selectedRowEl.classList.remove("is-selected");
+      this.selectedRowEl.setAttribute("aria-selected", "false");
+      this.selectedRowEl = null;
+    }
     this.currentRows = [];
-    this.selectedRowEl = null;
     const q = this.query.trim().toLowerCase();
     const rootName = ROOTS[this.rootIdx];
+    const isDoc = this.tab === "docs";
+    let appendFrag: DocumentFragment | null = null;
+    const putRow = (idx: number, title: string, detail: string) => {
+      let slot = this.rowPool[idx];
+      if (slot === undefined) {
+        slot = this.createRowSlot(idx, title, detail, isDoc);
+        this.rowPool.push(slot);
+      } else {
+        if (slot.title !== title) {
+          slot.title = title;
+          slot.nameEl.textContent = title;
+          slot.insBtn.setAttribute("aria-label", `Insert ${title}`);
+        }
+        if (slot.detail !== detail) {
+          slot.detail = detail;
+          slot.detEl.textContent = detail;
+        }
+        if (slot.isDoc !== isDoc) {
+          slot.isDoc = isDoc;
+          slot.row.title = isDoc
+            ? "Click to inspect · Enter / double-click / drag onto code to insert"
+            : "Click to preview · Enter / double-click / drag onto code to insert";
+        }
+      }
+      if (idx >= this.visibleCount) slot.row.hidden = false;
+      if (idx >= this.attachedCount) {
+        appendFrag ??= document.createDocumentFragment();
+        appendFrag.append(slot.row);
+      }
+    };
 
     if (this.tab === "sounds") {
-      const filtered = q
-        ? this.soundRows.filter((s) => s.nameLower.includes(q) || s.kind.includes(q))
-        : this.soundRows;
-      const capped = filtered.slice(0, 220);
-      capped.forEach((s, idx) => {
-        const payload: InsertPayload = {
-          kind: "sound",
-          name: s.name,
-          variant: 0,
-          pitched: s.pitched,
-        };
-        const doAudition = () => {
-          const v = idx === this.selectedIdx ? this.selectedVariant : 0;
-          this.waveSoundKey = `${s.name}:${v}`;
-          this.wavePeaks = null;
-          this.waveLoading = s.kind === "sample" || s.kind === "gm";
-          this.wavePlayStart = performance.now();
-          this.drawWaveform();
-          this.host.onAudition({
-            sound: s.name,
-            variant: s.kind === "synth" ? undefined : v,
-            notes: s.pitched ? [60] : undefined,
-            durationMs: s.pitched ? 480 : 650,
-            gain: this.auditionGain,
-            choke: true,
-          });
-        };
+      const rows = this.soundRows;
+      let idx = 0;
+      for (let i = 0; i < rows.length && idx < 220; i += 1) {
+        const s = rows[i];
+        if (q && !s.search.includes(q)) continue;
         this.currentRows.push({
           key: s.name,
-          payload,
-          audition: doAudition,
+          payload: { kind: "sound", name: s.name, variant: 0, pitched: s.pitched },
+          sound: s,
           variantCount: s.count,
         });
-        const badge = s.count > 1 ? `×${s.count}` : s.kind;
-        frag.append(this.makeRow(idx, s.name, badge));
-      });
+        putRow(idx++, s.name, s.count > 1 ? `×${s.count}` : s.kind);
+      }
     } else if (this.tab === "scales") {
-      const filtered = q
-        ? this.scales.filter(
-            (s) =>
-              s.name.toLowerCase().includes(q) ||
-              (s.aliases?.some((a) => a.toLowerCase().includes(q)) ?? false),
-          )
-        : this.scales;
-      filtered.slice(0, 140).forEach((s, idx) => {
-        const payload: InsertPayload = { kind: "scale", name: s.name, root: rootName };
-        const doAudition = () => {
-          const base = ROOT_MIDI_BASE + this.rootIdx;
-          const run = [...s.semis.map((st) => base + st), base + 12];
-          this.host.onAudition({
-            sound: this.previewSynth,
-            notes: run,
-            stepMs: 140,
-            durationMs: 240,
-            gain: this.auditionGain,
-            choke: true,
-          });
-        };
+      const scales = this.scales;
+      const search = this.scaleSearch;
+      const rootIdx = this.rootIdx;
+      let idx = 0;
+      for (let i = 0; i < scales.length && idx < 140; i += 1) {
+        if (q && !search[i].includes(q)) continue;
+        const s = scales[i];
+        const key = `${rootName}:${s.name}`;
         this.currentRows.push({
-          key: `${rootName}:${s.name}`,
-          payload,
-          audition: doAudition,
+          key,
+          payload: { kind: "scale", name: s.name, root: rootName },
           semis: s.semis,
         });
-        const notesPreview = s.semis.map((st) => ROOTS[(this.rootIdx + st) % 12]).join(" ");
-        frag.append(this.makeRow(idx, `${rootName}:${s.name}`, notesPreview));
-      });
+        let notesPreview = "";
+        for (let j = 0; j < s.semis.length; j += 1) {
+          notesPreview += (j > 0 ? " " : "") + ROOTS[(rootIdx + s.semis[j]) % 12];
+        }
+        putRow(idx++, key, notesPreview);
+      }
     } else if (this.tab === "chords") {
-      const filtered = q
-        ? this.chords.filter((c) => `${rootName}${c.symbol}`.toLowerCase().includes(q))
-        : this.chords;
-      filtered.slice(0, 140).forEach((c, idx) => {
+      const chords = this.chords;
+      const symLow = this.chordSymLower;
+      const uniqPcs = this.chordUniquePcs;
+      const rootIdx = this.rootIdx;
+      const rootLow = rootName.toLowerCase();
+      let idx = 0;
+      for (let i = 0; i < chords.length && idx < 140; i += 1) {
+        if (q && !(rootLow + symLow[i]).includes(q)) continue;
+        const c = chords[i];
         const display = c.symbol === "M" ? rootName : `${rootName}${c.symbol}`;
-        const payload: InsertPayload = { kind: "chord", name: c.symbol, root: rootName };
-        const doAudition = () => {
-          const base = ROOT_MIDI_BASE - 12 + this.rootIdx; // C3 register for warm voicings
-          const notes = c.semis.map((st) => base + st);
-          this.host.onAudition({
-            sound: this.previewSynth,
-            notes,
-            stepMs: 22, // subtle strum feel
-            durationMs: 950,
-            gain: this.auditionGain,
-            choke: true,
-          });
-        };
         this.currentRows.push({
           key: display,
-          payload,
-          audition: doAudition,
+          payload: { kind: "chord", name: c.symbol, root: rootName },
           semis: c.semis,
         });
-        const notesPreview = [
-          ...new Set(c.semis.map((st) => ROOTS[(this.rootIdx + st) % 12])),
-        ].join(" ");
-        frag.append(this.makeRow(idx, display, notesPreview));
-      });
+        const pcs = uniqPcs[i];
+        let notesPreview = "";
+        for (let j = 0; j < pcs.length; j += 1) {
+          notesPreview += (j > 0 ? " " : "") + ROOTS[(rootIdx + pcs[j]) % 12];
+        }
+        putRow(idx++, display, notesPreview);
+      }
     } else {
-      const filtered = q
-        ? this.docs.filter(
-            (r) =>
-              r.name.toLowerCase().includes(q) ||
-              r.summary.toLowerCase().includes(q) ||
-              (r.synonyms?.some((s) => s.toLowerCase().includes(q)) ?? false),
-          )
-        : this.docs;
-      filtered.slice(0, 160).forEach((r, idx) => {
-        const snippet = this.docSignature(r);
-        const payload: InsertPayload = { kind: "doc", name: r.name, snippet };
-        this.currentRows.push({ key: r.name, payload, doc: r });
-        frag.append(this.makeRow(idx, r.name, r.summary));
-      });
+      const docs = this.docs;
+      const search = this.docSearch;
+      const sigs = this.docSigs;
+      let idx = 0;
+      for (let i = 0; i < docs.length && idx < 160; i += 1) {
+        if (q && !search[i].includes(q)) continue;
+        const r = docs[i];
+        this.currentRows.push({
+          key: r.name,
+          payload: { kind: "doc", name: r.name, snippet: sigs[i] },
+          doc: r,
+        });
+        putRow(idx++, r.name, r.summary);
+      }
     }
 
-    if (this.currentRows.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "panel-muted";
-      empty.textContent = "No matching items.";
-      list.replaceChildren(empty);
+    const count = this.currentRows.length;
+    if (appendFrag !== null) {
+      list.append(appendFrag);
+      this.attachedCount = Math.max(this.attachedCount, count);
+    }
+    for (let i = count; i < this.visibleCount; i += 1) {
+      this.rowPool[i].row.hidden = true;
+    }
+    this.visibleCount = count;
+    if (count === 0) {
+      if (this.emptyEl === null) {
+        const empty = document.createElement("p");
+        empty.className = "panel-muted";
+        empty.textContent = "No matching items.";
+        this.emptyEl = empty;
+        list.prepend(empty);
+      } else {
+        this.emptyEl.hidden = false;
+      }
       return;
     }
-    list.replaceChildren(frag);
-    if (this.selectedIdx >= this.currentRows.length) this.selectedIdx = 0;
-    this.highlightSelectedRow();
+    if (this.emptyEl !== null) this.emptyEl.hidden = true;
+    if (this.selectedIdx >= count) this.selectedIdx = 0;
+    if (this.selectedIdx === 0) list.scrollTop = 0;
+    this.highlightSelectedRow(false);
   }
 
-  private makeRow(idx: number, title: string, detail: string): HTMLElement {
+  private createRowSlot(idx: number, title: string, detail: string, isDoc: boolean) {
     const row = document.createElement("div");
-    row.className = idx === this.selectedIdx ? "b-row is-selected" : "b-row";
+    row.className = "b-row";
     row.dataset.idx = String(idx);
     row.setAttribute("role", "option");
-    row.setAttribute("aria-selected", String(idx === this.selectedIdx));
+    row.setAttribute("aria-selected", "false");
     row.draggable = true;
-    row.title =
-      this.tab === "docs"
-        ? "Click to inspect · Enter / double-click / drag onto code to insert"
-        : "Click to preview · Enter / double-click / drag onto code to insert";
+    row.title = isDoc
+      ? "Click to inspect · Enter / double-click / drag onto code to insert"
+      : "Click to preview · Enter / double-click / drag onto code to insert";
 
     const nameEl = document.createElement("span");
     nameEl.className = "b-name";
@@ -1401,7 +1511,7 @@ export class StudioBrowser {
     insBtn.setAttribute("aria-label", `Insert ${title}`);
 
     row.append(nameEl, detEl, insBtn);
-    return row;
+    return { row, nameEl, detEl, insBtn, title, detail, isDoc };
   }
 
   private readPalette() {

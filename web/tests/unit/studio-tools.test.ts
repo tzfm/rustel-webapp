@@ -14,6 +14,7 @@ import {
   extractKnobsAtCaret,
   extractOutline,
   importMidiBytes,
+  scanTextOrbitMask,
 } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
 
@@ -413,4 +414,44 @@ test("VisualEngine retains playhead history under dense 5000-event bursts and av
     (globalThis as unknown as { window: unknown }).window = origWin;
     (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = origGcs;
   }
+});
+
+test("scanTextOrbitMask extracts 0..15 orbits while ignoring comments, strings, and non-orbit calls", () => {
+  const score = [
+    "// commented .o(1) .orbit(2)",
+    "/* block comment\n .o(3)\n .orbit(4) */",
+    '$: s("bd .o(5) \\".orbit(6)\\"").o(0)',
+    "$: note('c3 .o(7)').orbit( 15 )",
+    "$: s(`hh\n.o(8)`).o( 2 ).other(9).orbit2(10).o(16).o(99).o(rand.range(1, 2))",
+    '$: s("sd").orbit(\n  11\n)',
+  ].join("\n");
+  const mask = scanTextOrbitMask(score);
+  assert.equal(mask, (1 << 0) | (1 << 2) | (1 << 11) | (1 << 15));
+  assert.equal(scanTextOrbitMask('note("c3 e3")'), 0);
+});
+
+test("extractAllKnobs preserves exact UTF-16 offsets and line numbers across multiline comments and strings", () => {
+  const score = [
+    "/* line 1 comment .lpf(999)",
+    "   line 2 comment .gain(0.9) */",
+    '$: s("bd\\n.lpf(888)")',
+    "  .lpf(slider(1200, 100, 8000, 10))",
+    "  .gain(0.75) // trailing .room(0.99)",
+    "  .room(0.4)",
+  ].join("\n");
+  const knobs = extractAllKnobs(score);
+  assert.deepEqual(
+    knobs.map((k) => ({
+      label: k.label,
+      context: k.context,
+      line: k.line,
+      slice: score.slice(k.from, k.to),
+      value: k.value,
+    })),
+    [
+      { label: "slider", context: "lpf", line: 4, slice: "1200", value: 1200 },
+      { label: "gain", context: undefined, line: 5, slice: "0.75", value: 0.75 },
+      { label: "room", context: undefined, line: 6, slice: "0.4", value: 0.4 },
+    ],
+  );
 });

@@ -812,7 +812,13 @@ export function createWorkstation(host: WorkstationHost): Workstation {
       location.hostname === "localhost" ||
       location.hostname === "127.0.0.1")
   ) {
-    navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+    // Defer PWA precaching past initial render, Wasm compilation, and first sound.
+    const registerSw = () =>
+      setTimeout(() => {
+        navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+      }, 1500);
+    if (document.readyState === "complete") registerSw();
+    else window.addEventListener("load", registerSw, { once: true });
   }
   return new Workstation(host);
 }
