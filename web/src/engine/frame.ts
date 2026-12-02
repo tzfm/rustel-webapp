@@ -69,7 +69,7 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
-import { type Opened, openPair, spawnWorker } from "./pair.ts";
+import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import { SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, hasLoadedScales, loadScalesJson } from "./scales.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
@@ -111,11 +111,13 @@ const modules = Promise.all([engineModP, dspModP, transpilerModP]);
 modules.catch(() => undefined);
 
 function compile(name: string): Promise<WebAssembly.Module> {
-  return WebAssembly.compileStreaming(fetch(new URL(name, import.meta.url)));
+  return WebAssembly.compileStreaming(fetch(engineUrl(name)));
 }
 
 function send(message: FromFrame, transfer?: Transferable[]): void {
-  if (parent !== window) parent.postMessage(message, APP_ORIGIN, transfer);
+  if (parent === window) return;
+  if (transfer) parent.postMessage(message, APP_ORIGIN, transfer);
+  else parent.postMessage(message, APP_ORIGIN);
 }
 
 const fin = (v: unknown, fb = 1): number => (Number.isFinite(v) ? (v as number) : fb);
@@ -145,10 +147,10 @@ function scoreNeedsNamedScales(text: string): boolean {
 
 async function bringUp(context: AudioContext, first?: Worker): Promise<Session> {
   if (!crossOriginIsolated) {
-    throw new Error("Engine frame requires cross-origin isolation (COOP/COEP).");
+    throw new Error("Cross-origin isolation required.");
   }
   // Load worklet script in parallel with Wasm streaming compilation and active Worker startup.
-  const workletAdded = context.audioWorklet.addModule(new URL("worklet.js", import.meta.url));
+  const workletAdded = context.audioWorklet.addModule(engineUrl(`worklet.js?${BOOT_NONCE}`));
   const [engine, transpiler] = await Promise.all([engineModP, transpilerModP]);
 
   let nodeRef: AudioWorkletNode | undefined;
@@ -256,7 +258,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<Session> 
   const verdict = next<Extract<FromWorklet, { type: "canonical" }>>(node.port, "canonical");
   node.port.postMessage({ type: "canonical", bytes: canonical } satisfies ToWorklet);
   if (!(await verdict).ok) {
-    throw new Error("Engine and renderer event layout mismatch.");
+    throw new Error("Event layout mismatch.");
   }
   node.connect(context.destination);
 
@@ -347,6 +349,12 @@ if (unlockBtn !== null) {
   });
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && readySession && readySession.context.state !== "running") {
+    wakeAudio(readySession.context);
+  }
+});
+
 async function allocations(node: AudioWorkletNode): Promise<number> {
   const answer = next<Extract<FromWorklet, { type: "allocations" }>>(node.port, "allocations");
   node.port.postMessage({ type: "allocations" } satisfies ToWorklet);
@@ -372,14 +380,14 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
   const worker = spawnWorker(`off=${++offlineSeq}`);
   try {
     const result = await new Promise<FromWorker>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Offline render timed out.")), 20_000);
+      const timer = setTimeout(() => reject(new Error("Offline timeout.")), 20_000);
       worker.onmessage = (event: MessageEvent<FromWorker>) => {
         clearTimeout(timer);
         resolve(event.data);
       };
       worker.onerror = (event) => {
         clearTimeout(timer);
-        reject(new Error(event.message || "Offline export worker failed."));
+        reject(new Error(event.message || "Offline worker failed."));
       };
       worker.postMessage({
         type: "offlineWav",

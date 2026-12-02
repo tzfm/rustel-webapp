@@ -304,9 +304,18 @@ frame.id = "engine";
 frame.title = "audio engine";
 frame.allow = "cross-origin-isolated; autoplay";
 frame.src = `${ENGINE_ORIGIN}/frame.html`;
-frame.className = "engine-cover";
+frame.className = "engine-parked";
+let frameLoaded = false;
 const loaded = new Promise<void>((resolve) => {
-  frame.addEventListener("load", () => resolve(), { once: true });
+  frame.addEventListener(
+    "load",
+    () => {
+      frameLoaded = true;
+      syncEngineFramePlacement();
+      resolve();
+    },
+    { once: true },
+  );
 });
 transportWrap.append(frame);
 
@@ -314,14 +323,14 @@ function syncEngineFramePlacement(): void {
   const st = audioState.get();
   const isPlaying = phase.get() === "playing";
   // Never reparent the iframe (HTML spec reloads cross-origin iframes on DOM move);
-  // switch CSS positioning class only.
-  if (st === "running") {
+  // switch CSS positioning class only. Keep parked until frame.js has loaded its click handler.
+  if (!frameLoaded || st === "running") {
     showUnlockBanner = false;
     clearTimeout(bannerTimer);
     frame.className = "engine-parked";
     return;
   }
-  if (isPlaying && showUnlockBanner) {
+  if (isPlaying && (showUnlockBanner || st === "interrupted")) {
     frame.className = "engine-banner";
     return;
   }

@@ -67,8 +67,12 @@ interface Slot {
   waiting: Map<string | number, Waiter>;
 }
 
+// Per-document nonce prevents WebKit's COEP cache bug from blocking cached module workers across reloads.
+export const BOOT_NONCE = Math.random().toString(36).slice(2);
+export const engineUrl = (p: string): URL => new URL(p, import.meta.url);
+
 export function spawnWorker(tag: string): Worker {
-  return new Worker(new URL(`worker.js?${tag}`, import.meta.url), { type: "module" });
+  return new Worker(engineUrl(`worker.js?${BOOT_NONCE}&${tag}`), { type: "module" });
 }
 
 export async function openPair(parts: Parts): Promise<Opened> {

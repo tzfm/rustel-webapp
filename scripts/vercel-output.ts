@@ -64,8 +64,17 @@ stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
 ]);
 
 stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
-  { src: "^/worker\\.js$", headers: workerHeaders, continue: true },
+  {
+    src: "^/worker\\.js$",
+    headers: { ...workerHeaders, "Cache-Control": "no-store" },
+    continue: true,
+  },
   { src: "^/(?!worker\\.js$).*$", headers: engineHeaders, continue: true },
+  {
+    src: "^/(?:worklet\\.js|frame\\.html)$",
+    headers: { "Cache-Control": "no-store" },
+    continue: true,
+  },
 ]);
 
 console.log(`staged dist/vercel/app (${appOrigin}) and dist/vercel/engine (${engineOrigin})`);
