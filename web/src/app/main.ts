@@ -546,7 +546,11 @@ function runLintNow(): void {
     problemsChip,
   );
   toolsInstance?.setDiagnostics(activeDiagnostics);
-  editor.redrawOverlay();
+  editor.setOverlayPainter(
+    activeDiagnostics.length > 0 && paintSquigglesFn !== null
+      ? (m) => paintSquigglesFn?.(m, activeDiagnostics)
+      : null,
+  );
 }
 
 function scheduleLint(delayMs = 260): void {
@@ -639,10 +643,6 @@ function ensureTools(): Promise<StudioTools> {
             editor?.focus();
             editor?.selectRange(from, to);
           },
-        });
-        editor?.setOverlayPainter((m) => {
-          paintSquigglesFn?.(m, activeDiagnostics);
-          inlineVizInstance?.paintEditorOverlay(m);
         });
         editor?.setCompletionProvider((text, caret) =>
           intelCatalog && computeCompletionsFn
@@ -1080,6 +1080,7 @@ function syncEditorWidgets(showForScene = primarySceneId === playingSceneId): vo
   if (editor === undefined) return;
   editor.setBlockWidgets(showForScene ? (inlineVizInstance?.getBlockWidgets() ?? []) : []);
   editor.setInlineWidgets(showForScene ? (inlineSlidersInstance?.getEditorWidgets() ?? []) : []);
+  if (showForScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
 }
 
 function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
@@ -1295,37 +1296,26 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       latest.set(data);
       updateHud(data);
       if (phase.get() === "playing" && !document.hidden) {
-        if (inlineVizInstance !== null) {
-          inlineVizInstance.updateFrame(data.frame, data.sampleRate, data.audioTap, data.slotTaps);
+        const { frame: f, sampleRate: sr, audioTap, audioTapL, audioTapR, slotTaps } = data;
+        const isPlayingScene = primarySceneId === playingSceneId;
+        inlineVizInstance?.updateFrame(f, sr, audioTap, slotTaps);
+        if (isPlayingScene) {
+          if (inlineVizInstance?.hasStageWidgets()) {
+            inlineVizInstance.paintStage(vizCanvas);
+          } else if (vizMode === "hydra") {
+            stageHydra?.render(audioTap);
+          } else if (vizMode !== "off") {
+            visualsInstance?.render(f, sr, audioTap, audioTapL, audioTapR);
+          }
         }
-        if (inlineVizInstance?.hasStageWidgets()) {
-          inlineVizInstance.paintStage(vizCanvas);
-        } else if (vizMode === "hydra") {
-          stageHydra?.render(data.audioTap);
-        } else if (visualsInstance !== null && vizMode !== "off") {
-          visualsInstance.render(
-            data.frame,
-            data.sampleRate,
-            data.audioTap,
-            data.audioTapL,
-            data.audioTapR,
-          );
-        }
-        toolsInstance?.renderDetachedVisuals(
-          data.frame,
-          data.sampleRate,
-          data.audioTap,
-          data.audioTapL,
-          data.audioTapR,
-        );
+        toolsInstance?.renderDetachedVisuals(f, sr, audioTap, audioTapL, audioTapR);
         if (editor !== undefined) {
-          const isPlayingScene = primarySceneId === playingSceneId;
           editor.setHighlights(
             isPlayingScene && prefs.highlights && highlightTracker !== null
-              ? highlightTracker.active(data.frame, data.sampleRate)
+              ? highlightTracker.active(f, sr)
               : [],
-            isPlayingScene && (inlineVizInstance?.hasWidgets() ?? false),
           );
+          if (isPlayingScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
         }
       }
       break;
@@ -1417,7 +1407,6 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
       syncEditorWidgets(targetId === primarySceneId);
     }
     renderSliders(reply.widgets);
-    editor?.redrawOverlay();
   }
   if (reply.cps !== undefined) {
     currentCps.set(reply.cps);
@@ -1563,7 +1552,6 @@ async function stop(): Promise<void> {
   inlineVizInstance?.clear();
   toolsInstance?.clearDetachedVisuals();
   editor?.setHighlights([]);
-  editor?.redrawOverlay();
   midiInstance?.panic();
   lastDotClass = "";
   lastTempoText = formatTempoText(currentCps.get(), 0);

@@ -338,6 +338,7 @@ export class InlineVizManager {
   private readonly idleBuckets = new Map<string, number[]>();
   private readonly activeBuckets = new Map<string, number[]>();
   private readonly canvasContexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
+  private readonly paintedCanvases = new Set<HTMLCanvasElement>();
   private canvasSizes = new WeakMap<HTMLCanvasElement, { w: number; h: number }>();
   private readonly canvasRo: ResizeObserver | null =
     typeof ResizeObserver !== "undefined"
@@ -458,6 +459,7 @@ export class InlineVizManager {
     for (const id of this.waterfallCache.keys()) {
       if (!alive.has(id)) this.waterfallCache.delete(id);
     }
+    this.paintedCanvases.clear();
     for (const id of this.specHolds.keys()) {
       if (!alive.has(id)) this.specHolds.delete(id);
     }
@@ -786,6 +788,14 @@ export class InlineVizManager {
     this.visibleIdxScratch.length = 0;
     this.scopeEnv.clear();
     this.waterfallCache.clear();
+    for (const cv of this.paintedCanvases) {
+      const c2d = this.canvasContexts.get(cv);
+      if (c2d !== undefined && cv.width > 0 && cv.height > 0) {
+        c2d.setTransform(1, 0, 0, 1, 0, 0);
+        c2d.clearRect(0, 0, cv.width, cv.height);
+      }
+    }
+    this.paintedCanvases.clear();
   }
 
   private tapForSlot(slot: number | null): Float32Array | undefined {
@@ -829,6 +839,51 @@ export class InlineVizManager {
     return fallback;
   }
 
+  private paintBlockCanvas(cv: HTMLCanvasElement, w: InlineWidgetEntry, rawDpr: number): void {
+    let sz = this.canvasSizes.get(cv);
+    if (sz === undefined) {
+      sz = { w: cv.clientWidth, h: cv.clientHeight };
+      this.canvasSizes.set(cv, sz);
+      this.canvasRo?.observe(cv);
+    } else if (sz.w < 32 || sz.h < 16) {
+      sz.w = cv.clientWidth;
+      sz.h = cv.clientHeight;
+    }
+    const cw = sz.w;
+    const ch = sz.h;
+    if (cw < 32 || ch < 16) return;
+    let c2d = this.canvasContexts.get(cv);
+    if (c2d === undefined) {
+      const got = cv.getContext("2d");
+      if (got === null) return;
+      this.canvasContexts.set(cv, got);
+      c2d = got;
+    }
+    const dpr = Math.min(rawDpr, cw * ch > 500_000 ? 1.5 : 2);
+    const pw = Math.round(cw * dpr);
+    const ph = Math.round(ch * dpr);
+    if (cv.width !== pw || cv.height !== ph) {
+      cv.width = pw;
+      cv.height = ph;
+    }
+    c2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c2d.clearRect(0, 0, cw, ch);
+    this.drawWidgetContent(c2d, w, 0, 0, cw, ch);
+    this.paintedCanvases.add(cv);
+  }
+
+  /** Paints every visible DOM-embedded `.ed-viz-canvas` directly without touching the editor's
+   * full-viewport highlight overlay canvas. */
+  paintBlockWidgets(getCanvas: (id: string) => HTMLCanvasElement | null): void {
+    if (this.widgets.length === 0) return;
+    const rawDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    for (let i = 0; i < this.widgets.length; i += 1) {
+      const w = this.widgets[i];
+      const cv = getCanvas(w.id);
+      if (cv !== null) this.paintBlockCanvas(cv, w, rawDpr);
+    }
+  }
+
   /** Editor overlay painter callback: draws live Strudel-style frameless under-line visuals
    * directly into each DOM-embedded `.ed-viz-canvas` so scrolling stays 100% locked with the code. */
   paintEditorOverlay = (m: OverlayMetrics): void => {
@@ -842,42 +897,13 @@ export class InlineVizManager {
       if (w.line < 0 || w.line >= lineCount) continue;
       if (m.blockCanvas !== undefined) {
         const cv = m.blockCanvas(w.id);
-        if (cv === null) continue;
-        let sz = this.canvasSizes.get(cv);
-        if (sz === undefined) {
-          sz = { w: cv.clientWidth, h: cv.clientHeight };
-          this.canvasSizes.set(cv, sz);
-          this.canvasRo?.observe(cv);
-        } else if (sz.w < 32 || sz.h < 16) {
-          sz.w = cv.clientWidth;
-          sz.h = cv.clientHeight;
-        }
-        const cw = sz.w;
-        const ch = sz.h;
-        if (cw < 32 || ch < 16) continue;
-        let c2d = this.canvasContexts.get(cv);
-        if (c2d === undefined) {
-          const got = cv.getContext("2d");
-          if (got === null) continue;
-          this.canvasContexts.set(cv, got);
-          c2d = got;
-        }
-        const dpr = Math.min(rawDpr, cw * ch > 500_000 ? 1.5 : 2);
-        const pw = Math.round(cw * dpr);
-        const ph = Math.round(ch * dpr);
-        if (cv.width !== pw || cv.height !== ph) {
-          cv.width = pw;
-          cv.height = ph;
-        }
-        c2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-        c2d.clearRect(0, 0, cw, ch);
-        this.drawWidgetContent(c2d, w, 0, 0, cw, ch);
+        if (cv !== null) this.paintBlockCanvas(cv, w, rawDpr);
         continue;
       }
       if (m.blockRect !== undefined) {
         const rect = m.blockRect(w.id);
         if (rect !== null && rect.w >= 64 && rect.h >= 24) {
-          this.drawWidgetContent(ctx, w, rect.x, rect.y, rect.w, rect.h);
+          this.drawWidgetContent(ctx, w, rect.x, rect.y, rect.w, rect.h, false, true);
         }
         continue;
       }
@@ -960,6 +986,7 @@ export class InlineVizManager {
     w: number,
     h: number,
     fullStage = false,
+    clip = false,
   ): void {
     const isAudio = AUDIO_KINDS.has(entry.kind);
     const filterSlot = isAudio ? entry.slot : this.resolveFilterSlot(entry.slot);
@@ -967,9 +994,11 @@ export class InlineVizManager {
     const tap = isAudio ? this.tapForSlot(entry.slot) : undefined;
 
     ctx.save();
-    ctx.beginPath();
-    ctx.rect(x, y, w, h);
-    ctx.clip();
+    if (clip) {
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+    }
 
     const ix = fullStage ? x : x + 1;
     const iy = fullStage ? y : y + 2;
@@ -1020,7 +1049,16 @@ export class InlineVizManager {
     ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
 
-    this.drawWidgetContent(ctx, entry, x + 2, y + 1, Math.max(8, w - 4), Math.max(8, h - 2));
+    this.drawWidgetContent(
+      ctx,
+      entry,
+      x + 2,
+      y + 1,
+      Math.max(8, w - 4),
+      Math.max(8, h - 2),
+      false,
+      true,
+    );
 
     // Theme-matched corner tag pill (`_scope` or `L41 · _punchcard`)
     const tag = showLineBadge ? entry.lineTagLabel : entry.tagLabel;

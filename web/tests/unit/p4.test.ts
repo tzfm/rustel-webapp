@@ -1331,4 +1331,110 @@ describe("SampleManager waveform preview", () => {
     const s5 = 'color("cyan\\\nblue';
     assert.equal(detectStringContext(s5, s5.length)?.role, "color");
   });
+
+  test("InlineVizManager.paintBlockWidgets paints directly without clipping and clear() wipes canvases", () => {
+    const src = 'note("c3 e3")._pianoroll()\nnote("c2")._scope()';
+    const mgr = new InlineVizManager();
+    const lines = src.split("\n");
+    const call0 = src.indexOf("._pianoroll()");
+    const call1 = src.indexOf("._scope()");
+    mgr.setWidgets(
+      [
+        {
+          id: "w0",
+          widget_type: "_pianoroll",
+          from: call0,
+          to: call0 + 12,
+          call_from: call0,
+          call_to: call0 + 12,
+          index: 0,
+          visual_slot: 0,
+          value: null,
+          min: null,
+          max: null,
+          step: null,
+          label: null,
+          options: null,
+        },
+        {
+          id: "w1",
+          widget_type: "_scope",
+          from: call1,
+          to: call1 + 8,
+          call_from: call1,
+          call_to: call1 + 8,
+          index: 1,
+          visual_slot: 1,
+          value: null,
+          min: null,
+          max: null,
+          step: null,
+          label: null,
+          options: null,
+        },
+      ],
+      src,
+    );
+    mgr.pushTraces([{ f: 48_000, d: 12_000, g: 1, n: 60, v: 1 }]);
+    const tap = new Float32Array(256);
+    for (let i = 0; i < tap.length; i += 1) tap[i] = Math.sin((i / tap.length) * Math.PI * 4) * 0.6;
+    mgr.updateFrame(48_000, 48_000, tap);
+
+    let clips = 0;
+    const clears = new Map<string, number>();
+    const draws = new Map<string, number>();
+    const makeCanvas = (id: string): HTMLCanvasElement => {
+      const ctx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineJoin: "miter",
+        lineCap: "butt",
+        globalAlpha: 1,
+        setTransform() {},
+        clearRect() {
+          clears.set(id, (clears.get(id) ?? 0) + 1);
+        },
+        save() {},
+        restore() {},
+        beginPath() {},
+        rect() {},
+        clip() {
+          clips += 1;
+        },
+        moveTo() {},
+        lineTo() {},
+        fill() {
+          draws.set(id, (draws.get(id) ?? 0) + 1);
+        },
+        stroke() {
+          draws.set(id, (draws.get(id) ?? 0) + 1);
+        },
+      };
+      return {
+        clientWidth: 320,
+        clientHeight: 60,
+        width: 320,
+        height: 60,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+    };
+    assert.equal(lines.length, 2);
+    const map = new Map<string, HTMLCanvasElement>([
+      ["w0", makeCanvas("w0")],
+      ["w1", makeCanvas("w1")],
+    ]);
+
+    mgr.paintBlockWidgets((id) => map.get(id) ?? null);
+    assert.equal(clips, 0, "dedicated block canvases should skip redundant clip()");
+    assert.equal(clears.get("w0"), 1);
+    assert.equal(clears.get("w1"), 1);
+    assert.ok((draws.get("w0") ?? 0) > 0, "pianoroll widget should paint");
+    assert.ok((draws.get("w1") ?? 0) > 0, "scope widget should paint");
+
+    // clear() wipes every previously painted canvas even if no longer visible in viewport.
+    mgr.clear();
+    assert.equal(clears.get("w0"), 2, "clear() should wipe w0 canvas");
+    assert.equal(clears.get("w1"), 2, "clear() should wipe w1 canvas");
+  });
 });

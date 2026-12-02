@@ -134,15 +134,15 @@ export interface Editor {
   blur?(): void;
   mark(line: number, column: number): void;
   clearMark(): void;
-  setHighlights(spans: readonly HighlightSpan[], forceRedraw?: boolean): void;
+  setHighlights(spans: readonly HighlightSpan[]): void;
   setOverlayPainter(painter: ((m: OverlayMetrics) => void) | null): void;
+  blockCanvas(id: string): HTMLCanvasElement | null;
   setBlockWidgets(widgets: readonly EditorBlockWidget[]): void;
   setInlineWidgets(widgets: readonly EditorInlineWidget[]): void;
   redrawOverlay(): void;
   setMiniLocations(ranges: readonly [number, number][] | null): void;
   setVimEnabled(enabled: boolean): void;
   vimStatus(): VimStatus;
-  setCompletions(words: readonly string[]): void;
   setCompletionProvider(provider: CompletionProvider | null): void;
   setDocHint(text: string | null): void;
   setHoverTip(tip: EditorHoverTip | null): void;
@@ -549,15 +549,13 @@ export function createEditor(options: EditorOptions): Editor {
   const barRight = mk("span");
   bar.append(barLeft, barRight);
 
+  stage.append(hlCanvas, codeEl, caretEl);
+  inner.append(gutters, stage);
+  scroller.append(inner);
   if (touchNative) {
-    stage.append(hlCanvas, codeEl, caretEl, input);
-    inner.append(gutters, stage);
-    scroller.append(inner);
+    stage.append(input);
     viewport.append(scroller, minimapCanvas);
   } else {
-    stage.append(hlCanvas, codeEl, caretEl);
-    inner.append(gutters, stage);
-    scroller.append(inner);
     viewport.append(scroller, input, minimapCanvas);
   }
   frame.append(viewport, acEl, tipEl, bar);
@@ -570,8 +568,7 @@ export function createEditor(options: EditorOptions): Editor {
   let lineRows: number[] = [1];
   const gutterLines: HTMLDivElement[] = [];
   let blockWidgets: readonly EditorBlockWidget[] = [];
-  const blockSlots = new Map<string, HTMLDivElement>();
-  const blockCanvases = new Map<string, HTMLCanvasElement>();
+  const blocks = new Map<string, [HTMLDivElement, HTMLCanvasElement, number, number]>();
   const activeBlockNodes: HTMLElement[] = [];
   let lastBlockSig = "";
   let inlineWidgets: EditorInlineWidget[] = [];
@@ -945,7 +942,6 @@ export function createEditor(options: EditorOptions): Editor {
       }
       return shifted;
     },
-    blockCanvas: (id) => visibleBlockCanvas(id),
   };
 
   function clearWrapCaches(): void {
@@ -1030,7 +1026,7 @@ export function createEditor(options: EditorOptions): Editor {
     const len = cached.length;
     if (lineTops.length !== len) lineTops = new Array<number>(len);
     if (lineRows.length !== len) lineRows = new Array<number>(len);
-    const useDom = (wordWrap || blockSlots.size > 0) && len > 0 && cached[0].el.offsetHeight > 0;
+    const useDom = (wordWrap || blocks.size > 0) && len > 0 && cached[0].el.offsetHeight > 0;
     let multiRows: Set<number> | null = null;
     // Pass 1: pure layout reads (never interleave DOM attribute writes inside offsetTop/offsetHeight reads)
     for (let i = 0; i < len; i += 1) {
@@ -1042,6 +1038,10 @@ export function createEditor(options: EditorOptions): Editor {
         multiRows ??= new Set();
         multiRows.add(rows);
       }
+    }
+    for (const b of blocks.values()) {
+      b[2] = padY + b[0].offsetTop;
+      b[3] = b[0].offsetHeight;
     }
     // Pass 2: batched DOM attribute & stylesheet writes
     for (let i = 0; i < len; i += 1) {
@@ -1242,15 +1242,10 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function visibleBlockCanvas(id: string): HTMLCanvasElement | null {
-    const slot = blockSlots.get(id);
-    const cv = blockCanvases.get(id);
-    if (slot === undefined || cv === undefined) return null;
-    const { padY } = measureMetrics();
-    const h = slot.offsetHeight;
-    if (h <= 0) return null;
-    const y = padY + slot.offsetTop - scroller.scrollTop;
-    if (y + h < -40 || y > cachedVpH + 40) return null;
-    return cv;
+    const b = blocks.get(id);
+    if (b === undefined || b[3] <= 0) return null;
+    const y = b[2] - cachedScrollTop;
+    return y + b[3] < -40 || y > cachedVpH + 40 ? null : b[1];
   }
 
   function syncBlockSlots(force = false): boolean {
@@ -1262,11 +1257,10 @@ export function createEditor(options: EditorOptions): Editor {
     }
     if (!force && sig === lastBlockSig) return false;
     lastBlockSig = sig;
-    const prevCanvases = new Map(blockCanvases);
+    const prev = new Map(blocks);
     for (let i = 0; i < activeBlockNodes.length; i += 1) activeBlockNodes[i].remove();
     activeBlockNodes.length = 0;
-    blockSlots.clear();
-    blockCanvases.clear();
+    blocks.clear();
     if (blockWidgets.length === 0 || len === 0) {
       refreshLineTops();
       return true;
@@ -1277,13 +1271,12 @@ export function createEditor(options: EditorOptions): Editor {
       const ln = Math.max(0, Math.min(len - 1, b.line));
       const slot = mk("div", `ed-viz-slot is-${b.kind}`);
       slot.dataset.vizId = b.id;
-      const cv = prevCanvases.get(b.id) ?? mk("canvas", "ed-viz-canvas");
+      const cv = prev.get(b.id)?.[1] ?? mk("canvas", "ed-viz-canvas");
       slot.append(cv);
       cached[ln].el.after(slot);
       const pad = mk("div", `ed-gutter-pad is-${b.kind}`);
       gutterLines[ln]?.after(pad);
-      blockSlots.set(b.id, slot);
-      blockCanvases.set(b.id, cv);
+      blocks.set(b.id, [slot, cv, 0, 0]);
       activeBlockNodes.push(slot, pad);
     }
     refreshLineTops();
@@ -1663,7 +1656,7 @@ export function createEditor(options: EditorOptions): Editor {
         prevLen === len &&
         lineTops.length === len &&
         lineRows.length === len &&
-        blockSlots.size === 0 &&
+        blocks.size === 0 &&
         dirtyLines.length <= 8
       ) {
         // Incremental O(dirty) check: skip synchronous offsetHeight layout entirely for
@@ -2699,8 +2692,8 @@ export function createEditor(options: EditorOptions): Editor {
       cachedGutterW = gw;
       syncScrollCache();
       tileLayoutDirty = true;
-      if (widthChanged) {
-        cachedMetrics = null;
+      if (widthChanged || blocks.size > 0) {
+        if (widthChanged) cachedMetrics = null;
         refreshLineTops();
       }
       if (heightShrank) ensureCaretVisible();
@@ -2751,9 +2744,8 @@ export function createEditor(options: EditorOptions): Editor {
       errorMark = null;
       syncDOM();
     },
-    setHighlights(spans, forceRedraw = false) {
+    setHighlights(spans) {
       if (
-        !forceRedraw &&
         spans.length === highlights.length &&
         spans.every(
           (a, i) =>
@@ -2768,9 +2760,11 @@ export function createEditor(options: EditorOptions): Editor {
       drawOverlay(false);
     },
     setOverlayPainter(painter) {
+      if (overlayPainter === null && painter === null) return;
       overlayPainter = painter;
       drawOverlay(false);
     },
+    blockCanvas: visibleBlockCanvas,
     setBlockWidgets(widgets) {
       blockWidgets = touchNative ? [] : widgets;
       if (syncBlockSlots()) tileLayoutDirty = true;
@@ -2835,7 +2829,6 @@ export function createEditor(options: EditorOptions): Editor {
       }
     },
     vimStatus: getVimStatus,
-    setCompletions() {},
     setCompletionProvider(provider) {
       completionProvider = provider;
     },
