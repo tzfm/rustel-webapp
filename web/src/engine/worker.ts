@@ -14,6 +14,7 @@ import type { FromFrame, Position, ToFrame, TraceEvent, WidgetInfo } from "../pr
 import {
   audioFrame,
   type Bridge,
+  bitsFloat,
   CONTROL,
   CONTROL_SEQ,
   CONTROL_WORDS,
@@ -23,6 +24,11 @@ import {
   isStopped,
   leave,
   lockWrite,
+  MAX_ORBITS,
+  MX_LIMIT_CEILING,
+  MX_LIMIT_FLAGS,
+  MX_MASTER,
+  MX_ORBITS,
   openBridge,
   P_PLAYING,
   POSITION_WORDS,
@@ -32,7 +38,12 @@ import {
   writePosition,
 } from "./bridge.ts";
 import { createEvaluator, type Player } from "./evaluate.ts";
-import type { ReadyFontMeta, ReadySampleMeta } from "./samples.ts";
+import type {
+  OfflineFontPcm,
+  OfflineSamplePcm,
+  ReadyFontMeta,
+  ReadySampleMeta,
+} from "./samples.ts";
 import type { PatternObject } from "./score/binding.ts";
 import { ALLOWED_GLOBALS, lockdown, requireLockdown } from "./score/lockdown.ts";
 import type { SampleSpec } from "./score/names.ts";
@@ -95,6 +106,14 @@ export type ToWorker =
       seconds: number;
       sampleRate: number;
       scalesJson?: string | null;
+      mixer?: Int32Array;
+      replays?: ToWorker[];
+    }
+  | {
+      type: "offReady";
+      samples: OfflineSamplePcm[];
+      fonts: OfflineFontPcm[];
+      variants: [string, number][];
     }
   | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
 
@@ -116,6 +135,7 @@ export type FromWorker =
     }
   | { type: "traces"; events: TraceEvent[] }
   | { type: "sampleRequests"; items: [string, number][] }
+  | { type: "offNeeds"; specs: SampleSpec[]; items: [string, number][] }
   | { type: "scalesInstalled"; count: number }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
@@ -191,15 +211,9 @@ interface OfflineDspExports {
   dsp_init(sampleRate: number, voiceCapacity: number): number;
   dsp_render(frame: number, records: number): number;
   dsp_service_reverb(): number;
-}
-
-interface Layout {
-  error: number;
-  errorLength: number;
-  records: number;
-  recordBytes: number;
-  control: number;
-  position: number;
+  dsp_set_limiter(flags: number, ceilingDb: number): void;
+  dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
+  dsp_sample_commit(id: number): number;
 }
 
 // Captured at module load before lockdown removes globals.
@@ -213,7 +227,12 @@ const Wasm = WebAssembly;
 
 let phase: WorkerPhase = "uninit";
 let engine: EngineExports;
-let layout: Layout;
+let errPtr = 0;
+let errLenPtr = 0;
+let recPtr = 0;
+let recBytes = 0;
+let ctrlPtr = 0;
+let posPtr = 0;
 let engMemBuf: ArrayBuffer | null = null;
 let engBytes = new Uint8Array(0);
 let engCtrlView = new Uint32Array(0);
@@ -225,8 +244,8 @@ function ensureEngineViews(): void {
   if (engMemBuf === buf) return;
   engMemBuf = buf;
   engBytes = new Uint8Array(buf);
-  engCtrlView = new Uint32Array(buf, layout.control, CONTROL_WORDS);
-  engPosView = new Uint32Array(buf, layout.position, POSITION_WORDS);
+  engCtrlView = new Uint32Array(buf, ctrlPtr, CONTROL_WORDS);
+  engPosView = new Uint32Array(buf, posPtr, POSITION_WORDS);
 }
 let owner = 0;
 let scoreHost: ScoreHost;
@@ -279,32 +298,29 @@ function bytesAt(address: number, length: number): Uint8Array {
   return engBytes.subarray(address, address + length);
 }
 
-function writeScratchStr(
-  text: string,
-  target: Pick<EngineExports, "engine_scratch" | "memory"> = engine,
-): number {
-  if (target === engine && text.length <= 256) {
-    const cap = text.length * 3;
-    return encoder.encodeInto(text, bytesAt(engine.engine_scratch(cap), cap)).written;
-  }
+function writeScratchStr(text: string): number {
   const bytes = encoder.encode(text);
-  const ptr = target.engine_scratch(bytes.length);
-  new Uint8Array(target.memory.buffer, ptr, bytes.length).set(bytes);
+  const ptr = engine.engine_scratch(bytes.length);
+  new Uint8Array(engine.memory.buffer, ptr, bytes.length).set(bytes);
   return bytes.length;
 }
 
 function parseJsonBytes<T>(len: number, ptr = 0): T | null {
   if (len <= 2) return null;
   try {
-    return JSON.parse(decoder.decode(bytesAt(ptr || engine.engine_scratch_ptr(), len))) as T;
+    return JSON.parse(
+      decoder.decode(new Uint8Array(engine.memory.buffer, ptr || engine.engine_scratch_ptr(), len)),
+    ) as T;
   } catch {
     return null;
   }
 }
 
+let offlineWaiter: ((reply: Extract<ToWorker, { type: "offReady" }>) => void) | null = null;
+
 function engineError(): string {
-  const length = new Uint32Array(engine.memory.buffer, layout.errorLength, 1)[0];
-  return decoder.decode(bytesAt(layout.error, length));
+  const length = new Uint32Array(engine.memory.buffer, errLenPtr, 1)[0];
+  return decoder.decode(bytesAt(errPtr, length));
 }
 
 const makePlayer = (eng: EngineExports, onErr: () => string): Player => ({
@@ -326,14 +342,12 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
     throw new Error("the engine refused the sample rate");
   }
   const fields = new Uint32Array(engine.memory.buffer, address, 10);
-  layout = {
-    error: fields[2],
-    errorLength: address + 3 * 4,
-    records: fields[4],
-    recordBytes: fields[5],
-    control: fields[7],
-    position: fields[9],
-  };
+  errPtr = fields[2];
+  errLenPtr = address + 12;
+  recPtr = fields[4];
+  recBytes = fields[5];
+  ctrlPtr = fields[7];
+  posPtr = fields[9];
   evaluator = createEvaluator({
     transpiler: ensureTranspiler,
     host: scoreHost,
@@ -342,8 +356,8 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
   });
   // Active Worker instantiates transpiler immediately; standby instantiates lazily on promotion.
   if (!message.standby) ensureTranspiler();
-  const canonical = bytesAt(engine.engine_canonical_event(), layout.recordBytes).slice();
-  send({ type: "layout", recordBytes: layout.recordBytes, canonical });
+  const canonical = bytesAt(engine.engine_canonical_event(), recBytes).slice();
+  send({ type: "layout", recordBytes: recBytes, canonical });
 }
 
 function generation(): number {
@@ -367,7 +381,7 @@ function turn(): void {
     lockWrite(bridge.words, CONTROL_SEQ, CONTROL, engCtrlView);
     writePosition(bridge, engPosView);
     playing = engPosView[P_PLAYING] !== 0;
-    if (count > 0 && !ringPushBatch(bridge, engBytes, layout.records, count)) {
+    if (count > 0 && !ringPushBatch(bridge, engBytes, recPtr, count)) {
       throw new Error("the ring overflowed");
     }
     countTurn(bridge);
@@ -515,14 +529,14 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const duration = Math.max(0.5, Math.min(120, Number(message.seconds) || 8));
   const tp = createTranspiler(message.transpiler);
   const host = await openScoreHost(message.engine, () => tp);
-  const eng = host.binding.exports as unknown as EngineExports;
-  const engAddr = eng.engine_init(sr);
+  engine = host.binding.exports as unknown as EngineExports;
+  const engAddr = engine.engine_init(sr);
   if (engAddr === 0) throw new Error("engine init failed");
   // Skip JSON trace encoding and use tight synchronous lookahead during offline WAV export.
-  eng.engine_set_traces(0);
-  eng.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
-  if (message.scalesJson) eng.engine_install_scales(writeScratchStr(message.scalesJson, eng));
-  const ef = new Uint32Array(eng.memory.buffer, engAddr, 10);
+  engine.engine_set_traces(0);
+  engine.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
+  if (message.scalesJson) engine.engine_install_scales(writeScratchStr(message.scalesJson));
+  const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
   const engRecords = ef[4];
   const recordBytes = ef[5];
   const engControl = ef[7];
@@ -530,7 +544,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const evalFn = createEvaluator({
     transpiler: tp,
     host,
-    player: makePlayer(eng, () => "score rejected"),
+    player: makePlayer(engine, () => "score rejected"),
     frame: () => 0,
   });
   const outcome = await evalFn(message.text);
@@ -538,7 +552,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
     fail(message.id, outcome.error, outcome.position);
     return;
   }
-  eng.engine_play(0);
+  if (message.replays) for (const m of message.replays) await handle(m);
 
   const dsp = new Wasm.Instance(message.dsp, {}).exports as unknown as OfflineDspExports;
   const dspAddr = dsp.dsp_init(sr, 192);
@@ -547,15 +561,69 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const dspInbox = df[1];
   const dspControl = df[2];
   const dspOutput = df[3];
+  const dspOrbitGains = df[6];
+  const dspMasterGain = df[7];
   const dspReverbNeed = df[9];
 
   const totalFrames = Math.ceil(duration * sr);
   const totalSamples = totalFrames * 2;
   const totalQuanta = Math.ceil(totalFrames / 128);
+
+  let nextSlot = 1;
+  const installPcm = (sampleRate: number, channels: number, pcm: Float32Array): number => {
+    const id = nextSlot++;
+    if (id > 2047) return 0;
+    const ptr = dsp.dsp_sample_begin(id, sampleRate, channels, pcm.length);
+    if (ptr === 0) return 0;
+    new Float32Array(dsp.memory.buffer, ptr, pcm.length).set(pcm);
+    return dsp.dsp_sample_commit(id) >= 0 ? id : 0;
+  };
+  const fetchAndApply = async (specs: SampleSpec[], items: [string, number][]) => {
+    const reply = await new Promise<Extract<ToWorker, { type: "offReady" }>>((resolve) => {
+      offlineWaiter = resolve;
+      send({ type: "offNeeds", specs, items });
+    });
+    if (reply.variants.length > 0) {
+      await handle({ type: "sampleVariantsBatch", entries: reply.variants });
+    }
+    for (const s of reply.samples) {
+      const id = installPcm(s.sampleRate, s.channels, s.pcm);
+      if (id > 0) await handle({ type: "sampleReady", meta: { ...s, id, bytes: 0 } });
+    }
+    for (const f of reply.fonts) {
+      const zones = f.zones
+        .map((z) => ({ ...z, id: installPcm(z.sampleRate, z.channels, z.pcm) }))
+        .filter((z) => z.id > 0);
+      if (zones.length > 0) await handle({ type: "fontReady", meta: { ...f, zones } });
+    }
+    return reply;
+  };
+
+  if (outcome.sampleSpecs.length > 0) await fetchAndApply(outcome.sampleSpecs, []);
+  for (let pass = 0; pass < 2; pass += 1) {
+    const needed: [string, number][] = [];
+    engine.engine_play(0);
+    for (let f = 0; f < totalFrames; f += 512) {
+      for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
+      const reqs = parseJsonBytes<[string, number][]>(engine.engine_take_sample_requests());
+      if (reqs) for (const it of reqs) if (needed.length < 96) needed.push(it);
+    }
+    engine.engine_stop();
+    if (!needed.length || !(await fetchAndApply([], needed)).variants.length) break;
+  }
+
+  if (message.mixer !== undefined) {
+    const mx = message.mixer;
+    new Int32Array(dsp.memory.buffer, dspMasterGain, 1)[0] = mx[MX_MASTER];
+    new Int32Array(dsp.memory.buffer, dspOrbitGains, MAX_ORBITS).set(
+      mx.subarray(MX_ORBITS, MX_ORBITS + MAX_ORBITS),
+    );
+    dsp.dsp_set_limiter(mx[MX_LIMIT_FLAGS] >>> 0, bitsFloat(mx[MX_LIMIT_CEILING]));
+  }
+  engine.engine_play(0);
   const dataBytes = totalSamples * 2;
   const wav = new ArrayBuffer(44 + dataBytes);
-  const hdr = new DataView(wav);
-  [
+  new Uint32Array(wav, 0, 11).set([
     0x46464952,
     36 + dataBytes,
     0x45564157,
@@ -567,9 +635,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
     0x100004,
     0x61746164,
     dataBytes,
-  ].forEach((v, i) => {
-    hdr.setUint32(i * 4, v, true);
-  });
+  ]);
   const pcm16 = new Int16Array(wav, 44, totalSamples);
 
   // Hoist TypedArray views out of the inner quantum loop (rebuild only if wasm grows).
@@ -583,8 +649,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   let mixView!: Float32Array;
 
   const syncEng = () => {
-    if (eng.memory.buffer !== engBuf) {
-      engBuf = eng.memory.buffer;
+    if (engine.memory.buffer !== engBuf) {
+      engBuf = engine.memory.buffer;
       ctrlSrc = new Uint32Array(engBuf, engControl, CONTROL_WORDS);
       engU8 = new Uint8Array(engBuf);
     }
@@ -606,7 +672,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
     const frame = q * 128;
     let count = 0;
     if ((q & 3) === 0 || more) {
-      count = eng.engine_turn(frame, 64);
+      count = engine.engine_turn(frame, 64);
       more = count === 64;
       syncEng();
       ctrlDst.set(ctrlSrc, 0);
@@ -623,10 +689,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
     const base = q * 256;
     const end = Math.min(256, totalSamples - base);
     for (let i = 0; i < end; i += 1) {
-      const s = mixView[i];
-      if (s <= -1) pcm16[base + i] = -32768;
-      else if (s >= 1) pcm16[base + i] = 32767;
-      else pcm16[base + i] = s < 0 ? (s * 32768 - 0.5) | 0 : (s * 32767 + 0.5) | 0;
+      const s = Math.max(-1, Math.min(1, mixView[i]));
+      pcm16[base + i] = s < 0 ? (s * 32768 - 0.5) | 0 : (s * 32767 + 0.5) | 0;
     }
   }
 
@@ -671,7 +735,7 @@ async function handle(message: ToWorker): Promise<void> {
       await init(message);
       break;
     case "attach":
-      bridge = openBridge(message.buffer, layout.recordBytes);
+      bridge = openBridge(message.buffer, recBytes);
       owner = message.owner;
       phase = message.standby ? "standby" : "active";
       if (!message.standby) {
@@ -698,13 +762,11 @@ async function handle(message: ToWorker): Promise<void> {
       }
       break;
     }
-    case "sampleVariantsBatch": {
-      const entries = message.entries;
-      for (let i = 0; i < entries.length; i += 1) {
-        engine.engine_set_sample_variants(writeScratchStr(entries[i][0]), entries[i][1]);
+    case "sampleVariantsBatch":
+      for (const [name, count] of message.entries) {
+        engine.engine_set_sample_variants(writeScratchStr(name), count);
       }
       break;
-    }
     case "sampleReady": {
       const m = message.meta;
       engine.engine_register_sample(
@@ -750,15 +812,11 @@ async function handle(message: ToWorker): Promise<void> {
       break;
     case "lane": {
       const { action, lane, value } = message;
-      if (action === "mute" && lane !== undefined) {
-        engine.engine_set_lane_mute(lane, value ? 1 : 0);
-      } else if (action === "solo") {
-        engine.engine_set_lane_solo(lane ?? -1);
-      } else if (action === "transpose" && lane !== undefined) {
+      if (action === "mute" && lane !== undefined) engine.engine_set_lane_mute(lane, value ? 1 : 0);
+      else if (action === "solo") engine.engine_set_lane_solo(lane ?? -1);
+      else if (action === "transpose" && lane !== undefined) {
         engine.engine_set_lane_transpose(lane, Math.trunc(value ?? 0));
-      } else if (action === "clear") {
-        engine.engine_clear_lane_controls();
-      }
+      } else if (action === "clear") engine.engine_clear_lane_controls();
       break;
     }
     case "midiCc":
@@ -774,6 +832,11 @@ let line: Promise<void> = Promise.resolve();
 
 addEventListener("message", (event: MessageEvent<ToWorker>) => {
   const message = event.data;
+  if (message.type === "offReady") {
+    offlineWaiter?.(message);
+    offlineWaiter = null;
+    return;
+  }
   if (message.type === "stop") {
     stops += 1;
     engine?.engine_stop();

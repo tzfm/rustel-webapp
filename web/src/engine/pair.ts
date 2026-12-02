@@ -25,8 +25,6 @@ const HOLD_MS = 5000;
 
 export type ToPlaying = Extract<ToFrame, { type: "play" | "set" | "stop" }>;
 
-type SlotLifecycle = "starting" | "standby" | "active" | "gone";
-
 export interface Parts {
   engine: WebAssembly.Module;
   transpiler: WebAssembly.Module;
@@ -60,7 +58,7 @@ interface Waiter {
 interface Slot {
   worker: Worker;
   id: number;
-  lifecycle: SlotLifecycle;
+  gone: boolean;
   held: string | null;
   settled: Promise<void>;
   second: boolean;
@@ -104,7 +102,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
     const slot: Slot = {
       worker,
       id: ++ids,
-      lifecycle: "starting",
+      gone: false,
       held: null,
       settled: Promise.resolve(),
       second,
@@ -162,7 +160,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
   }
 
   function received(slot: Slot, data: FromWorker): void {
-    if (slot.lifecycle === "gone") return;
+    if (slot.gone) return;
     switch (data.type) {
       case "layout":
       case "ready":
@@ -214,15 +212,15 @@ export async function openPair(parts: Parts): Promise<Opened> {
   }
 
   function end(slot: Slot, detail: string): void {
-    if (slot.lifecycle === "gone") return;
-    slot.lifecycle = "gone";
+    if (slot.gone) return;
+    slot.gone = true;
     slot.worker.terminate();
     for (const { reject } of slot.waiting.values()) reject(new Error(detail));
     slot.waiting.clear();
   }
 
   function failed(slot: Slot, reason: Reason, detail: string): void {
-    if (slot.lifecycle === "gone") return;
+    if (slot.gone) return;
     end(slot, detail);
     if (!live) return;
     if (slot === active) {
@@ -234,7 +232,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
   }
 
   async function hold(slot: Slot, text: string, transpiled?: Transpiled): Promise<void> {
-    if (slot.lifecycle === "gone") return;
+    if (slot.gone) return;
     slot.held = null;
     try {
       const id = ++ids;
@@ -266,6 +264,10 @@ export async function openPair(parts: Parts): Promise<Opened> {
     }
   }
 
+  const postSlot = (slot: Slot | undefined, msg: ToWorker): void => {
+    if (slot && !slot.gone) slot.worker.postMessage(msg);
+  };
+
   function startStandby(text: string | null, transpiled?: Transpiled, second = false): void {
     holdPending = false;
     const { slot, layout } = spawn(second, true);
@@ -274,10 +276,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
       try {
         await layout;
         await ask(slot, "ready", { type: "attach", buffer, standby: true, owner: slot.id });
-        slot.lifecycle = "standby";
-        parts.onWorkerStarted((msg) => {
-          if (slot.lifecycle !== "gone") slot.worker.postMessage(msg);
-        });
+        parts.onWorkerStarted((msg) => postSlot(slot, msg));
         if (text !== null) await hold(slot, text, transpiled);
         else slot.second = false;
       } catch (error) {
@@ -294,7 +293,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         throw new Error("The engine Worker failed and no standby runs.");
       }
       await candidate.settled;
-      if (candidate.lifecycle !== "gone") return candidate;
+      if (!candidate.gone) return candidate;
     }
   }
 
@@ -314,7 +313,6 @@ export async function openPair(parts: Parts): Promise<Opened> {
     const plays = blamed && lastGood !== null && next.held === lastGood;
     standby = undefined;
     active = next;
-    active.lifecycle = "active";
     const id = ++ids;
     const reply = await ask(next, id, { type: "promote", id, silent: !plays });
     pulse = pulseAt(turnCount(bridge), performance.now());
@@ -361,7 +359,6 @@ export async function openPair(parts: Parts): Promise<Opened> {
   setStop(bridge, true);
   handOver(bridge, 0, first.id);
   await ask(first, "ready", { type: "attach", buffer, standby: false, owner: first.id });
-  first.lifecycle = "active";
   live = true;
   pulse = pulseAt(turnCount(bridge), performance.now());
   watchTimer = setInterval(watch, WATCH_MS);
@@ -388,14 +385,10 @@ export async function openPair(parts: Parts): Promise<Opened> {
       }
       active.worker.postMessage(message);
     },
-    postActive(message) {
-      if (active.lifecycle !== "gone") active.worker.postMessage(message);
-    },
+    postActive: (message) => postSlot(active, message),
     broadcast(message) {
-      if (active.lifecycle !== "gone") active.worker.postMessage(message);
-      if (standby !== undefined && standby.lifecycle !== "gone") {
-        standby.worker.postMessage(message);
-      }
+      postSlot(active, message);
+      postSlot(standby, message);
     },
   };
 }

@@ -87,8 +87,7 @@ export type ToWorklet =
   | { type: "sample-chunk"; id: number; offset: number; data: Float32Array }
   | { type: "sample-commit"; id: number }
   | { type: "sample-clear"; id: number }
-  | { type: "samples-clear-all" }
-  | { type: "reverbs-clear" };
+  | { type: "samples-clear-all" };
 
 export type FromWorklet =
   | { type: "canonical"; ok: boolean }
@@ -108,7 +107,6 @@ interface DspExports {
   dsp_allocations(): number;
   dsp_canonical_matches(): number;
   dsp_service_reverb(): number;
-  dsp_clear_reverbs(): number;
   dsp_reverb_bytes(): number;
   dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
   dsp_sample_commit(id: number): number;
@@ -118,62 +116,6 @@ interface DspExports {
   dsp_set_limiter(flags: number, ceilingDb: number): void;
   dsp_visual_mix(slot: number): number;
   dsp_is_idle_stopped(): number;
-}
-
-interface Layout {
-  recordBytes: number;
-  inbox: number;
-  control: number;
-  output: number;
-  telemetry: number;
-  orbitPeaks: number;
-  orbitGains: number;
-  masterGain: number;
-  visualMask: number;
-  reverbNeed: number;
-  outL: number;
-  outR: number;
-  meters: number;
-  slotMono: number;
-}
-
-interface Views {
-  memory: ArrayBuffer;
-  bytes: Uint8Array;
-  f32: Float32Array;
-  control: Uint32Array;
-  mix: Float32Array;
-  outL: Float32Array;
-  outR: Float32Array;
-  meters: Float32Array;
-  slotMono: Float32Array;
-  telemetry: Uint32Array;
-  orbitPeaks: Float32Array;
-  orbitGains: Float32Array;
-  masterGain: Float32Array;
-  visualMask: Uint32Array;
-  reverbNeed: Uint32Array;
-}
-
-function makeViews(memory: WebAssembly.Memory, layout: Layout): Views {
-  const buffer = memory.buffer;
-  return {
-    memory: buffer,
-    bytes: new Uint8Array(buffer),
-    f32: new Float32Array(buffer),
-    control: new Uint32Array(buffer, layout.control, MODULE_CONTROL_WORDS),
-    mix: new Float32Array(buffer, layout.output, QUANTUM * 2),
-    outL: new Float32Array(buffer, layout.outL, QUANTUM),
-    outR: new Float32Array(buffer, layout.outR, QUANTUM),
-    meters: new Float32Array(buffer, layout.meters, 5),
-    slotMono: new Float32Array(buffer, layout.slotMono, QUANTUM),
-    telemetry: new Uint32Array(buffer, layout.telemetry, MODULE_TELEMETRY_WORDS),
-    orbitPeaks: new Float32Array(buffer, layout.orbitPeaks, MAX_ORBITS),
-    orbitGains: new Float32Array(buffer, layout.orbitGains, MAX_ORBITS),
-    masterGain: new Float32Array(buffer, layout.masterGain, 1),
-    visualMask: new Uint32Array(buffer, layout.visualMask, 2),
-    reverbNeed: new Uint32Array(buffer, layout.reverbNeed, REVERB_NEED_WORDS),
-  };
 }
 
 function createRenderer(
@@ -186,30 +128,52 @@ function createRenderer(
   if (address === 0) {
     throw new Error("the renderer refused its arguments");
   }
-  const fields = new Uint32Array(dsp.memory.buffer, address, 17);
-  const layout: Layout = {
-    recordBytes: fields[0],
-    inbox: fields[1],
-    control: fields[2],
-    output: fields[3],
-    telemetry: fields[4],
-    orbitPeaks: fields[5],
-    orbitGains: fields[6],
-    masterGain: fields[7],
-    visualMask: fields[8],
-    reverbNeed: fields[9],
-    outL: fields[10],
-    outR: fields[11],
-    meters: fields[12],
-    slotMono: fields[13],
+  const f = new Uint32Array(dsp.memory.buffer, address, 17).slice();
+  const inboxBase = f[1];
+  const genW = f[14] >>> 2;
+  const frameW = f[15] >>> 2;
+  const visHiW = (f[16] >>> 2) + 1;
+
+  let memBuf: ArrayBuffer | null = null;
+  let vBytes!: Uint8Array;
+  let vF32!: Float32Array;
+  let vControl!: Uint32Array;
+  let vMix!: Float32Array;
+  let vOutL!: Float32Array;
+  let vOutR!: Float32Array;
+  let vMeters!: Float32Array;
+  let vSlotMono!: Float32Array;
+  let vTelemetry!: Uint32Array;
+  let vOrbitPeaksI32!: Int32Array;
+  let vOrbitGainsI32!: Int32Array;
+  let vMasterGainI32!: Int32Array;
+  let vVisualMask!: Uint32Array;
+  let vReverbNeed!: Uint32Array;
+
+  const ensureViews = (): void => {
+    const b = dsp.memory.buffer;
+    if (b === memBuf) return;
+    memBuf = b;
+    vBytes = new Uint8Array(b);
+    vF32 = new Float32Array(b);
+    vControl = new Uint32Array(b, f[2], MODULE_CONTROL_WORDS);
+    vMix = new Float32Array(b, f[3], QUANTUM * 2);
+    vTelemetry = new Uint32Array(b, f[4], MODULE_TELEMETRY_WORDS);
+    vOrbitPeaksI32 = new Int32Array(b, f[5], MAX_ORBITS);
+    vOrbitGainsI32 = new Int32Array(b, f[6], MAX_ORBITS);
+    vMasterGainI32 = new Int32Array(b, f[7], 1);
+    vVisualMask = new Uint32Array(b, f[8], 2);
+    vReverbNeed = new Uint32Array(b, f[9], REVERB_NEED_WORDS);
+    vOutL = new Float32Array(b, f[10], QUANTUM);
+    vOutR = new Float32Array(b, f[11], QUANTUM);
+    vMeters = new Float32Array(b, f[12], 5);
+    vSlotMono = new Float32Array(b, f[13], QUANTUM);
   };
-  const genW = fields[14] >>> 2;
-  const frameW = fields[15] >>> 2;
-  const visHiW = (fields[16] >>> 2) + 1;
-  let views = makeViews(dsp.memory, layout);
+  ensureViews();
+
   const bridge = openBridge(buffer, recordBytes);
   const ringU32 = new Uint32Array(buffer, bridge.ring.byteOffset, bridge.ring.byteLength >>> 2);
-  const sameSize = layout.recordBytes === recordBytes;
+  const sameSize = f[0] === recordBytes;
   const stage = new Uint8Array(STAGE_SLOTS * recordBytes);
   const stageFrame = new Float64Array(STAGE_SLOTS);
   const stageGen = new Float64Array(STAGE_SLOTS);
@@ -234,8 +198,6 @@ function createRenderer(
   let orbitPeaksCleared = false;
   let cachedSampleBytes = 0;
   let cachedReverbBytes = 0;
-  let windowPeak = 0;
-  let lastWindowPeak = 0;
   let windowPeakL = 0;
   let lastWindowPeakL = 0;
   let windowPeakR = 0;
@@ -253,12 +215,6 @@ function createRenderer(
   let stagingId = 0;
   let stagingLen = 0;
 
-  const ensureViews = (): void => {
-    if (dsp.memory.buffer !== views.memory) {
-      views = makeViews(dsp.memory, layout);
-    }
-  };
-
   const reply = (message: FromWorklet): void => {
     port.postMessage(message);
   };
@@ -269,7 +225,7 @@ function createRenderer(
     switch (message.type) {
       case "canonical":
         if (sameSize && message.bytes.length === recordBytes) {
-          views.bytes.set(message.bytes, layout.inbox);
+          vBytes.set(message.bytes, inboxBase);
           verified = dsp.dsp_canonical_matches() === 1;
         }
         reply({ type: "canonical", ok: verified });
@@ -294,7 +250,7 @@ function createRenderer(
         if (stagingPtr === 0 || stagingId !== message.id) break;
         const end = message.offset + message.data.length;
         if (message.offset >= 0 && end <= stagingLen) {
-          views.f32.set(message.data, (stagingPtr >>> 2) + message.offset);
+          vF32.set(message.data, (stagingPtr >>> 2) + message.offset);
         }
         break;
       }
@@ -318,11 +274,6 @@ function createRenderer(
         for (let id = 1; id < 2048; id += 1) dsp.dsp_sample_clear(id);
         ensureViews();
         cachedSampleBytes = 0;
-        break;
-      case "reverbs-clear":
-        dsp.dsp_clear_reverbs();
-        ensureViews();
-        cachedReverbBytes = 0;
         break;
     }
   };
@@ -353,7 +304,6 @@ function createRenderer(
       return true;
     }
     ensureViews();
-    const { bytes, control, mix } = views;
     const words = bridge.words;
 
     // Drain lock-free mixer + visual mask snapshot only when sequence changed
@@ -364,14 +314,12 @@ function createRenderer(
       lockRead(words, MIXER_SEQ, MIXER, mixerScratch)
     ) {
       lastMixerSeq = mixerSeq;
-      views.masterGain[0] = bitsFloat(mixerScratch[MX_MASTER]);
-      for (let i = 0; i < MAX_ORBITS; i += 1) {
-        views.orbitGains[i] = bitsFloat(mixerScratch[MX_ORBITS + i]);
-      }
+      vMasterGainI32[0] = mixerScratch[MX_MASTER];
+      vOrbitGainsI32.set(mixerScratch.subarray(MX_ORBITS, MX_ORBITS + MAX_ORBITS));
       const vLo = mixerScratch[MX_VISUAL_LO] >>> 0;
       const vHi = mixerScratch[MX_VISUAL_HI] >>> 0;
-      views.visualMask[0] = vLo;
-      views.visualMask[1] = vHi;
+      vVisualMask[0] = vLo;
+      vVisualMask[1] = vHi;
       let sc = 0;
       for (let b = 0; b < 32 && sc < SLOT_TAP_MAX; b += 1) {
         if ((vLo & (1 << b)) !== 0) armedSlots[sc++] = b;
@@ -401,7 +349,7 @@ function createRenderer(
     if (controlOk && ctrlSeq !== lastControlSeq) {
       if (lockRead(words, CONTROL_SEQ, CONTROL, snapshot)) {
         lastControlSeq = ctrlSeq;
-        control.set(snapshot);
+        vControl.set(snapshot);
         const nextGen = wordsValue(snapshot, 0);
         const nextTakeover = wordsValue(snapshot, 2);
         if (nextGen !== curGen) {
@@ -427,14 +375,13 @@ function createRenderer(
       }
     }
     const stopped = Atomics.load(words, STOP);
-    control[CONTROL_WORDS] = stopped;
-    const inboxBase = layout.inbox;
+    vControl[CONTROL_WORDS] = stopped;
     if (stopped !== 0) {
       stageHead = stageTail = 0;
       if (controlOk) {
         records = Math.min(ringPending(bridge, tail), INBOX_RECORDS);
         if (records > 0) {
-          ringCopyBatch(bridge, records, bytes, inboxBase);
+          ringCopyBatch(bridge, records, vBytes, inboxBase);
           ringRelease(bridge, records);
         }
       }
@@ -451,7 +398,10 @@ function createRenderer(
             const uBase = rOff >>> 2;
             if ((ringU32[uBase + visHiW] & 0x8000_0000) !== 0) {
               if (records >= INBOX_RECORDS) break;
-              bytes.set(ring.subarray(rOff, rOff + recordBytes), inboxBase + records * recordBytes);
+              vBytes.set(
+                ring.subarray(rOff, rOff + recordBytes),
+                inboxBase + records * recordBytes,
+              );
               records += 1;
             } else {
               const evGen = wordsValue(ringU32, uBase + genW);
@@ -474,7 +424,7 @@ function createRenderer(
         const hs = stageHead & STAGE_MASK;
         if (stageFrame[hs] > deadline) break;
         const hOff = hs * recordBytes;
-        bytes.set(stage.subarray(hOff, hOff + recordBytes), inboxBase + records * recordBytes);
+        vBytes.set(stage.subarray(hOff, hOff + recordBytes), inboxBase + records * recordBytes);
         records += 1;
         stageHead = (stageHead + 1) | 0;
       }
@@ -508,44 +458,40 @@ function createRenderer(
         }
       }
       // Native bulk memcpy of planar output computed inside dsp_render (zero JS sample loop!).
-      outputs[0][0].set(views.outL);
-      outputs[0][1].set(views.outR);
+      outputs[0][0].set(vOutL);
+      outputs[0][1].set(vOutR);
     }
 
-    const m = views.meters;
-    const peakL = m[0];
-    const peakR = m[1];
-    const lufsDb = m[2];
-    const auditionPeak = m[3];
-    const peak = peakL > peakR ? peakL : peakR;
+    const peakL = vMeters[0];
+    const peakR = vMeters[1];
+    const lufsDb = vMeters[2];
+    const auditionPeak = vMeters[3];
     if (auditionPeak > 1e-5) {
       auditionGrace = 160;
     } else if (auditionGrace > 0) {
       auditionGrace -= 1;
     }
-    if (peak > windowPeak) windowPeak = peak;
     if (peakL > windowPeakL) windowPeakL = peakL;
     if (peakR > windowPeakR) windowPeakR = peakR;
     if (auditionPeak > windowAuditionPeak) windowAuditionPeak = auditionPeak;
-    const shown = Math.max(windowPeak, lastWindowPeak);
     const shownL = Math.max(windowPeakL, lastWindowPeakL);
     const shownR = Math.max(windowPeakR, lastWindowPeakR);
+    const shown = Math.max(shownL, shownR);
     const shownAud = Math.max(windowAuditionPeak, lastWindowAuditionPeak);
     silentStopped = stopped !== 0 && auditionGrace === 0 && shown === 0 && shownAud === 0;
 
     // Push rendered audio into the lock-free visual tap ring only when a scope/spectrum/vectorscope wants it.
     if (needTap && !idleStopped) {
-      tapWriteQuantum(bridge, mix);
+      tapWriteQuantum(bridge, vMix);
     }
     if (!idleStopped && armedSlotCount > 0) {
       const sw = Atomics.load(words, SLOT_TAP_WRITE) >>> 0;
       const startFrame = sw & (SLOT_TAP_FRAMES - 1);
       const dst = bridge.slotTap;
-      const mono = views.slotMono;
       for (let k = 0; k < armedSlotCount; k += 1) {
         const dBase = k * SLOT_TAP_FRAMES + startFrame;
         if (dsp.dsp_visual_mix(armedSlots[k]) !== 0) {
-          dst.set(mono, dBase);
+          dst.set(vSlotMono, dBase);
         } else {
           dst.fill(0, dBase, dBase + QUANTUM);
         }
@@ -554,7 +500,7 @@ function createRenderer(
     }
 
     // Service on-demand reverb impulse build outside `audio_scope`
-    if (views.reverbNeed[0] !== 0) {
+    if (vReverbNeed[0] !== 0) {
       dsp.dsp_service_reverb();
       ensureViews();
       cachedReverbBytes = dsp.dsp_reverb_bytes() >>> 0;
@@ -562,15 +508,14 @@ function createRenderer(
 
     quanta += 1;
     if ((quanta & (PEAK_WINDOW - 1)) === 0) {
-      lastWindowPeak = windowPeak;
       lastWindowPeakL = windowPeakL;
       lastWindowPeakR = windowPeakR;
       lastWindowAuditionPeak = windowAuditionPeak;
       lastDspPeak = windowDspPeak;
-      windowPeak = windowPeakL = windowPeakR = windowAuditionPeak = windowDspPeak = 0;
+      windowPeakL = windowPeakR = windowAuditionPeak = windowDspPeak = 0;
     }
     telemetry[T_QUANTA] = quanta | 0;
-    telemetry.set(views.telemetry, 1);
+    telemetry.set(vTelemetry, 1);
     telemetry[T_PEAK] = floatBits(shown);
     lockWrite(words, TELEMETRY_SEQ, TELEMETRY, telemetry);
 
@@ -578,10 +523,7 @@ function createRenderer(
     if ((quanta & 3) === 0) {
       const op = orbitPeakOut;
       if (!idleStopped) {
-        const src = views.orbitPeaks;
-        for (let i = 0; i < MAX_ORBITS; i += 1) {
-          op[i] = floatBits(src[i]);
-        }
+        op.set(vOrbitPeaksI32, 0);
         orbitPeaksCleared = false;
       } else if (!orbitPeaksCleared) {
         op.fill(0, 0, MAX_ORBITS);
@@ -596,7 +538,7 @@ function createRenderer(
       op[OP_PEAK_R] = floatBits(shownR);
       op[OP_LUFS] = floatBits(lufsDb);
       op[OP_AUDITION_PEAK] = floatBits(shownAud);
-      op[OP_LIMIT_GR] = floatBits(idleStopped ? 0 : views.meters[4]);
+      op[OP_LIMIT_GR] = floatBits(idleStopped ? 0 : vMeters[4]);
       lockWrite(words, ORBIT_PEAKS_SEQ, ORBIT_PEAKS, op);
     }
 

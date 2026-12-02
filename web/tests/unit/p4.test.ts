@@ -1023,6 +1023,79 @@ describe("SampleManager waveform preview", () => {
       ["piano\0A0,C4,Fs4", 3],
       ["bd", 2],
     ]);
+    assert.deepEqual(mgr.variants(), [
+      ["piano\0A0,C4,Fs4", 3],
+      ["bd", 2],
+    ]);
+  });
+
+  test("SampleManager.offline replays local samples repeatedly, dedupes, clears, and caps RAM", async () => {
+    let decodeCalls = 0;
+    let fakeFrames = 128;
+    const mgr = new SampleManager({
+      async decode(buf) {
+        decodeCalls += 1;
+        // Simulate decodeAudioData detaching/consuming the caller's ArrayBuffer.
+        assert.ok(buf.byteLength > 0);
+        structuredClone(buf, { transfer: [buf] });
+        const ch0 = new Float32Array(fakeFrames).fill(0.5);
+        return {
+          sampleRate: 48_000,
+          duration: fakeFrames / 48_000,
+          length: fakeFrames,
+          numberOfChannels: 1,
+          getChannelData: () => ch0,
+        } as unknown as AudioBuffer;
+      },
+      installToWorklet: () => true,
+      evictFromWorklet() {},
+      clearWorkletSamples() {},
+      notifyWorkersVariantsBatch() {},
+      notifyWorkersReady() {},
+      notifyWorkersFontReady() {},
+      notifyWorkersState() {},
+      onStatus() {},
+    });
+
+    await mgr.installLocalFile("MyKick!", 0, new Uint8Array([1, 2, 3, 4]).buffer);
+    assert.deepEqual(mgr.variants(), [["mykick", 1]]);
+
+    // Deduplicates repeated items and succeeds on repeated offline exports without detached buffers.
+    const first = await mgr.offline([
+      ["mykick", 0],
+      ["mykick", 0],
+    ]);
+    assert.equal(first.samples.length, 1);
+    assert.equal(first.samples[0].sound, "mykick");
+    assert.equal(first.samples[0].pcm.length, 128);
+    assert.equal(first.variants.length, 0);
+
+    const second = await mgr.offline(
+      [["mykick", 0]],
+      [{ source: { _base: "https://example.com/kit/", rim: "rim.wav" } }],
+    );
+    assert.equal(second.samples.length, 1);
+    assert.ok(second.variants.some(([name]) => name === "rim"));
+    assert.equal(decodeCalls, 3); // 1 live install + 2 offline exports (deduped)
+
+    // Enforces 64 MiB offline resident budget cleanly across multiple local samples.
+    fakeFrames = 3_900_000; // ~15.6 MB per sample (< 16 MiB single-sample limit)
+    for (let i = 0; i < 5; i += 1) {
+      await mgr.installLocalFile(`big${i}`, 0, new Uint8Array([9, 8, 7, 6]).buffer);
+    }
+    const capped = await mgr.offline([
+      ["big0", 0],
+      ["big1", 0],
+      ["big2", 0],
+      ["big3", 0],
+      ["big4", 0],
+    ]);
+    assert.equal(capped.samples.length, 4); // 4 * 15.6 MB = 62.4 MB <= 64 MiB; 5th exceeds cap
+
+    // clearAll() drops cached raw buffers so subsequent offline export returns empty.
+    mgr.clearAll();
+    const afterClear = await mgr.offline([["mykick", 0]]);
+    assert.equal(afterClear.samples.length, 0);
   });
 
   test("computeLogSpectrum isolates 100Hz bass and 4kHz tones cleanly with Hann 512-pt FFT", () => {
