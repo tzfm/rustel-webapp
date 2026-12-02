@@ -318,7 +318,7 @@ const ensureTranspiler = (): Transpiler =>
 async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void> {
   await secured;
   transpilerModule = message.transpiler;
-  scoreHost = await openScoreHost(message.engine);
+  scoreHost = await openScoreHost(message.engine, ensureTranspiler);
   silence = scoreHost.surface.scope.silence as PatternObject;
   engine = scoreHost.binding.exports as unknown as EngineExports;
   const address = engine.engine_init(message.sampleRate);
@@ -513,7 +513,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   }
   const sr = Math.max(8000, Math.min(96000, Math.trunc(Number(message.sampleRate) || 48000)));
   const duration = Math.max(0.5, Math.min(120, Number(message.seconds) || 8));
-  const host = await openScoreHost(message.engine);
+  const tp = createTranspiler(message.transpiler);
+  const host = await openScoreHost(message.engine, () => tp);
   const eng = host.binding.exports as unknown as EngineExports;
   const engAddr = eng.engine_init(sr);
   if (engAddr === 0) throw new Error("engine init failed");
@@ -526,7 +527,6 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const recordBytes = ef[5];
   const engControl = ef[7];
 
-  const tp = createTranspiler(message.transpiler);
   const evalFn = createEvaluator({
     transpiler: tp,
     host,

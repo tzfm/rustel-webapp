@@ -24,6 +24,7 @@ import { performance } from "node:perf_hooks";
 import { parentPort, workerData } from "node:worker_threads";
 import { requireLockdown } from "../../src/engine/score/lockdown.ts";
 import { type Hints, openScoreHost } from "../../src/engine/score/score.ts";
+import { createTranspiler, type Transpiler } from "../../src/engine/transpiler.ts";
 import { lockNodeThread } from "./lock-node.ts";
 
 /** The cycles the golden rows cover: 0 to 4. */
@@ -59,9 +60,15 @@ export type Outcome =
 
 if (parentPort === null) throw new Error("this file runs as a worker");
 const port = parentPort;
-const { module, locked } = workerData as { module: WebAssembly.Module; locked: boolean };
+const { module, transpilerModule, locked } = workerData as {
+  module: WebAssembly.Module;
+  transpilerModule: WebAssembly.Module;
+  locked: boolean;
+};
 // The lockdown deletes `WebAssembly`, so this file takes the error class first.
 const { RuntimeError } = WebAssembly;
+let transpiler: Transpiler | undefined;
+const getTranspiler = (): Transpiler => (transpiler ??= createTranspiler(transpilerModule));
 
 if (locked) lockNodeThread();
 
@@ -81,7 +88,7 @@ function missingName(message: string, scope: object, proto: object): string | un
 async function run(job: Job): Promise<Outcome> {
   if (locked) requireLockdown(globalThis);
   const started = performance.now();
-  const host = await openScoreHost(module);
+  const host = await openScoreHost(module, getTranspiler);
   try {
     const pattern = await host.evaluate(job.body, job.awaits, job.hints);
     const result = host.binding.query(pattern, 0, QUERY_CYCLES);

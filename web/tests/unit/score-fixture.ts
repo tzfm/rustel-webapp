@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import type { Binding } from "../../src/engine/score/binding.ts";
 import { compile, openScoreHost, type ScoreHost } from "../../src/engine/score/score.ts";
+import type { LanguageParser } from "../../src/engine/transpiler.ts";
 
 const MODULE = new URL(
   "../../../target/wasm32-unknown-unknown/release/rustel_web_engine.wasm",
@@ -29,8 +30,8 @@ export interface Fixture {
   query: (pattern: unknown) => ReturnType<Binding["query"]>;
 }
 
-export async function open(): Promise<Fixture> {
-  const host = await openScoreHost(await compiled);
+export async function open(getParser?: () => LanguageParser): Promise<Fixture> {
+  const host = await openScoreHost(await compiled, getParser);
   const binding = host.binding;
   const query = (pattern: unknown) => binding.query(pattern as never, 0, 2);
   return {

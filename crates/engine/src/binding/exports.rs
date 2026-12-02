@@ -443,6 +443,81 @@ pub extern "C" fn bind_midi_cc(cc: i32, channel: i32) -> u32 {
     keep(crate::sliders::midi_cc_pattern(cc, channel))
 }
 
+/// Attaches a source byte span to a pattern for editor highlighting (used by Mondo).
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_with_span(handle: u32, start: u32, end: u32) -> u32 {
+    let Some(pat) = pattern(handle) else {
+        return fail("pattern handle is not live".into());
+    };
+    keep(pat.with_added_context(vec![(start as usize, end as usize)]))
+}
+
+/// Mondo `:` tail-collection operator (`pat.app_left_collect(friend)`).
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_mondo_tail(friend: u32, pat: u32) -> u32 {
+    let (Some(friend), Some(pat)) = (pattern(friend), pattern(pat)) else {
+        return fail("pattern handle is not live".into());
+    };
+    keep(pat.app_left_collect(friend))
+}
+
+/// Mondo `..` numeric range operator (`min .. max`, capped at 1024 items).
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_mondo_range(max_h: u32, min_h: u32) -> u32 {
+    use rustel_core::{Value, fastcat, pure, silence, value::PatternValue};
+    use rustel_fraction::Fraction;
+
+    const MAX_RANGE: usize = 1024;
+    let (Some(max_pat), Some(min_pat)) = (pattern(max_h), pattern(min_h)) else {
+        return fail("pattern handle is not live".into());
+    };
+    let min_first = min_pat.query_arc(Fraction::ZERO, Fraction::ONE);
+    let max_first = max_pat.query_arc(Fraction::ZERO, Fraction::ONE);
+    for (haps, label) in [(&min_first, "start"), (&max_first, "stop")] {
+        for hap in haps {
+            if !hap.value.as_f64().is_some_and(f64::is_finite) {
+                return fail(format!("mondo: range {label} must be a finite number"));
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        min_first.first().and_then(|h| h.value.as_f64()),
+        max_first.first().and_then(|h| h.value.as_f64()),
+    ) {
+        let len = ((b - a).abs().floor() as usize).saturating_add(1);
+        if len > MAX_RANGE {
+            return fail("mondo: range exceeds 1024 items".into());
+        }
+    }
+    let pat_val = |p: Pattern| Value::Pattern(Box::new(PatternValue::new(0, p)));
+    let out = min_pat
+        .fmap(move |a| {
+            let a_num = a.as_f64();
+            let inner = max_pat
+                .fmap(move |b| {
+                    let (Some(start), Some(stop)) = (a_num, b.as_f64()) else {
+                        return pat_val(silence());
+                    };
+                    if !start.is_finite() || !stop.is_finite() {
+                        return pat_val(silence());
+                    }
+                    let len = ((stop - start).abs().floor() as usize).saturating_add(1);
+                    if len > MAX_RANGE {
+                        return pat_val(silence());
+                    }
+                    let dir = if start <= stop { 1.0 } else { -1.0 };
+                    let items = (0..len)
+                        .map(|i| pure(Value::F64(start + (i as f64) * dir)))
+                        .collect();
+                    pat_val(fastcat(items))
+                })
+                .mix_join();
+            pat_val(inner)
+        })
+        .squeeze_join();
+    keep(out)
+}
+
 /// A name the score registered. `flags` holds `PATTERNIFY` and
 /// `PRESERVE_STEPS`. `join` is a function id, or `u32::MAX` for none.
 #[unsafe(no_mangle)]

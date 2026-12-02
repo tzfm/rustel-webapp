@@ -10,8 +10,8 @@ use std::fmt::Write;
 use std::sync::OnceLock;
 
 use rustel_transpiler::{
-    LineMap, ParseDiagnostic, RegistrationHints, TranspileOptions, TranspileOutput,
-    VISUAL_WIDGET_METHODS, WidgetRecord,
+    LineMap, MondoExpr, ParseDiagnostic, RegistrationHints, TidalExpr, TidalProgram, TidalStmt,
+    TranspileOptions, TranspileOutput, VISUAL_WIDGET_METHODS, WidgetRecord,
 };
 
 /// The options of the engine session for a score. The session sets the visual
@@ -26,6 +26,7 @@ pub fn score_options() -> TranspileOptions {
             .iter()
             .map(|method| (*method).to_owned())
             .collect(),
+        registered_languages: rustel_transpiler::builtin_languages(),
         add_return: false,
         allow_module_syntax: false,
         ..TranspileOptions::default()
@@ -279,6 +280,263 @@ pub fn string(out: &mut String, text: &str) {
         out.push_str(&text[start..]);
     }
     out.push('"');
+}
+
+fn push_strings(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        comma(out, i);
+        string(out, item);
+    }
+    out.push(']');
+}
+
+fn push_loc(out: &mut String, loc: Option<(usize, usize)>) {
+    match loc {
+        Some((start, end)) => {
+            out.push(',');
+            push_u64(out, start as u64);
+            out.push(',');
+            push_u64(out, end as u64);
+        }
+        None => out.push_str(",null,null"),
+    }
+}
+
+fn push_tidal_expr(out: &mut String, expr: &TidalExpr) {
+    out.push('[');
+    match expr {
+        TidalExpr::Number(n) => {
+            out.push_str("\"n\",");
+            float(out, Some(*n));
+        }
+        TidalExpr::Neg(inner) => {
+            out.push_str("\"-\",");
+            push_tidal_expr(out, inner);
+        }
+        TidalExpr::MiniString { value, byte_start } => {
+            out.push_str("\"m\",");
+            string(out, value);
+            out.push(',');
+            push_u64(out, *byte_start as u64);
+        }
+        TidalExpr::Var(name) => {
+            out.push_str("\"v\",");
+            string(out, name);
+        }
+        TidalExpr::Apply(func, arg) => {
+            out.push_str("\"a\",");
+            push_tidal_expr(out, func);
+            out.push(',');
+            push_tidal_expr(out, arg);
+        }
+        TidalExpr::Infix { op, left, right } => {
+            out.push_str("\"i\",");
+            string(out, op);
+            out.push(',');
+            push_tidal_expr(out, left);
+            out.push(',');
+            push_tidal_expr(out, right);
+        }
+        TidalExpr::OpFn(op) => {
+            out.push_str("\"o\",");
+            string(out, op);
+        }
+        TidalExpr::LeftSection { left, op } => {
+            out.push_str("\"ls\",");
+            push_tidal_expr(out, left);
+            out.push(',');
+            string(out, op);
+        }
+        TidalExpr::RightSection { op, right } => {
+            out.push_str("\"rs\",");
+            string(out, op);
+            out.push(',');
+            push_tidal_expr(out, right);
+        }
+        TidalExpr::Lambda { params, body } => {
+            out.push_str("\"fn\",");
+            push_strings(out, params);
+            out.push(',');
+            push_tidal_expr(out, body);
+        }
+        TidalExpr::List(items) => {
+            out.push_str("\"l\",[");
+            for (i, item) in items.iter().enumerate() {
+                comma(out, i);
+                push_tidal_expr(out, item);
+            }
+            out.push(']');
+        }
+        TidalExpr::Range(a, b) => {
+            out.push_str("\"r\",");
+            push_tidal_expr(out, a);
+            out.push(',');
+            push_tidal_expr(out, b);
+        }
+        TidalExpr::Let { bindings, body } => {
+            out.push_str("\"let\",[");
+            for (i, (name, params, rhs)) in bindings.iter().enumerate() {
+                comma(out, i);
+                out.push('[');
+                string(out, name);
+                out.push(',');
+                push_strings(out, params);
+                out.push(',');
+                push_tidal_expr(out, rhs);
+                out.push(']');
+            }
+            out.push_str("],");
+            push_tidal_expr(out, body);
+        }
+        TidalExpr::Unit => out.push_str("\"u\""),
+    }
+    out.push(']');
+}
+
+/// Encodes a parsed Tidal program or parse error into `out`.
+pub fn encode_tidal_into(parsed: Result<&TidalProgram, &str>, out: &mut String) {
+    out.clear();
+    match parsed {
+        Ok(program) => {
+            out.push_str("{\"ok\":[");
+            for (i, stmt) in program.stmts.iter().enumerate() {
+                comma(out, i);
+                out.push('[');
+                match stmt {
+                    TidalStmt::Bind { name, params, body } => {
+                        out.push_str("\"b\",");
+                        string(out, name);
+                        out.push(',');
+                        push_strings(out, params);
+                        out.push(',');
+                        push_tidal_expr(out, body);
+                    }
+                    TidalStmt::Expr(expr) => {
+                        out.push_str("\"e\",");
+                        push_tidal_expr(out, expr);
+                    }
+                }
+                out.push(']');
+            }
+            out.push_str("]}");
+        }
+        Err(msg) => {
+            out.push_str("{\"err\":");
+            string(out, msg);
+            out.push('}');
+        }
+    }
+}
+
+fn push_mondo_expr(out: &mut String, expr: &MondoExpr) {
+    out.push('[');
+    match expr {
+        MondoExpr::Silence => out.push_str("\"z\""),
+        MondoExpr::Number { value, loc } => {
+            out.push_str("\"n\",");
+            float(out, Some(*value));
+            push_loc(out, *loc);
+        }
+        MondoExpr::String { value, loc } => {
+            out.push_str("\"s\",");
+            string(out, value);
+            push_loc(out, *loc);
+        }
+        MondoExpr::Symbol { name, loc } => {
+            out.push_str("\"y\",");
+            string(out, name);
+            push_loc(out, *loc);
+        }
+        MondoExpr::Call { callee, args } => {
+            out.push_str("\"c\",");
+            push_mondo_expr(out, callee);
+            out.push_str(",[");
+            for (i, arg) in args.iter().enumerate() {
+                comma(out, i);
+                push_mondo_expr(out, arg);
+            }
+            out.push(']');
+        }
+        MondoExpr::Fn { params, body } => {
+            out.push_str("\"f\",");
+            push_strings(out, params);
+            out.push_str(",[");
+            for (i, item) in body.iter().enumerate() {
+                comma(out, i);
+                push_mondo_expr(out, item);
+            }
+            out.push(']');
+        }
+        MondoExpr::Let { bindings, body } => {
+            out.push_str("\"l\",[");
+            for (i, (name, value)) in bindings.iter().enumerate() {
+                comma(out, i);
+                out.push('[');
+                string(out, name);
+                out.push(',');
+                push_mondo_expr(out, value);
+                out.push(']');
+            }
+            out.push_str("],[");
+            for (i, item) in body.iter().enumerate() {
+                comma(out, i);
+                push_mondo_expr(out, item);
+            }
+            out.push(']');
+        }
+        MondoExpr::Def { name, value } => {
+            out.push_str("\"d\",");
+            string(out, name);
+            out.push(',');
+            push_mondo_expr(out, value);
+        }
+        MondoExpr::Match { clauses } => {
+            out.push_str("\"m\",[");
+            for (i, (pred, branch)) in clauses.iter().enumerate() {
+                comma(out, i);
+                out.push('[');
+                match pred {
+                    Some(cond) => push_mondo_expr(out, cond),
+                    None => out.push_str("null"),
+                }
+                out.push(',');
+                push_mondo_expr(out, branch);
+                out.push(']');
+            }
+            out.push(']');
+        }
+        MondoExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            out.push_str("\"i\",");
+            push_mondo_expr(out, cond);
+            out.push(',');
+            push_mondo_expr(out, then_branch);
+            out.push(',');
+            push_mondo_expr(out, else_branch);
+        }
+    }
+    out.push(']');
+}
+
+/// Encodes a parsed Mondo expression or parse error into `out`.
+pub fn encode_mondo_into(parsed: Result<&MondoExpr, &str>, out: &mut String) {
+    out.clear();
+    match parsed {
+        Ok(expr) => {
+            out.push_str("{\"ok\":");
+            push_mondo_expr(out, expr);
+            out.push('}');
+        }
+        Err(msg) => {
+            out.push_str("{\"err\":");
+            string(out, msg);
+            out.push('}');
+        }
+    }
 }
 
 #[cfg(test)]

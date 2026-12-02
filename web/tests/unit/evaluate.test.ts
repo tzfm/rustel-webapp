@@ -26,7 +26,8 @@ const FRAME = 4096;
 
 /** The evaluator on a new host, and the calls made on the engine. */
 async function setup(make?: (module: WebAssembly.Module) => Exports) {
-  const { host, binding } = await open();
+  const transpiler = createTranspiler(module, make);
+  const { host, binding } = await open(() => transpiler);
   const calls: string[] = [];
   let lastHandle = 0;
   const player: Player = {
@@ -37,7 +38,6 @@ async function setup(make?: (module: WebAssembly.Module) => Exports) {
       return null;
     },
   };
-  const transpiler = createTranspiler(module, make);
   const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
   const queryLast = (start: number, end: number) =>
     binding.query(new binding.Pattern(lastHandle), start, end);
@@ -313,5 +313,51 @@ describe("score callback and registered body reclamation", () => {
     assert.equal(res.ok, true);
     const q = queryLast(0, 2);
     assert.ok(q.count >= 16, `expected >= 16 haps from each(fast(2)) lanes, got ${q.count}`);
+  });
+
+  test("native tidal, initTidal, mondo, mondolang, and mondi frontends evaluate with source spans", async () => {
+    const { evaluate, queryLast } = await setup();
+
+    const t1 = await evaluate(`
+      tidal\`
+        f = fast 2 . rev
+        d1 $ let g = gain 0.85 in every 2 f $ s "bd*2 ~ sd ~" # g
+        d2 $ note "c3 e3 g3 b3" # s "sawtooth" |+ note "0 12"
+      \`
+    `);
+    assert.equal(t1.ok, true);
+    const qT = queryLast(0, 2);
+    assert.ok(qT.count >= 12, `expected >= 12 tidal haps, got ${qT.count}`);
+    assert.ok(qT.context > 0, "expected tidal mini-notation source spans");
+
+    const t2 = await evaluate(`
+      await initTidal()
+      d1(s("bd sd"))
+    `);
+    assert.equal(t2.ok, true);
+    assert.equal(queryLast(0, 1).count, 2);
+
+    const m1 = await evaluate(`
+      mondo\`
+        $ s [bd*2 ~ sd ~] # gain 0.85
+        $ note [c3 e3 g3 b3] # s sawtooth # lpf 1200
+      \`
+    `);
+    assert.equal(m1.ok, true);
+    const qM = queryLast(0, 2);
+    assert.ok(qM.count >= 12, `expected >= 12 mondo haps, got ${qM.count}`);
+    assert.ok(qM.context > 0, "expected mondo source spans");
+
+    const m2 = await evaluate(`
+      mondolang\`
+        (let ((x [0..3])) (n x # s piano))
+      \`
+    `);
+    assert.equal(m2.ok, true);
+    assert.equal(queryLast(0, 1).count, 4);
+
+    const m3 = await evaluate(`s(mondi\`bd:0 sd hh*2\`)`);
+    assert.equal(m3.ok, true);
+    assert.equal(queryLast(0, 1).count, 4);
   });
 });

@@ -49,7 +49,44 @@ export interface Place {
   column: number;
 }
 
-export interface Transpiler {
+export type TidalExprNode =
+  | ["n", number]
+  | ["-", TidalExprNode]
+  | ["m", string, number]
+  | ["v", string]
+  | ["a", TidalExprNode, TidalExprNode]
+  | ["i", string, TidalExprNode, TidalExprNode]
+  | ["o", string]
+  | ["ls", TidalExprNode, string]
+  | ["rs", string, TidalExprNode]
+  | ["fn", string[], TidalExprNode]
+  | ["l", TidalExprNode[]]
+  | ["r", TidalExprNode, TidalExprNode]
+  | ["let", [string, string[], TidalExprNode][], TidalExprNode]
+  | ["u"];
+
+export type TidalStmtNode = ["b", string, string[], TidalExprNode] | ["e", TidalExprNode];
+
+export type MondoExprNode =
+  | ["z"]
+  | ["n", number, number | null, number | null]
+  | ["s", string, number | null, number | null]
+  | ["y", string, number | null, number | null]
+  | ["c", MondoExprNode, MondoExprNode[]]
+  | ["f", string[], MondoExprNode[]]
+  | ["l", [string, MondoExprNode][], MondoExprNode[]]
+  | ["d", string, MondoExprNode]
+  | ["m", [MondoExprNode | null, MondoExprNode][]]
+  | ["i", MondoExprNode, MondoExprNode, MondoExprNode];
+
+export type ParseResult<T> = { ok: T } | { err: string };
+
+export interface LanguageParser {
+  parseTidal(code: string): ParseResult<TidalStmtNode[]>;
+  parseMondo(code: string, offset?: number, wrapSquare?: boolean): ParseResult<MondoExprNode>;
+}
+
+export interface Transpiler extends LanguageParser {
   /** Transpiles one score. Throws when the module trapped. */
   run(text: string): Transpiled;
   /** The place in the score text of a place in `output`, or undefined. */
@@ -61,6 +98,8 @@ export interface Exports {
   memory: WebAssembly.Memory;
   tp_scratch: (bytes: number) => number;
   tp_transpile: (bytes: number) => number;
+  tp_parse_tidal?: (bytes: number) => number;
+  tp_parse_mondo?: (bytes: number, offset: number, wrapSquare: number) => number;
   tp_result: () => number;
   tp_original_position: (line: number, column: number) => bigint;
 }
@@ -76,26 +115,47 @@ export function createTranspiler(
 ): Transpiler {
   let wasm = make(module);
 
-  function transpile(text: string): Transpiled {
+  function callJson<T>(text: string, invoke: (byteLen: number) => number): T {
     const bytes = encoder.encode(text);
     // The memory grows during a call, so every view is made after the call.
     const scratch = wasm.tp_scratch(bytes.length);
     new Uint8Array(wasm.memory.buffer, scratch, bytes.length).set(bytes);
-    const length = wasm.tp_transpile(bytes.length);
+    const length = invoke(bytes.length);
     if (length === FAILED) throw new Error("the transpiler refused the bytes");
     const json = decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.tp_result(), length));
-    return JSON.parse(json) as Transpiled;
+    return JSON.parse(json) as T;
   }
 
   return {
     run(text) {
       try {
-        return transpile(text);
+        return callJson<Transpiled>(text, (n) => wasm.tp_transpile(n));
       } catch (error) {
         wasm = make(module);
         throw new Error(
           `The transpiler stopped on this score (${String((error as Error | undefined)?.message ?? error)}).`,
         );
+      }
+    },
+    parseTidal(code) {
+      const parse = wasm.tp_parse_tidal;
+      if (parse === undefined) return { err: "tidal parser unavailable" };
+      try {
+        return callJson<ParseResult<TidalStmtNode[]>>(code, (n) => parse(n));
+      } catch (error) {
+        wasm = make(module);
+        return { err: String((error as Error | undefined)?.message ?? error) };
+      }
+    },
+    parseMondo(code, offset, wrapSquare = false) {
+      const parse = wasm.tp_parse_mondo;
+      if (parse === undefined) return { err: "mondo parser unavailable" };
+      const off = offset !== undefined && offset >= 0 ? Math.floor(offset) : -1;
+      try {
+        return callJson<ParseResult<MondoExprNode>>(code, (n) => parse(n, off, wrapSquare ? 1 : 0));
+      } catch (error) {
+        wasm = make(module);
+        return { err: String((error as Error | undefined)?.message ?? error) };
       }
     },
     original(line, column) {

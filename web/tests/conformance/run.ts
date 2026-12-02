@@ -191,14 +191,20 @@ interface Pool {
   close: () => Promise<void>;
 }
 
-function pool(module: WebAssembly.Module, size: number, timeout: number, locked: boolean): Pool {
+function pool(
+  module: WebAssembly.Module,
+  transpilerModule: WebAssembly.Module,
+  size: number,
+  timeout: number,
+  locked: boolean,
+): Pool {
   interface Slot {
     worker: Worker;
     served: number;
   }
   const spawn = (): Slot => ({
     worker: new Worker(new URL("./worker.ts", import.meta.url), {
-      workerData: { module, locked },
+      workerData: { module, transpilerModule, locked },
       resourceLimits: { stackSizeMb: 64, maxOldGenerationSizeMb: 4096 },
     }),
     served: 0,
@@ -267,6 +273,7 @@ async function runScores(scores: Score[], options: Settings): Promise<Row[]> {
   const transpiler = createTranspiler(transpilerModule);
   const workers = pool(
     await compile(readFileSync(options.engineWasm)),
+    transpilerModule,
     options.workers,
     options.timeout,
     options.lockdown,

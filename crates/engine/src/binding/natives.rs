@@ -189,6 +189,7 @@ const BASE: &[Native] = &[
     native!("dough", METHOD, 0, Late, same),
     native!("fscope", METHOD, 0, Late, same),
     native!("print", METHOD, 0, Late, same),
+    native!("setSteps", METHOD, 1, Late, set_steps),
     native!("theme", METHOD, 0, Late, same),
     native!("fontFamily", METHOD, 0, Late, same),
     native!("fontSize", METHOD, 0, Late, same),
@@ -383,6 +384,14 @@ fn fraction_of(arg: &Arg, message: &str) -> Result<Fraction, String> {
 /// `passthrough` (`install/compat/patterns.rs`): the pattern unchanged.
 fn same(call: &Call) -> Result<Pattern, String> {
     Ok(call.receiver()?.clone())
+}
+
+fn set_steps(call: &Call) -> Result<Pattern, String> {
+    let steps = match call.arg(0) {
+        Arg::Undefined | Arg::Null => None,
+        value => Some(value.fraction()?),
+    };
+    Ok(call.receiver()?.clone().with_steps(steps))
 }
 
 /// `visual_pattern` (`install/repl/visuals.rs`): the pattern, with the slot

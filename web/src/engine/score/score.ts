@@ -6,7 +6,9 @@
 // an async function and the engine pumps jobs until the promise settles. This
 // file does the same with the engine of the host.
 
+import type { LanguageParser } from "../transpiler.ts";
 import { type Binding, compile, openBinding, type PatternObject } from "./binding.ts";
+import { installLanguages } from "./languages.ts";
 import { installNames, type ScoreNames } from "./names.ts";
 import { installQuery } from "./query.ts";
 import { installRegister } from "./register.ts";
@@ -51,11 +53,15 @@ const quietConsole = Object.freeze({ log() {}, warn() {}, error() {}, info() {},
 
 const IDENT_RE = /[A-Za-z_$][\w$]*/g;
 
-export async function openScoreHost(module: WebAssembly.Module): Promise<ScoreHost> {
+export async function openScoreHost(
+  module: WebAssembly.Module,
+  getParser?: () => LanguageParser,
+): Promise<ScoreHost> {
   const binding = await openBinding(module);
   const surface = installSurface(binding);
   const names = installNames(surface, binding);
   installQuery(binding, surface);
+  installLanguages(surface, binding, getParser);
   const registrations = installRegister(binding, surface);
   surface.scope.register = registrations.register;
   const finishScore = binding.endScore;

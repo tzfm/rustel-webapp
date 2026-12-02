@@ -103,6 +103,51 @@ pub extern "C" fn tp_transpile(bytes: u32) -> u32 {
     })
 }
 
+/// Parses a TidalCycles snippet in the scratch buffer into compact AST JSON stored
+/// for `tp_result`. Does not touch the score `LINE_MAP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tp_parse_tidal(bytes: u32) -> u32 {
+    SCRATCH.with_borrow(|scratch| {
+        let Some(slice) = scratch.get(..bytes as usize) else {
+            RESULT.with_borrow_mut(String::clear);
+            return FAILED;
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            RESULT.with_borrow_mut(String::clear);
+            return FAILED;
+        };
+        let parsed = rustel_transpiler::on_caller_stack(|| rustel_transpiler::parse_tidal(text));
+        RESULT.with_borrow_mut(|result| {
+            wire::encode_tidal_into(parsed.as_ref().map_err(String::as_str), result);
+            result.len() as u32
+        })
+    })
+}
+
+/// Parses a Mondo snippet in the scratch buffer into compact AST JSON stored
+/// for `tp_result`. `offset < 0` disables source spans. Does not touch `LINE_MAP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tp_parse_mondo(bytes: u32, offset: i32, wrap_square: u32) -> u32 {
+    SCRATCH.with_borrow(|scratch| {
+        let Some(slice) = scratch.get(..bytes as usize) else {
+            RESULT.with_borrow_mut(String::clear);
+            return FAILED;
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            RESULT.with_borrow_mut(String::clear);
+            return FAILED;
+        };
+        let base = (offset >= 0).then_some(offset as usize);
+        let parsed = rustel_transpiler::on_caller_stack(|| {
+            rustel_transpiler::parse_mondo(text, base, wrap_square != 0)
+        });
+        RESULT.with_borrow_mut(|result| {
+            wire::encode_mondo_into(parsed.as_ref().map_err(String::as_str), result);
+            result.len() as u32
+        })
+    })
+}
+
 /// Returns the result text of the last `tp_transpile`. The glue reads as many
 /// bytes as the call returned. The pointer is never null, and the text is empty
 /// before the first call. The pointer stays valid until the next call of an
