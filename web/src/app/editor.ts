@@ -2625,6 +2625,12 @@ export function createEditor(options: EditorOptions): Editor {
   });
   input.addEventListener("compositionend", () => {
     composing = false;
+    if (input.value !== docText) {
+      const prev = docText;
+      pushUndo({ text: prev, start: lastSelStart, end: lastSelEnd });
+      docText = input.value;
+      emitDiffEdit(prev, docText);
+    }
     ensureCaretVisible();
   });
   input.addEventListener("keyup", () => {
@@ -2642,6 +2648,7 @@ export function createEditor(options: EditorOptions): Editor {
     updateCursorVisuals();
   });
   input.addEventListener("blur", () => {
+    composing = false;
     frame.classList.remove("ed-focused");
     clearTimeout(caretBlinkTimer);
     caretBlinkTimer = undefined;

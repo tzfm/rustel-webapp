@@ -225,14 +225,6 @@ export function loadSavedScore(): string | null {
   }
 }
 
-export function saveScore(text: string): void {
-  try {
-    localStorage.setItem(STORAGE_SCORE, text);
-  } catch {
-    // Ignore storage quotas.
-  }
-}
-
 export function loadStoredSet(fallbackText: string): StoredSet {
   try {
     const raw = localStorage.getItem(STORAGE_SCENES);
@@ -298,6 +290,12 @@ export function loadPrefs(): UserPrefs {
     if (parsed.evalAnim === undefined && parsed.evalFlash === false) prefs.evalAnim = "off";
     if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
       prefs.evalAnim = "flash";
+    }
+    for (const k of ["autoSave", "autoEvaluate", "syncNameFromTitle"] as const) {
+      if (typeof prefs[k] !== "boolean") prefs[k] = DEFAULT_PREFS[k];
+    }
+    if (![250, 500, 1000, 2000].includes(prefs.typingPauseMs)) {
+      prefs.typingPauseMs = DEFAULT_PREFS.typingPauseMs;
     }
     prefs.masterGain = Number.isFinite(prefs.masterGain)
       ? Math.max(0, Math.min(2, prefs.masterGain))

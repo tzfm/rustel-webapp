@@ -97,6 +97,15 @@ export interface EditorReport {
   p4ContextAutocomplete: boolean;
   /** Horizontal scroll snaps back to the left caret when typing while scrolled right. */
   horizScrollFollowsTyping: boolean;
+  /** Auto-save & auto-evaluate regression suite. */
+  autoSavePersists: boolean;
+  autoEvalApplies: boolean;
+  autoEvalRefusalAndRecovery: boolean;
+  autoEvalNoTabHijack: boolean;
+  autoEvalSplitPaneTargetsPlaying: boolean;
+  closePlayingSceneStopsAndClearsHash: boolean;
+  autoEvalOffCancelsPending: boolean;
+  cmdSEvalsAndSaves: boolean;
 }
 
 /** What the hostile score reported for one capability. */
@@ -837,6 +846,186 @@ async function scores(result: Result): Promise<void> {
   await bench.evaluate(UPDATE);
   const ctrl = await keys(root, "ctrlKey");
   const meta = await keys(root, "metaKey");
+
+  // Auto-save & auto-evaluate regression suite (real settings UI, typing pause, refusal recovery,
+  // multi-scene tab switch, split-pane targeting, closing playing scene, timer cancel, and Cmd+S).
+  const setEd = (text: string): void => {
+    const ta = root.querySelector(".ed-input") as HTMLTextAreaElement;
+    ta.focus();
+    ta.value = text;
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const openSettingsAndApply = async (fn: () => void): Promise<void> => {
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }),
+    );
+    for (let w = 0; w < 500 && !document.querySelector(".settings-row"); w += 10) await sleep(10);
+    fn();
+    await sleep(20);
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    await sleep(40);
+  };
+  const clickSettingsToggle = (label: string): void => {
+    for (const row of document.querySelectorAll(".settings-row")) {
+      if (row.querySelector(".settings-lbl")?.textContent === label) {
+        (row.querySelector("button") as HTMLButtonElement | null)?.click();
+      }
+    }
+  };
+  const readStoredScenes = (): {
+    activeId: number;
+    scenes: { id: number; name: string; text: string; savedText: string }[];
+  } | null => {
+    try {
+      return JSON.parse(localStorage.getItem("rustel.scenes.v1") ?? "null");
+    } catch {
+      return null;
+    }
+  };
+  const tempoText = () => document.getElementById("tempo")?.textContent ?? "";
+  const errText = () => document.getElementById("error")?.textContent ?? "";
+  const tabLabels = () =>
+    [...document.querySelectorAll(".pane-tab-label")].map((e) => e.textContent ?? "");
+
+  // 1. Auto-save marks dirty immediately and flushes savedText to localStorage within 250ms.
+  const saveProbe = 'setcps(0.5)\nnote("c3 e3").s("sawtooth")';
+  setEd(saveProbe);
+  const dirtyShown = (document.getElementById("hud-scene")?.textContent ?? "").includes("●");
+  await sleep(260);
+  const stored1 = readStoredScenes();
+  const dirtyCleared = !(document.getElementById("hud-scene")?.textContent ?? "").includes("●");
+  const autoSavePersists =
+    dirtyShown &&
+    dirtyCleared &&
+    stored1?.scenes[0]?.text === saveProbe &&
+    stored1?.scenes[0]?.savedText === saveProbe;
+
+  // 2. Enable Auto-evaluate while typing + 250ms pause, play, edit -> generation & tempo update.
+  await openSettingsAndApply(() => {
+    clickSettingsToggle("Auto-evaluate while typing");
+    for (const row of document.querySelectorAll(".settings-row")) {
+      if (row.querySelector(".settings-lbl")?.textContent === "Typing pause") {
+        const b = [...row.querySelectorAll("button")].find((x) => x.textContent === "250ms");
+        b?.click();
+      }
+    }
+  });
+  await bench.play(saveProbe);
+  await sleep(220);
+  const genBeforeAuto = snapshot().generation;
+  const autoScore = 'setcps(0.75)\nnote("c3 e3 g3").s("sawtooth")';
+  setEd(autoScore);
+  await sleep(520);
+  const genAfterAuto = snapshot().generation;
+  const autoEvalApplies =
+    genAfterAuto > genBeforeAuto && tempoText().includes("0.75 cps") && errText() === "";
+
+  // 3. Refused edit keeps last-good playing and savedText untouched (when autoSave is off), then fixes cleanly.
+  await openSettingsAndApply(() => clickSettingsToggle("Auto-save scenes"));
+  const savedBeforeBroken = readStoredScenes()?.scenes[0]?.savedText ?? "";
+  const genBeforeBroken = snapshot().generation;
+  setEd('setcps(0.75)\nnote("c3');
+  await sleep(520);
+  const brokenErr = errText();
+  const brokenPeak = await peakOver(200);
+  const genDuringBroken = snapshot().generation;
+  const savedDuringBroken = readStoredScenes()?.scenes[0]?.savedText ?? "";
+  setEd('setcps(0.8)\nnote("c3 g3").s("sawtooth")');
+  await sleep(520);
+  const genAfterFix = snapshot().generation;
+  const autoEvalRefusalAndRecovery =
+    brokenErr !== "" &&
+    brokenPeak > 0 &&
+    genDuringBroken === genBeforeBroken &&
+    savedDuringBroken === savedBeforeBroken &&
+    errText() === "" &&
+    genAfterFix > genBeforeBroken &&
+    tempoText().includes("0.80 cps");
+  await openSettingsAndApply(() => clickSettingsToggle("Auto-save scenes"));
+
+  // 4. Editing playing Scene 1 then switching to Scene 2 before typing pause must NOT hijack Scene 2.
+  (document.querySelector(".pane-act") as HTMLButtonElement | null)?.click();
+  await sleep(160);
+  setEd('setcps(0.95)\nnote("g4").s("sawtooth")');
+  await sleep(220);
+  (document.querySelector(".pane-tab") as HTMLElement | null)?.click();
+  await sleep(160);
+  setEd('setcps(0.62)\nnote("c3 d3").s("sawtooth")');
+  await sleep(40);
+  (document.querySelectorAll(".pane-tab")[1] as HTMLElement | undefined)?.click();
+  await sleep(500);
+  const tabsAfterSwitch = tabLabels();
+  const autoEvalNoTabHijack =
+    tempoText().includes("0.80 cps") &&
+    tabsAfterSwitch[0]?.startsWith("▶ ") === true &&
+    tabsAfterSwitch[1]?.startsWith("▶ ") === false;
+
+  // 5. Split pane: focus Scene 2 pane, then edit primary Scene 1 -> evaluates Scene 1, NOT Scene 2.
+  (document.querySelectorAll(".pane-act")[1] as HTMLButtonElement | undefined)?.click();
+  await sleep(220);
+  for (const p of document.querySelectorAll(".pane-leaf")) {
+    if (!p.querySelector("#editor")) {
+      p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    }
+  }
+  await sleep(100);
+  setEd('setcps(0.66)\nnote("c3 e3 g3").s("sawtooth")');
+  await sleep(520);
+  const tabsAfterSplit = tabLabels();
+  const autoEvalSplitPaneTargetsPlaying =
+    tempoText().includes("0.66 cps") &&
+    tabsAfterSplit.some((t) => t.startsWith("▶ ") && t.includes("demo")) &&
+    !tabsAfterSplit.some((t) => t.startsWith("▶ ") && t.includes("scene"));
+
+  // 6. Play Scene 2 via Cmd+S, then close Scene 2 -> stops playback and clears stale URL hash.
+  for (const t of document.querySelectorAll<HTMLElement>(".pane-tab")) {
+    if (t.textContent?.includes("scene")) t.click();
+  }
+  await sleep(120);
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true, cancelable: true }),
+  );
+  await sleep(360);
+  const scene2Played = tempoText().includes("0.95 cps");
+  for (const t of document.querySelectorAll<HTMLElement>(".pane-tab")) {
+    if (t.textContent?.includes("scene")) {
+      (t.querySelector(".pane-tab-close") as HTMLButtonElement | null)?.click();
+    }
+  }
+  await sleep(300);
+  const closePlayingSceneStopsAndClearsHash =
+    scene2Played &&
+    document.getElementById("state-word")?.textContent === "STOPPED" &&
+    location.hash === "";
+
+  // 7. Turning Auto-evaluate OFF cancels any pending typing-pause timer.
+  await bench.play(saveProbe);
+  await sleep(200);
+  setEd('setcps(0.91)\nnote("a4").s("sawtooth")');
+  await sleep(40);
+  await openSettingsAndApply(() => clickSettingsToggle("Auto-evaluate while typing"));
+  await sleep(500);
+  const autoEvalOffCancelsPending = tempoText().includes("0.50 cps");
+
+  // 8. Cmd+S evaluates & saves manually even with auto-evaluate OFF.
+  const genBeforeCmdS = snapshot().generation;
+  const cmdSScore = 'setcps(0.68)\nnote("c3 e3").s("sawtooth")';
+  setEd(cmdSScore);
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true, cancelable: true }),
+  );
+  await sleep(360);
+  const storedAfterCmdS = readStoredScenes();
+  const cmdSEvalsAndSaves =
+    snapshot().generation > genBeforeCmdS &&
+    tempoText().includes("0.68 cps") &&
+    storedAfterCmdS?.scenes[0]?.savedText === cmdSScore;
+
+  await bench.stop();
+  await sleep(150);
+
   const content = getComputedStyle(root.querySelector(".ed-code") as Element);
   result.editor = {
     initial,
@@ -882,6 +1071,14 @@ async function scores(result: Result): Promise<void> {
     p4LintProblemFound,
     p4ContextAutocomplete,
     horizScrollFollowsTyping,
+    autoSavePersists,
+    autoEvalApplies,
+    autoEvalRefusalAndRecovery,
+    autoEvalNoTabHijack,
+    autoEvalSplitPaneTargetsPlaying,
+    closePlayingSceneStopsAndClearsHash,
+    autoEvalOffCancelsPending,
+    cmdSEvalsAndSaves,
   };
 }
 

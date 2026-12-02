@@ -269,6 +269,22 @@ function editorChecks(result: Result): Check[] {
         editor?.horizScrollFollowsTyping === true &&
         editor?.inlineStyleCount === 0,
     ],
+    [
+      "auto-save persists edits cleanly and clears dirty indicator",
+      editor?.autoSavePersists === true,
+    ],
+    [
+      "auto-evaluate applies edits after typing pause, keeps last-good on refusal, and recovers cleanly",
+      editor?.autoEvalApplies === true && editor?.autoEvalRefusalAndRecovery === true,
+    ],
+    [
+      "auto-evaluate never hijacks another tab or split pane, stops cleanly on close, cancels when toggled off, and supports Cmd+S",
+      editor?.autoEvalNoTabHijack === true &&
+        editor?.autoEvalSplitPaneTargetsPlaying === true &&
+        editor?.closePlayingSceneStopsAndClearsHash === true &&
+        editor?.autoEvalOffCancelsPending === true &&
+        editor?.cmdSEvalsAndSaves === true,
+    ],
   ];
 }
 

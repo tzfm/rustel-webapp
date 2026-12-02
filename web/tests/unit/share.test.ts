@@ -4,10 +4,13 @@ import { deflateRawSync } from "node:zlib";
 import {
   extractScoreTitle,
   loadPrefs,
+  loadStoredSet,
   playerFacingError,
   sanitizeSceneName,
+  saveStoredSet,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
+import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/studio-tools.ts";
 
 test("extractScoreTitle parses leading line, block, and starred comments identically to rustel-studio", () => {
   assert.equal(
@@ -70,9 +73,154 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
 
     store.set("rustel.prefs.v2", JSON.stringify({ evalAnim: "bogus" }));
     assert.equal(loadPrefs().evalAnim, "flash");
+
+    // Corrupted autoSave / autoEvaluate / typingPauseMs values fall back safely.
+    store.set(
+      "rustel.prefs.v2",
+      JSON.stringify({
+        autoSave: "yes",
+        autoEvaluate: "immediate",
+        syncNameFromTitle: 1,
+        typingPauseMs: 999,
+      }),
+    );
+    const sanitized = loadPrefs();
+    assert.equal(sanitized.autoSave, true);
+    assert.equal(sanitized.autoEvaluate, false);
+    assert.equal(sanitized.syncNameFromTitle, true);
+    assert.equal(sanitized.typingPauseMs, 500);
+
+    store.set(
+      "rustel.prefs.v2",
+      JSON.stringify({
+        autoSave: false,
+        autoEvaluate: true,
+        syncNameFromTitle: false,
+        typingPauseMs: 250,
+      }),
+    );
+    const valid = loadPrefs();
+    assert.equal(valid.autoSave, false);
+    assert.equal(valid.autoEvaluate, true);
+    assert.equal(valid.syncNameFromTitle, false);
+    assert.equal(valid.typingPauseMs, 250);
   } finally {
     if (orig) Object.defineProperty(globalThis, "localStorage", orig);
     else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
+
+test("loadStoredSet and saveStoredSet persist multi-scene sets and handle storage failures cleanly", () => {
+  const store = new Map<string, string>();
+  let failWrite = false;
+  const orig = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (failWrite) throw new Error("QuotaExceededError");
+        store.set(k, v);
+      },
+    },
+  });
+  try {
+    const sampleSet = {
+      setName: "live",
+      activeId: 2,
+      nextId: 5,
+      scenes: [
+        { id: 1, name: "intro", text: 's("bd")', savedText: 's("bd")' },
+        { id: 2, name: "drop", text: 'note("c3 e3")', savedText: 'note("c3")' },
+      ],
+    };
+    assert.equal(saveStoredSet(sampleSet), true);
+    const loaded = loadStoredSet("fallback");
+    assert.deepEqual(loaded, sampleSet);
+    assert.equal(store.get("rustel.score.v1"), 'note("c3 e3")');
+
+    // Quota failure returns false without throwing so caller keeps setDirty = true.
+    failWrite = true;
+    assert.equal(saveStoredSet(sampleSet), false);
+
+    // Corrupt scenes JSON falls back cleanly to legacy score key.
+    failWrite = false;
+    store.set("rustel.scenes.v1", "{not valid json");
+    const recovered = loadStoredSet("fallback");
+    assert.equal(recovered.scenes.length, 1);
+    assert.equal(recovered.scenes[0].text, 'note("c3 e3")');
+  } finally {
+    if (orig) Object.defineProperty(globalThis, "localStorage", orig);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
+
+test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejects stale edits", async () => {
+  const origLoc = Object.getOwnPropertyDescriptor(globalThis, "location");
+  const origHist = Object.getOwnPropertyDescriptor(globalThis, "history");
+  const pushes: string[] = [];
+  const fakeLoc = { pathname: "/", search: "", hash: "" };
+  Object.defineProperty(globalThis, "location", { configurable: true, value: fakeLoc });
+  Object.defineProperty(globalThis, "history", {
+    configurable: true,
+    value: {
+      replaceState: (_s: unknown, _t: string, url: string) => {
+        pushes.push(url);
+        const h = url.indexOf("#");
+        fakeLoc.hash = h >= 0 ? url.slice(h) : "";
+      },
+    },
+  });
+  try {
+    let cur = 'note("c3")';
+    // Rapid bursts coalesce into zero immediate replaceState calls, and cancel prevents any push.
+    for (let i = 0; i < 20; i += 1) {
+      cur = `note("c${i}")`;
+      syncScoreUrl(cur, () => cur);
+    }
+    assert.equal(pushes.length, 0);
+    cancelScoreUrlSync();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(pushes.length, 0);
+
+    // If current text changed before debounce fires, stale hash is never pushed.
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let scheduledFn: (() => void) | null = null;
+    (globalThis as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void) => {
+      scheduledFn = fn;
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    (globalThis as { clearTimeout: typeof clearTimeout }).clearTimeout = (() => {
+      scheduledFn = null;
+    }) as typeof clearTimeout;
+    try {
+      cur = 'note("c3 e3")';
+      syncScoreUrl(cur, () => cur);
+      cur = 'note("c3 e3 g3")';
+      const fn1 = scheduledFn as (() => void) | null;
+      fn1?.();
+      await new Promise((r) => origSetTimeout(r, 30));
+      assert.equal(pushes.length, 0, "stale text must not overwrite URL hash");
+
+      // Matching current text pushes exactly one compact #r= hash.
+      syncScoreUrl(cur, () => cur);
+      const fn2 = scheduledFn as (() => void) | null;
+      fn2?.();
+      await new Promise((r) => origSetTimeout(r, 50));
+      assert.equal(pushes.length, 1);
+      assert.ok(fakeLoc.hash.startsWith("#r="));
+      assert.equal(await decodeScoreHash(fakeLoc.hash), cur);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      cancelScoreUrlSync();
+    }
+  } finally {
+    if (origLoc) Object.defineProperty(globalThis, "location", origLoc);
+    else delete (globalThis as { location?: unknown }).location;
+    if (origHist) Object.defineProperty(globalThis, "history", origHist);
+    else delete (globalThis as { history?: unknown }).history;
   }
 });
 

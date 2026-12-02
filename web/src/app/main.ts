@@ -37,27 +37,27 @@ import {
 } from "./share.ts";
 import { effect, signal } from "./signals.ts";
 import type {
+  applySmartInsert as ApplySmartInsertFn,
   BottomPanelId,
   CompletionCatalog,
   computeCompletions as ComputeCompletionsFn,
-  computeSmartInsertion as ComputeSmartInsertionFn,
   HydraEngine,
   InlineSliderManager,
   InlineVizManager,
   InsertPayload,
+  lintAndSyncChip as LintAndSyncChipFn,
   LintCatalog,
   LintDiagnostic,
-  lintScore as LintScoreFn,
   MenuState,
   MidiBridge,
   MidiDeviceInfo,
   MidiState,
   paintDiagnosticSquiggles as PaintSquigglesFn,
-  resolveHoverTarget as ResolveHoverTargetFn,
   SheetId,
   SidePanelId,
   StudioMenuBar,
   StudioTools,
+  syncEditorHover as SyncEditorHoverFn,
   VisualEngine,
   VisualMode,
 } from "./studio-tools.ts";
@@ -184,6 +184,10 @@ let playingSceneId: number | null = null;
 let primarySceneId = 1;
 let setLoaded = false;
 let setDirty = false;
+let evalSeq = 0;
+let statusSeq = 0;
+let lastEvalText = "";
+let cancelHashSyncFn: (() => void) | null = null;
 const secondaryEditors = new Map<number, Editor>();
 let pianoChordSnippet: string | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -193,12 +197,17 @@ let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let bannerTimer: ReturnType<typeof setTimeout> | undefined;
 let showUnlockBanner = false;
 
+const sceneById = (id: number): SceneItem | undefined => set.scenes.find((s) => s.id === id);
+
+const editorForScene = (id: number): Editor | undefined =>
+  id === primarySceneId ? editor : secondaryEditors.get(id);
+
 function activeScene(): SceneItem {
-  return set.scenes.find((s) => s.id === set.activeId) ?? set.scenes[0];
+  return sceneById(set.activeId) ?? set.scenes[0];
 }
 
 function activeEditor(): Editor | undefined {
-  return set.activeId === primarySceneId ? editor : (secondaryEditors.get(set.activeId) ?? editor);
+  return editorForScene(set.activeId) ?? editor;
 }
 
 function showToast(text: string): void {
@@ -255,11 +264,15 @@ function loadToolsStylesheet(): Promise<void> {
 const lightMedia =
   typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
 
+function eachEditor(fn: (ed: Editor) => void): void {
+  if (editor !== undefined) fn(editor);
+  for (const s of secondaryEditors.values()) fn(s);
+}
+
 function refreshAllThemeConsumers(): void {
   refreshHighlightThemeFn?.();
   masterDock?.refreshTheme();
-  editor?.refreshTheme();
-  for (const sec of secondaryEditors.values()) sec.refreshTheme();
+  eachEditor((ed) => ed.refreshTheme());
   visualsInstance?.refreshTheme();
   inlineVizInstance?.refreshTheme();
   inlineSlidersInstance?.refreshTheme();
@@ -509,12 +522,12 @@ function renderSliders(widgets: readonly WidgetInfo[]): void {
 
 let toolsInstance: StudioTools | null = null;
 let toolsPromise: Promise<StudioTools> | null = null;
-let smartInsertFn: typeof ComputeSmartInsertionFn | null = null;
+let smartInsertFn: typeof ApplySmartInsertFn | null = null;
 let inlineSlidersInstance: InlineSliderManager | null = null;
-let lintScoreFn: typeof LintScoreFn | null = null;
+let lintSyncFn: typeof LintAndSyncChipFn | null = null;
 let paintSquigglesFn: typeof PaintSquigglesFn | null = null;
 let computeCompletionsFn: typeof ComputeCompletionsFn | null = null;
-let resolveHoverFn: typeof ResolveHoverTargetFn | null = null;
+let syncHoverFn: typeof SyncEditorHoverFn | null = null;
 let curSelStart = 0;
 let curSelEnd = 0;
 let intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
@@ -524,71 +537,35 @@ let workstationInstance: Workstation | null = null;
 let createEditorFactory: typeof CreateEditorFn | null = null;
 
 function runLintNow(): void {
-  if (editor === undefined || lintScoreFn === null) return;
-  const text = editor.text();
-  const diags = lintScoreFn(text, intelCatalog?.lint ?? null);
-  const err = errorText.get();
-  if (err !== "") {
-    const pos = errorPos.get();
-    const line = pos?.line ?? 1;
-    const col = pos?.column ?? 1;
-    let at = 0;
-    let curLine = 1;
-    while (curLine < line && at < text.length) {
-      if (text.charCodeAt(at) === 10) curLine += 1;
-      at += 1;
-    }
-    const from = Math.min(text.length, at + Math.max(0, col - 1));
-    diags.unshift({
-      severity: "error",
-      message: err,
-      line,
-      column: col,
-      from,
-      to: Math.min(text.length, from + 1),
-      source: "engine",
-    });
-  }
-  activeDiagnostics = diags;
-  let errs = 0;
-  let warns = 0;
-  for (let i = 0; i < diags.length; i += 1) {
-    if (diags[i].severity === "error") errs += 1;
-    else warns += 1;
-  }
-  problemsChip.textContent =
-    errs > 0
-      ? warns > 0
-        ? `✕ ${errs} · ⚠ ${warns}`
-        : `✕ ${errs}`
-      : warns > 0
-        ? `⚠ ${warns}`
-        : "✓ 0";
-  problemsChip.className =
-    errs > 0 ? "chip-link has-err" : warns > 0 ? "chip-link has-warn" : "chip-link";
-  toolsInstance?.setDiagnostics(diags);
+  if (editor === undefined || lintSyncFn === null) return;
+  activeDiagnostics = lintSyncFn(
+    editor.text(),
+    intelCatalog?.lint ?? null,
+    errorText.get(),
+    errorPos.get(),
+    problemsChip,
+  );
+  toolsInstance?.setDiagnostics(activeDiagnostics);
   editor.redrawOverlay();
 }
 
 function scheduleLint(delayMs = 260): void {
-  if (lintScoreFn === null) void ensureTools();
+  if (lintSyncFn === null) void ensureTools();
   clearTimeout(lintTimer);
   lintTimer = setTimeout(runLintNow, delayMs);
 }
 
 function syncHoverAndDoc(hoverOffset: number | null): void {
-  if (editor === undefined || resolveHoverFn === null) return;
-  const { tip, docHint } = resolveHoverFn(
-    editor.text(),
-    hoverOffset,
-    editor.caret(),
-    curSelStart,
-    curSelEnd,
-    activeDiagnostics,
-    intelCatalog?.complete.refByName ?? null,
-  );
-  editor.setHoverTip(tip);
-  editor.setDocHint(docHint);
+  if (editor !== undefined && syncHoverFn !== null) {
+    syncHoverFn(
+      editor,
+      hoverOffset,
+      curSelStart,
+      curSelEnd,
+      activeDiagnostics,
+      intelCatalog?.complete.refByName ?? null,
+    );
+  }
 }
 
 function buildMenuState(): MenuState {
@@ -622,11 +599,11 @@ function ensureTools(): Promise<StudioTools> {
           refreshHighlightTheme: refreshHlFn,
           MidiBridge: MidiCls,
           StudioMenuBar: MenuCls,
-          computeSmartInsertion: insertFn,
-          lintScore: lintFn,
+          applySmartInsert: insertFn,
+          lintAndSyncChip: lintFn,
           paintDiagnosticSquiggles: squiggleFn,
           computeCompletions: compFn,
-          resolveHoverTarget: hoverFn,
+          syncEditorHover: hoverFn,
         },
       ]) => {
         highlightTracker = new HighlightCls();
@@ -635,10 +612,10 @@ function ensureTools(): Promise<StudioTools> {
         refreshHighlightThemeFn = refreshHlFn;
         refreshHighlightThemeFn();
         smartInsertFn = insertFn;
-        lintScoreFn = lintFn;
+        lintSyncFn = lintFn;
         paintSquigglesFn = squiggleFn;
         computeCompletionsFn = compFn;
-        resolveHoverFn = hoverFn;
+        syncHoverFn = hoverFn;
         visualsInstance = new VisCls(vizCanvas);
         visualsInstance.setMode(vizMode);
         visualsInstance.setCps(currentCps.get());
@@ -790,11 +767,9 @@ function ensureTools(): Promise<StudioTools> {
             },
             onInsertItem(item: InsertPayload, keepFocus: boolean) {
               const ed = activeEditor();
-              if (ed === undefined || smartInsertFn === null) return;
-              const res = smartInsertFn(ed.text(), ed.caret(), item);
-              ed.replaceSlice(res.from, res.to, res.text);
-              ed.selectRange(res.from + res.text.length, res.from + res.text.length);
-              if (!keepFocus) ed.focus();
+              if (ed !== undefined && smartInsertFn !== null) {
+                smartInsertFn(ed, ed.caret(), item, keepFocus);
+              }
             },
             onAudition(req) {
               primeAudioSession();
@@ -817,6 +792,7 @@ function ensureTools(): Promise<StudioTools> {
             onLoadExample(code) {
               const ed = activeEditor();
               if (ed === undefined) return;
+              clearAutoEval();
               clearStaleHash();
               ed.setText(code);
               const cur = activeScene();
@@ -825,7 +801,7 @@ function ensureTools(): Promise<StudioTools> {
               syncSceneNameFromTitle(cur);
               setDirty = !saveStoredSet(set);
               renderSceneTabs();
-              show(play(code), code);
+              show(play(code, cur.id), code, cur.id);
             },
             onMixerChange(master, orbits, muted, solo) {
               for (let i = 0; i < 16; i += 1) {
@@ -873,7 +849,7 @@ function ensureTools(): Promise<StudioTools> {
             },
             onCloseSide: () => void setSide("closed"),
             onCloseBottom: () => void setBottom("closed"),
-            onFocusEditor: () => editor?.focus(),
+            onFocusEditor: () => activeEditor()?.focus(),
           },
         );
         if (inlineVizInstance !== null) toolsInstance.setInlineViz(inlineVizInstance);
@@ -903,16 +879,8 @@ function clearSampleCache(): void {
 }
 
 function applyDropInsert(target: Editor | undefined, offset: number, rawPayload: string): void {
-  if (target === undefined || smartInsertFn === null || !rawPayload) return;
-  try {
-    const item = JSON.parse(rawPayload) as InsertPayload;
-    const res = smartInsertFn(target.text(), offset, item);
-    target.replaceSlice(res.from, res.to, res.text);
-    const caret = res.from + res.text.length;
-    target.selectRange(caret, caret);
-    target.focus();
-  } catch {
-    // Ignore malformed drag payload.
+  if (target !== undefined && smartInsertFn !== null && rawPayload) {
+    smartInsertFn(target, offset, rawPayload, false);
   }
 }
 
@@ -921,31 +889,27 @@ function jumpToError(): void {
   if (pos) editor?.jumpToLine(pos.line, pos.column);
 }
 
-async function setSide(panel: SidePanelId, subTab?: "ref" | "sounds"): Promise<void> {
+async function toggleDock(
+  side: boolean,
+  panel: SidePanelId | BottomPanelId,
+  subTab?: "ref" | "sounds",
+): Promise<void> {
   if (panel === "closed") {
-    toolsInstance?.setSidePanel("closed");
-    workstationInstance?.syncDockSplitters();
-    return;
+    if (side) toolsInstance?.setSidePanel("closed");
+    else toolsInstance?.setBottomPanel("closed");
+  } else {
+    const t = await ensureTools();
+    const cur = side ? t.getSidePanel() : t.getBottomPanel();
+    const next = cur === panel && subTab === undefined ? "closed" : panel;
+    if (next !== "closed") workstationInstance?.ensurePanelNotInTree(next);
+    if (side) t.setSidePanel(next as SidePanelId, subTab);
+    else t.setBottomPanel(next as BottomPanelId);
   }
-  const t = await ensureTools();
-  const next = t.getSidePanel() === panel && subTab === undefined ? "closed" : panel;
-  if (next !== "closed") workstationInstance?.ensurePanelNotInTree(next);
-  t.setSidePanel(next, subTab);
   workstationInstance?.syncDockSplitters();
 }
 
-async function setBottom(panel: BottomPanelId): Promise<void> {
-  if (panel === "closed") {
-    toolsInstance?.setBottomPanel("closed");
-    workstationInstance?.syncDockSplitters();
-    return;
-  }
-  const t = await ensureTools();
-  const next = t.getBottomPanel() === panel ? "closed" : panel;
-  if (next !== "closed") workstationInstance?.ensurePanelNotInTree(next);
-  t.setBottomPanel(next);
-  workstationInstance?.syncDockSplitters();
-}
+const setSide = (panel: SidePanelId, subTab?: "ref" | "sounds") => toggleDock(true, panel, subTab);
+const setBottom = (panel: BottomPanelId) => toggleDock(false, panel);
 
 const workstationMod = import("./workstation.ts");
 
@@ -974,12 +938,12 @@ async function initWorkstation(): Promise<void> {
         syncVizVisibility();
         return;
       }
-      const prev = set.scenes.find((s) => s.id === primarySceneId);
+      const prev = sceneById(primarySceneId);
       if (prev && editor !== undefined) prev.text = editor.text();
       flushSet();
       primarySceneId = sceneId;
-      if (playingSceneId === null) set.activeId = sceneId;
-      const next = set.scenes.find((s) => s.id === sceneId);
+      if (playingSceneId === null || !secondaryEditors.has(set.activeId)) set.activeId = sceneId;
+      const next = sceneById(sceneId);
       if (next) loadSceneIntoEditor(next, next.id === playingSceneId);
       syncVizVisibility();
     },
@@ -1020,6 +984,7 @@ async function initWorkstation(): Promise<void> {
         onStop: stopScore,
         onChange(text) {
           clearStaleHash();
+          set.activeId = scene.id;
           const wasDirty = scene.text !== scene.savedText;
           scene.text = text;
           setDirty = true;
@@ -1128,8 +1093,9 @@ function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
 
 function switchScene(id: number, fromDock = false): void {
   if (id === set.activeId) return;
-  const target = set.scenes.find((s) => s.id === id);
+  const target = sceneById(id);
   if (!target) return;
+  if (id !== playingSceneId) clearAutoEval();
   clearStaleHash();
   const prevEd = activeEditor();
   if (prevEd !== undefined) activeScene().text = prevEd.text();
@@ -1146,6 +1112,7 @@ function switchScene(id: number, fromDock = false): void {
 }
 
 function createScene(name?: string, text = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth")'): void {
+  clearAutoEval();
   clearStaleHash();
   const prevEd = activeEditor();
   if (prevEd !== undefined) activeScene().text = prevEd.text();
@@ -1162,14 +1129,17 @@ function createScene(name?: string, text = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("
 
 function duplicateScene(): void {
   const cur = activeScene();
-  createScene(`${cur.name}-copy`, editor?.text() ?? cur.text);
+  createScene(`${cur.name}-copy`, activeEditor()?.text() ?? cur.text);
 }
 
 function closeScene(id: number): void {
   if (set.scenes.length <= 1) return;
   const idx = set.scenes.findIndex((s) => s.id === id);
   if (idx < 0) return;
+  clearAutoEval();
+  clearStaleHash();
   flushSet();
+  const wasPlaying = playingSceneId === id;
   set.scenes.splice(idx, 1);
   sceneMiniLocations.delete(id);
   if (set.activeId === id) {
@@ -1178,6 +1148,10 @@ function closeScene(id: number): void {
     loadSceneIntoEditor(next, next.id === playingSceneId);
   }
   setDirty = !saveStoredSet(set);
+  if (wasPlaying) {
+    playingSceneId = null;
+    void stopScore();
+  }
   renderSceneTabs(true);
   toolsInstance?.onEditorChanged();
 }
@@ -1427,7 +1401,7 @@ function describe(error: Refusal): string {
   return position === undefined ? msg : `${position.line}:${position.column} · ${msg}`;
 }
 
-function handleDone(reply: FromFrame, evaluatedText?: string): number {
+function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.activeId): number {
   if (reply.type !== "done") throw failureOf(reply);
   if (reply.widgets !== undefined) {
     if (evaluatedText !== undefined) {
@@ -1440,7 +1414,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string): number {
         pendingWidgets = { widgets: reply.widgets, text: evaluatedText };
         void ensureTools();
       }
-      syncEditorWidgets(true);
+      syncEditorWidgets(targetId === primarySceneId);
     }
     renderSliders(reply.widgets);
     editor?.redrawOverlay();
@@ -1458,15 +1432,15 @@ function handleDone(reply: FromFrame, evaluatedText?: string): number {
       highlightTracker.setGeneration(reply.generation, evaluatedText);
       const utf16Mini = convertByteRangesFn(evaluatedText, reply.miniLocations);
       if (utf16Mini !== null) {
-        sceneMiniLocations.set(set.activeId, utf16Mini);
-        editor?.setMiniLocations(utf16Mini);
+        sceneMiniLocations.set(targetId, utf16Mini);
+        if (targetId === primarySceneId) editor?.setMiniLocations(utf16Mini);
       }
     } else {
       pendingHighlightGen = {
         gen: reply.generation,
         text: evaluatedText,
         miniLocations: reply.miniLocations,
-        sceneId: set.activeId,
+        sceneId: targetId,
       };
       void ensureTools();
     }
@@ -1475,6 +1449,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string): number {
 }
 
 function clearStaleHash(): void {
+  cancelHashSyncFn?.();
   if (location.hash.length > 1) {
     try {
       history.replaceState(null, "", location.pathname + location.search);
@@ -1483,23 +1458,33 @@ function clearStaleHash(): void {
 }
 
 function syncShareHash(text: string): void {
-  void import("./studio-tools.ts").then((m) =>
-    m.syncScoreUrl(text, () => activeEditor()?.text() ?? ""),
-  );
+  void import("./studio-tools.ts").then((m) => {
+    cancelHashSyncFn = m.cancelScoreUrlSync;
+    m.syncScoreUrl(text, () => activeEditor()?.text() ?? "");
+  });
+}
+
+function clearAutoEval(): void {
+  clearTimeout(autoEvalTimer);
+  autoEvalTimer = undefined;
 }
 
 function scheduleAutoEval(ownerId: number): void {
   if (
-    !inlineSlidersInstance?.isRewriting() &&
-    prefs.autoEvaluate &&
-    phase.get() === "playing" &&
-    ownerId === playingSceneId
+    inlineSlidersInstance?.isRewriting() ||
+    !prefs.autoEvaluate ||
+    phase.get() !== "playing" ||
+    ownerId !== playingSceneId
   ) {
-    clearTimeout(autoEvalTimer);
-    autoEvalTimer = setTimeout(() => {
-      if (phase.get() === "playing" && ownerId === playingSceneId) sendScore();
-    }, prefs.typingPauseMs);
+    return;
   }
+  clearAutoEval();
+  autoEvalTimer = setTimeout(() => {
+    autoEvalTimer = undefined;
+    if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
+    const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
+    if (text !== undefined) show(evaluate(text, ownerId), text, ownerId);
+  }, prefs.typingPauseMs);
 }
 
 /** Syncs a scene's tab name from its leading `@title` comment (matches rustel-studio scene_strip.rs). */
@@ -1513,15 +1498,26 @@ function syncSceneNameFromTitle(scene: SceneItem): boolean {
   return true;
 }
 
-async function runScore(type: "set" | "play", text: string): Promise<number> {
-  const targetId = set.activeId;
-  const cur = set.scenes.find((s) => s.id === targetId) ?? activeScene();
+async function runScore(
+  type: "set" | "play",
+  text: string,
+  targetId = set.activeId,
+): Promise<number> {
+  clearAutoEval();
+  const seq = ++evalSeq;
+  const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
+  const reply = await ask((id) => ({ type, id, text }));
+  if (seq !== evalSeq) {
+    if (reply.type === "done") return reply.generation;
+    throw failureOf(reply);
+  }
+  const gen = handleDone(reply, text, cur.id);
+  playingSceneId = cur.id;
+  lastEvalText = text;
   cur.savedText = text;
   syncSceneNameFromTitle(cur);
   setDirty = !saveStoredSet(set);
-  const gen = handleDone(await ask((id) => ({ type, id, text })), text);
-  playingSceneId = targetId;
   workstationInstance?.syncPrimary();
   if (type === "play") {
     phase.set("playing");
@@ -1529,18 +1525,19 @@ async function runScore(type: "set" | "play", text: string): Promise<number> {
     pushMixerToEngine();
   }
   renderSceneTabs();
-  if (prefs.evalAnim !== "off") editor?.flashEval(prefs.evalAnim);
+  if (prefs.evalAnim !== "off") editorForScene(cur.id)?.flashEval(prefs.evalAnim);
   syncShareHash(text);
   scheduleLint(0);
   syncVisualConfig();
   return gen;
 }
 
-const evaluate = (text: string): Promise<number> => runScore("set", text);
+const evaluate = (text: string, targetId = set.activeId): Promise<number> =>
+  runScore("set", text, targetId);
 
-async function play(text: string): Promise<void> {
+async function play(text: string, targetId = set.activeId): Promise<void> {
   primeAudioSession();
-  await runScore("play", text);
+  await runScore("play", text, targetId);
   clearTimeout(bannerTimer);
   bannerTimer = setTimeout(() => {
     if (phase.get() === "playing" && audioState.get() !== "running") {
@@ -1551,6 +1548,9 @@ async function play(text: string): Promise<void> {
 }
 
 async function stop(): Promise<void> {
+  clearAutoEval();
+  evalSeq += 1;
+  lastEvalText = "";
   clearTimeout(bannerTimer);
   showUnlockBanner = false;
   handleDone(await ask((id) => ({ type: "stop", id })));
@@ -1583,21 +1583,25 @@ function theEditor(): Editor {
   return editor;
 }
 
-function show<T>(task: Promise<T>, sent?: string): Promise<T> {
+function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Promise<T> {
+  const seq = ++statusSeq;
   task.then(
     () => {
+      if (seq !== statusSeq) return;
       errorText.set("");
       errorPos.set(null);
-      editor?.clearMark();
+      editorForScene(targetId)?.clearMark();
     },
     (error: Refusal) => {
+      if (seq !== statusSeq || error.message === "superseded") return;
       errorText.set(describe(error));
       const { position } = error;
       errorPos.set(position ?? null);
-      if (editor !== undefined && position !== undefined && editor.text() === sent) {
-        editor.mark(position.line, position.column);
+      const ed = editorForScene(targetId);
+      if (ed !== undefined && position !== undefined && ed.text() === sent) {
+        ed.mark(position.line, position.column);
       } else {
-        editor?.clearMark();
+        ed?.clearMark();
       }
     },
   );
@@ -1605,10 +1609,12 @@ function show<T>(task: Promise<T>, sent?: string): Promise<T> {
 }
 
 function sendScore(): void {
+  const targetId = set.activeId;
   const ed = activeEditor() ?? theEditor();
   const text = ed.text();
-  const task: Promise<unknown> = phase.get() === "playing" ? evaluate(text) : play(text);
-  show(task, text);
+  const task: Promise<unknown> =
+    phase.get() === "playing" ? evaluate(text, targetId) : play(text, targetId);
+  show(task, text, targetId);
 }
 
 const stopScore = (): Promise<void> => show(stop());
@@ -1653,7 +1659,9 @@ async function ingestFiles(files: FileList): Promise<void> {
   await ingestFilesIntoStudio(files, {
     onCreateScene: createScene,
     onLoadSet(setName, scenes) {
+      clearAutoEval();
       clearStaleHash();
+      if (playingSceneId !== null) void stopScore();
       set = {
         setName,
         activeId: scenes[0].id,
@@ -1699,19 +1707,21 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
     setDirty = true;
     flushSet(true);
   }
+  if (patch.autoEvaluate === false) {
+    clearAutoEval();
+  } else if (patch.autoEvaluate === true && phase.get() === "playing" && playingSceneId !== null) {
+    const txt = editorForScene(playingSceneId)?.text();
+    if (txt !== undefined && txt !== lastEvalText) scheduleAutoEval(playingSceneId);
+  }
   if (patch.evalAnim !== undefined && patch.evalAnim !== "off") {
     editor?.flashEval(patch.evalAnim);
   }
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
-  if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) {
-    if (editor !== undefined) applyEditorPrefs(editor);
-    for (const s of secondaryEditors.values()) applyEditorPrefs(s);
-  }
+  if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) eachEditor(applyEditorPrefs);
   if (patch.vim !== undefined) {
     vimToggleBtn.hidden = !prefs.vim;
     vimToggleBtn.setAttribute("aria-pressed", String(prefs.vim));
-    editor?.setVimEnabled(prefs.vim);
-    for (const s of secondaryEditors.values()) s.setVimEnabled(prefs.vim);
+    eachEditor((ed) => ed.setVimEnabled(prefs.vim));
   }
   if (patch.vizBackdrop !== undefined) {
     syncVizVisibility();
@@ -1760,8 +1770,7 @@ function setZen(on: boolean): void {
   zenMode.set(on);
   toolsInstance?.setZenHidden(on);
   if (on) showToast("Zen Mode (F11 or Esc to restore)");
-  editor?.setMinimap(prefs.minimap && !on);
-  for (const s of secondaryEditors.values()) s.setMinimap(prefs.minimap && !on);
+  eachEditor((ed) => ed.setMinimap(prefs.minimap && !on));
   syncChromeVisibility();
   syncVizVisibility();
 }
@@ -1788,9 +1797,9 @@ const ACTIONS: Record<string, () => void> = {
   "file:share": () => void copyShareLink(false),
   "file:share-md": () => void copyShareLink(true),
   "file:clear-samples": clearSampleCache,
-  "edit:undo": () => editor?.undo(),
-  "edit:redo": () => editor?.redo(),
-  "edit:comment": () => editor?.toggleComment(),
+  "edit:undo": () => activeEditor()?.undo(),
+  "edit:redo": () => activeEditor()?.redo(),
+  "edit:comment": () => activeEditor()?.toggleComment(),
   "edit:find": () => void ensureTools().then((t) => t.openFind()),
   "edit:autocomplete": () => void ensureTools().then(() => activeEditor()?.openAutocomplete()),
   "edit:jump-error": jumpToError,
@@ -1994,8 +2003,8 @@ window.addEventListener("keydown", (event) => {
       (t instanceof HTMLElement && t.isContentEditable);
     if (!inText) {
       event.preventDefault();
-      if (k === "y" || shiftKey) editor.redo();
-      else editor.undo();
+      if (k === "y" || shiftKey) activeEditor()?.redo();
+      else activeEditor()?.undo();
       return;
     }
   }
@@ -2067,8 +2076,8 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       .then((m) => m.decodeScoreHash(location.hash))
       .catch(() => null);
     if (hashScore !== null) {
-      const existing = set.scenes.find((s) => s.text === hashScore);
       const cur = activeScene();
+      const existing = cur.text === hashScore ? cur : set.scenes.find((s) => s.text === hashScore);
       if (existing !== undefined) {
         set.activeId = existing.id;
       } else if (set.scenes.length === 1 && cur.text === fallbackText) {
@@ -2094,11 +2103,15 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     parent: editorHost,
     text: initialText,
     label: el("score-label").textContent ?? "Score",
-    onPlay: sendScore,
+    onPlay() {
+      set.activeId = primarySceneId;
+      sendScore();
+    },
     onStop: stopScore,
     onChange(text) {
       clearStaleHash();
-      const owner = set.scenes.find((s) => s.id === primarySceneId) ?? activeScene();
+      const owner = sceneById(primarySceneId) ?? activeScene();
+      if (!inlineSlidersInstance?.isRewriting()) set.activeId = owner.id;
       const wasDirty = owner.text !== owner.savedText;
       owner.text = text;
       setDirty = true;
@@ -2246,24 +2259,24 @@ const flushSet = (refreshUi = false): void => {
   saveDirtyAt = 0;
   if (!setLoaded || !setDirty) return;
   if (editor !== undefined) {
-    const pScene = set.scenes.find((s) => s.id === primarySceneId);
+    const pScene = sceneById(primarySceneId);
     if (pScene) pScene.text = editor.text();
   }
   for (const [sid, sec] of secondaryEditors) {
-    const sScene = set.scenes.find((s) => s.id === sid);
+    const sScene = sceneById(sid);
     if (sScene) sScene.text = sec.text();
   }
+  let clearedDirty = false;
   if (prefs.autoSave) {
     for (const s of set.scenes) {
+      if (s.savedText !== s.text) clearedDirty = true;
       s.savedText = s.text;
-      syncSceneNameFromTitle(s);
+      if (syncSceneNameFromTitle(s)) clearedDirty = true;
     }
   }
   if (saveStoredSet(set)) setDirty = false;
-  if (refreshUi) {
-    renderSceneTabs();
-    syncShareHash(activeEditor()?.text() ?? activeScene().text);
-  }
+  if (refreshUi || clearedDirty) renderSceneTabs();
+  if (refreshUi) syncShareHash(activeEditor()?.text() ?? activeScene().text);
 };
 const scheduleAutoSave = (): void => {
   const now = performance.now();
@@ -2293,7 +2306,7 @@ effect(() => {
   const err = errorText.get();
   errorBtn.hidden = err === "";
   errorBtn.textContent = err ? `✗ ${err}` : "";
-  if (lintScoreFn !== null) scheduleLint(0);
+  if (lintSyncFn !== null) scheduleLint(0);
   if (err === "") {
     problemBadge.className = "go-chip is-ok";
     problemBadge.textContent = isNarrow ? "✓" : "✓ ready";

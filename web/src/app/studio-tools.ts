@@ -75,6 +75,102 @@ export {
   VisualEngine,
 };
 
+export function syncEditorHover(
+  ed: {
+    text(): string;
+    caret(): number;
+    setHoverTip(tip: ReturnType<typeof resolveHoverTarget>["tip"]): void;
+    setDocHint(hint: string | null): void;
+  },
+  hoverOffset: number | null,
+  selStart: number,
+  selEnd: number,
+  diags: readonly LintDiagnostic[],
+  refByName: CompletionCatalog["refByName"] | null,
+): void {
+  const { tip, docHint } = resolveHoverTarget(
+    ed.text(),
+    hoverOffset,
+    ed.caret(),
+    selStart,
+    selEnd,
+    diags,
+    refByName,
+  );
+  ed.setHoverTip(tip);
+  ed.setDocHint(docHint);
+}
+
+export function applySmartInsert(
+  target: {
+    text(): string;
+    replaceSlice(from: number, to: number, insert: string): void;
+    selectRange(from: number, to: number): void;
+    focus(): void;
+  },
+  offset: number,
+  itemOrRaw: InsertPayload | string,
+  keepFocus = false,
+): void {
+  try {
+    const item =
+      typeof itemOrRaw === "string" ? (JSON.parse(itemOrRaw) as InsertPayload) : itemOrRaw;
+    const res = computeSmartInsertion(target.text(), offset, item);
+    target.replaceSlice(res.from, res.to, res.text);
+    const caret = res.from + res.text.length;
+    target.selectRange(caret, caret);
+    if (!keepFocus) target.focus();
+  } catch {
+    // Ignore malformed drag payload.
+  }
+}
+
+export function lintAndSyncChip(
+  text: string,
+  catalog: LintCatalog | null,
+  err: string,
+  pos: { line: number; column: number } | null,
+  chip: HTMLElement,
+): LintDiagnostic[] {
+  const diags = lintScore(text, catalog);
+  if (err !== "") {
+    const line = pos?.line ?? 1;
+    const col = pos?.column ?? 1;
+    let at = 0;
+    let curLine = 1;
+    while (curLine < line && at < text.length) {
+      if (text.charCodeAt(at) === 10) curLine += 1;
+      at += 1;
+    }
+    const from = Math.min(text.length, at + Math.max(0, col - 1));
+    diags.unshift({
+      severity: "error",
+      message: err,
+      line,
+      column: col,
+      from,
+      to: Math.min(text.length, from + 1),
+      source: "engine",
+    });
+  }
+  let errs = 0;
+  let warns = 0;
+  for (let i = 0; i < diags.length; i += 1) {
+    if (diags[i].severity === "error") errs += 1;
+    else warns += 1;
+  }
+  chip.textContent =
+    errs > 0
+      ? warns > 0
+        ? `✕ ${errs} · ⚠ ${warns}`
+        : `✕ ${errs}`
+      : warns > 0
+        ? `⚠ ${warns}`
+        : "✓ 0";
+  chip.className = errs > 0 ? "chip-link has-err" : warns > 0 ? "chip-link has-warn" : "chip-link";
+  return diags;
+}
+
 function formatGainDb(gain: number): string {
   if (gain <= 1e-4) return "-inf";
   const db = 20 * Math.log10(gain);
@@ -4308,30 +4404,41 @@ export class StudioTools {
 }
 
 let shareHashSeq = 0;
+let shareHashTimer: ReturnType<typeof setTimeout> | undefined;
 let lastHashText = "";
 let lastHashVal = "";
-let lastHashPushMs = 0;
+
+export function cancelScoreUrlSync(): void {
+  clearTimeout(shareHashTimer);
+  shareHashTimer = undefined;
+  shareHashSeq += 1;
+}
 
 export function syncScoreUrl(text: string, getCurrentText: () => string): void {
-  if (text.length > 24_000 || performance.now() - lastHashPushMs < 350) return;
-  const seq = ++shareHashSeq;
-  void encodeScoreHash(text)
-    .then((hash) => {
-      if (seq !== shareHashSeq || getCurrentText() !== text) return;
-      lastHashText = text;
-      lastHashVal = hash;
-      if (hash.length <= 16_000 && location.hash !== hash) {
-        try {
-          history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
-          lastHashPushMs = performance.now();
-        } catch {}
-      }
-    })
-    .catch(() => {});
+  cancelScoreUrlSync();
+  if (text.length > 24_000) return;
+  const seq = shareHashSeq;
+  shareHashTimer = setTimeout(() => {
+    shareHashTimer = undefined;
+    if (seq !== shareHashSeq || getCurrentText() !== text) return;
+    void encodeScoreHash(text)
+      .then((hash) => {
+        if (seq !== shareHashSeq || getCurrentText() !== text) return;
+        lastHashText = text;
+        lastHashVal = hash;
+        if (hash.length <= 16_000 && location.hash !== hash) {
+          try {
+            history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+          } catch {}
+        }
+      })
+      .catch(() => {});
+  }, 1500);
 }
 
 export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
   try {
+    cancelScoreUrlSync();
     const hash =
       text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
     lastHashText = text;
@@ -4342,7 +4449,6 @@ export async function shareScore(text: string, label: string, asMarkdown = false
       : url;
     try {
       history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
-      lastHashPushMs = performance.now();
     } catch {}
     const copied = await copyTextReliable(payload);
     return copied
