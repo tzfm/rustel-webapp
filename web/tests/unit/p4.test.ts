@@ -549,9 +549,14 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(computeCompletions("s", 1, richCat, 14, true), null);
     assert.equal(computeCompletions("note( ", 6, richCat, 14, true), null);
     assert.equal(computeCompletions("0.", 2, richCat, 14, true), null);
-    // Explicit manual trigger (`auto = false`) still opens on bare `.` and `._`
+    // Explicit manual trigger (`auto = false`) still opens on bare `.`, `._`, and blank/expression-start lines
     assert.ok(computeCompletions('note("c3").', 11, richCat, 14, false) !== null);
     assert.ok(computeCompletions('note("c3")._', 12, richCat, 14, false) !== null);
+    assert.equal(computeCompletions("", 0, richCat, 14, true), null);
+    assert.equal(computeCompletions("\n", 1, richCat, 14, true), null);
+    const topBlank = computeCompletions("\n", 1, richCat, 14, false);
+    assert.ok(topBlank?.items.some((i) => i.label === "note"));
+    assert.equal(computeCompletions('note("c3")', 10, richCat, 14, false), null);
   });
 });
 

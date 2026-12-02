@@ -300,17 +300,14 @@ function bytesAt(address: number, length: number): Uint8Array {
 
 function writeScratchStr(text: string): number {
   const bytes = encoder.encode(text);
-  const ptr = engine.engine_scratch(bytes.length);
-  new Uint8Array(engine.memory.buffer, ptr, bytes.length).set(bytes);
+  bytesAt(engine.engine_scratch(bytes.length), bytes.length).set(bytes);
   return bytes.length;
 }
 
 function parseJsonBytes<T>(len: number, ptr = 0): T | null {
   if (len <= 2) return null;
   try {
-    return JSON.parse(
-      decoder.decode(new Uint8Array(engine.memory.buffer, ptr || engine.engine_scratch_ptr(), len)),
-    ) as T;
+    return JSON.parse(decoder.decode(bytesAt(ptr || engine.engine_scratch_ptr(), len))) as T;
   } catch {
     return null;
   }
@@ -539,7 +536,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
   const engRecords = ef[4];
   const recordBytes = ef[5];
-  const engControl = ef[7];
+  ctrlPtr = ef[7];
+  posPtr = ef[9];
+  engMemBuf = null;
 
   const evalFn = createEvaluator({
     transpiler: tp,
@@ -639,22 +638,12 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const pcm16 = new Int16Array(wav, 44, totalSamples);
 
   // Hoist TypedArray views out of the inner quantum loop (rebuild only if wasm grows).
-  let engBuf: ArrayBuffer | null = null;
-  let ctrlSrc!: Uint32Array;
-  let engU8!: Uint8Array;
   let dspBuf: ArrayBuffer | null = null;
   let ctrlDst!: Uint32Array;
   let dspU8!: Uint8Array;
   let revNeed!: Uint32Array;
   let mixView!: Float32Array;
 
-  const syncEng = () => {
-    if (engine.memory.buffer !== engBuf) {
-      engBuf = engine.memory.buffer;
-      ctrlSrc = new Uint32Array(engBuf, engControl, CONTROL_WORDS);
-      engU8 = new Uint8Array(engBuf);
-    }
-  };
   const syncDsp = () => {
     if (dsp.memory.buffer !== dspBuf) {
       dspBuf = dsp.memory.buffer;
@@ -664,7 +653,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
       mixView = new Float32Array(dspBuf, dspOutput, 256);
     }
   };
-  syncEng();
+  ensureEngineViews();
   syncDsp();
 
   let more = false;
@@ -674,11 +663,11 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
     if ((q & 3) === 0 || more) {
       count = engine.engine_turn(frame, 64);
       more = count === 64;
-      syncEng();
-      ctrlDst.set(ctrlSrc, 0);
+      ensureEngineViews();
+      ctrlDst.set(engCtrlView, 0);
       ctrlDst[CONTROL_WORDS] = 0;
       if (count > 0) {
-        dspU8.set(engU8.subarray(engRecords, engRecords + count * recordBytes), dspInbox);
+        dspU8.set(engBytes.subarray(engRecords, engRecords + count * recordBytes), dspInbox);
       }
     }
     dsp.dsp_render(frame, count);

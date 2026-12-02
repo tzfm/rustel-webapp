@@ -358,3 +358,43 @@ body {
   z-index: 20;
   background: var(--surface);
 }
+
+@media (pointer: coarse) {
+  .embed-bar {
+    flex: 0 0 40px;
+    height: 40px;
+  }
+  .embed-btn {
+    height: 30px;
+    padding: 0 10px;
+  }
+  .embed-check,
+  .embed-open {
+    min-height: 30px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .embed-check input {
+    width: 15px;
+    height: 15px;
+  }
+  .engine-banner {
+    top: 40px;
+  }
+}
+
+@media (max-width: 440px) {
+  .embed-bar {
+    gap: 4px;
+    padding: 0 6px;
+  }
+  .embed-left {
+    gap: 4px;
+  }
+  .embed-btn {
+    padding: 0 7px;
+  }
+  .embed-status-text {
+    max-width: 72px;
+  }
+}

@@ -183,89 +183,90 @@ interface CachedLine {
 
 const MAX_UNDO = 128;
 
-const SHEET_CSS = `:host{display:block;position:relative}
-.ed-root{position:relative;display:flex;flex-direction:column;color:var(--editor-fg);background:var(--editor-bg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;min-height:100%;height:100%}
-.ed-root,.ed-gutters,.ed-stage,.ed-viz-slot,.ed-gutter-pad,.ed-inline-slot{box-sizing:border-box}
-.ed-hl,.ed-caret,.ed-code,.ed-viz-canvas,.ed-slider-cv,.ed-input,.ed-bar,.ed-viewport::after{pointer-events:none}
-.ed-minimap,.ed-gutters,.ed-stage,.ed-inline-slot{user-select:none}
-.ed-root.ed-focused{outline:none}
-@keyframes ed-f{0%{opacity:.34}to{opacity:0}}
-@keyframes ed-fc{0%{filter:invert(10%) brightness(1.18)}to{filter:none}}
-@keyframes ed-sw{0%{opacity:.36;transform:translateX(-100%)}to{opacity:0;transform:translateX(100%)}}
-@keyframes ed-br{0%{opacity:1;transform:scaleX(0)}60%{opacity:1;transform:scaleX(1)}to{opacity:0;transform:scaleX(1)}}
-.ed-viewport::after{content:"";position:absolute;inset:0;z-index:8;opacity:0}
-.ef-flash .ed-viewport::after{background:var(--editor-fg);animation:ed-f .22s ease-out}
-.ef-flash .ed-code{animation:ed-fc .22s ease-out}
-.ef-sweep .ed-viewport::after{background:linear-gradient(95deg,transparent 12%,var(--accent),var(--editor-fg),transparent 88%);animation:ed-sw .34s cubic-bezier(.2,.8,.2,1)}
-.ef-pulse .ed-viewport::after{background:var(--accent);box-shadow:inset 0 0 0 3px var(--accent),inset 0 0 34px var(--accent);animation:ed-f .3s ease-out}
-.ef-bar .ed-viewport::after{bottom:auto;height:3px;background:var(--accent);box-shadow:0 0 12px var(--accent);animation:ed-br .3s ease-out}
-.ed-root.ed-no-gutter .ed-gutters{display:none}
-.ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none}
-.ed-root.ed-has-minimap .ed-minimap{display:block}
-.ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}
-.ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}
-.ed-scroller::-webkit-scrollbar{width:8px;height:8px}
-.ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:transparent}
-.ed-scroller::-webkit-scrollbar-thumb{background:var(--rule);border:2px solid transparent;background-clip:content-box}
-.ed-scroller::-webkit-scrollbar-thumb:hover{background:var(--muted)}
-.ed-inner{display:flex;align-items:stretch;min-width:100%;width:max-content;min-height:100%}
-.ed-wrap .ed-inner{width:100%;min-width:0}
-.ed-gutters{position:sticky;left:0;z-index:3;flex:0 0 auto;min-width:2.3rem;padding:6px 8px 6px 6px;text-align:right;cursor:default;background:var(--editor-gutter-bg);color:var(--editor-gutter-fg)}
-.ed-gutter-line,.ed-line{height:1.45em;line-height:1.45em;contain:layout style}
-.ed-wrap .ed-line{height:auto;min-height:1.45em}
-.ed-gutter-line.ed-active-line{color:var(--editor-fg);font-weight:600}
-.ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,.035))}
-.ed-gutter-line.ed-err-line{color:var(--editor-error);font-weight:700}
-.ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}
-.ed-wrap .ed-stage{flex:1 1 0;min-width:0}
-.ed-hl{position:absolute;top:0;left:0;z-index:1}
-@keyframes ed-blink{0%,49%{opacity:1}50%,to{opacity:0}}
-.ed-caret{display:none;position:absolute;top:0;left:0;width:2px;background:var(--editor-fg);z-index:4;will-change:transform}
-.ed-root.ed-focused .ed-caret{display:block;animation:ed-blink 1.06s step-end infinite}
-.ed-root.ed-focused .ed-caret.ed-caret-solid{animation:none;opacity:1}
-.ed-root.ed-focused .ed-caret.ed-caret-block{animation:none;opacity:.48}
-.ed-code{position:relative;z-index:2;white-space:pre;min-height:calc(6 * 1.45em)}
-.ed-wrap .ed-code{white-space:pre-wrap;overflow-wrap:anywhere}
-.ed-viz-slot,.ed-gutter-pad{height:60px;margin:2px 0 4px}
-.is-pianoroll,.is-punchcard{height:76px}
-.is-spiral,.is-pitchwheel{height:96px}
-.is-wordfall{height:44px}
-.ed-viz-canvas{display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}
-.ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track,#242833);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:none}
-.ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}
-.ed-slider-cv{display:block;width:100%;height:100%}
-.ed-ac,.ed-tip{display:none;position:absolute;left:10px;top:24px}
-.ed-ac.ed-ac-open,.ed-tip.ed-tip-open{display:block}
-.ed-tip{z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface,#181b22);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}
-.ed-tip:hover{border-color:var(--editor-fg)}
-.ed-tip.ed-tip-warn{border-color:var(--warn,#ffca28)}
-.ed-tip.ed-tip-info{border-color:var(--accent,#55d6e8)}
-.ed-tip-badge{font-weight:700;margin-right:6px;color:var(--editor-error)}
-.ed-tip.ed-tip-warn .ed-tip-badge{color:var(--warn,#ffca28)}
-.ed-tip.ed-tip-info .ed-tip-badge{color:var(--accent,#55d6e8)}
-.ed-input{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;font-size:16px}
-.ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto}
-.ed-touch .ed-caret{display:none}
-.ed-touch .ed-code,.ed-touch .ed-input{font-kerning:none;font-variant-ligatures:none;letter-spacing:0;word-spacing:0}
-.ed-touch .ed-input{inset:0;width:100%;height:100%;padding:6px 10px 26px;box-sizing:border-box;font:inherit;line-height:1.45em;tab-size:2;white-space:pre;overflow-wrap:normal;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:transparent;opacity:1;pointer-events:auto;z-index:4;-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
-.ed-touch.ed-wrap .ed-input{white-space:pre-wrap;overflow-wrap:anywhere}
-.ed-touch .ed-input::selection{background:color-mix(in srgb,var(--editor-selection) 65%,transparent);color:transparent;-webkit-text-fill-color:transparent}
-.tok-comment{color:var(--tok-comment)}.tok-string{color:var(--tok-string)}.tok-number{color:var(--tok-number)}.tok-punctuation,.tok-structure{color:var(--tok-punctuation)}.tok-keyword{color:var(--tok-keyword)}.tok-function{color:var(--tok-function)}.tok-name{color:var(--tok-name)}
-.ed-match,.ed-mismatch{border-radius:2px}
-.ed-match{background:var(--editor-match)}
-.ed-mismatch{background:var(--editor-mismatch)}
-.score-error{background:var(--editor-error-bg);text-decoration:underline wavy var(--editor-error);text-underline-offset:3px}
-.score-error-tick{display:inline-block;height:1.2em;vertical-align:text-bottom;border-left:2px solid var(--editor-error)}
-.ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;align-items:center;justify-content:space-between;gap:.75rem;padding:2px 10px;font-size:.75rem;background:var(--surface,var(--editor-gutter-bg));color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}
-.ed-bar.ed-bar-open{display:flex}
-.ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}
-.ed-vim-badge{font-weight:700;color:var(--editor-fg)}
-.ed-ac{z-index:10;max-height:13rem;min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;background:var(--surface,var(--editor-gutter-bg));border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}
-.ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}
-.ed-touch .ed-ac-item{padding:7px 10px}
-.ed-ac-item.ed-ac-sel{background:var(--focus);color:var(--accent-fg,#fff)}
-.ed-ac-detail{font-size:.72rem;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:13rem}
-.ed-ac-item.ed-ac-sel .ed-ac-detail{opacity:.92}`;
+const SHEET_CSS =
+  ":host{display:block;position:relative}" +
+  ".ed-root{position:relative;display:flex;flex-direction:column;color:var(--editor-fg);background:var(--editor-bg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;min-height:100%;height:100%}" +
+  ".ed-root,.ed-gutters,.ed-stage,.ed-viz-slot,.ed-gutter-pad,.ed-inline-slot{box-sizing:border-box}" +
+  ".ed-hl,.ed-caret,.ed-code,.ed-viz-canvas,.ed-slider-cv,.ed-input,.ed-bar,.ed-viewport::after{pointer-events:none}" +
+  ".ed-minimap,.ed-gutters,.ed-stage,.ed-inline-slot{user-select:none}" +
+  ".ed-root.ed-focused{outline:none}" +
+  "@keyframes ed-f{0%{opacity:.34}to{opacity:0}}" +
+  "@keyframes ed-fc{0%{filter:invert(10%) brightness(1.18)}to{filter:none}}" +
+  "@keyframes ed-sw{0%{opacity:.36;transform:translateX(-100%)}to{opacity:0;transform:translateX(100%)}}" +
+  "@keyframes ed-br{0%{opacity:1;transform:scaleX(0)}60%{opacity:1;transform:scaleX(1)}to{opacity:0;transform:scaleX(1)}}" +
+  '.ed-viewport::after{content:"";position:absolute;inset:0;z-index:8;opacity:0}' +
+  ".ef-flash .ed-viewport::after{background:var(--editor-fg);animation:ed-f .22s ease-out}" +
+  ".ef-flash .ed-code{animation:ed-fc .22s ease-out}" +
+  ".ef-sweep .ed-viewport::after{background:linear-gradient(95deg,transparent 12%,var(--accent),var(--editor-fg),transparent 88%);animation:ed-sw .34s cubic-bezier(.2,.8,.2,1)}" +
+  ".ef-pulse .ed-viewport::after{background:var(--accent);box-shadow:inset 0 0 0 3px var(--accent),inset 0 0 34px var(--accent);animation:ed-f .3s ease-out}" +
+  ".ef-bar .ed-viewport::after{bottom:auto;height:3px;background:var(--accent);box-shadow:0 0 12px var(--accent);animation:ed-br .3s ease-out}" +
+  ".ed-root.ed-no-gutter .ed-gutters{display:none}" +
+  ".ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none}" +
+  ".ed-root.ed-has-minimap .ed-minimap{display:block}" +
+  ".ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}" +
+  ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
+  ".ed-scroller::-webkit-scrollbar{width:8px;height:8px}" +
+  ".ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:transparent}" +
+  ".ed-scroller::-webkit-scrollbar-thumb{background:var(--rule);border:2px solid transparent;background-clip:content-box}" +
+  ".ed-scroller::-webkit-scrollbar-thumb:hover{background:var(--muted)}" +
+  ".ed-inner{display:flex;align-items:stretch;min-width:100%;width:max-content;min-height:100%}" +
+  ".ed-wrap .ed-inner{width:100%;min-width:0}" +
+  ".ed-gutters{position:sticky;left:0;z-index:3;flex:0 0 auto;min-width:2.3rem;padding:6px 8px 6px 6px;text-align:right;cursor:default;background:var(--editor-gutter-bg);color:var(--editor-gutter-fg)}" +
+  ".ed-gutter-line,.ed-line{height:1.45em;line-height:1.45em;contain:layout style}" +
+  ".ed-wrap .ed-line{height:auto;min-height:1.45em}" +
+  ".ed-gutter-line.ed-active-line{color:var(--editor-fg);font-weight:600}" +
+  ".ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,.035))}" +
+  ".ed-gutter-line.ed-err-line{color:var(--editor-error);font-weight:700}" +
+  ".ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}" +
+  ".ed-wrap .ed-stage{flex:1 1 0;min-width:0}" +
+  ".ed-hl{position:absolute;top:0;left:0;z-index:1}" +
+  "@keyframes ed-blink{0%,49%{opacity:1}50%,to{opacity:0}}" +
+  ".ed-caret{display:none;position:absolute;top:0;left:0;width:2px;background:var(--editor-fg);z-index:4;will-change:transform}" +
+  ".ed-root.ed-focused .ed-caret{display:block;animation:ed-blink 1.06s step-end infinite}" +
+  ".ed-root.ed-focused .ed-caret.ed-caret-solid{animation:none;opacity:1}" +
+  ".ed-root.ed-focused .ed-caret.ed-caret-block{animation:none;opacity:.48}" +
+  ".ed-code{position:relative;z-index:2;white-space:pre;min-height:calc(6 * 1.45em)}" +
+  ".ed-wrap .ed-code{white-space:pre-wrap;overflow-wrap:anywhere}" +
+  ".ed-viz-slot,.ed-gutter-pad{height:60px;margin:2px 0 4px}" +
+  ".is-pianoroll,.is-punchcard{height:76px}" +
+  ".is-spiral,.is-pitchwheel{height:96px}" +
+  ".is-wordfall{height:44px}" +
+  ".ed-viz-canvas{display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}" +
+  ".ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:none}" +
+  ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
+  ".ed-slider-cv{display:block;width:100%;height:100%}" +
+  ".ed-ac,.ed-tip{display:none;position:absolute;left:10px;top:24px;background:var(--surface)}" +
+  ".ed-ac.ed-ac-open,.ed-tip.ed-tip-open{display:block}" +
+  ".ed-tip{z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;color:var(--editor-fg);border:1px solid var(--editor-error);font-size:.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}" +
+  ".ed-tip:hover{border-color:var(--editor-fg)}" +
+  ".ed-tip.ed-tip-warn{border-color:var(--warn)}" +
+  ".ed-tip.ed-tip-info{border-color:var(--accent)}" +
+  ".ed-tip-badge{font-weight:700;margin-right:6px;color:var(--editor-error)}" +
+  ".ed-tip.ed-tip-warn .ed-tip-badge{color:var(--warn)}" +
+  ".ed-tip.ed-tip-info .ed-tip-badge{color:var(--accent)}" +
+  ".ed-input{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;font-size:16px}" +
+  ".ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto}" +
+  ".ed-touch .ed-caret{display:none}" +
+  ".ed-touch .ed-code,.ed-touch .ed-input{font-kerning:none;font-variant-ligatures:none;letter-spacing:0;word-spacing:0}" +
+  ".ed-touch .ed-input{inset:0;width:100%;height:100%;padding:6px 10px 26px;box-sizing:border-box;font:inherit;line-height:1.45em;tab-size:2;white-space:pre;overflow-wrap:normal;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:transparent;opacity:1;pointer-events:auto;z-index:4;-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}" +
+  ".ed-touch.ed-wrap .ed-input{white-space:pre-wrap;overflow-wrap:anywhere}" +
+  ".ed-touch .ed-input::selection{background:color-mix(in srgb,var(--editor-selection) 65%,transparent);color:transparent;-webkit-text-fill-color:transparent}" +
+  ".tok-comment{color:var(--tok-comment)}.tok-string{color:var(--tok-string)}.tok-number{color:var(--tok-number)}.tok-punctuation,.tok-structure{color:var(--tok-punctuation)}.tok-keyword{color:var(--tok-keyword)}.tok-function{color:var(--tok-function)}.tok-name{color:var(--tok-name)}" +
+  ".ed-match,.ed-mismatch{border-radius:2px}" +
+  ".ed-match{background:var(--editor-match)}" +
+  ".ed-mismatch{background:var(--editor-mismatch)}" +
+  ".score-error{background:var(--editor-error-bg);text-decoration:underline wavy var(--editor-error);text-underline-offset:3px}" +
+  ".score-error-tick{display:inline-block;height:1.2em;vertical-align:text-bottom;border-left:2px solid var(--editor-error)}" +
+  ".ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;align-items:center;justify-content:space-between;gap:.75rem;padding:2px 10px;font-size:.75rem;background:var(--surface);color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}" +
+  ".ed-bar.ed-bar-open{display:flex}" +
+  ".ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}" +
+  ".ed-vim-badge{font-weight:700;color:var(--editor-fg)}" +
+  ".ed-ac{z-index:10;max-height:13rem;min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}" +
+  ".ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}" +
+  ".ed-touch .ed-ac-item{padding:7px 10px}" +
+  ".ed-ac-item.ed-ac-sel{background:var(--focus);color:var(--accent-fg)}" +
+  ".ed-ac-detail{font-size:.72rem;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:13rem}" +
+  ".ed-ac-item.ed-ac-sel .ed-ac-detail{opacity:.92}";
 
 let sharedSheet: CSSStyleSheet | undefined;
 function getSheet(): CSSStyleSheet {
@@ -563,7 +564,7 @@ export function createEditor(options: EditorOptions): Editor {
   root.append(frame);
 
   let docText = options.text;
-  let cached: CachedLine[] = [];
+  const cached: CachedLine[] = [];
   let lineStarts: number[] = [0];
   let lineTops: number[] = [6];
   let lineRows: number[] = [1];
@@ -957,28 +958,40 @@ export function createEditor(options: EditorOptions): Editor {
     return false;
   }
 
-  function syncOverlayTile(force = false): void {
-    if (!force && !tileLayoutDirty && tileW > 0 && tileH > 0) return;
-    tileLayoutDirty = false;
-    const vw = Math.max(0, scroller.clientWidth - cachedGutterW);
-    const vh = scroller.clientHeight;
-    cachedScrollerW = scroller.clientWidth;
-    cachedScrollerH = vh;
-    const sw = Math.max(stage.clientWidth, vw);
-    const sh = Math.max(stage.clientHeight, vh);
-    cachedStageW = sw;
-    cachedStageH = sh;
+  const snapTile = (pos: number, size: number, cap: number) =>
+    size <= cap ? 0 : clamp(Math.floor((pos - TILE_STEP) / TILE_STEP) * TILE_STEP, 0, size - cap);
+  const tileCap = (v: number) => Math.min(MAX_TILE, Math.max(v + TILE_STEP * 2, 768));
+
+  function syncOverlayTile(force = false, analytical = false): void {
+    if (!analytical && !force && !tileLayoutDirty && tileW > 0 && tileH > 0) return;
+    if (analytical) {
+      if (cachedScrollerH <= 0 || tileW <= 0 || tileH <= 0) {
+        tileLayoutDirty = true;
+        return;
+      }
+      const { lineH, padY } = measureMetrics();
+      const last = lineTops.length - 1;
+      let estH = last >= 0 ? lineTops[last] + (lineRows[last] ?? 1) * lineH + padY : padY * 2;
+      for (const b of blocks.values()) estH = Math.max(estH, b[2] + b[3] + padY);
+      cachedStageH = Math.max(cachedScrollerH, Math.round(estH));
+    } else {
+      tileLayoutDirty = false;
+      syncScrollCache();
+      cachedStageW = Math.max(stage.clientWidth, Math.max(0, cachedScrollerW - cachedGutterW));
+      cachedStageH = Math.max(stage.clientHeight, cachedScrollerH);
+    }
+    const vw = Math.max(0, cachedScrollerW - cachedGutterW);
+    const vh = cachedScrollerH;
+    const sw = cachedStageW;
+    const sh = cachedStageH;
     if (sw <= 0 || sh <= 0) {
-      tileW = 0;
-      tileH = 0;
+      tileW = tileH = 0;
       return;
     }
-    const capW = Math.min(MAX_TILE, Math.max(vw + TILE_STEP * 2, 768));
-    const capH = Math.min(MAX_TILE, Math.max(vh + TILE_STEP * 2, 768));
-    const snap = (pos: number, size: number, cap: number) =>
-      size <= cap ? 0 : clamp(Math.floor((pos - TILE_STEP) / TILE_STEP) * TILE_STEP, 0, size - cap);
-    const nx = snap(scroller.scrollLeft, sw, capW);
-    const ny = snap(scroller.scrollTop, sh, capH);
+    const capW = tileCap(vw);
+    const capH = tileCap(vh);
+    const nx = snapTile(cachedScrollLeft, sw, capW);
+    const ny = snapTile(cachedScrollTop, sh, capH);
     const nw = Math.min(capW, sw - nx);
     const nh = Math.min(capH, sh - ny);
     if (nx !== tileX || ny !== tileY || nw !== tileW || nh !== tileH) {
@@ -987,6 +1000,30 @@ export function createEditor(options: EditorOptions): Editor {
       tileW = nw;
       tileH = nh;
       hlStyle.cssText = `left:${nx}px;top:${ny}px;width:${nw}px;height:${nh}px`;
+    }
+  }
+
+  const wrapRule = (r: number) => `.ed-gutter-line[data-rows="${r}"]{height:calc(${r} * 1.45em)}`;
+
+  function syncGutterRow(i: number, r: number): void {
+    const g = gutterLines[i];
+    if (g !== undefined) {
+      const want = r > 1 ? String(r) : "";
+      if ((g.dataset.rows ?? "") !== want) g.dataset.rows = want;
+    }
+  }
+
+  function shiftFrom(minLine: number, dPx: number, moveGutter = false, blkFrom = minLine): void {
+    for (let j = minLine; j < lineTops.length; j += 1) lineTops[j] += dPx;
+    for (let i = blockWidgets.length - 1; i >= 0; i -= 1) {
+      const b = blockWidgets[i];
+      if (b.line >= blkFrom) {
+        const e = blocks.get(b.id);
+        if (e !== undefined) {
+          if (moveGutter) gutterLines[b.line]?.after(e[4]);
+          e[2] += dPx;
+        }
+      }
     }
   }
 
@@ -1021,17 +1058,10 @@ export function createEditor(options: EditorOptions): Editor {
       b[3] = b[0].offsetHeight;
     }
     // Pass 2: batched DOM attribute & stylesheet writes
-    for (let i = 0; i < len; i += 1) {
-      const g = gutterLines[i];
-      if (g !== undefined) {
-        const want = lineRows[i] > 1 ? String(lineRows[i]) : "";
-        if ((g.dataset.rows ?? "") !== want) g.dataset.rows = want;
-      }
-    }
+    for (let i = 0; i < len; i += 1) syncGutterRow(i, lineRows[i]);
     let nextWrap = "";
     if (multiRows !== null) {
-      for (const r of multiRows)
-        nextWrap += `.ed-gutter-line[data-rows="${r}"]{height:calc(${r} * 1.45em)}`;
+      for (const r of multiRows) nextWrap += wrapRule(r);
     }
     if (nextWrap !== wrapCss) {
       wrapCss = nextWrap;
@@ -1577,8 +1607,10 @@ export function createEditor(options: EditorOptions): Editor {
       }
     }
 
+    while (cached.length > lines.length) {
+      cached.pop()?.el.remove();
+    }
     let state = scoreParser.startState();
-    const nextCache: CachedLine[] = new Array(lines.length);
     const dirtyLines: number[] = [];
     let newCodeFrag: DocumentFragment | null = null;
     for (let i = 0; i < lines.length; i += 1) {
@@ -1597,7 +1629,6 @@ export function createEditor(options: EditorOptions): Editor {
         !prev.marked &&
         slotsMatchLine(prev, slots, sig)
       ) {
-        nextCache[i] = prev;
         state = prev.endState;
         continue;
       }
@@ -1610,7 +1641,7 @@ export function createEditor(options: EditorOptions): Editor {
         newCodeFrag ??= document.createDocumentFragment();
         newCodeFrag.append(el);
       }
-      nextCache[i] = {
+      cached[i] = {
         text,
         startState: scoreParser.copyState(state),
         endState,
@@ -1626,11 +1657,7 @@ export function createEditor(options: EditorOptions): Editor {
       else codeEl.append(newCodeFrag);
     }
 
-    while (cached.length > lines.length) {
-      cached.pop()?.el.remove();
-    }
     const wasForceRetokenize = forceRetokenize;
-    cached = nextCache;
     forceRetokenize = false;
     if (minimapCtrl !== null) {
       if (!wasForceRetokenize && prevLen === lines.length && dirtyLines.length <= 32) {
@@ -1679,15 +1706,12 @@ export function createEditor(options: EditorOptions): Editor {
 
     const blocksChanged = syncBlockSlots();
     const canSpliceRows =
-      !blocksChanged &&
-      tail > 0 &&
-      wrapCss === "" &&
-      lineTops.length === prevLen &&
-      lineRows.length === prevLen;
+      !blocksChanged && tail > 0 && lineTops.length === prevLen && lineRows.length === prevLen;
+    let spliceShiftPx = 0;
     if (canSpliceRows) {
       const { lineH } = measureMetrics();
-      const shiftPx = delta * lineH;
       if (delta > 0) {
+        spliceShiftPx = delta * lineH;
         const baseTop = lineTops[oldTail];
         lineTops.splice(
           oldTail,
@@ -1696,25 +1720,24 @@ export function createEditor(options: EditorOptions): Editor {
         );
         lineRows.splice(oldTail, 0, ...new Array<number>(delta).fill(1));
       } else {
+        spliceShiftPx = lineTops[newTail] - lineTops[oldTail];
         lineTops.splice(newTail, -delta);
         lineRows.splice(newTail, -delta);
       }
-      for (let j = newTail; j < lineTops.length; j += 1) lineTops[j] += shiftPx;
-      tileLayoutDirty = true;
-    }
-    if (tail > 0 && !blocksChanged && blockWidgets.length > 0) {
-      const shiftPx = canSpliceRows ? delta * measureMetrics().lineH : 0;
-      for (let i = blockWidgets.length - 1; i >= 0; i -= 1) {
-        const b = blockWidgets[i];
-        const e = blocks.get(b.id);
-        if (e !== undefined && b.line >= newTail) {
-          gutterLines[b.line]?.after(e[4]);
-          e[2] += shiftPx;
+      shiftFrom(newTail, spliceShiftPx, true);
+      if (wrapCss !== "") {
+        for (let i = Math.min(oldTail, newTail); i < lines.length; i += 1) {
+          syncGutterRow(i, lineRows[i]);
         }
       }
+    } else if (tail > 0 && !blocksChanged && blockWidgets.length > 0) {
+      shiftFrom(lineTops.length, 0, true, newTail);
     }
 
-    if (wordWrap && !blocksChanged) {
+    let needRefresh = false;
+    if (blocksChanged) {
+      tileLayoutDirty = true;
+    } else if (wordWrap) {
       const len = cached.length;
       if (
         (prevLen === len || canSpliceRows) &&
@@ -1722,14 +1745,10 @@ export function createEditor(options: EditorOptions): Editor {
         lineRows.length === len &&
         dirtyLines.length <= 8
       ) {
-        // Incremental O(dirty) check: skip synchronous offsetHeight layout entirely for
-        // ASCII single-row lines that fit comfortably within the wrap width.
         const { lineH, padX } = measureMetrics();
         const availW = cachedScrollerW > 0 ? cachedScrollerW - cachedGutterW - padX * 2 - 24 : 0;
-        let rowsChanged = false;
-        let touchedWrapped = false;
-        for (let d = 0; d < dirtyLines.length; d += 1) {
-          const ln = dirtyLines[d];
+        let heightChanged = canSpliceRows;
+        for (const ln of dirtyLines) {
           const rowText = cached[ln].text;
           if (
             lineRows[ln] === 1 &&
@@ -1741,34 +1760,47 @@ export function createEditor(options: EditorOptions): Editor {
           }
           const oh = cached[ln].el.offsetHeight;
           if (oh <= 0) {
-            rowsChanged = true;
+            needRefresh = true;
             break;
           }
           const nr = Math.max(1, Math.round(oh / lineH));
           if (nr !== lineRows[ln]) {
-            rowsChanged = true;
-            break;
+            shiftFrom(ln + 1, (nr - lineRows[ln]) * lineH, false, ln);
+            lineRows[ln] = nr;
+            syncGutterRow(ln, nr);
+            if (nr > 1) {
+              const rule = wrapRule(nr);
+              if (!wrapCss.includes(rule)) {
+                wrapCss += rule;
+                wrapSheet.replaceSync(wrapCss);
+              }
+            }
+            heightChanged = true;
           }
-          if (nr > 1) touchedWrapped = true;
         }
-        if (rowsChanged) {
-          tileLayoutDirty = true;
-          refreshLineTops();
-        } else if (touchedWrapped) {
-          clearWrapCaches();
-        } else if (dirtyLines.length > 0) {
-          cachedCaretKey = "";
-          cachedCaretPos = null;
+        if (!needRefresh) {
+          if (heightChanged) syncOverlayTile(false, true);
+          if (canSpliceRows || dirtyLines.length > 0) clearWrapCaches();
         }
       } else {
-        tileLayoutDirty = true;
-        refreshLineTops();
+        needRefresh = true;
       }
-    } else if (!wordWrap && !blocksChanged && !canSpliceRows && prevLen !== lines.length) {
+    } else if (canSpliceRows) {
+      syncOverlayTile(false, true);
+    } else if (prevLen !== lines.length) {
+      needRefresh = true;
+    } else {
+      const { padX } = measureMetrics();
+      for (const ln of dirtyLines) {
+        if (colToStageX(ln, cached[ln].text.length, false) + padX > cachedStageW) {
+          tileLayoutDirty = true;
+          break;
+        }
+      }
+    }
+    if (needRefresh) {
       tileLayoutDirty = true;
       refreshLineTops();
-    } else if (prevLen !== lines.length || blocksChanged || !wordWrap) {
-      tileLayoutDirty = true;
     }
     const digits = String(lines.length).length;
     if (digits !== lastGutterDigits) {
@@ -2555,15 +2587,13 @@ export function createEditor(options: EditorOptions): Editor {
     return [a, b];
   }
 
+  const skipStagePtr = (e: PointerEvent) =>
+    touchNative ||
+    e.pointerType === "touch" ||
+    Boolean((e.target as HTMLElement | null)?.closest(".ed-inline-slot"));
+
   stage.addEventListener("pointerdown", (e) => {
-    if (
-      touchNative ||
-      e.pointerType === "touch" ||
-      (e.target as HTMLElement | null)?.closest(".ed-inline-slot") ||
-      e.button !== 0
-    ) {
-      return;
-    }
+    if (skipStagePtr(e) || e.button !== 0) return;
     e.preventDefault();
     closeAutocomplete();
     clearHover();
@@ -2619,14 +2649,7 @@ export function createEditor(options: EditorOptions): Editor {
       updateCursorVisuals();
       return;
     }
-    if (
-      touchNative ||
-      e.pointerType === "touch" ||
-      (e.target as HTMLElement | null)?.closest(".ed-inline-slot") ||
-      !options.onHover
-    ) {
-      return;
-    }
+    if (skipStagePtr(e) || !options.onHover) return;
     clearTimeout(hoverTimer);
     const { clientX: cx, clientY: cy } = e;
     hoverTimer = setTimeout(() => {

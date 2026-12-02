@@ -60,6 +60,23 @@ const COLORS: readonly string[] = [
 
 type StringRole = "sound" | "bank" | "scale" | "chord" | "color" | null;
 
+const TOP_DEFAULTS: readonly string[] = [
+  "note",
+  "s",
+  "sound",
+  "n",
+  "stack",
+  "cat",
+  "seq",
+  "chord",
+  "setcps",
+  "setcpm",
+  "slider",
+  "samples",
+  "silence",
+  "register",
+];
+
 const DOT_DEFAULTS: readonly string[] = [
   "s",
   "gain",
@@ -756,7 +773,12 @@ export function computeCompletions(
   const afterDot = start > 0 && text.charCodeAt(start - 1) === 46;
   // A dot immediately after a digit (`0.`) is a decimal point, never a method chain.
   if (afterDot && start >= 2 && isDigitCode(text.charCodeAt(start - 2))) return null;
-  if (prefix.length < 1 && !afterDot) return null;
+  const allowTopDefaults =
+    !auto &&
+    !afterDot &&
+    prefix.length === 0 &&
+    (start === 0 || isSpaceCode(text.charCodeAt(start - 1)) || "(,;=[{:".includes(text[start - 1]));
+  if (prefix.length < 1 && !afterDot && !allowTopDefaults) return null;
   const qLower = prefix.toLowerCase();
   if (auto && !afterDot && JS_KEYWORDS.has(qLower)) return null;
   const wantUnderscore = qLower.startsWith("_");
@@ -782,7 +804,7 @@ export function computeCompletions(
 
   const extracted = extractLocalNames(text);
   const locals = afterDot ? extracted.reg : extracted.all;
-  if (prefix.length === 0 && afterDot) {
+  if (prefix.length === 0 && (afterDot || allowTopDefaults)) {
     for (let i = 0; i < locals.length; i += 1) {
       const name = locals[i];
       if (!seen.has(name)) {
@@ -793,8 +815,9 @@ export function computeCompletions(
         }
       }
     }
-    for (let i = 0; i < DOT_DEFAULTS.length; i += 1) {
-      const name = DOT_DEFAULTS[i];
+    const defaults = afterDot ? DOT_DEFAULTS : TOP_DEFAULTS;
+    for (let i = 0; i < defaults.length; i += 1) {
+      const name = defaults[i];
       if (seen.has(name)) continue;
       seen.add(name);
       const s = 120 - i;
@@ -804,7 +827,9 @@ export function computeCompletions(
         ? ref.summary.length > 52
           ? `${ref.summary.slice(0, 51)}…`
           : ref.summary
-        : "method";
+        : afterDot
+          ? "method"
+          : "function";
       insertTopK(top, maxItems, s, name, true, makeCodeItem(name, "fn", detail, ref?.valueOnly));
     }
     return finishTopK(start, caret, top);

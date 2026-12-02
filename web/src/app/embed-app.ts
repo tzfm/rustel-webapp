@@ -277,7 +277,7 @@ let lastReportedHeight = 0;
 let resizeRaf = 0;
 
 function measureDesiredHeight(): number {
-  const barH = 34;
+  const barH = document.querySelector<HTMLElement>(".embed-bar")?.offsetHeight || 34;
   const root = editorHost.shadowRoot;
   if (root === null) return 120;
   const stage = root.querySelector<HTMLElement>(".ed-stage");
