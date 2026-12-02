@@ -9,14 +9,14 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
-rustel-audio = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
-rustel-core = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
-rustel-ext = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
-rustel-fraction = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
-rustel-mini = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
-rustel-scheduler = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
-rustel-transpiler = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd" }
-rustel-voice = { git = "https://github.com/tzfm/rustel", rev = "9ca806c233f7c2cabb50ddb609dcf60b7f2094bd", default-features = false }
+rustel-audio = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-core = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-ext = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-fraction = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-mini = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-scheduler = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-transpiler = { git = "https://github.com/tzfm/rustel", branch = "main" }
+rustel-voice = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-web-dsp = { path = "crates/dsp" }
 rustel-web-wire = { path = "crates/wire" }
 

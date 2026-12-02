@@ -1,8 +1,8 @@
 {
   "app script": 16896,
   "editor": 17408,
-  "engine scripts": 27648,
-  "dsp.wasm": 204800,
+  "engine scripts": 28160,
+  "dsp.wasm": 229376,
   "engine.wasm": 901120,
   "transpiler.wasm": 278528,
   "other": 6144

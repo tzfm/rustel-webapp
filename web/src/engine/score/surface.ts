@@ -124,10 +124,9 @@ export function installSurface(binding: Binding): Surface {
           });
         }
         if (row.flags & GLOBAL) {
-          // Single-parameter arrow gives native `length === 1`, skipping
-          // ~663 `Object.defineProperty(..., "length", ...)` calls at startup.
-          const free: ScoreFunction = (first: unknown) =>
-            binding.callControl(index, null, [first], true);
+          // Default second param preserves native `length === 1` while supporting Strudel `gain(0.5, pat)`.
+          const free: ScoreFunction = (first: unknown, pat = undefined) =>
+            binding.callControl(index, null, pat ? [first, pat] : [first], true);
           scope[name] = free;
         }
         break;

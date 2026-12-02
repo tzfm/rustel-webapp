@@ -406,8 +406,10 @@ impl Engine {
             let room = SEND_BUDGET.saturating_sub(self.held.len());
             let score_count = (max_out - written).min(room).min(self.pending.len());
             for event in self.pending.drain(..score_count) {
-                self.held
-                    .push((event.target_frame, voice_end(&event, self.sample_rate)));
+                if event.controls.group_update.is_none() {
+                    self.held
+                        .push((event.target_frame, voice_end(&event, self.sample_rate)));
+                }
                 self.records[written].write(event);
                 written += 1;
             }
@@ -543,6 +545,9 @@ impl Engine {
         let mut reserved_overflow = false;
         let mut iter = events.drain(..);
         while let Some(event) = iter.next() {
+            if event.is_part_update {
+                continue;
+            }
             match audio_event(
                 &event,
                 self.sample_rate,
@@ -553,10 +558,12 @@ impl Engine {
                 Ok(record) => {
                     if self.pending.is_empty()
                         && *written < max_out
-                        && self.held.len() < SEND_BUDGET
+                        && (record.controls.group_update.is_some() || self.held.len() < SEND_BUDGET)
                     {
-                        self.held
-                            .push((record.target_frame, voice_end(&record, self.sample_rate)));
+                        if record.controls.group_update.is_none() {
+                            self.held
+                                .push((record.target_frame, voice_end(&record, self.sample_rate)));
+                        }
                         self.records[*written].write(record);
                         *written += 1;
                     } else {

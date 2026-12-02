@@ -572,6 +572,17 @@ function startPump(session: Session): void {
     ahead: 0,
   } as Telemetry;
 
+  let rafId = 0;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const step = (): void => {
+    cancelAnimationFrame(rafId);
+    clearTimeout(timerId);
+    tick();
+    if (!halted && session.context.state !== "closed") {
+      rafId = requestAnimationFrame(step);
+      timerId = setTimeout(step, 50);
+    }
+  };
   const tick = (): void => {
     const w = session.bridge.words;
     if (readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) {
@@ -657,9 +668,8 @@ function startPump(session: Session): void {
         send(p);
       }
     }
-    if (!halted && session.context.state !== "closed") requestAnimationFrame(tick);
   };
-  tick();
+  step();
 }
 
 addEventListener("message", (event: MessageEvent<ToFrame>) => {

@@ -163,11 +163,26 @@ pub fn control_method(
     Ok(spec.apply(&receiver, value))
 }
 
-/// A control called as a free function: `gain(0.5)`.
+fn is_truthy(arg: &Arg) -> bool {
+    !matches!(arg, Arg::Undefined | Arg::Null | Arg::Bool(false))
+        && !matches!(arg, Arg::Num(n) if *n == 0.0 || n.is_nan())
+        && !matches!(arg, Arg::Str(s) if s.is_empty())
+}
+
+/// A control called as a free function: `gain(0.5)` or `gain(0.5, pat)`.
 ///
-/// Source: the free closure of the control loop. One argument is read.
-pub fn control_free(spec: &ControlSpec, args: &[Arg]) -> Result<Pattern, String> {
-    let value = reify_bridged(args.first().unwrap_or(&Arg::Undefined))?;
+/// Source: the free closure of the control loop (`install/pattern_bindings.rs`).
+pub fn control_free(spec: &ControlSpec, literal: bool, args: &[Arg]) -> Result<Pattern, String> {
+    if let Some(pat) = args.get(1)
+        && is_truthy(pat)
+    {
+        return control_method(spec, literal, reify_bridged(pat)?, &args[..1]);
+    }
+    let value = match args.first() {
+        Some(Arg::Str(text)) if literal => pure(rustel_core::Value::Str(text.as_str().into())),
+        Some(value) => reify_bridged(value)?,
+        None => reify_bridged(&Arg::Undefined)?,
+    };
     Ok(spec.standalone(&value))
 }
 

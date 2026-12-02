@@ -211,7 +211,7 @@ pub extern "C" fn bind_call_control(index: u32, receiver: u32, cells: u32, free:
             receiver.clone(),
             args,
         ),
-        _ => rules::control_free(spec, args),
+        _ => rules::control_free(spec, rules::is_literal_control(name), args),
     })
 }
 

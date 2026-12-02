@@ -45,15 +45,20 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const effects: Effects = { cps: undefined, samples: 0, sampleSpecs: [] };
   let lanes: Record<string, PatternObject> = Object.create(null);
   let anonymous = 0;
-  let allTransforms: unknown[] = [];
+  const allTransforms: unknown[] = [];
+  const eachTransforms: unknown[] = [];
   let hydraActive = false;
 
   let gainCurve: unknown;
 
-  function reset(): void {
+  function clearLanes(): void {
     lanes = Object.create(null);
     anonymous = 0;
-    allTransforms = [];
+    allTransforms.length = eachTransforms.length = 0;
+  }
+
+  function reset(): void {
+    clearLanes();
     hydraActive = false;
     gainCurve = undefined;
     effects.cps = undefined;
@@ -65,10 +70,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     let id = args[0];
     if (typeof id === "string") {
       if (id.startsWith("_") || id.endsWith("_")) return silence;
-      if (id.includes("$")) {
-        id = `${id}${anonymous}`;
-        anonymous += 1;
-      }
+      if (id.includes("$")) id = `${id}${anonymous++}`;
     }
     lanes[id as string] = this;
     return this;
@@ -76,20 +78,19 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
 
   define(proto, "q", () => silence);
 
-  scope.all = (transform: unknown) => {
-    allTransforms.push(transform);
+  const pushTransform = (list: unknown[]) => (t: unknown) => {
+    list.push(t);
     return silence;
   };
-
+  scope.all = pushTransform(allTransforms);
+  scope.each = pushTransform(eachTransforms);
   scope.hush = () => {
-    lanes = Object.create(null);
-    anonymous = 0;
-    allTransforms = [];
+    clearLanes();
     return silence;
   };
 
   const tempo = (perMinute: boolean, allowLane: boolean) => (value?: unknown) => {
-    if (value === null || value === undefined) {
+    if (value == null) {
       throw new TypeError(`Cannot read properties of ${value} (reading '_Pattern')`);
     }
     const isPattern = value instanceof surface.Pattern;
@@ -98,15 +99,16 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       if (makeLane !== undefined) return makeLane(value);
     }
     const raw = isPattern ? undefined : value;
-    let cps: unknown = perMinute ? Number(raw) / 60 : raw === undefined ? 0.5 : raw;
-    if (typeof cps !== "number" || !Number.isFinite(cps) || cps <= 0) cps = undefined;
-    if (cps === undefined) throw new RangeError(TEMPO_VALUE_POLICY);
-    effects.cps = cps as number;
+    const cps = perMinute ? Number(raw) / 60 : raw === undefined ? 0.5 : raw;
+    if (typeof cps !== "number" || !Number.isFinite(cps) || cps <= 0) {
+      throw new RangeError(TEMPO_VALUE_POLICY);
+    }
+    effects.cps = cps;
     return silence;
   };
-  for (const name of ["setCps", "setcps"]) scope[name] = tempo(false, false);
+  scope.setCps = scope.setcps = tempo(false, false);
   scope.cps = tempo(false, true);
-  for (const name of ["setCpm", "setcpm"]) scope[name] = tempo(true, false);
+  scope.setCpm = scope.setcpm = tempo(true, false);
 
   scope.setGainCurve = (curve?: unknown) => {
     gainCurve = curve;
@@ -177,18 +179,26 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       scope[fn] = function (this: unknown, ...args: unknown[]) {
         return hydraActive ? hydraChain : (orig as (...a: unknown[]) => unknown).apply(this, args);
       };
-    } else if (orig === undefined) {
-      scope[fn] = hydraSelf;
+    } else if (orig === undefined) scope[fn] = hydraSelf;
+  }
+  for (const buf of "o0 o1 o2 o3 s0".split(" ")) scope[buf] ??= hydraChain;
+  scope.H ??= (p: unknown) => p;
+  scope.a ??= hydraAudio;
+
+  function applyList(list: unknown[], label: string, pat: unknown): unknown {
+    let cur = pat;
+    for (const transform of list) {
+      if (typeof transform !== "function")
+        throw new TypeError(`${label} transform is not a function`);
+      cur = (transform as (pattern: unknown) => unknown)(cur);
+      if (cur === undefined)
+        throw new TypeError(`${label} transform returned undefined, not a pattern`);
     }
+    return cur;
   }
-  for (const buf of "o0 o1 o2 o3 s0".split(" ")) {
-    if (scope[buf] === undefined) scope[buf] = hydraChain;
-  }
-  if (scope.H === undefined) scope.H = (p: unknown) => p;
-  if (scope.a === undefined) scope.a = hydraAudio;
 
   function finish(returned: unknown): unknown {
-    const selected: PatternObject[] = [];
+    const selected: unknown[] = [];
     let solo = false;
     for (const [id, pattern] of Object.entries(lanes)) {
       const isSolo = id.length > 1 && id.startsWith("S");
@@ -198,16 +208,11 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       }
       if (!solo || isSolo) selected.push(pattern);
     }
-    let result = selected.length === 0 ? returned : stack(...selected);
-    for (const transform of allTransforms) {
-      if (typeof transform !== "function") {
-        throw new TypeError("all transform is not a function");
-      }
-      result = (transform as (pattern: unknown) => unknown)(result);
-      if (result === undefined) {
-        throw new TypeError("all transform returned undefined, not a pattern");
-      }
-    }
+    let result =
+      selected.length === 0
+        ? applyList(eachTransforms, "each", returned)
+        : stack(...selected.map((p) => applyList(eachTransforms, "each", p)));
+    result = applyList(allTransforms, "all", result);
     if (typeof gainCurve === "function")
       result = shapeGain(result, gainCurve as (gain: unknown) => unknown);
     return result;

@@ -301,4 +301,17 @@ describe("score callback and registered body reclamation", () => {
       `expected reclaimed callbacks, got ${binding.liveCallbacks()}`,
     );
   });
+
+  test("rustel main additions: each, groupmod, chunkBackInto, 2-arg controls, colour, flux, fscope", async () => {
+    const { evaluate, queryLast } = await setup();
+    const res = await evaluate(`
+      each(x => x.fast(2))
+      $: gain(0.5, note("c3 e3")).s("sawtooth").group(1).colour("cyan")._fscope().print()
+      $: lpf("400 1600").groupmod(1)
+      $: note("g3 b3").s("square").chunkBackInto(2, x => x.add(note(12))).flux(rev)
+    `);
+    assert.equal(res.ok, true);
+    const q = queryLast(0, 2);
+    assert.ok(q.count >= 16, `expected >= 16 haps from each(fast(2)) lanes, got ${q.count}`);
+  });
 });

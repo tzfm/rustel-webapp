@@ -200,6 +200,9 @@ pub fn encode_turn_traces(
             None
         };
         let has_log = matched.is_some_and(|ev| ev.log_line.is_some());
+        if trace.group_update && !has_log {
+            continue;
+        }
         let midi = matched.and_then(|ev| extract_midi(&ev.value));
         let must_keep = has_log || midi.is_some();
         if sampling && !must_keep {
@@ -409,6 +412,8 @@ mod tests {
                 color: None,
                 label: None,
                 active_label: None,
+                theme: None,
+                group_update: false,
                 scale: None,
                 frequency_hz: Some(440.0),
                 gain: None,
@@ -435,6 +440,9 @@ mod tests {
                 live_controls: [0; 4],
                 ui_visuals: 0,
                 log_line: (i == 285).then(|| Arc::<str>::from("tail log line")),
+                schedule_hooks: None,
+                hook_hap: None,
+                is_part_update: false,
             });
         }
 

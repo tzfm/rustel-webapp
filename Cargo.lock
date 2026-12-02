@@ -548,8 +548,8 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustel-audio"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "rustel-kabel",
  "rustfft",
@@ -558,8 +558,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-core"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "dragonbox_ecma",
  "once_cell",
@@ -570,8 +570,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-ext"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -580,8 +580,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-fraction"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -589,8 +589,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-kabel"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "serde",
  "serde_json",
@@ -598,8 +598,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-mini"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -607,8 +607,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-scheduler"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -616,8 +616,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-score"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 
 [[package]]
 name = "rustel-talkit"
@@ -626,8 +626,8 @@ source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.1#6d6e5cd1bf81c
 
 [[package]]
 name = "rustel-transpiler"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -643,8 +643,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-voice"
-version = "0.1.10"
-source = "git+https://github.com/tzfm/rustel?rev=9ca806c233f7c2cabb50ddb609dcf60b7f2094bd#9ca806c233f7c2cabb50ddb609dcf60b7f2094bd"
+version = "0.1.12"
+source = "git+https://github.com/tzfm/rustel?branch=main#a13da3bdc1a93c07f0dea8ed83124c248325a3f7"
 dependencies = [
  "rustel-audio",
  "rustel-core",

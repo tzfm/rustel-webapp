@@ -40,6 +40,8 @@ fn remap_controls<K, L>(c: OscillatorControls<K>) -> OscillatorControls<L> {
     OscillatorControls {
         kabel: None,
         live_controls: c.live_controls,
+        group: c.group,
+        group_update: c.group_update,
         preview_epoch: c.preview_epoch,
         choke_only: c.choke_only,
         piano: c.piano,

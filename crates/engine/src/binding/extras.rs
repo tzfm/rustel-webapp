@@ -166,6 +166,16 @@ pub fn registrations() -> Vec<Extra> {
             Arc::new(|p| rustel_core::combinators::scrub(&p[1], &p[0])),
         ),
         body(
+            "groupmod",
+            2,
+            Arc::new(|p| rustel_core::combinators::group_mod(&p[1], &p[0])),
+        ),
+        body(
+            "gmod",
+            2,
+            Arc::new(|p| rustel_core::combinators::group_mod(&p[1], &p[0])),
+        ),
+        body(
             "isobite",
             2,
             Arc::new(|p| rustel_core::combinators::isobite(&p[1], &p[0])),
@@ -186,6 +196,15 @@ pub fn registrations() -> Vec<Extra> {
             true,
             CombinatorFn::Dynamic(Arc::new(|args, pat| {
                 rustel_core::chunk_into(pat, number(args, 0), function(args, 1))
+            })),
+            true,
+        ),
+        registered(
+            &["chunkBackInto", "chunkbackinto"],
+            3,
+            true,
+            CombinatorFn::Dynamic(Arc::new(|args, pat| {
+                rustel_core::chunk_back_into(pat, number(args, 0), function(args, 1))
             })),
             true,
         ),

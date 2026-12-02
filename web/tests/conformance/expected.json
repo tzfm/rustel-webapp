@@ -35,6 +35,14 @@
     "class": "missing",
     "reason": "worklet (Kabelsalat DSP graph) is not installed"
   },
+  "corpus/regressions/mondo-frontend": {
+    "class": "missing",
+    "reason": "mondo notation frontend is not installed in the browser binding"
+  },
+  "corpus/regressions/tidal-frontend": {
+    "class": "missing",
+    "reason": "tidal notation frontend is not installed in the browser binding"
+  },
   "docs/kabelsalat/modulated-saw-envelopes": {
     "class": "missing",
     "reason": "worklet (Kabelsalat DSP graph) is not installed"
