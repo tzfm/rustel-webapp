@@ -1,0 +1,660 @@
+// Real mobile + touch browser test suite using Playwright (WebKit iOS Safari + Chromium Android).
+// Tests iPhone 15, iPhone SE, iPhone 15 Landscape, Pixel 7, and Desktop parity checks.
+//
+// Usage:
+//   node scripts/mobile-test.ts
+//   node scripts/mobile-test.ts --screenshots /tmp/mobile-shots
+//   node scripts/mobile-test.ts --device iphone15
+
+import { execSync } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { bundle } from "./build.ts";
+import { serve } from "./serve.ts";
+
+interface PwModule {
+  webkit: { launch(opts?: Record<string, unknown>): Promise<PwBrowser> };
+  chromium: { launch(opts?: Record<string, unknown>): Promise<PwBrowser> };
+  devices: Record<string, Record<string, unknown>>;
+}
+
+interface PwBrowser {
+  newContext(opts?: Record<string, unknown>): Promise<PwContext>;
+  close(): Promise<void>;
+}
+
+interface PwContext {
+  newPage(): Promise<PwPage>;
+  close(): Promise<void>;
+}
+
+interface PwLocator {
+  first(): PwLocator;
+  nth(i: number): PwLocator;
+  count(): Promise<number>;
+  isEnabled(): Promise<boolean>;
+  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  tap(opts?: Record<string, unknown>): Promise<void>;
+  click(opts?: Record<string, unknown>): Promise<void>;
+}
+
+interface PwPage {
+  on(event: string, fn: (...args: unknown[]) => void): void;
+  goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
+  waitForTimeout(ms: number): Promise<void>;
+  screenshot(opts: { path: string }): Promise<unknown>;
+  setViewportSize(size: { width: number; height: number }): Promise<void>;
+  locator(sel: string): PwLocator;
+  touchscreen: { tap(x: number, y: number): Promise<void> };
+  keyboard: { press(key: string): Promise<void>; type(text: string): Promise<void> };
+  evaluate<T, A = undefined>(fn: (arg: A) => T | Promise<T>, arg?: A): Promise<T>;
+}
+
+async function loadPlaywright(): Promise<PwModule> {
+  const candidates: string[] = [];
+  const req = createRequire(import.meta.url);
+  for (const name of ["playwright", "playwright-core"]) {
+    try {
+      candidates.push(req.resolve(name));
+    } catch {}
+  }
+  try {
+    const globalRoot = execSync("npm root -g", { encoding: "utf8" }).trim();
+    for (const rel of ["playwright/index.mjs", "playwright-core/index.mjs"]) {
+      const p = join(globalRoot, rel);
+      if (existsSync(p)) candidates.push(p);
+    }
+  } catch {}
+  for (const c of candidates) {
+    try {
+      return (await import(pathToFileURL(c).href)) as PwModule;
+    } catch {}
+  }
+  throw new Error(
+    "Playwright not found. Install it once with:\n  npm install -g playwright && playwright install webkit chromium",
+  );
+}
+
+interface CheckResult {
+  name: string;
+  ok: boolean;
+  detail?: string;
+}
+
+const { values } = parseArgs({
+  options: {
+    screenshots: { type: "string" },
+    device: { type: "string" },
+  },
+});
+
+const shotDir = values.screenshots ? resolve(values.screenshots) : null;
+if (shotDir) mkdirSync(shotDir, { recursive: true });
+const filter = values.device?.toLowerCase() ?? "";
+
+async function maybeShot(page: PwPage, name: string): Promise<void> {
+  if (shotDir) await page.screenshot({ path: join(shotDir, `${name}.png`) });
+}
+
+async function tapCenter(page: PwPage, locator: PwLocator): Promise<void> {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error("Element has no bounding box");
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+}
+
+async function setEditorText(page: PwPage, text: string, selEnd?: number): Promise<void> {
+  await page.evaluate(
+    ({ t, s }) => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (!ta) throw new Error("Editor textarea not found");
+      ta.focus();
+      ta.value = t;
+      const pos = s ?? t.length;
+      ta.selectionStart = pos;
+      ta.selectionEnd = pos;
+      ta.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    },
+    { t: text, s: selEnd },
+  );
+}
+
+async function runMobileProfile(
+  pw: PwModule,
+  appOrigin: string,
+  profile: { id: string; engine: "webkit" | "chromium"; device: string },
+): Promise<CheckResult[]> {
+  const checks: CheckResult[] = [];
+  const check = (name: string, ok: boolean, detail?: string) => {
+    checks.push({ name, ok, detail });
+  };
+
+  const launchOpts =
+    profile.engine === "chromium"
+      ? { args: ["--mute-audio", "--autoplay-policy=no-user-gesture-required"] }
+      : {};
+  const browser = await pw[profile.engine].launch(launchOpts);
+  try {
+    const ctx = await browser.newContext({ ...pw.devices[profile.device] });
+    const page = await ctx.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+    await page.goto(appOrigin, { waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+
+    // 1. Initial layout, zero horizontal overflow, zero inline styles, touch mode, rail containment
+    // Check inline styles BEFORE page.screenshot() (Playwright screenshot stabilization adds style="" on file inputs).
+    const boot = await page.evaluate(() => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const doc = document.documentElement;
+      const rail = document.getElementById("activity-rail")?.getBoundingClientRect();
+      const mobBar = document.getElementById("mobile-bar")?.getBoundingClientRect();
+      const footer = document.getElementById("studio-footer")?.getBoundingClientRect();
+      const root = document.getElementById("editor")?.shadowRoot;
+      const edRoot = root?.querySelector(".ed-root");
+      const ta = root?.querySelector(".ed-input");
+      const fontSize = ta ? Number.parseFloat(getComputedStyle(ta).fontSize) : 0;
+      const railOverlapMob =
+        rail && mobBar ? rail.bottom > mobBar.top + 1 && rail.left < mobBar.right : false;
+      const railOverlapFooter = rail && footer ? rail.bottom > footer.top + 1 : false;
+      return {
+        vw,
+        vh,
+        overflowX: doc.scrollWidth > doc.clientWidth + 1,
+        scrollW: doc.scrollWidth,
+        clientW: doc.clientWidth,
+        inlineStyles: document.querySelectorAll("[style]").length,
+        touchMode: edRoot?.classList.contains("ed-touch") ?? false,
+        fontSize,
+        mobBarVisible: Boolean(mobBar && mobBar.height >= 36),
+        railOverlapMob,
+        railOverlapFooter,
+      };
+    });
+    await maybeShot(page, `${profile.id}-01-initial`);
+    check("no horizontal overflow", !boot.overflowX, `${boot.scrollW}/${boot.clientW}`);
+    check("zero inline [style] attributes", boot.inlineStyles === 0, `count=${boot.inlineStyles}`);
+    check("touch editor mode active (>=16px font)", boot.touchMode && boot.fontSize >= 16);
+    check("mobile bar visible", boot.mobBarVisible);
+    check(
+      "activity rail does not overlap mobile bar or footer",
+      !boot.railOverlapMob && !boot.railOverlapFooter,
+    );
+
+    // 2. Top menu bar opens visible, unclipped dropdowns (previously broken by overflow-x:auto!)
+    await tapCenter(page, page.locator(".menu-trigger").first());
+    await page.waitForTimeout(250);
+    await maybeShot(page, `${profile.id}-02-menu-open`);
+    const menuCheck = await page.evaluate(() => {
+      const p = document.querySelector(".menu-popup");
+      if (!p) return null;
+      const r = p.getBoundingClientRect();
+      return {
+        left: Math.round(r.left),
+        right: Math.round(r.right),
+        top: Math.round(r.top),
+        bottom: Math.round(r.bottom),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        items: p.querySelectorAll(".menu-item").length,
+      };
+    });
+    check(
+      "top menu popup visible and inside viewport",
+      Boolean(
+        menuCheck &&
+          menuCheck.h >= 80 &&
+          menuCheck.left >= 0 &&
+          menuCheck.right <= menuCheck.vw + 1 &&
+          menuCheck.bottom <= menuCheck.vh + 1 &&
+          menuCheck.items >= 5,
+      ),
+      JSON.stringify(menuCheck),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+
+    // 3. Single-drawer discipline on portrait phones: side + bottom never crush/cover editor
+    if (boot.vw <= 760) {
+      await tapCenter(page, page.locator('[data-rail="reference"]'));
+      await page.waitForTimeout(350);
+      await tapCenter(page, page.locator('[data-rail="mixer"]'));
+      await page.waitForTimeout(350);
+      await maybeShot(page, `${profile.id}-03-mixer-drawer`);
+      const drawerState = await page.evaluate(() => {
+        const side = document.getElementById("side-dock");
+        const bot = document.getElementById("bottom-dock");
+        const ed = document.getElementById("editor")?.getBoundingClientRect();
+        const sideOpen = Boolean(side && !side.hidden && side.getBoundingClientRect().height > 10);
+        const botOpen = Boolean(bot && !bot.hidden && bot.getBoundingClientRect().height > 10);
+        return {
+          sideOpen,
+          botOpen,
+          edH: Math.round(ed?.height ?? 0),
+        };
+      });
+      check(
+        "single drawer open at a time on phone & editor visible",
+        !(drawerState.sideOpen && drawerState.botOpen) &&
+          drawerState.edH >= (boot.vh < 400 ? 60 : 80),
+        JSON.stringify(drawerState),
+      );
+      // Close mixer drawer
+      await tapCenter(page, page.locator('[data-rail="mixer"]'));
+      await page.waitForTimeout(200);
+    }
+
+    // 4. Settings dialog opens via rail gear and fits inside viewport
+    await tapCenter(page, page.locator('[data-rail="settings"]'));
+    await page.waitForTimeout(300);
+    await maybeShot(page, `${profile.id}-04-settings`);
+    const settingsBox = await page.evaluate(() => {
+      const b = document.querySelector(".sheet-box");
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return {
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        fits:
+          r.left >= 0 &&
+          r.right <= window.innerWidth + 1 &&
+          r.top >= 0 &&
+          r.bottom <= window.innerHeight + 1,
+      };
+    });
+    check(
+      "settings sheet fits cleanly inside viewport",
+      Boolean(settingsBox?.fits && settingsBox.h <= Math.round(settingsBox.vh * 0.8) + 4),
+      JSON.stringify(settingsBox),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+
+    // 5. Long wrapped score vertical alignment + no dirty flicker under auto-save
+    const longScore = Array.from({ length: 36 }, (_, i) =>
+      i % 4 === 0
+        ? `// line ${i + 1}: long wrapped mobile comment checking textarea and syntax highlight vertical alignment`
+        : `// line ${i + 1}: note("c3 e3 g3 c4").s("sawtooth").gain(0.0001)`,
+    ).join("\n");
+    await setEditorText(page, longScore);
+    await page.waitForTimeout(250);
+    const align = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      const code = root?.querySelector<HTMLElement>(".ed-code");
+      const lastLine = code?.querySelector<HTMLElement>(".ed-line:last-child");
+      const codeH =
+        lastLine && code
+          ? Math.round(lastLine.getBoundingClientRect().bottom - code.getBoundingClientRect().top)
+          : 0;
+      const taContentH = ta ? ta.scrollHeight - 32 : 0;
+      const dirtyTabs = document.querySelectorAll(".is-dirty").length;
+      return { diff: Math.abs(taContentH - codeH), taContentH, codeH, dirtyTabs };
+    });
+    check(
+      "long wrapped score textarea/highlight vertically aligned",
+      align.diff <= 8,
+      JSON.stringify(align),
+    );
+    check("auto-save does not highlight dirty tabs while typing", align.dirtyTabs === 0);
+
+    // 6. Autocomplete popup stays inside viewport and tapping inserts completion
+    await setEditorText(page, 'note("c3").pia');
+    await page.waitForTimeout(100);
+    await setEditorText(page, 'note("c3").pian');
+    await page.waitForTimeout(350);
+    await maybeShot(page, `${profile.id}-05-autocomplete`);
+    const ac = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const el = root?.querySelector<HTMLElement>(".ed-ac.ed-ac-open");
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const first = el.querySelector<HTMLElement>(".ed-ac-item");
+      const fr = first?.getBoundingClientRect();
+      return {
+        left: Math.round(r.left),
+        right: Math.round(r.right),
+        vw: window.innerWidth,
+        firstX: fr ? fr.x + 20 : 0,
+        firstY: fr ? fr.y + fr.height / 2 : 0,
+      };
+    });
+    check(
+      "autocomplete popup stays within viewport",
+      Boolean(ac && ac.left >= 0 && ac.right <= ac.vw + 1),
+      JSON.stringify(ac),
+    );
+    if (ac && ac.firstX > 0) {
+      await page.touchscreen.tap(ac.firstX, ac.firstY);
+      await page.waitForTimeout(200);
+      const afterAc = await page.evaluate(
+        () =>
+          document
+            .getElementById("editor")
+            ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+      );
+      check("tapping autocomplete inserts item", afterAc !== 'note("c3").pian', afterAc);
+    }
+
+    // 7. Footer error text does not overlap cursor readout or master meter
+    await setEditorText(page, 's("bd").nonexistent_method_causing_long_error_message()');
+    await tapCenter(page, page.locator("#play"));
+    await page.waitForTimeout(500);
+    const errLayout = await page.evaluate(() => {
+      const f1L = document.querySelector(".f1-left")?.getBoundingClientRect();
+      const f1R = document.querySelector(".f1-right")?.getBoundingClientRect();
+      const err = document.getElementById("error")?.getBoundingClientRect();
+      return {
+        errVisible: Boolean(err && err.width > 0),
+        overlap: Boolean(f1L && f1R && f1L.right > f1R.left + 1),
+      };
+    });
+    check(
+      "footer error does not collide with cursor readout",
+      !errLayout.overlap,
+      JSON.stringify(errLayout),
+    );
+
+    // 8. Valid silent score with fscope() + _fscope(), touch play, and Rewind Update (cycle 0)
+    await setEditorText(
+      page,
+      'setcps(1)\nnote("c3 e3 g3 c4").s("sawtooth").gain(0.0001).fscope()._fscope()',
+    );
+    await page.waitForTimeout(150);
+    await tapCenter(page, page.locator("#play"));
+    await page.waitForTimeout(900);
+    // If cross-origin unlock banner appeared, tap it cleanly
+    const engState = await page.evaluate(() => {
+      const eng = document.getElementById("engine");
+      return {
+        cls: eng?.className ?? "",
+        rect: eng?.getBoundingClientRect().toJSON() as
+          | { x: number; y: number; width: number; height: number }
+          | undefined,
+      };
+    });
+    if (engState.cls.includes("engine-banner") && engState.rect) {
+      await page.touchscreen.tap(
+        engState.rect.x + engState.rect.width / 2,
+        engState.rect.y + engState.rect.height / 2,
+      );
+      await page.waitForTimeout(700);
+    }
+    await maybeShot(page, `${profile.id}-06-playing-fscope`);
+    const playingState = await page.evaluate(() => ({
+      playText: document.getElementById("play-tag")?.textContent?.trim(),
+      err: document.getElementById("error")?.textContent?.trim() ?? "",
+      mobPlay: document.querySelector('#mobile-bar [data-mb="play"]')?.textContent?.trim(),
+    }));
+    check(
+      "silent score with fscope()/_fscope() plays with zero error",
+      playingState.playText === "▶ eval" && playingState.err === "",
+      JSON.stringify(playingState),
+    );
+
+    // Test mobile Rewind Update button (⟲) resets playback cleanly
+    await tapCenter(page, page.locator('#mobile-bar [data-mb="rewind"]'));
+    await page.waitForTimeout(350);
+    const afterRewind = await page.evaluate(() => ({
+      playText: document.getElementById("play-tag")?.textContent?.trim(),
+      err: document.getElementById("error")?.textContent?.trim() ?? "",
+    }));
+    check(
+      "mobile rewind button restarts playback with zero error",
+      afterRewind.playText === "▶ eval" && afterRewind.err === "",
+      JSON.stringify(afterRewind),
+    );
+
+    // Stop playback
+    await tapCenter(page, page.locator('#mobile-bar [data-mb="stop"]'));
+    await page.waitForTimeout(250);
+
+    // 9. Virtual keyboard open state (html.is-kbd + reduced height, portrait phones)
+    if (boot.vw <= 760 && boot.vh >= 500) {
+      await page.evaluate(() => document.documentElement.classList.add("is-kbd"));
+      await page.setViewportSize({ width: boot.vw, height: 320 });
+      await page.waitForTimeout(200);
+      await maybeShot(page, `${profile.id}-07-keyboard`);
+      const kbd = await page.evaluate(() => {
+        const ed = document.getElementById("editor")?.getBoundingClientRect();
+        const bar = document.getElementById("mobile-bar")?.getBoundingClientRect();
+        const done = document.querySelector("#mobile-bar .mb-kbd")?.getBoundingClientRect();
+        return {
+          edH: Math.round(ed?.height ?? 0),
+          barVisible: Boolean(bar && bar.bottom <= 322 && bar.height >= 36),
+          doneVisible: Boolean(done && done.width >= 30),
+        };
+      });
+      check(
+        "virtual keyboard mode keeps editor, mobile bar, and done button visible",
+        kbd.edH >= 100 && kbd.barVisible && kbd.doneVisible,
+        JSON.stringify(kbd),
+      );
+    }
+
+    check("zero uncaught page errors", pageErrors.length === 0, pageErrors.join("; "));
+  } finally {
+    await browser.close();
+  }
+  return checks;
+}
+
+async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckResult[]> {
+  const checks: CheckResult[] = [];
+  const check = (name: string, ok: boolean, detail?: string) => checks.push({ name, ok, detail });
+
+  const browser = await pw.chromium.launch({
+    args: ["--mute-audio", "--autoplay-policy=no-user-gesture-required"],
+  });
+  try {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+    await page.goto(appOrigin, { waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+
+    // 1. Settings window dimensions (+20% width = 768px, -20% height = <= 610px at 800px tall)
+    await page.locator('[data-rail="settings"]').click();
+    await page.waitForTimeout(250);
+    await maybeShot(page, "desktop-01-settings");
+    const box = await page.evaluate(() => {
+      const el = document.querySelector(".sheet-box");
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height), cls: el.className };
+    });
+    check(
+      "desktop settings window is 20% wider (768px) and 20% shorter (<=610px)",
+      Boolean(box && box.w >= 760 && box.w <= 776 && box.h <= 615),
+      JSON.stringify(box),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+
+    // 2. fscope() + _fscope() paints live frequency curve pixels during muted Chromium playback
+    await setEditorText(
+      page,
+      'setcps(1)\nnote("c3 e3 g3 c4").s("sawtooth").gain(0.5).fscope()._fscope()',
+    );
+    await page.locator("#play").click();
+    await page.waitForTimeout(900);
+    await maybeShot(page, "desktop-02-fscope");
+    const fscopeCheck = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const inlineCv = root?.querySelector<HTMLCanvasElement>(".ed-viz-canvas");
+      const stageCv = document.getElementById("viz-canvas") as HTMLCanvasElement | null;
+      const paintedRows = (cv: HTMLCanvasElement | null | undefined) => {
+        if (!cv || cv.width === 0 || cv.height === 0) return 0;
+        const d = cv.getContext("2d")?.getImageData(0, 0, cv.width, cv.height).data;
+        if (!d) return 0;
+        let rows = 0;
+        for (let y = 0; y < cv.height; y += 2) {
+          for (let x = 0; x < cv.width; x += 4) {
+            if (d[(y * cv.width + x) * 4 + 3] > 20) {
+              rows += 1;
+              break;
+            }
+          }
+        }
+        return rows;
+      };
+      return {
+        err: document.getElementById("error")?.textContent?.trim() ?? "",
+        inlineSlot: Boolean(root?.querySelector(".ed-viz-slot")),
+        inlineRows: paintedRows(inlineCv),
+        stageRows: paintedRows(stageCv),
+      };
+    });
+    check(
+      "fscope() backdrop and _fscope() inline both paint live frequency curve pixels",
+      fscopeCheck.err === "" &&
+        fscopeCheck.inlineSlot &&
+        fscopeCheck.inlineRows >= 6 &&
+        fscopeCheck.stageRows >= 12,
+      JSON.stringify(fscopeCheck),
+    );
+
+    // 3. Rewind Update (Ctrl+Shift+S / #rewind) resets cycle back near 0 while playing
+    await page.waitForTimeout(1200);
+    const beforeRewindCycle = await page.evaluate(() => {
+      const m = /cycle\s+([0-9.]+)/.exec(document.getElementById("tempo")?.textContent ?? "");
+      return m ? Number(m[1]) : -1;
+    });
+    await page.locator("#rewind").click();
+    await page.waitForTimeout(260);
+    const afterRewindCycle = await page.evaluate(() => {
+      const m = /cycle\s+([0-9.]+)/.exec(document.getElementById("tempo")?.textContent ?? "");
+      return m ? Number(m[1]) : -1;
+    });
+    check(
+      "Rewind Update resets running playback cycle back to ~0",
+      beforeRewindCycle >= 1.2 &&
+        afterRewindCycle >= 0 &&
+        afterRewindCycle < beforeRewindCycle - 0.5,
+      `before=${beforeRewindCycle} after=${afterRewindCycle}`,
+    );
+
+    // 4. Auto-evaluate does NOT flash editor (while manual eval DOES flash)
+    await page.evaluate(() => {
+      const raw = localStorage.getItem("rustel.prefs.v1");
+      const p = raw ? JSON.parse(raw) : {};
+      p.autoEvaluate = true;
+      p.typingPauseMs = 150;
+      p.evalAnim = "flash";
+      localStorage.setItem("rustel.prefs.v1", JSON.stringify(p));
+    });
+    // Enable via Settings UI so in-memory prefs update cleanly
+    await page.locator('[data-rail="settings"]').click();
+    await page.waitForTimeout(200);
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll(".set-row")];
+      const row = rows.find((r) => r.textContent?.includes("Auto-evaluate while typing"));
+      const btn = row?.querySelector<HTMLButtonElement>("button");
+      if (btn && btn.textContent?.trim() === "off") btn.click();
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+
+    // Watch editor shadow root for any .ef-* class during auto-eval
+    await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const frame = root?.querySelector(".ed-root");
+      (window as unknown as { __flashed: boolean }).__flashed = false;
+      if (frame) {
+        const obs = new MutationObserver(() => {
+          if (/\bef-(flash|sweep|pulse|bar)\b/.test(frame.className)) {
+            (window as unknown as { __flashed: boolean }).__flashed = true;
+          }
+        });
+        obs.observe(frame, { attributes: true, attributeFilter: ["class"] });
+        (window as unknown as { __obs: MutationObserver }).__obs = obs;
+      }
+    });
+    await setEditorText(page, 'setcps(1)\nnote("d3 f3 a3 d4").s("sawtooth").gain(0.0001)');
+    await page.waitForTimeout(900);
+    const autoEvalCheck = await page.evaluate(() => ({
+      flashed: (window as unknown as { __flashed: boolean }).__flashed,
+      dirty: document.querySelectorAll(".is-dirty").length,
+    }));
+    check(
+      "auto-evaluate updates silently without flashing editor or dirty highlight",
+      !autoEvalCheck.flashed && autoEvalCheck.dirty === 0,
+      JSON.stringify(autoEvalCheck),
+    );
+
+    // Manual eval SHOULD still flash
+    await page.locator("#play").click();
+    await page.waitForTimeout(150);
+    const manualFlashed = await page.evaluate(
+      () => (window as unknown as { __flashed: boolean }).__flashed,
+    );
+    check("manual Play/Eval still triggers eval flash", manualFlashed);
+
+    await page.locator("#stop").click();
+    check("zero uncaught page errors", pageErrors.length === 0, pageErrors.join("; "));
+  } finally {
+    await browser.close();
+  }
+  return checks;
+}
+
+async function main(): Promise<void> {
+  const pw = await loadPlaywright();
+  const s = await serve({
+    app: { host: "127.0.0.1", port: 0, root: resolve("dist/app") },
+    engine: { host: "localhost", port: 0, root: resolve("dist/engine") },
+  });
+  try {
+    await bundle({ outDir: "dist", appOrigin: s.appOrigin, engineOrigin: s.engineOrigin });
+    const profiles: { id: string; engine: "webkit" | "chromium"; device: string }[] = [
+      { id: "iphone15-webkit", engine: "webkit", device: "iPhone 15" },
+      { id: "iphonese-webkit", engine: "webkit", device: "iPhone SE" },
+      { id: "iphone15-landscape-webkit", engine: "webkit", device: "iPhone 15 landscape" },
+      { id: "pixel7-chromium", engine: "chromium", device: "Pixel 7" },
+    ];
+
+    let failed = 0;
+    for (const p of profiles) {
+      if (filter && !p.id.toLowerCase().includes(filter)) continue;
+      console.log(`\n== ${p.id} (${p.device}) ==`);
+      const results = await runMobileProfile(pw, s.appOrigin, p);
+      for (const r of results) {
+        const mark = r.ok ? "PASS" : "FAIL";
+        console.log(`  [${mark}] ${r.name}${r.detail ? ` (${r.detail})` : ""}`);
+        if (!r.ok) failed += 1;
+      }
+    }
+
+    if (!filter || "desktop".includes(filter)) {
+      console.log("\n== desktop-chromium (1280x800) ==");
+      const results = await runDesktopParity(pw, s.appOrigin);
+      for (const r of results) {
+        const mark = r.ok ? "PASS" : "FAIL";
+        console.log(`  [${mark}] ${r.name}${r.detail ? ` (${r.detail})` : ""}`);
+        if (!r.ok) failed += 1;
+      }
+    }
+
+    if (failed > 0) {
+      console.error(`\nmobile-test FAILED: ${failed} check(s) failed`);
+      process.exitCode = 1;
+    } else {
+      console.log("\nmobile-test PASSED");
+    }
+  } finally {
+    await s.close();
+  }
+}
+
+await main();

@@ -86,6 +86,7 @@ const footerEl = el("studio-footer");
 
 const playBtn = el<HTMLButtonElement>("play");
 const stopBtn = el<HTMLButtonElement>("stop");
+const rewindBtn = el<HTMLButtonElement>("rewind");
 const vimToggleBtn = el<HTMLButtonElement>("vim-toggle");
 
 const stateDot = el("state-dot");
@@ -583,6 +584,7 @@ function buildMenuState(): MenuState {
     zen: zenMode.get(),
     masterMuted: masterDock.isMuted(),
     sceneCount: set.scenes.length,
+    sceneRewinds: Boolean(activeScene().rewind),
     hasError: errorText.get() !== "",
   };
 }
@@ -987,23 +989,17 @@ async function initWorkstation(): Promise<void> {
         parent: wrap,
         text: scene.text,
         label: scene.name,
-        onPlay() {
+        onPlay(rewind) {
           set.activeId = scene.id;
-          sendScore();
+          sendScore(rewind);
         },
         onStop: stopScore,
         onChange(text) {
           clearStaleHash();
           set.activeId = scene.id;
-          const wasDirty = scene.text !== scene.savedText;
-          scene.text = text;
-          setDirty = true;
-          if (scene.id === primarySceneId && editor && editor.text() !== text) {
-            editor.setText(text);
-          }
-          if (wasDirty !== (scene.text !== scene.savedText)) {
-            workstationInstance?.refreshLabels();
-          }
+          const flipped = setSceneText(scene, text);
+          if (scene.id === primarySceneId && editor && editor.text() !== text) editor.setText(text);
+          if (flipped) workstationInstance?.refreshLabels();
           scheduleAutoSave();
           scheduleAutoEval(scene.id);
         },
@@ -1063,6 +1059,14 @@ async function openSheet(sheet: SheetId, focusField?: "theme"): Promise<void> {
 }
 
 // ── Multi-Scene Tab Strip ────────────────────────────────────────────────────
+
+const setSceneText = (s: SceneItem, text: string): boolean => {
+  const was = s.text !== s.savedText;
+  s.text = text;
+  if (prefs.autoSave) s.savedText = text;
+  setDirty = true;
+  return was !== (s.text !== s.savedText);
+};
 
 function renderSceneTabs(structural = false): void {
   const cur = activeScene();
@@ -1343,12 +1347,12 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       break;
     }
     case "sampleStatus":
-      if (data.state === "ready") {
-        appendLog(`Sample ready: ${data.sound}:${data.variant}`);
-      } else if (data.state === "failed") {
-        appendLog(`Sample failed: ${data.sound}:${data.variant} (${data.detail ?? "error"})`, true);
-      } else if (data.state === "evicted") {
-        appendLog(`Sample evicted (LRU cap): ${data.sound}:${data.variant}`);
+      if (data.state === "ready" || data.state === "failed" || data.state === "evicted") {
+        const extra = data.state === "failed" ? ` (${data.detail ?? "error"})` : "";
+        appendLog(
+          `Sample ${data.state}: ${data.sound}:${data.variant}${extra}`,
+          data.state === "failed",
+        );
       }
       break;
     case "sampleWaveform":
@@ -1474,7 +1478,7 @@ function scheduleAutoEval(ownerId: number): void {
     autoEvalTimer = undefined;
     if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
     const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
-    if (text !== undefined) show(evaluate(text, ownerId), text, ownerId);
+    if (text !== undefined) show(evaluate(text, ownerId, false), text, ownerId);
   }, prefs.typingPauseMs);
 }
 
@@ -1493,6 +1497,7 @@ async function runScore(
   type: "set" | "play",
   text: string,
   targetId = set.activeId,
+  flash = true,
 ): Promise<number> {
   clearAutoEval();
   const seq = ++evalSeq;
@@ -1516,15 +1521,15 @@ async function runScore(
     pushMixerToEngine();
   }
   renderSceneTabs();
-  if (prefs.evalAnim !== "off") editorForScene(cur.id)?.flashEval(prefs.evalAnim);
+  if (flash && prefs.evalAnim !== "off") editorForScene(cur.id)?.flashEval(prefs.evalAnim);
   syncShareHash(text);
   scheduleLint(0);
   syncVisualConfig();
   return gen;
 }
 
-const evaluate = (text: string, targetId = set.activeId): Promise<number> =>
-  runScore("set", text, targetId);
+const evaluate = (text: string, targetId = set.activeId, flash = true): Promise<number> =>
+  runScore("set", text, targetId, flash);
 
 async function play(text: string, targetId = set.activeId): Promise<void> {
   primeAudioSession();
@@ -1598,12 +1603,13 @@ function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Prom
   return task;
 }
 
-function sendScore(): void {
+function sendScore(rewind = false): void {
   const targetId = set.activeId;
   const ed = activeEditor() ?? theEditor();
   const text = ed.text();
+  const shouldRewind = rewind || Boolean(sceneById(targetId)?.rewind);
   const task: Promise<unknown> =
-    phase.get() === "playing" ? evaluate(text, targetId) : play(text, targetId);
+    phase.get() === "playing" && !shouldRewind ? evaluate(text, targetId) : play(text, targetId);
   show(task, text, targetId);
 }
 
@@ -1721,10 +1727,10 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
     syncVisualConfig();
   }
   if (hasAny("spectrumStyle", "scopeSamples")) {
-    visualsInstance?.setSpectrumStyle(prefs.spectrumStyle);
-    visualsInstance?.setScopeSamples(prefs.scopeSamples);
-    inlineVizInstance?.setSpectrumStyle(prefs.spectrumStyle);
-    inlineVizInstance?.setScopeSamples(prefs.scopeSamples);
+    for (const v of [visualsInstance, inlineVizInstance]) {
+      v?.setSpectrumStyle(prefs.spectrumStyle);
+      v?.setScopeSamples(prefs.scopeSamples);
+    }
     toolsInstance?.syncVisualPrefs(prefs.spectrumStyle, prefs.scopeSamples);
   }
   if (patch.masterMuted !== undefined && masterDock.isMuted() !== prefs.masterMuted) {
@@ -1765,6 +1771,25 @@ function setZen(on: boolean): void {
   syncVizVisibility();
 }
 
+const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
+  "view:linenumbers": "lineNumbers",
+  "view:minimap": "minimap",
+  "view:wordwrap": "wordWrap",
+  "opt:intellisense": "intellisense",
+  "opt:limiter": "limiterOn",
+  "chrome:header": "showHeader",
+  "chrome:footer": "showFooter",
+  "chrome:scope": "showScope",
+};
+
+const SHEET_ACTIONS: Record<string, SheetId> = {
+  "scene:rename": "rename",
+  "transport:export-wav": "export",
+  "opt:settings": "settings",
+  "help:keys": "help",
+  "help:about": "about",
+};
+
 const ACTIONS: Record<string, () => void> = {
   "file:import-score": () => pickScore.click(),
   "file:import-midi": () => pickMidi.click(),
@@ -1795,35 +1820,30 @@ const ACTIONS: Record<string, () => void> = {
   "edit:jump-error": jumpToError,
   "scene:new": () => createScene(),
   "scene:duplicate": duplicateScene,
-  "scene:rename": () => void openSheet("rename"),
   "scene:close": () => closeScene(set.activeId),
   "scene:prev": () => stepScene(-1),
   "scene:next": () => stepScene(1),
-  "transport:play": sendScore,
+  "scene:rewind": () => {
+    const cur = activeScene();
+    cur.rewind = !cur.rewind;
+    setDirty = !saveStoredSet(set);
+    renderSceneTabs();
+    showToast(`Rewind on play ${cur.rewind ? "on" : "off"}`);
+  },
+  "transport:play": () => sendScore(false),
+  "transport:rewind": () => sendScore(true),
   "transport:stop": stopScore,
-  "transport:export-wav": () => void openSheet("export"),
   "master:up": () => masterDock.nudgeDb(1),
   "master:down": () => masterDock.nudgeDb(-1),
   "master:reset": () => masterDock.setGain(1.0, true),
   "master:mute": () => updatePrefs({ masterMuted: !masterDock.isMuted() }),
   "view:piano": () => void ensureTools().then((t) => t.togglePianoMode()),
-  "view:linenumbers": () => flipPref("lineNumbers"),
-  "view:minimap": () => flipPref("minimap"),
-  "view:wordwrap": () => flipPref("wordWrap"),
   "view:zen": () => setZen(!zenMode.get()),
-  "opt:settings": () => void openSheet("settings"),
   "opt:themes": () => void openSheet("settings", "theme"),
-  "opt:intellisense": () => flipPref("intellisense"),
-  "opt:limiter": () => flipPref("limiterOn"),
   "opt:vim": () => {
     flipPref("vim");
     editor?.focus();
   },
-  "chrome:header": () => flipPref("showHeader"),
-  "chrome:footer": () => flipPref("showFooter"),
-  "chrome:scope": () => flipPref("showScope"),
-  "help:keys": () => void openSheet("help"),
-  "help:about": () => void openSheet("about"),
   "side:docs": () => void toggleDocs(),
   "side:toggle": () =>
     void setSide((toolsInstance?.getSidePanel() ?? "closed") === "closed" ? "reference" : "closed"),
@@ -1836,22 +1856,16 @@ const ACTIONS: Record<string, () => void> = {
 };
 
 function handleAction(action: string): void {
-  if (action in ACTIONS) {
-    ACTIONS[action]();
-  } else if (action.startsWith("theme:")) {
-    commitTheme(action.slice(6) as ThemeId);
-  } else if (action.startsWith("viz:")) {
+  if (action in ACTIONS) ACTIONS[action]();
+  else if (action in FLIP_ACTIONS) flipPref(FLIP_ACTIONS[action]);
+  else if (action in SHEET_ACTIONS) void openSheet(SHEET_ACTIONS[action]);
+  else if (action.startsWith("theme:")) commitTheme(action.slice(6) as ThemeId);
+  else if (action.startsWith("viz:")) {
     const mode = action.slice(4);
-    if (mode === "backdrop") {
-      flipPref("vizBackdrop");
-    } else {
-      setVizMode(mode as VisualMode);
-    }
-  } else if (action.startsWith("side:")) {
-    void setSide(action.slice(5) as SidePanelId);
-  } else if (action.startsWith("panel:")) {
-    void setBottom(action.slice(6) as BottomPanelId);
-  }
+    if (mode === "backdrop") flipPref("vizBackdrop");
+    else setVizMode(mode as VisualMode);
+  } else if (action.startsWith("side:")) void setSide(action.slice(5) as SidePanelId);
+  else if (action.startsWith("panel:")) void setBottom(action.slice(6) as BottomPanelId);
 }
 
 // Lazy menu-bar hydration on first click/tap (0 first-load bytes for dropdown menus!)
@@ -1867,7 +1881,8 @@ menuBarEl.addEventListener("pointerdown", (e) => {
 // ── UI Wire-Up & Global Shortcuts ────────────────────────────────────────────
 
 for (const [node, fn] of [
-  [playBtn, sendScore],
+  [playBtn, () => sendScore(false)],
+  [rewindBtn, () => sendScore(true)],
   [stopBtn, stopScore],
   [vimToggleBtn, () => handleAction("opt:vim")],
   [problemBadge, jumpToError],
@@ -1915,10 +1930,12 @@ for (const [act, keys] of Object.entries({
   "scene:close": "M+w A+w",
   "scene:prev": "F6 M+[ A+[",
   "scene:next": "F7 M+] A+]",
+  "scene:rewind": "MS+u S+F7",
   "edit:jump-error": "S+F3 F8",
   "edit:comment": "M+/ M+7",
   "edit:find": "M+f MS+f MS+y",
-  "transport:play": "M+Enter A+Enter M+s MS+s",
+  "transport:play": "M+Enter A+Enter M+s",
+  "transport:rewind": "MS+Enter AS+Enter MS+s S+F5",
   "transport:stop": "M+. A+. M+g",
   "transport:export-wav": "MS+x S+F12",
   "master:up": "MS+ArrowUp M+F12",
@@ -2013,46 +2030,38 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
-function isExternalFileDrag(e: DragEvent): boolean {
-  const types = e.dataTransfer?.types;
-  if (!types) return false;
-  if (types.includes("application/x-rustel-tab") || types.includes("application/x-rustel-insert")) {
-    return false;
-  }
-  return types.includes("Files");
-}
+const isExternalFileDrag = (e: DragEvent): boolean => {
+  const t = e.dataTransfer?.types;
+  return Boolean(
+    t?.includes("Files") &&
+      !t.includes("application/x-rustel-tab") &&
+      !t.includes("application/x-rustel-insert"),
+  );
+};
 
 let dragDepth = 0;
-window.addEventListener("dragenter", (e) => {
-  if (!isExternalFileDrag(e)) return;
-  e.preventDefault();
-  dragDepth += 1;
-  dropBanner.hidden = false;
-});
-window.addEventListener("dragover", (e) => {
-  if (!isExternalFileDrag(e)) return;
-  e.preventDefault();
-});
-window.addEventListener("dragleave", (e) => {
-  if (!isExternalFileDrag(e)) return;
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dropBanner.hidden = true;
-});
-for (const ev of ["dragend", "blur"]) {
-  window.addEventListener(ev, () => {
-    dragDepth = 0;
-    dropBanner.hidden = true;
-  });
-}
-window.addEventListener("drop", (e) => {
-  if (!isExternalFileDrag(e)) return;
-  e.preventDefault();
+const resetDrag = () => {
   dragDepth = 0;
   dropBanner.hidden = true;
-  if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-    void ingestFiles(e.dataTransfer.files);
-  }
-});
+};
+for (const ev of ["dragenter", "dragover", "dragleave", "drop"] as const) {
+  window.addEventListener(ev, (e) => {
+    if (!isExternalFileDrag(e)) return;
+    if (ev !== "dragleave") e.preventDefault();
+    if (ev === "dragenter") {
+      dragDepth += 1;
+      dropBanner.hidden = false;
+    } else if (ev === "dragleave") {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropBanner.hidden = true;
+    } else if (ev === "drop") {
+      resetDrag();
+      if (e.dataTransfer?.files?.length) void ingestFiles(e.dataTransfer.files);
+    }
+  });
+}
+window.addEventListener("dragend", resetDrag);
+window.addEventListener("blur", resetDrag);
 
 // ── Boot Editor ──────────────────────────────────────────────────────────────
 
@@ -2093,20 +2102,16 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     parent: editorHost,
     text: initialText,
     label: el("score-label").textContent ?? "Score",
-    onPlay() {
+    onPlay(rewind) {
       set.activeId = primarySceneId;
-      sendScore();
+      sendScore(rewind);
     },
     onStop: stopScore,
     onChange(text) {
       clearStaleHash();
       const owner = sceneById(primarySceneId) ?? activeScene();
       if (!inlineSlidersInstance?.isRewriting()) set.activeId = owner.id;
-      const wasDirty = owner.text !== owner.savedText;
-      owner.text = text;
-      setDirty = true;
-      const isDirty = owner.text !== owner.savedText;
-      if (wasDirty !== isDirty) renderSceneTabs();
+      if (setSceneText(owner, text)) renderSceneTabs();
       toolsInstance?.onEditorChanged();
       scheduleLint();
       scheduleAutoSave();
@@ -2164,51 +2169,29 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
         savePrefs(prefs);
       }
     },
-    onCommand(cmd) {
-      const [verb, arg] = cmd.split(/\s+/);
-      if ((verb === "bpm" || verb === "cps") && arg && Number(arg) > 0) {
-        const cps = verb === "bpm" ? Number(arg) / 240 : Number(arg);
-        const lit = verb === "bpm" ? cps.toFixed(4) : String(cps);
-        currentCps.set(cps);
-        clearStaleHash();
-        const cur = created.text();
-        const m = /setcp[sm]\([^)]*\)/.exec(cur);
-        if (m) created.replaceSlice(m.index, m.index + m[0].length, `setcps(${lit})`);
-        else created.replaceSlice(0, 0, `setcps(${lit})\n`);
-        sendScore();
-        return `${verb} ${arg}`;
-      }
-      if (verb === "theme" && arg && toolsInstance?.resolveCommandArg("theme", arg)) {
-        commitTheme(arg as ThemeId);
-        return `theme ${arg}`;
-      }
-      if (verb === "viz" && arg && toolsInstance?.resolveCommandArg("viz", arg)) {
-        setVizMode(arg as VisualMode);
-        return `viz ${arg}`;
-      }
-      if (verb === "zen") {
-        handleAction("view:zen");
-        return "zen";
-      }
-      if (verb === "w" || verb === "write") {
-        const cur = activeScene();
-        cur.text = created.text();
-        cur.savedText = cur.text;
-        syncSceneNameFromTitle(cur);
-        saveStoredSet(set);
-        renderSceneTabs();
-        return `saved "${cur.name}"`;
-      }
-      if (verb === "share") {
-        void copyShareLink(arg === "md" || arg === "discord");
-        return "sharing...";
-      }
-      if (verb === "export" || verb === "wav") {
-        void exportWav(arg ? Math.max(1, Math.min(120, Number(arg) || 8)) : 8);
-        return "exporting wav...";
-      }
-      return null;
-    },
+    onCommand: (cmd) =>
+      toolsInstance?.runExCommand(cmd, {
+        text: () => created.text(),
+        replaceSlice: (f, t, ins) => created.replaceSlice(f, t, ins),
+        setCps: (cps) => {
+          currentCps.set(cps);
+          clearStaleHash();
+        },
+        play: () => sendScore(false),
+        commitTheme,
+        setViz: setVizMode,
+        toggleZen: () => handleAction("view:zen"),
+        saveScene: () => {
+          const cur = activeScene();
+          cur.text = cur.savedText = created.text();
+          syncSceneNameFromTitle(cur);
+          saveStoredSet(set);
+          renderSceneTabs();
+          return cur.name;
+        },
+        share: (md) => void copyShareLink(md),
+        exportWav: (secs) => void exportWav(secs),
+      }) ?? null,
   });
   editorHost.replaceChildren();
   editor = created;
@@ -2222,9 +2205,8 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   await initWorkstation().catch(() => {
     sceneRow.hidden = false;
   });
-  if (toolsCssPromise !== undefined) {
-    await Promise.race([toolsCssPromise, new Promise((r) => setTimeout(r, 400))]);
-  }
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  if (toolsCssPromise !== undefined) await Promise.race([toolsCssPromise, wait(400)]);
   if (toolsPromise !== null) {
     await toolsPromise.catch(() => {});
     await Promise.resolve();
@@ -2232,10 +2214,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   renderSceneTabs();
   refreshAllThemeConsumers();
   phase.set("ready");
-  await Promise.race([
-    new Promise((r) => requestAnimationFrame(r)),
-    new Promise((r) => setTimeout(r, 50)),
-  ]);
+  await Promise.race([new Promise((r) => requestAnimationFrame(r)), wait(50)]);
   clearTimeout(bootFallback);
   appRoot.classList.remove("is-booting");
   appRoot.classList.add("is-revealed");
@@ -2334,6 +2313,7 @@ effect(() => {
   const p = phase.get();
   const unavailable = p === "booting" || p === "broken";
   playBtn.disabled = unavailable;
+  rewindBtn.disabled = unavailable;
   stopBtn.disabled = unavailable || p !== "playing";
   playTag.textContent = p === "playing" ? "▶ eval" : "▶ play";
   stateWord.className = p === "playing" ? "state-word playing" : "state-word";

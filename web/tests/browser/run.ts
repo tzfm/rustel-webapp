@@ -889,15 +889,15 @@ async function scores(result: Result): Promise<void> {
   const tabLabels = () =>
     [...document.querySelectorAll(".pane-tab-label")].map((e) => e.textContent ?? "");
 
-  // 1. Auto-save marks dirty immediately and flushes savedText to localStorage within 250ms.
+  // 1. Auto-save persists edits to localStorage within 250ms without flickering the dirty highlight.
   const saveProbe = 'setcps(0.5)\nnote("c3 e3").s("sawtooth")';
   setEd(saveProbe);
-  const dirtyShown = (document.getElementById("hud-scene")?.textContent ?? "").includes("●");
+  const noDirtyFlicker = !(document.getElementById("hud-scene")?.textContent ?? "").includes("●");
   await sleep(260);
   const stored1 = readStoredScenes();
   const dirtyCleared = !(document.getElementById("hud-scene")?.textContent ?? "").includes("●");
   const autoSavePersists =
-    dirtyShown &&
+    noDirtyFlicker &&
     dirtyCleared &&
     stored1?.scenes[0]?.text === saveProbe &&
     stored1?.scenes[0]?.savedText === saveProbe;

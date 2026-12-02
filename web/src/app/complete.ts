@@ -79,6 +79,7 @@ const DOT_DEFAULTS: readonly string[] = [
   "crush",
   "color",
   "_scope",
+  "_fscope",
   "_punchcard",
   "_pianoroll",
   "_spectrum",

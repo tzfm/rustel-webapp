@@ -59,7 +59,7 @@ export interface EditorOptions {
   parent: HTMLElement;
   text: string;
   label: string;
-  onPlay(): void;
+  onPlay(rewind?: boolean): void;
   onStop(): void;
   onChange?(text: string): void;
   onEdit?(from: number, to: number, insertLen: number): void;
@@ -260,8 +260,9 @@ const SHEET_CSS = `:host{display:block;position:relative}
 .ed-bar.ed-bar-open{display:flex}
 .ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}
 .ed-vim-badge{font-weight:700;color:var(--editor-fg)}
-.ed-ac{z-index:10;max-height:13rem;min-width:13rem;max-width:24rem;overflow:auto;background:var(--surface,var(--editor-gutter-bg));border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}
+.ed-ac{z-index:10;max-height:13rem;min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;background:var(--surface,var(--editor-gutter-bg));border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}
 .ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}
+.ed-touch .ed-ac-item{padding:7px 10px}
 .ed-ac-item.ed-ac-sel{background:var(--focus);color:var(--accent-fg,#fff)}
 .ed-ac-detail{font-size:.72rem;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:13rem}
 .ed-ac-item.ed-ac-sel .ed-ac-detail{opacity:.92}`;
@@ -2200,9 +2201,11 @@ export function createEditor(options: EditorOptions): Editor {
     acPrefixEnd = provided.replaceTo;
     acMatches = [...provided.items];
     acIndex = 0;
-    const [x, y] = placeFloat(acPrefixStart, 240, clamp(acMatches.length * 24 + 8, 32, 208), false);
-    acStyle.cssText = `left:${x}px;top:${y}px`;
     renderAutocomplete();
+    const acW = acEl.offsetWidth || 240;
+    const acH = Math.min(acEl.offsetHeight || acMatches.length * 24 + 8, 208);
+    const [x, y] = placeFloat(acPrefixStart, acW, acH, false);
+    acStyle.cssText = `left:${x}px;top:${y}px`;
   }
 
   function renderAutocomplete(): void {
@@ -2367,7 +2370,7 @@ export function createEditor(options: EditorOptions): Editor {
     const code = event.code;
     if ((mod || alt) && key === "Enter") {
       event.preventDefault();
-      options.onPlay();
+      options.onPlay(shift);
       return;
     }
     if ((mod || alt) && (key === "." || code === "Period")) {

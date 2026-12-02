@@ -1,4 +1,4 @@
-// Inline code-editor visual widget renderer for Strudel `_scope`, `_tscope`,
+// Inline code-editor visual widget renderer for Strudel `_scope`, `_tscope`, `_fscope`,
 // `_pianoroll`, `_punchcard`, `_spectrum`, `_spiral`, `_pitchwheel`, `_wordfall`.
 //
 // Zero first-load bytes (lazy loaded alongside studio-tools) and zero inline styles:
@@ -14,6 +14,7 @@ import { computeLogSpectrum, hasVisualSlot, LOG_SPEC_BINS } from "./visuals.ts";
 export type InlineVizKind =
   | "scope"
   | "tscope"
+  | "fscope"
   | "spectrum"
   | "pianoroll"
   | "punchcard"
@@ -32,6 +33,7 @@ export interface InlineWidgetEntry {
   scale: number;
   fit: boolean;
   pos: number;
+  hasPos?: boolean;
   align: boolean;
   trigger: number;
   log: boolean;
@@ -43,6 +45,7 @@ export interface InlineWidgetEntry {
 const VISUAL_KIND_MAP: Record<string, InlineVizKind> = {
   scope: "scope",
   tscope: "tscope",
+  fscope: "fscope",
   spectrum: "spectrum",
   pianoroll: "pianoroll",
   punchcard: "punchcard",
@@ -74,7 +77,7 @@ function classifyVisualWidget(
   };
 }
 
-const AUDIO_KINDS = new Set<InlineVizKind>(["scope", "tscope", "spectrum"]);
+const AUDIO_KINDS = new Set<InlineVizKind>(["scope", "tscope", "fscope", "spectrum"]);
 const COMPACT_HEAD = 512;
 const PC_COS = new Float32Array(12);
 const PC_SIN = new Float32Array(12);
@@ -236,6 +239,7 @@ interface ParsedWidgetOpts {
   scale: number;
   fit: boolean;
   pos: number;
+  hasPos: boolean;
   align: boolean;
   trigger: number;
   log: boolean;
@@ -259,13 +263,31 @@ function parseBool(v: unknown): boolean | undefined {
   return undefined;
 }
 
+function parseLooseObject(src: string): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  const re = /([A-Za-z_$][\w$]*)\s*:\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?|true|false))/g;
+  let m: RegExpExecArray | null = re.exec(src);
+  let found = false;
+  while (m !== null) {
+    found = true;
+    const key = m[1];
+    if (m[2] !== undefined) out[key] = m[2];
+    else if (m[3] !== undefined) out[key] = m[3];
+    else if (m[4] === "true") out[key] = true;
+    else if (m[4] === "false") out[key] = false;
+    else out[key] = Number(m[4]);
+    m = re.exec(src);
+  }
+  return found ? out : null;
+}
+
 function parseWidgetOptions(raw: unknown): ParsedWidgetOpts {
   let obj: Record<string, unknown> | null = null;
   if (typeof raw === "string" && raw.trim().startsWith("{")) {
     try {
       obj = JSON.parse(raw) as Record<string, unknown>;
     } catch {
-      obj = null;
+      obj = parseLooseObject(raw);
     }
   } else if (raw !== null && typeof raw === "object") {
     obj = raw as Record<string, unknown>;
@@ -284,6 +306,7 @@ function parseWidgetOptions(raw: unknown): ParsedWidgetOpts {
     scale: Math.max(0.01, Math.min(8.0, rawScale ?? 1.0)),
     fit: fitOpt ?? rawScale === undefined,
     pos: Math.max(0.0, Math.min(1.0, posRaw ?? 0.5)),
+    hasPos: posRaw !== undefined,
     align: alignOpt ?? true,
     trigger: Math.max(-1.0, Math.min(1.0, trigRaw ?? 0.0)),
     log: logOpt ?? false,
@@ -439,6 +462,7 @@ export class InlineVizManager {
         scale: opts.scale,
         fit: opts.fit,
         pos: opts.pos,
+        hasPos: opts.hasPos,
         align: opts.align,
         trigger: opts.trigger,
         log: opts.log,
@@ -526,10 +550,10 @@ export class InlineVizManager {
         !commented &&
         w.endOffset > w.startOffset &&
         (!overlaps ||
-          /\.?\s*_?(?:scope|tscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)\s*\([^)]*\)\s*$/.test(
+          /\.?\s*_?(?:scope|tscope|fscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)\s*\([^)]*\)\s*$/.test(
             callSlice,
           ) ||
-          /all\s*\(\s*(?:scope|tscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)/.test(
+          /all\s*\(\s*(?:scope|tscope|fscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)/.test(
             callSlice,
           ));
       if (!intact) {
@@ -1010,6 +1034,9 @@ export class InlineVizManager {
       case "tscope":
         this.drawMiniScope(ctx, ix, iy, iw, ih, tap, accent, entry, fullStage);
         break;
+      case "fscope":
+        this.drawMiniFscope(ctx, ix, iy, iw, ih, tap, accent, entry, fullStage);
+        break;
       case "spectrum":
         this.drawMiniSpectrum(ctx, ix, iy, iw, ih, tap, accent, entry.id);
         break;
@@ -1173,6 +1200,80 @@ export class InlineVizManager {
       else ctx.lineTo(px, py);
     }
     ctx.stroke();
+  }
+
+  /** Frequency-domain oscilloscope curve for `.fscope()` and `._fscope()` (Strudel parity). */
+  private drawMiniFscope(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    tap: Float32Array | undefined,
+    accent: string,
+    entry: InlineWidgetEntry,
+    fullStage = false,
+  ): void {
+    const baseY = entry.hasPos ? y + h * entry.pos : y + h - 2;
+    const maxRise = Math.max(8, baseY - y - 2);
+    if (fullStage) {
+      ctx.strokeStyle = this.theme.rule;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, baseY);
+      ctx.lineTo(x + w, baseY);
+      ctx.stroke();
+    }
+    if (!tap || tap.length < 64) {
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = fullStage ? Math.max(2, entry.thickness) : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, baseY);
+      ctx.lineTo(x + w, baseY);
+      ctx.stroke();
+      return;
+    }
+    if (this.specCacheTick !== this.frameTick || this.specCacheTap !== tap) {
+      if (!computeLogSpectrum(tap, this.specScratch, 0)) return;
+      this.specCacheTick = this.frameTick;
+      this.specCacheTap = tap;
+    }
+    const bins = this.specScratch;
+    let hold = this.specHolds.get(entry.id);
+    if (hold === undefined) {
+      hold = new Float32Array(LOG_SPEC_BINS);
+      this.specHolds.set(entry.id, hold);
+    }
+    const scale = entry.scale;
+    const stepX = w / (LOG_SPEC_BINS - 1);
+    ctx.beginPath();
+    for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
+      const db = bins[b];
+      const prev = hold[b] * 0.86;
+      const val = db > prev ? db : prev;
+      hold[b] = val;
+      const amp = Math.min(1, val * scale);
+      const px = x + b * stepX;
+      const py = baseY - amp * maxRise;
+      if (b === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = fullStage ? 0.92 : 0.96;
+    ctx.lineWidth = fullStage ? Math.max(2.2, entry.thickness * 1.15) : entry.thickness;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // Subtle translucent area fill under the frequency curve for crisp readability.
+    ctx.lineTo(x + w, baseY);
+    ctx.lineTo(x, baseY);
+    ctx.closePath();
+    ctx.fillStyle = colorWithAlpha(accent, fullStage ? 0.14 : 0.22);
+    ctx.globalAlpha = 1;
+    ctx.fill();
   }
 
   private drawMiniSpectrum(

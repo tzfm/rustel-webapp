@@ -1445,4 +1445,109 @@ describe("SampleManager waveform preview", () => {
     assert.equal(clears.get("w0"), 2, "clear() should wipe w0 canvas");
     assert.equal(clears.get("w1"), 2, "clear() should wipe w1 canvas");
   });
+
+  test("fscope() backdrop and _fscope() inline parse loose options, arm audio tap, and paint FFT curve", () => {
+    const mgr = new InlineVizManager();
+    const src = 's("sawtooth").fscope({ color: "cyan", scale: 1.5 })._fscope()';
+    const c0 = src.indexOf(".fscope(");
+    const c1 = src.indexOf("._fscope()");
+    mgr.setWidgets(
+      [
+        {
+          id: "fs-stage",
+          widget_type: "fscope",
+          from: 0,
+          to: c1,
+          call_from: c0,
+          call_to: c1,
+          index: 0,
+          visual_slot: 0,
+          value: null,
+          min: null,
+          max: null,
+          step: null,
+          label: null,
+          options: '{ color: "#ff44aa", scale: 1.5 }' as unknown as Record<string, unknown>,
+        },
+        {
+          id: "fs-inline",
+          widget_type: "_fscope",
+          from: 0,
+          to: src.length,
+          call_from: c1,
+          call_to: src.length,
+          index: 1,
+          visual_slot: 1,
+          value: null,
+          min: null,
+          max: null,
+          step: null,
+          label: null,
+          options: null,
+        },
+      ],
+      src,
+    );
+    assert.equal(mgr.hasStageWidgets(), true);
+    assert.equal(mgr.getBlockWidgets().length, 1);
+    const mask = mgr.audioMask();
+    assert.equal(mask.needsTap, true);
+    assert.equal(mask.maskLo & 0b11, 0b11);
+
+    const tap = new Float32Array(256);
+    for (let i = 0; i < tap.length; i += 1)
+      tap[i] = Math.sin((i / tap.length) * Math.PI * 16) * 0.7;
+    mgr.updateFrame(48_000, 48_000, tap);
+
+    let strokes = 0;
+    let fills = 0;
+    let lastStrokeStyle = "";
+    const mkCv = (): HTMLCanvasElement =>
+      ({
+        clientWidth: 320,
+        clientHeight: 80,
+        width: 320,
+        height: 80,
+        getContext: () => ({
+          fillStyle: "",
+          get strokeStyle() {
+            return lastStrokeStyle;
+          },
+          set strokeStyle(v: string) {
+            lastStrokeStyle = v;
+          },
+          lineWidth: 1,
+          lineJoin: "miter",
+          lineCap: "butt",
+          globalAlpha: 1,
+          setTransform() {},
+          clearRect() {},
+          save() {},
+          restore() {},
+          beginPath() {},
+          closePath() {},
+          moveTo() {},
+          lineTo() {},
+          fill() {
+            fills += 1;
+          },
+          stroke() {
+            strokes += 1;
+          },
+        }),
+      }) as unknown as HTMLCanvasElement;
+
+    mgr.paintStage(mkCv());
+    assert.equal(
+      lastStrokeStyle,
+      "rgba(255, 68, 170, 1.00)",
+      "loose JS object option color should apply to fscope()",
+    );
+    mgr.paintBlockWidgets((id) => (id === "fs-inline" ? mkCv() : null));
+    assert.ok(strokes >= 2, "both backdrop fscope() and inline _fscope() should stroke curve");
+    assert.ok(
+      fills >= 2,
+      "both backdrop fscope() and inline _fscope() should fill area under curve",
+    );
+  });
 });

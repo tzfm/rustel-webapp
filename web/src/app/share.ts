@@ -64,6 +64,7 @@ export interface SceneItem {
   name: string;
   text: string;
   savedText: string;
+  rewind?: boolean;
 }
 
 export interface StoredSet {
@@ -243,6 +244,7 @@ export function loadStoredSet(fallbackText: string): StoredSet {
             name: s.name,
             text: s.text,
             savedText: typeof s.savedText === "string" ? s.savedText : s.text,
+            ...(s.rewind ? { rewind: true } : {}),
           }));
         if (scenes.length > 0) {
           const activeId = scenes.some((s) => s.id === parsed.activeId)

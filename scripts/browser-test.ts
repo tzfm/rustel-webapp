@@ -270,7 +270,7 @@ function editorChecks(result: Result): Check[] {
         editor?.inlineStyleCount === 0,
     ],
     [
-      "auto-save persists edits cleanly and clears dirty indicator",
+      "auto-save persists edits cleanly without dirty indicator flicker",
       editor?.autoSavePersists === true,
     ],
     [

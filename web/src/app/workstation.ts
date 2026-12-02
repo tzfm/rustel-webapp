@@ -80,13 +80,19 @@ export interface WorkstationHost {
   bottomSplitter: HTMLElement;
   activityRail: HTMLElement;
   presetBar: HTMLElement;
-  getScenes(): readonly { id: number; name: string; text: string; savedText: string }[];
+  getScenes(): readonly {
+    id: number;
+    name: string;
+    text: string;
+    savedText: string;
+    rewind?: boolean;
+  }[];
   getActiveSceneId(): number;
   getPlayingSceneId(): number | null;
   onPrimarySceneChanged?(sceneId: number | null): void;
   isPlaying(): boolean;
   getEditor?(): Editor | undefined;
-  onPlay?(): void;
+  onPlay?(rewind?: boolean): void;
   onStop?(): void;
   onToast?(text: string): void;
   getSidePanel(): string;
@@ -184,8 +190,9 @@ export class Workstation {
       const scene = idx >= 0 ? scenes[idx] : undefined;
       const playing = this.host.isPlaying() && this.host.getPlayingSceneId() === tab.sceneId;
       const dirty = scene !== undefined && scene.text !== scene.savedText;
+      const rw = scene?.rewind ? " ⟲" : "";
       return {
-        label: scene ? `${idx + 1} ${scene.name}` : `scene ${tab.sceneId}`,
+        label: scene ? `${idx + 1} ${scene.name}${rw}` : `scene ${tab.sceneId}`,
         playing,
         dirty,
         closable: scenes.length > 1,
@@ -377,6 +384,10 @@ export class Workstation {
           (t) => t.kind === "panel" && t.panelId === "visuals",
         );
         if (vizTabs.length === 0) {
+          if (window.innerWidth <= 760) {
+            if (this.host.getSidePanel() !== "closed") void this.host.onToggleSide("closed");
+            if (this.host.getBottomPanel() !== "closed") void this.host.onToggleBottom("closed");
+          }
           this.dock.openNewVisualsTab("row");
         } else if (e.shiftKey) {
           this.dock.openNewVisualsTab("col");
@@ -388,11 +399,20 @@ export class Workstation {
         }
         return;
       }
+      const closeVizOnPhone = () => {
+        if (window.innerWidth > 760) return;
+        let next = this.dock.getTree();
+        const viz = allTabs(next).filter((t) => t.kind === "panel" && t.panelId === "visuals");
+        if (viz.length === 0) return;
+        for (const vt of viz) next = removeTab(next, vt.id);
+        this.dock.setTree(next);
+      };
       if (SIDE_PANELS.has(target)) {
         // If panel is already open as a split-tree tab, toggle it closed; else toggle in side dock.
         if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
           this.dock.removePanelTab(target);
         } else {
+          if (this.host.getSidePanel() !== target) closeVizOnPhone();
           this.host.onToggleSide(target as "knobs" | "outline" | "reference");
         }
         return;
@@ -401,6 +421,7 @@ export class Workstation {
         if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
           this.dock.removePanelTab(target);
         } else {
+          if (this.host.getBottomPanel() !== target) closeVizOnPhone();
           this.host.onToggleBottom(
             target as "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
           );
@@ -633,8 +654,12 @@ export class Workstation {
     const transport = document.createElement("div");
     transport.className = "mb-transport";
     const playBtn = mkBtn("▶ play", "play", "mb-btn mb-play", "Play or evaluate score", () => {
-      if (this.host.onPlay) this.host.onPlay();
+      if (this.host.onPlay) this.host.onPlay(false);
       else document.getElementById("play")?.click();
+    });
+    const rewindBtn = mkBtn("⟲", "rewind", "mb-btn", "Rewind update (restart from cycle 0)", () => {
+      if (this.host.onPlay) this.host.onPlay(true);
+      else document.getElementById("rewind")?.click();
     });
     const stopBtn = mkBtn("■", "stop", "mb-btn mb-stop", "Stop playback", () => {
       if (this.host.onStop) this.host.onStop();
@@ -643,7 +668,7 @@ export class Workstation {
     stopBtn.disabled = !this.host.isPlaying();
     this.mobilePlayBtn = playBtn;
     this.mobileStopBtn = stopBtn;
-    transport.append(playBtn, stopBtn);
+    transport.append(playBtn, rewindBtn, stopBtn);
 
     const strip = document.createElement("div");
     strip.className = "mb-strip";

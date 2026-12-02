@@ -25,6 +25,7 @@ export interface MenuState {
   intellisense: boolean;
   limiterOn: boolean;
   sceneCount: number;
+  sceneRewinds: boolean;
   hasError: boolean;
 }
 
@@ -106,6 +107,13 @@ const MENUS: MenuGroup[] = [
       { id: "scene:next", label: "Next Scene", key: "Ctrl+]" },
       { sep: true },
       {
+        id: "scene:rewind",
+        label: "Rewind on Play",
+        key: "Ctrl+Shift+U",
+        checked: (s) => s.sceneRewinds,
+      },
+      { sep: true },
+      {
         id: "panel:examples",
         label: "Examples Library...",
         checked: (s) => s.bottomPanel === "examples",
@@ -118,6 +126,7 @@ const MENUS: MenuGroup[] = [
     rest: "ransport",
     items: [
       { id: "transport:play", label: "Play / Update", key: "Ctrl+Enter" },
+      { id: "transport:rewind", label: "Rewind Update (Cycle 0)", key: "Ctrl+Shift+S" },
       {
         id: "transport:stop",
         label: "Stop",
@@ -306,6 +315,7 @@ export class StudioMenuBar {
   private pressOpenedAt = 0;
   private readonly triggers: HTMLButtonElement[] = [];
   private popup: HTMLDivElement | null = null;
+  private readonly popupSheet: CSSStyleSheet | null = null;
 
   constructor(
     nav: HTMLElement,
@@ -317,6 +327,10 @@ export class StudioMenuBar {
     this.getState = getState;
     this.onAction = onAction;
     this.onPreviewTheme = onPreviewTheme;
+    if (typeof CSSStyleSheet === "function" && "adoptedStyleSheets" in document) {
+      this.popupSheet = new CSSStyleSheet();
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, this.popupSheet];
+    }
 
     const existing = [...nav.querySelectorAll<HTMLButtonElement>(".menu-trigger")];
     for (let i = 0; i < MENUS.length; i += 1) {
@@ -368,8 +382,11 @@ export class StudioMenuBar {
 
     document.addEventListener("pointerdown", (e) => {
       if (this.openIndex < 0) return;
-      if (!this.nav.contains(e.target as Node)) this.close();
+      const t = e.target as Node;
+      if (!this.nav.contains(t) && !this.popup?.contains(t)) this.close();
     });
+    window.addEventListener("resize", () => this.close());
+    this.nav.parentElement?.addEventListener("scroll", () => this.close(), { passive: true });
     window.addEventListener("keydown", (e) => {
       if (this.openIndex < 0) return;
       if (e.key === "Escape") {
@@ -476,7 +493,7 @@ export class StudioMenuBar {
         this.close();
       };
       item.addEventListener("pointerup", (e) => {
-        if (performance.now() - this.pressOpenedAt > 120) {
+        if (e.pointerType !== "touch" && performance.now() - this.pressOpenedAt > 120) {
           e.preventDefault();
           runItem();
         }
@@ -489,11 +506,15 @@ export class StudioMenuBar {
     }
 
     menu.addEventListener("mouseleave", () => this.onPreviewTheme(null));
-    trigger.parentElement?.append(menu);
+    // Mount on document.body as a fixed popup so horizontally-scrollable mobile `.menu-row` never clips it.
+    document.body.append(menu);
+    const trigRect = trigger.getBoundingClientRect();
+    const top = Math.max(0, Math.round(trigRect.bottom));
+    const maxH = Math.max(120, Math.floor(window.innerHeight - top - 8));
     const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth - 4) {
-      menu.classList.add("is-right");
-    }
+    const maxLeft = Math.max(4, Math.floor(window.innerWidth - rect.width - 4));
+    const left = Math.max(4, Math.min(Math.round(trigRect.left), maxLeft));
+    this.popupSheet?.replaceSync(`.menu-popup{left:${left}px;top:${top}px;max-height:${maxH}px}`);
     this.popup = menu;
   }
 

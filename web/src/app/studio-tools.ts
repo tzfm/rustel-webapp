@@ -1778,6 +1778,54 @@ export class StudioTools {
     return list.split(" ").includes(arg);
   }
 
+  runExCommand(
+    cmd: string,
+    ctx: {
+      text: () => string;
+      replaceSlice: (from: number, to: number, insert: string) => void;
+      setCps: (cps: number) => void;
+      play: () => void;
+      commitTheme: (t: ThemeId) => void;
+      setViz: (v: VisualMode) => void;
+      toggleZen: () => void;
+      saveScene: () => string;
+      share: (md: boolean) => void;
+      exportWav: (secs: number) => void;
+    },
+  ): string | null {
+    const [verb, arg] = cmd.split(/\s+/);
+    if ((verb === "bpm" || verb === "cps") && arg && Number(arg) > 0) {
+      const cps = verb === "bpm" ? Number(arg) / 240 : Number(arg);
+      const lit = verb === "bpm" ? cps.toFixed(4) : String(cps);
+      ctx.setCps(cps);
+      const cur = ctx.text();
+      const m = /setcp[sm]\([^)]*\)/.exec(cur);
+      if (m) ctx.replaceSlice(m.index, m.index + m[0].length, `setcps(${lit})`);
+      else ctx.replaceSlice(0, 0, `setcps(${lit})\n`);
+      ctx.play();
+      return `${verb} ${arg}`;
+    }
+    if ((verb === "theme" || verb === "viz") && arg && this.resolveCommandArg(verb, arg)) {
+      if (verb === "theme") ctx.commitTheme(arg as ThemeId);
+      else ctx.setViz(arg as VisualMode);
+      return `${verb} ${arg}`;
+    }
+    if (verb === "zen") {
+      ctx.toggleZen();
+      return "zen";
+    }
+    if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
+    if (verb === "share") {
+      ctx.share(arg === "md" || arg === "discord");
+      return "sharing...";
+    }
+    if (verb === "export" || verb === "wav") {
+      ctx.exportWav(arg ? Math.max(1, Math.min(120, Number(arg) || 8)) : 8);
+      return "exporting wav...";
+    }
+    return null;
+  }
+
   getBottomPanel(): BottomPanelId {
     return this.bottomPanel;
   }
@@ -2375,9 +2423,21 @@ export class StudioTools {
     return this.browser.getTab();
   }
 
+  private isCompactViewport(): boolean {
+    return (
+      window.innerWidth <= 640 ||
+      (window.innerHeight <= 480 &&
+        typeof matchMedia === "function" &&
+        matchMedia("(pointer: coarse)").matches)
+    );
+  }
+
   setSidePanel(id: SidePanelId, subTab?: "ref" | "sounds"): void {
     if (subTab === "sounds") this.browser.setTab("sounds");
     else if (subTab === "ref") this.browser.setTab("docs");
+    if (id !== "closed" && this.isCompactViewport()) {
+      this.setBottomPanel("closed");
+    }
     this.sidePanel = id;
     this.sideEl.hidden = id === "closed";
     if (!this.detachedHosts.has("outline")) this.outlineItems = [];
@@ -2415,6 +2475,9 @@ export class StudioTools {
   }
 
   setBottomPanel(id: BottomPanelId): void {
+    if (id !== "closed" && this.isCompactViewport()) {
+      this.setSidePanel("closed");
+    }
     this.bottomPanel = id;
     this.bottomEl.hidden = id === "closed";
     if (!this.detachedHosts.has("mixer")) this.mixerStrips = [];
@@ -3879,7 +3942,12 @@ export class StudioTools {
     });
 
     const box = document.createElement("div");
-    box.className = sheet === "settings" || sheet === "help" ? "sheet-box is-wide" : "sheet-box";
+    box.className =
+      sheet === "settings"
+        ? "sheet-box is-settings"
+        : sheet === "help"
+          ? "sheet-box is-wide"
+          : "sheet-box";
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
     box.setAttribute("aria-labelledby", "sheet-title");
@@ -3935,6 +4003,8 @@ export class StudioTools {
       title.textContent = "keyboard reference";
       const bindings: [string, string][] = [
         ["Ctrl+Enter / Alt+Enter / Ctrl+S", "Play / evaluate active score"],
+        ["Ctrl+Shift+Enter / Ctrl+Shift+S / Shift+F5", "Rewind Update (restart from cycle 0)"],
+        ["Ctrl+Shift+U / Shift+F7", "Toggle Rewind on Play (⟲) for current scene"],
         ["Ctrl+. / Alt+. / Ctrl+G", "Stop playback immediately"],
         ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
