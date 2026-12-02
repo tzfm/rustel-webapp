@@ -2815,3 +2815,78 @@
     display: none;
   }
 }
+
+/* ── Performance Metrics Chips & Portal Tooltip ───────────────────────────── */
+
+@media (min-width: 921px) {
+  .stats-btn:not([hidden]) {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+}
+
+.status-metrics:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.metric-chip {
+  padding: 0 2px;
+  color: inherit;
+  border-radius: 2px;
+  cursor: help;
+}
+
+button.metric-chip {
+  cursor: pointer;
+}
+
+.metric-chip:hover,
+.metric-chip:focus-visible {
+  color: var(--fg);
+  background: var(--hl);
+  text-decoration: underline dotted var(--accent);
+  text-underline-offset: 2px;
+}
+
+.metric-chip.is-warn {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+.metric-sep {
+  color: var(--muted);
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.metric-tip {
+  position: fixed;
+  z-index: 600;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 6px 9px;
+  background: var(--surface);
+  color: var(--fg);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: normal;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.metric-tip[hidden] {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .status-metrics .metric-chip {
+    padding: 2px 4px;
+    touch-action: manipulation;
+  }
+}

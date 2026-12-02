@@ -1475,6 +1475,335 @@ class PianoSynth {
   };
 }
 
+// ── Performance Metrics HUD & Portal Tooltips (lazy-loaded, zero inline styles) ──
+
+const METRIC_TIPS = {
+  dsp: "DSP Load: % of each 128-sample audio block (~2.67 ms at 48 kHz) spent rendering Wasm audio. Click for Memory & DSP breakdown.",
+  mem: "DSP Wasm RAM: linear memory used by synth voices, resident samples, and reverb buffers. Click for breakdown.",
+  fps: "Telemetry Rate: live audio-to-UI animation frames per second while playing.",
+  buf: "Lookahead Buffer (buf): milliseconds of audio events pre-scheduled ahead of the AudioWorklet playback head, counted in exact audio sample frames (not wall-clock time).",
+  late: "Late Events: scheduled events that reached the AudioWorklet past their target audio frame (0 means glitch-free timing).",
+  audio: "Audio Sample Rate: Web Audio hardware output rate. Click for Memory & DSP breakdown.",
+  pk: "Master Peak (dBFS): instantaneous stereo peak level before clipping at 0.0 dB.",
+  lufs: "Loudness (LUFS): momentary integrated loudness (ITU-R BS.1770).",
+} as const;
+
+export class MetricsHud {
+  private readonly hudStats: HTMLElement | null;
+  private readonly statusEl: HTMLElement | null;
+  private readonly audioChip: HTMLElement | null;
+  private readonly metricsStatus: HTMLSpanElement | null = null;
+  private readonly dspChip: HTMLButtonElement | null = null;
+  private readonly memChip: HTMLButtonElement | null = null;
+  private readonly fpsChip: HTMLButtonElement | null = null;
+  private readonly bufChip: HTMLSpanElement | null = null;
+  private readonly lateChip: HTMLSpanElement | null = null;
+
+  private readonly tipSheet: CSSStyleSheet | null = null;
+  private tipEl: HTMLDivElement | null = null;
+  private tipTarget: HTMLElement | null = null;
+  private tipPinned = false;
+
+  private enabled = false;
+  private fpsFrames = 0;
+  private fpsStartMs = performance.now();
+  private shownFps = 0;
+  private lastStatMs = 0;
+  private lastPlaying = false;
+  private lastDspText = "";
+  private lastMemText = "";
+  private lastFpsText = "";
+  private lastBufText = "";
+  private lastLateText = "";
+  private lastLateWarn = false;
+  private lastAudioText = "";
+
+  constructor() {
+    if (typeof document === "undefined") {
+      this.hudStats = null;
+      this.statusEl = null;
+      this.audioChip = null;
+      return;
+    }
+    this.hudStats = document.getElementById("hud-stats");
+    this.statusEl = document.getElementById("status");
+    this.audioChip = document.getElementById("audio-chip");
+
+    if (typeof CSSStyleSheet === "function" && "adoptedStyleSheets" in document) {
+      this.tipSheet = new CSSStyleSheet();
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, this.tipSheet];
+    }
+
+    if (this.hudStats !== null) {
+      this.dspChip = this.makeBtn("dsp 0.0%", METRIC_TIPS.dsp);
+      this.memChip = this.makeBtn("mem 0.0MB", METRIC_TIPS.mem);
+      this.fpsChip = this.makeBtn("0fps", METRIC_TIPS.fps);
+      this.hudStats.replaceChildren(
+        this.dspChip,
+        this.makeSep(),
+        this.memChip,
+        this.makeSep(),
+        this.fpsChip,
+      );
+    }
+
+    if (this.statusEl !== null) {
+      const wrap = document.createElement("span");
+      wrap.id = "status-metrics";
+      wrap.className = "status-metrics";
+      wrap.hidden = true;
+      this.bufChip = this.makeInfo("buf 0ms", METRIC_TIPS.buf);
+      this.lateChip = this.makeInfo("0 late", METRIC_TIPS.late);
+      wrap.append(this.bufChip, this.makeSep(), this.lateChip);
+      this.statusEl.after(wrap);
+      this.metricsStatus = wrap;
+    }
+
+    if (this.audioChip !== null) {
+      this.audioChip.removeAttribute("title");
+      this.audioChip.dataset.tip = METRIC_TIPS.audio;
+    }
+
+    const bindMaster = (id: string, tip: string): void => {
+      const node = document.getElementById(id);
+      if (node === null) return;
+      node.removeAttribute("title");
+      node.classList.add("metric-chip");
+      node.tabIndex = 0;
+      node.dataset.tip = tip;
+    };
+    bindMaster("master-pk", METRIC_TIPS.pk);
+    bindMaster("master-lufs", METRIC_TIPS.lufs);
+
+    document.addEventListener("pointerover", this.onPointerOver, true);
+    document.addEventListener("pointerout", this.onPointerOut, true);
+    document.addEventListener("focusin", this.onFocusIn, true);
+    document.addEventListener("focusout", this.onFocusOut, true);
+    document.addEventListener("click", this.onClick, true);
+    document.addEventListener("keydown", this.onKeyDown, true);
+    window.addEventListener("scroll", this.hideTip, true);
+    window.addEventListener("resize", this.hideTip);
+  }
+
+  private makeBtn(text: string, tip: string): HTMLButtonElement {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "metric-chip";
+    b.textContent = text;
+    b.dataset.tip = tip;
+    return b;
+  }
+
+  private makeInfo(text: string, tip: string): HTMLSpanElement {
+    const s = document.createElement("span");
+    s.className = "metric-chip";
+    s.tabIndex = 0;
+    s.textContent = text;
+    s.dataset.tip = tip;
+    return s;
+  }
+
+  private makeSep(): HTMLSpanElement {
+    const s = document.createElement("span");
+    s.className = "metric-sep";
+    s.setAttribute("aria-hidden", "true");
+    s.textContent = "·";
+    return s;
+  }
+
+  setEnabled(enabled: boolean, telemetry?: Telemetry | null, isPlaying = false): void {
+    this.enabled = enabled;
+    if (this.hudStats !== null) this.hudStats.hidden = !enabled;
+    if (this.audioChip !== null) this.audioChip.hidden = !enabled;
+    if (!enabled) {
+      this.hideTip();
+      this.setFooterMetricsVisible(false);
+      this.fpsFrames = 0;
+      this.shownFps = 0;
+      return;
+    }
+    this.lastStatMs = 0;
+    if (telemetry != null) {
+      this.update(telemetry, isPlaying, true);
+    } else {
+      this.setFooterMetricsVisible(false);
+    }
+  }
+
+  syncPlaying(isPlaying: boolean, audioState: string): void {
+    if (!this.enabled) return;
+    if (!isPlaying || audioState !== "running") {
+      this.setFooterMetricsVisible(false);
+    }
+  }
+
+  private setFooterMetricsVisible(visible: boolean): void {
+    if (this.metricsStatus !== null) this.metricsStatus.hidden = !visible;
+    if (this.statusEl !== null) this.statusEl.hidden = visible;
+    if (!visible && this.tipTarget !== null && this.metricsStatus?.contains(this.tipTarget)) {
+      this.hideTip();
+    }
+  }
+
+  update(t: Telemetry, isPlaying: boolean, force = false): void {
+    if (!this.enabled) return;
+    const now = performance.now();
+    if (isPlaying) {
+      this.fpsFrames += 1;
+      const elapsed = now - this.fpsStartMs;
+      if (elapsed >= 500) {
+        this.shownFps = Math.round((this.fpsFrames * 1000) / elapsed);
+        this.fpsFrames = 0;
+        this.fpsStartMs = now;
+      }
+    } else {
+      this.shownFps = 0;
+      this.fpsFrames = 0;
+      this.fpsStartMs = now;
+    }
+
+    if (!force && now - this.lastStatMs < 160 && isPlaying === this.lastPlaying) return;
+    this.lastStatMs = now;
+    this.lastPlaying = isPlaying;
+
+    const dspStr = t.dspLoad !== undefined && t.dspLoad >= 0 ? `${t.dspLoad.toFixed(1)}%` : t.audio;
+    const dspText = `dsp ${dspStr}`;
+    if (this.dspChip !== null && dspText !== this.lastDspText) {
+      this.lastDspText = dspText;
+      this.dspChip.textContent = dspText;
+    }
+    const memText = `mem ${((t.dspMemBytes ?? 0) / 1_048_576).toFixed(1)}MB`;
+    if (this.memChip !== null && memText !== this.lastMemText) {
+      this.lastMemText = memText;
+      this.memChip.textContent = memText;
+    }
+    const fpsText = `${this.shownFps}fps`;
+    if (this.fpsChip !== null && fpsText !== this.lastFpsText) {
+      this.lastFpsText = fpsText;
+      this.fpsChip.textContent = fpsText;
+    }
+    const audioText = `♪ ${(t.sampleRate / 1000).toFixed(1)}kHz`;
+    if (this.audioChip !== null && audioText !== this.lastAudioText) {
+      this.lastAudioText = audioText;
+      this.audioChip.textContent = audioText;
+    }
+
+    const showBuf = isPlaying && t.audio === "running";
+    this.setFooterMetricsVisible(showBuf);
+    if (showBuf) {
+      const aheadMs = Math.round((t.ahead / Math.max(1, t.sampleRate)) * 1000);
+      const bufText = `buf ${aheadMs}ms`;
+      if (this.bufChip !== null && bufText !== this.lastBufText) {
+        this.lastBufText = bufText;
+        this.bufChip.textContent = bufText;
+      }
+      const lateText = `${t.late} late`;
+      if (this.lateChip !== null && lateText !== this.lastLateText) {
+        this.lastLateText = lateText;
+        this.lateChip.textContent = lateText;
+      }
+      const lateWarn = t.late > 0;
+      if (this.lateChip !== null && lateWarn !== this.lastLateWarn) {
+        this.lastLateWarn = lateWarn;
+        this.lateChip.classList.toggle("is-warn", lateWarn);
+      }
+    }
+  }
+
+  private tipOwner(node: EventTarget | null): HTMLElement | null {
+    return node instanceof Element ? node.closest<HTMLElement>("[data-tip]") : null;
+  }
+
+  private showTip(target: HTMLElement, pinned: boolean): void {
+    const text = target.dataset.tip;
+    if (!text) return;
+    if (this.tipEl === null) {
+      const el = document.createElement("div");
+      el.id = "metric-tip";
+      el.className = "metric-tip";
+      el.setAttribute("role", "tooltip");
+      el.hidden = true;
+      document.body.append(el);
+      this.tipEl = el;
+    }
+    this.tipTarget = target;
+    this.tipPinned = pinned;
+    this.tipEl.textContent = text;
+    this.tipEl.hidden = false;
+    target.setAttribute("aria-describedby", "metric-tip");
+
+    const rect = target.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const tw = this.tipEl.offsetWidth;
+    const th = this.tipEl.offsetHeight;
+    const pad = 8;
+    const left = Math.round(
+      Math.max(pad, Math.min(rect.left + rect.width / 2 - tw / 2, vw - tw - pad)),
+    );
+    const preferAbove = rect.top > vh * 0.5;
+    let top = preferAbove ? rect.top - th - 6 : rect.bottom + 6;
+    if (preferAbove && top < pad) top = rect.bottom + 6;
+    if (!preferAbove && top + th > vh - pad) top = rect.top - th - 6;
+    top = Math.round(Math.max(pad, Math.min(top, vh - th - pad)));
+    this.tipSheet?.replaceSync(`.metric-tip{left:${left}px;top:${top}px}`);
+  }
+
+  private readonly hideTip = (): void => {
+    if (this.tipTarget !== null) {
+      this.tipTarget.removeAttribute("aria-describedby");
+      this.tipTarget = null;
+    }
+    this.tipPinned = false;
+    if (this.tipEl !== null) this.tipEl.hidden = true;
+  };
+
+  private readonly onPointerOver = (e: PointerEvent): void => {
+    if (e.pointerType === "touch") return;
+    const owner = this.tipOwner(e.target);
+    if (owner !== null && owner !== this.tipTarget) this.showTip(owner, false);
+  };
+
+  private readonly onPointerOut = (e: PointerEvent): void => {
+    if (e.pointerType === "touch" || this.tipPinned) return;
+    const owner = this.tipOwner(e.target);
+    if (owner === null || owner !== this.tipTarget) return;
+    if (e.relatedTarget instanceof Node && owner.contains(e.relatedTarget)) return;
+    this.hideTip();
+  };
+
+  private readonly onFocusIn = (e: FocusEvent): void => {
+    const owner = this.tipOwner(e.target);
+    if (owner !== null) this.showTip(owner, false);
+  };
+
+  private readonly onFocusOut = (e: FocusEvent): void => {
+    const owner = this.tipOwner(e.target);
+    if (owner !== null && owner === this.tipTarget && !this.tipPinned) this.hideTip();
+  };
+
+  private readonly onClick = (e: MouseEvent): void => {
+    const owner = this.tipOwner(e.target);
+    if (owner === null) {
+      if (this.tipTarget !== null) this.hideTip();
+      return;
+    }
+    if (owner.tagName === "BUTTON") {
+      this.hideTip();
+      return;
+    }
+    if (this.tipPinned && this.tipTarget === owner) {
+      this.hideTip();
+    } else {
+      this.showTip(owner, true);
+    }
+  };
+
+  private readonly onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && this.tipTarget !== null) this.hideTip();
+  };
+}
+
 // ── StudioTools Controller ───────────────────────────────────────────────────
 
 export class StudioTools {
@@ -1597,6 +1926,7 @@ export class StudioTools {
 
   private readonly piano: PianoSynth;
   private readonly browser: StudioBrowser;
+  private readonly metrics: MetricsHud;
 
   constructor(
     sideEl: HTMLElement,
@@ -1618,6 +1948,7 @@ export class StudioTools {
     this.findBar = findBar;
     this.modalHost = modalHost;
     this.host = host;
+    this.metrics = new MetricsHud();
     this.piano = new PianoSynth(
       (text, chord) => host.onPianoStatus(text, chord),
       (req) => host.onAudition(req),
@@ -2519,7 +2850,16 @@ export class StudioTools {
     }
   }
 
-  onTelemetry(t: Telemetry): void {
+  setMetricsEnabled(enabled: boolean, telemetry?: Telemetry | null, isPlaying = false): void {
+    this.metrics.setEnabled(enabled, telemetry, isPlaying);
+  }
+
+  syncMetricsPlaying(isPlaying: boolean, audioState: string): void {
+    this.metrics.syncPlaying(isPlaying, audioState);
+  }
+
+  onTelemetry(t: Telemetry, isPlaying = false): void {
+    this.metrics.update(t, isPlaying);
     if (this.isPanelActive("reference")) {
       this.browser.onTelemetry(t.auditionPeak ?? 0);
     }
@@ -2581,7 +2921,7 @@ export class StudioTools {
           ? `${t.dspLoad.toFixed(1)}% (pk ${(t.dspPeakLoad ?? t.dspLoad).toFixed(1)}%)`
           : t.audio;
       const aheadMs = Math.round((t.ahead / Math.max(1, t.sampleRate)) * 1000);
-      setText(m.dspVal, `${loadStr} · ${t.sampleRate} Hz · ${aheadMs}ms · ${t.late} late`);
+      setText(m.dspVal, `${loadStr} · ${t.sampleRate} Hz · buf ${aheadMs}ms · ${t.late} late`);
     }
   }
 
@@ -3526,12 +3866,16 @@ export class StudioTools {
     const grid = document.createElement("div");
     grid.className = "mem-grid";
 
-    const makeRow = (label: string, withGauge: boolean) => {
+    const makeRow = (label: string, withGauge: boolean, tip?: string) => {
       const row = document.createElement("div");
       row.className = "mem-row";
       const lbl = document.createElement("span");
-      lbl.className = "mem-lbl";
+      lbl.className = tip ? "mem-lbl metric-chip" : "mem-lbl";
       lbl.textContent = label;
+      if (tip) {
+        lbl.tabIndex = 0;
+        lbl.dataset.tip = tip;
+      }
       const val = document.createElement("span");
       val.className = withGauge ? "mem-val" : "mem-val mem-span";
       val.textContent = "--";
@@ -3548,13 +3892,33 @@ export class StudioTools {
       return { val, gauge };
     };
 
-    const total = makeRow("Engine Footprint", false);
-    const wasm = makeRow("Wasm DSP Heap", true);
-    const samples = makeRow("Samples & GM Fonts", true);
-    const reverb = makeRow("Convolution Reverbs", true);
-    const js = makeRow("JS Heap", false);
-    const scenes = makeRow("Scenes in Memory", false);
-    const dsp = makeRow("Real-time Audio", false);
+    const total = makeRow(
+      "Engine Footprint",
+      false,
+      "Total WebAssembly linear memory currently allocated by dsp.wasm.",
+    );
+    const wasm = makeRow(
+      "Wasm DSP Heap",
+      true,
+      "Linear RAM owned by the Wasm audio synthesizer (includes synth state, samples, and reverbs).",
+    );
+    const samples = makeRow(
+      "Samples & GM Fonts",
+      true,
+      "Decoded PCM audio currently resident inside dsp.wasm memory (64 MiB cap).",
+    );
+    const reverb = makeRow(
+      "Convolution Reverbs",
+      true,
+      "Cached FFT impulse-response spectra for active convolution reverbs (24 MiB cap).",
+    );
+    const js = makeRow("JS Heap", false, "Main-thread JavaScript heap (Chromium memory API).");
+    const scenes = makeRow("Scenes in Memory", false, "Open scenes and total score text size.");
+    const dsp = makeRow(
+      "Real-time Audio",
+      false,
+      "DSP CPU load (average and peak per 128-sample block), hardware sample rate, Lookahead Buffer (buf), and late event count.",
+    );
 
     this.memoryEls = {
       total: total.val,
@@ -4287,6 +4651,14 @@ export class StudioTools {
         makeToggle(
           () => this.host.getPrefs().showScope,
           (v) => this.host.onUpdatePrefs({ showScope: v }),
+        ),
+      );
+      addRow(
+        "Performance metrics",
+        "Show DSP load, Wasm RAM, FPS, sample rate, and lookahead buffer (buf) with tooltips",
+        makeToggle(
+          () => this.host.getPrefs().showMetrics,
+          (v) => this.host.onUpdatePrefs({ showMetrics: v }),
         ),
       );
 

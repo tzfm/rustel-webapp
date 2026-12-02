@@ -74,13 +74,14 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
     store.set("rustel.prefs.v2", JSON.stringify({ evalAnim: "bogus" }));
     assert.equal(loadPrefs().evalAnim, "flash");
 
-    // Corrupted autoSave / autoEvaluate / typingPauseMs values fall back safely.
+    // Corrupted autoSave / autoEvaluate / showMetrics / typingPauseMs values fall back safely.
     store.set(
       "rustel.prefs.v2",
       JSON.stringify({
         autoSave: "yes",
         autoEvaluate: "immediate",
         syncNameFromTitle: 1,
+        showMetrics: "always",
         typingPauseMs: 999,
       }),
     );
@@ -88,6 +89,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
     assert.equal(sanitized.autoSave, true);
     assert.equal(sanitized.autoEvaluate, false);
     assert.equal(sanitized.syncNameFromTitle, true);
+    assert.equal(sanitized.showMetrics, false);
     assert.equal(sanitized.typingPauseMs, 500);
 
     store.set(
@@ -96,6 +98,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
         autoSave: false,
         autoEvaluate: true,
         syncNameFromTitle: false,
+        showMetrics: true,
         typingPauseMs: 250,
       }),
     );
@@ -103,6 +106,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
     assert.equal(valid.autoSave, false);
     assert.equal(valid.autoEvaluate, true);
     assert.equal(valid.syncNameFromTitle, false);
+    assert.equal(valid.showMetrics, true);
     assert.equal(valid.typingPauseMs, 250);
   } finally {
     if (orig) Object.defineProperty(globalThis, "localStorage", orig);

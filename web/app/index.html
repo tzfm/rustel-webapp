@@ -58,7 +58,7 @@
             <span id="tempo" class="meta hdr-tempo">120.0 bpm · 0.50 cps · cycle 0.00</span>
           </div>
           <div class="hdr-right">
-            <button id="hud-stats" class="stats-btn" type="button" title="Open Memory & DSP breakdown">dsp 0.0% · mem 0.0MB · 0fps</button>
+            <div id="hud-stats" class="stats-btn" hidden></div>
             <button id="hud-scene" class="scene-crumb" type="button" title="Rename scene">web ▸ demo</button>
           </div>
         </div>
@@ -138,7 +138,7 @@ note("c3 e3 g3 c4").s("sawtooth")</pre></div>
             </div>
           </div>
           <div class="footer-row2">
-            <button id="audio-chip" class="chip-link is-accent" type="button" title="Memory & DSP breakdown">♪ 48.0kHz</button>
+            <button id="audio-chip" class="chip-link is-accent" type="button" hidden title="Memory & DSP breakdown">♪ 48.0kHz</button>
             <button id="midi-chip" class="chip-link" type="button" title="Web MIDI devices">⌁ no midi</button>
             <button id="problems-chip" class="chip-link" type="button" title="Problems & Linter (Alt+E)">✓ 0</button>
             <button id="vim-toggle" class="chip-link" type="button" aria-pressed="false" hidden title="Disable Vim mode">vim</button>

@@ -40,6 +40,7 @@ export interface UserPrefs {
   showHeader: boolean;
   showFooter: boolean;
   showScope: boolean;
+  showMetrics: boolean;
   masterGain: number;
   masterMuted: boolean;
   intellisense: boolean;
@@ -86,6 +87,7 @@ const DEFAULT_PREFS: UserPrefs = {
   showHeader: true,
   showFooter: true,
   showScope: true,
+  showMetrics: false,
   masterGain: 1.0,
   masterMuted: false,
   intellisense: true,
@@ -293,7 +295,7 @@ export function loadPrefs(): UserPrefs {
     if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
       prefs.evalAnim = "flash";
     }
-    for (const k of ["autoSave", "autoEvaluate", "syncNameFromTitle"] as const) {
+    for (const k of ["autoSave", "autoEvaluate", "syncNameFromTitle", "showMetrics"] as const) {
       if (typeof prefs[k] !== "boolean") prefs[k] = DEFAULT_PREFS[k];
     }
     if (![250, 500, 1000, 2000].includes(prefs.typingPauseMs)) {

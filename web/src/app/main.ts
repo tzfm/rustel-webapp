@@ -95,7 +95,7 @@ const playTag = el("play-tag");
 const problemBadge = el<HTMLButtonElement>("problem-badge");
 const warnBadge = el<HTMLButtonElement>("warn-badge");
 const tempoEl = el("tempo");
-const hudStats = el<HTMLButtonElement>("hud-stats");
+const hudStats = el("hud-stats");
 const hudScene = el<HTMLButtonElement>("hud-scene");
 
 const slidersBar = el("sliders");
@@ -308,6 +308,8 @@ function syncChromeVisibility(): void {
   headerRow.hidden = !prefs.showHeader;
   footerEl.hidden = !prefs.showFooter;
   scopeCanvas.hidden = !prefs.showScope;
+  hudStats.hidden = !prefs.showMetrics;
+  audioChip.hidden = !prefs.showMetrics;
   appRoot.classList.toggle("is-zen", zenMode.get());
 }
 
@@ -865,6 +867,7 @@ function ensureTools(): Promise<StudioTools> {
           },
         );
         if (inlineVizInstance !== null) toolsInstance.setInlineViz(inlineVizInstance);
+        toolsInstance.setMetricsEnabled(prefs.showMetrics, latest.get(), phase.get() === "playing");
         toolsInstance.ensureIntelligenceCatalog((cat) => {
           intelCatalog = cat;
           scheduleLint(0);
@@ -881,6 +884,8 @@ function ensureTools(): Promise<StudioTools> {
     });
   return toolsPromise;
 }
+
+if (prefs.showMetrics) void ensureTools();
 
 function clearSampleCache(): void {
   sendFireAndForget((id) => ({ type: "clearSamples", id }));
@@ -1178,13 +1183,8 @@ function stepScene(delta: number): void {
 
 let lastStatMs = 0;
 let lastHudPlaying = false;
-let fpsFrames = 0;
-let fpsStartMs = performance.now();
-let shownFps = 0;
 let lastDotClass = "";
-let lastHudStats = "";
 let lastTempoText = "";
-let lastAudioChip = "";
 let lastStatusText = "";
 
 function setStatusText(text: string): void {
@@ -1218,7 +1218,7 @@ function updateHud(t: Telemetry): void {
   const clockPlaying = isPlaying && t.playing === true;
   masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying);
   renderOrbitChips(orbitStrip, t.orbitPeaks);
-  toolsInstance?.onTelemetry(t);
+  toolsInstance?.onTelemetry(t, isPlaying);
 
   const cps = currentCps.get();
   const cycle = clockPlaying && t.cycle != null ? Math.max(0, t.cycle) : 0;
@@ -1239,20 +1239,6 @@ function updateHud(t: Telemetry): void {
   }
 
   const now = performance.now();
-  if (isPlaying) {
-    fpsFrames += 1;
-    const elapsed = now - fpsStartMs;
-    if (elapsed >= 500) {
-      shownFps = Math.round((fpsFrames * 1000) / elapsed);
-      fpsFrames = 0;
-      fpsStartMs = now;
-    }
-  } else {
-    shownFps = 0;
-    fpsFrames = 0;
-    fpsStartMs = now;
-  }
-
   if (now - lastStatMs < 160 && isPlaying === lastHudPlaying) return;
   lastStatMs = now;
   lastHudPlaying = isPlaying;
@@ -1260,28 +1246,15 @@ function updateHud(t: Telemetry): void {
   if (t.audio !== "running") {
     setStatusText(`audio ${t.audio}`);
   } else if (isPlaying) {
-    const aheadMs = Math.round((t.ahead / Math.max(1, t.sampleRate)) * 1000);
-    setStatusText(`${aheadMs}ms · ${t.late} late`);
+    setStatusText("playing");
   } else {
     setStatusText("ready");
   }
 
-  const dspStr = t.dspLoad !== undefined && t.dspLoad >= 0 ? `${t.dspLoad.toFixed(1)}%` : t.audio;
-  const totalMb = (t.dspMemBytes ?? 0) / 1_048_576;
-  const statsText = `dsp ${dspStr} · mem ${totalMb.toFixed(1)}MB · ${shownFps}fps`;
-  if (statsText !== lastHudStats) {
-    lastHudStats = statsText;
-    hudStats.textContent = statsText;
-  }
   const tempoText = formatTempoText(cps, cycle);
   if (tempoText !== lastTempoText) {
     lastTempoText = tempoText;
     tempoEl.textContent = tempoText;
-  }
-  const audioText = `♪ ${(t.sampleRate / 1000).toFixed(1)}kHz`;
-  if (audioText !== lastAudioChip) {
-    lastAudioChip = audioText;
-    audioChip.textContent = audioText;
   }
 }
 
@@ -1722,9 +1695,19 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.vizBackdrop !== undefined) {
     syncVizVisibility();
   }
-  if (hasAny("showHeader", "showFooter", "showScope")) {
+  if (hasAny("showHeader", "showFooter", "showScope", "showMetrics")) {
     syncChromeVisibility();
     syncVisualConfig();
+  }
+  if (patch.showMetrics !== undefined) {
+    if (prefs.showMetrics) {
+      void ensureTools().then((t) =>
+        t.setMetricsEnabled(true, latest.get(), phase.get() === "playing"),
+      );
+    } else {
+      toolsInstance?.setMetricsEnabled(false);
+      statusEl.hidden = false;
+    }
   }
   if (hasAny("spectrumStyle", "scopeSamples")) {
     for (const v of [visualsInstance, inlineVizInstance]) {
@@ -1780,6 +1763,7 @@ const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
   "chrome:header": "showHeader",
   "chrome:footer": "showFooter",
   "chrome:scope": "showScope",
+  "chrome:metrics": "showMetrics",
 };
 
 const SHEET_ACTIONS: Record<string, SheetId> = {
@@ -2303,6 +2287,7 @@ effect(() => {
   } else if (p !== "playing") {
     setStatusText("ready");
   }
+  toolsInstance?.syncMetricsPlaying(p === "playing", a);
 });
 
 effect(() => {

@@ -1,5 +1,6 @@
-// Real mobile + touch browser test suite using Playwright (WebKit iOS Safari + Chromium Android).
-// Tests iPhone 15, iPhone SE, iPhone 15 Landscape, Pixel 7, and Desktop parity checks.
+// Real mobile + tablet + touch browser test suite using Playwright (WebKit iOS/iPadOS + Chromium Android).
+// Tests iPhone 15, iPhone SE, iPhone 15 Landscape, iPad Pro 11 (portrait & landscape), Pixel 7,
+// Galaxy Tab S9, and Desktop parity checks.
 //
 // Usage:
 //   node scripts/mobile-test.ts
@@ -394,12 +395,97 @@ async function runMobileProfile(
       playText: document.getElementById("play-tag")?.textContent?.trim(),
       err: document.getElementById("error")?.textContent?.trim() ?? "",
       mobPlay: document.querySelector('#mobile-bar [data-mb="play"]')?.textContent?.trim(),
+      hudHidden: document.getElementById("hud-stats")?.hidden ?? false,
+      audioChipHidden: document.getElementById("audio-chip")?.hidden ?? false,
+      metricsStatusHidden: document.getElementById("status-metrics")?.hidden ?? true,
+      statusText: document.getElementById("status")?.textContent?.trim() ?? "",
     }));
     check(
       "silent score with fscope()/_fscope() plays with zero error",
       playingState.playText === "▶ eval" && playingState.err === "",
       JSON.stringify(playingState),
     );
+    check(
+      "performance metrics are hidden by default while playing",
+      playingState.hudHidden &&
+        playingState.audioChipHidden &&
+        playingState.metricsStatusHidden &&
+        !playingState.statusText.includes("late"),
+      JSON.stringify(playingState),
+    );
+
+    // Enable Show Metrics via Settings and verify compact `buf` chip + touch tooltip
+    await tapCenter(page, page.locator('[data-rail="settings"]'));
+    await page.waitForTimeout(250);
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll(".settings-row")];
+      const row = rows.find((r) => r.textContent?.includes("Performance metrics"));
+      const btn = row?.querySelector<HTMLButtonElement>("button");
+      if (btn && btn.textContent?.trim() === "off") btn.click();
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+    const metricsOn = await page.evaluate(() => {
+      const wrap = document.getElementById("status-metrics");
+      const chips = wrap ? [...wrap.querySelectorAll<HTMLElement>(".metric-chip")] : [];
+      const buf = chips[0];
+      const r = buf?.getBoundingClientRect();
+      return {
+        hudHidden: document.getElementById("hud-stats")?.hidden ?? true,
+        audioChipHidden: document.getElementById("audio-chip")?.hidden ?? true,
+        wrapHidden: wrap?.hidden ?? true,
+        bufText: buf?.textContent?.trim() ?? "",
+        lateText: chips[1]?.textContent?.trim() ?? "",
+        bufX: r ? r.x + r.width / 2 : 0,
+        bufY: r ? r.y + r.height / 2 : 0,
+      };
+    });
+    check(
+      "enabling metrics shows compact lookahead buffer (buf) and audio chip",
+      !metricsOn.hudHidden &&
+        !metricsOn.audioChipHidden &&
+        !metricsOn.wrapHidden &&
+        /^buf \d+ms$/.test(metricsOn.bufText) &&
+        /^\d+ late$/.test(metricsOn.lateText),
+      JSON.stringify(metricsOn),
+    );
+    if (metricsOn.bufX > 0 && metricsOn.bufY > 0) {
+      await page.touchscreen.tap(metricsOn.bufX, metricsOn.bufY);
+      await page.waitForTimeout(150);
+      const tipInfo = await page.evaluate(() => {
+        const tip = document.getElementById("metric-tip");
+        const r = tip?.getBoundingClientRect();
+        return {
+          visible: Boolean(tip && !tip.hidden && r && r.width > 40),
+          text: tip?.textContent ?? "",
+          fits: Boolean(
+            r &&
+              r.left >= 0 &&
+              r.right <= window.innerWidth + 1 &&
+              r.top >= 0 &&
+              r.bottom <= window.innerHeight + 1,
+          ),
+        };
+      });
+      check(
+        "tapping buf metric opens unclipped Lookahead Buffer tooltip",
+        tipInfo.visible && tipInfo.fits && tipInfo.text.includes("Lookahead Buffer"),
+        JSON.stringify(tipInfo),
+      );
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(100);
+    }
+    // Disable metrics again so subsequent layout checks reflect default clean state
+    await tapCenter(page, page.locator('[data-rail="settings"]'));
+    await page.waitForTimeout(200);
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll(".settings-row")];
+      const row = rows.find((r) => r.textContent?.includes("Performance metrics"));
+      const btn = row?.querySelector<HTMLButtonElement>("button");
+      if (btn && btn.textContent?.trim() === "on") btn.click();
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
 
     // Test mobile Rewind Update button (⟲) resets playback cleanly
     await tapCenter(page, page.locator('#mobile-bar [data-mb="rewind"]'));
@@ -558,7 +644,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.locator('[data-rail="settings"]').click();
     await page.waitForTimeout(200);
     await page.evaluate(() => {
-      const rows = [...document.querySelectorAll(".set-row")];
+      const rows = [...document.querySelectorAll(".settings-row")];
       const row = rows.find((r) => r.textContent?.includes("Auto-evaluate while typing"));
       const btn = row?.querySelector<HTMLButtonElement>("button");
       if (btn && btn.textContent?.trim() === "off") btn.click();
@@ -601,6 +687,75 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     );
     check("manual Play/Eval still triggers eval flash", manualFlashed);
 
+    // 5. Metrics hidden by default, toggleable via Options menu, with instant hover tooltips
+    const defaultMetrics = await page.evaluate(() => ({
+      hudHidden: document.getElementById("hud-stats")?.hidden ?? false,
+      audioHidden: document.getElementById("audio-chip")?.hidden ?? false,
+      statusMetricsHidden: document.getElementById("status-metrics")?.hidden ?? true,
+      statusText: document.getElementById("status")?.textContent?.trim() ?? "",
+    }));
+    check(
+      "desktop hides metrics by default during playback",
+      defaultMetrics.hudHidden &&
+        defaultMetrics.audioHidden &&
+        defaultMetrics.statusMetricsHidden &&
+        defaultMetrics.statusText === "playing",
+      JSON.stringify(defaultMetrics),
+    );
+    // Open Options menu (index 5) -> Show Metrics
+    await page.locator('.menu-trigger[data-m="5"]').click();
+    await page.waitForTimeout(200);
+    await page.evaluate(() => {
+      const items = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")];
+      items.find((b) => b.textContent?.includes("Show Metrics"))?.click();
+    });
+    await page.waitForTimeout(300);
+    const deskMetrics = await page.evaluate(() => {
+      const hud = document.getElementById("hud-stats");
+      const wrap = document.getElementById("status-metrics");
+      const hudChips = hud ? [...hud.querySelectorAll<HTMLElement>(".metric-chip")] : [];
+      const buf = wrap?.querySelector<HTMLElement>(".metric-chip");
+      return {
+        hudVisible: Boolean(hud && !hud.hidden && hud.getBoundingClientRect().width > 50),
+        hudTexts: hudChips.map((c) => c.textContent?.trim() ?? ""),
+        bufText: buf?.textContent?.trim() ?? "",
+        audioHidden: document.getElementById("audio-chip")?.hidden ?? true,
+      };
+    });
+    check(
+      "Options -> Show Metrics reveals dsp/mem/fps, sample rate, and buf lookahead",
+      deskMetrics.hudVisible &&
+        !deskMetrics.audioHidden &&
+        deskMetrics.hudTexts.length === 3 &&
+        /^buf \d+ms$/.test(deskMetrics.bufText),
+      JSON.stringify(deskMetrics),
+    );
+    // Focus dsp chip & buf chip to verify portal tooltips render cleanly without inline styles
+    const deskTip = await page.evaluate(() => {
+      const dsp = document.querySelector<HTMLElement>("#hud-stats .metric-chip");
+      dsp?.focus();
+      const dspTipText = document.getElementById("metric-tip")?.textContent ?? "";
+      const dspTipBox = document.getElementById("metric-tip")?.getBoundingClientRect();
+      const buf = document.querySelector<HTMLElement>("#status-metrics .metric-chip");
+      buf?.focus();
+      const bufTipText = document.getElementById("metric-tip")?.textContent ?? "";
+      const bufTipBox = document.getElementById("metric-tip")?.getBoundingClientRect();
+      return {
+        dspTipOk:
+          dspTipText.includes("DSP Load") &&
+          Boolean(dspTipBox && dspTipBox.top >= 0 && dspTipBox.bottom <= window.innerHeight),
+        bufTipOk:
+          bufTipText.includes("Lookahead Buffer") &&
+          Boolean(bufTipBox && bufTipBox.top >= 0 && bufTipBox.bottom <= window.innerHeight),
+        inlineStyles: document.querySelectorAll("[style]").length,
+      };
+    });
+    check(
+      "desktop metric tooltips explain DSP Load and Lookahead Buffer with zero inline styles",
+      deskTip.dspTipOk && deskTip.bufTipOk && deskTip.inlineStyles === 0,
+      JSON.stringify(deskTip),
+    );
+
     await page.locator("#stop").click();
     check("zero uncaught page errors", pageErrors.length === 0, pageErrors.join("; "));
   } finally {
@@ -621,7 +776,10 @@ async function main(): Promise<void> {
       { id: "iphone15-webkit", engine: "webkit", device: "iPhone 15" },
       { id: "iphonese-webkit", engine: "webkit", device: "iPhone SE" },
       { id: "iphone15-landscape-webkit", engine: "webkit", device: "iPhone 15 landscape" },
+      { id: "ipad-pro11-webkit", engine: "webkit", device: "iPad Pro 11" },
+      { id: "ipad-pro11-landscape-webkit", engine: "webkit", device: "iPad Pro 11 landscape" },
       { id: "pixel7-chromium", engine: "chromium", device: "Pixel 7" },
+      { id: "galaxy-tab-s9-chromium", engine: "chromium", device: "Galaxy Tab S9" },
     ];
 
     let failed = 0;

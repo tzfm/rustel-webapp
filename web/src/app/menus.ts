@@ -21,6 +21,7 @@ export interface MenuState {
   showHeader: boolean;
   showFooter: boolean;
   showScope: boolean;
+  showMetrics: boolean;
   masterMuted: boolean;
   intellisense: boolean;
   limiterOn: boolean;
@@ -291,6 +292,7 @@ const MENUS: MenuGroup[] = [
       { id: "chrome:header", label: "Show Header", checked: (s) => s.showHeader },
       { id: "chrome:footer", label: "Show Footer", checked: (s) => s.showFooter },
       { id: "chrome:scope", label: "Show Master Scope", checked: (s) => s.showScope },
+      { id: "chrome:metrics", label: "Show Metrics", checked: (s) => s.showMetrics },
     ],
   },
   {
