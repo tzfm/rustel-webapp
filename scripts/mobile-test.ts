@@ -260,11 +260,17 @@ async function runMobileProfile(
       const b = document.querySelector(".sheet-box");
       if (!b) return null;
       const r = b.getBoundingClientRect();
+      const tabs = [...b.querySelectorAll<HTMLElement>(".settings-tab")];
       return {
         w: Math.round(r.width),
         h: Math.round(r.height),
         vw: window.innerWidth,
         vh: window.innerHeight,
+        tabCount: tabs.length,
+        tabMinH:
+          tabs.length > 0
+            ? Math.min(...tabs.map((t) => Math.round(t.getBoundingClientRect().height)))
+            : 0,
         fits:
           r.left >= 0 &&
           r.right <= window.innerWidth + 1 &&
@@ -273,8 +279,15 @@ async function runMobileProfile(
       };
     });
     check(
-      "settings sheet fits cleanly inside viewport",
-      Boolean(settingsBox?.fits && settingsBox.h <= Math.round(settingsBox.vh * 0.8) + 4),
+      "settings sheet and tabs fit cleanly inside viewport with touch-sized tabs",
+      Boolean(
+        settingsBox?.fits &&
+          settingsBox.tabCount === 4 &&
+          settingsBox.tabMinH >= 34 &&
+          (settingsBox.vh <= 480
+            ? settingsBox.h <= settingsBox.vh - 12
+            : settingsBox.h <= Math.round(settingsBox.vh * 0.8) + 4),
+      ),
       JSON.stringify(settingsBox),
     );
     await page.keyboard.press("Escape");
@@ -345,6 +358,48 @@ async function runMobileProfile(
       );
       check("tapping autocomplete inserts item", afterAc !== 'note("c3").pian', afterAc);
     }
+
+    // 6b. Mobile bar `ac` triggers autocomplete on blank lines and `find` opens search bar cleanly
+    await setEditorText(page, "\n");
+    await page.waitForTimeout(100);
+    await tapCenter(page, page.locator('[data-mb="ac"]'));
+    await page.waitForTimeout(250);
+    const mbAc = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const el = root?.querySelector<HTMLElement>(".ed-ac.ed-ac-open");
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        items: el.querySelectorAll(".ed-ac-item").length,
+        fits: r.left >= 0 && r.right <= window.innerWidth + 1,
+      };
+    });
+    check(
+      "mobile bar ac button triggers blank-line autocomplete inside viewport",
+      Boolean(mbAc && mbAc.items >= 5 && mbAc.fits),
+      JSON.stringify(mbAc),
+    );
+    await page.keyboard.press("Escape");
+    await tapCenter(page, page.locator('[data-mb="find"]'));
+    await page.waitForTimeout(200);
+    const mbFind = await page.evaluate(() => {
+      const bar = document.getElementById("find-bar");
+      if (!bar || bar.hidden) return null;
+      const r = bar.getBoundingClientRect();
+      return {
+        w: Math.round(r.width),
+        right: Math.round(r.right),
+        vw: window.innerWidth,
+        fits: r.left >= 0 && r.right <= window.innerWidth + 1,
+      };
+    });
+    check(
+      "mobile bar find button opens search bar within viewport",
+      Boolean(mbFind?.fits),
+      JSON.stringify(mbFind),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
 
     // 7. Footer error text does not overlap cursor readout or master meter
     await setEditorText(page, 's("bd").nonexistent_method_causing_long_error_message()');

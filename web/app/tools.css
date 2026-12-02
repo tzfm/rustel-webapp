@@ -2785,6 +2785,12 @@
     font-weight: 700;
   }
 
+  .mb-btn.mb-ac {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--rule));
+    font-weight: 700;
+  }
+
   .mb-btn.mb-ico {
     font-size: 15px;
     min-width: 32px;
@@ -2980,5 +2986,17 @@ button.metric-chip {
   .status-metrics .metric-chip {
     padding: 2px 4px;
     touch-action: manipulation;
+  }
+  .settings-tab {
+    min-height: 36px;
+    padding: 8px 11px;
+    touch-action: manipulation;
+  }
+}
+
+@media (max-height: 480px) {
+  .sheet-box.is-settings {
+    height: min(580px, calc(100dvh - 16px));
+    max-height: calc(100dvh - 16px);
   }
 }

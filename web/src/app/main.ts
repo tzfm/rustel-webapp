@@ -996,6 +996,7 @@ async function initWorkstation(): Promise<void> {
       if (vizMode === "off") setVizMode("pianoroll");
     },
     onOpenSettings: () => void openSheet("settings"),
+    onOpenFind: () => handleAction("edit:find"),
     mountSecondaryScene(sceneId, container) {
       const scene = set.scenes.find((s) => s.id === sceneId);
       const wrap = document.createElement("div");
@@ -1226,10 +1227,11 @@ function updateHud(t: Telemetry): void {
     }
     syncEngineFramePlacement();
   }
+  if (document.hidden) return;
   const isPlaying = phase.get() === "playing";
   const clockPlaying = isPlaying && t.playing === true;
   masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying);
-  renderOrbitChips(orbitStrip, t.orbitPeaks);
+  if (!isNarrow) renderOrbitChips(orbitStrip, t.orbitPeaks);
   toolsInstance?.onTelemetry(t, isPlaying);
 
   const cps = currentCps.get();

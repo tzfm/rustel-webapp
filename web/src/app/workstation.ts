@@ -107,6 +107,7 @@ export interface WorkstationHost {
   ): void | Promise<void>;
   onOpenVizMode(): void;
   onOpenSettings(): void;
+  onOpenFind?(): void;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
   mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
   getVisualsTabLabel?(tabId: string): string;
@@ -710,6 +711,15 @@ export class Workstation {
     };
 
     strip.append(
+      mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
+        const ed = this.host.getEditor?.();
+        if (!ed) return;
+        ed.focus();
+        ed.openAutocomplete();
+      }),
+      mkBtn("find", "find", "mb-btn", "Find in score", () => {
+        this.host.onOpenFind?.();
+      }),
       mkBtn("paste", "paste", "mb-btn", "Paste from clipboard", () => {
         const ed = this.host.getEditor?.();
         if (!ed) return;

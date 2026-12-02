@@ -448,6 +448,47 @@ export class HighlightTracker {
     let outLen = 0;
     const baseStep = peakAlphaStep;
 
+    const emit = (ev: (typeof events)[number], holdEnd: number): void => {
+      let step = baseStep;
+      if (nowFrame > holdEnd) {
+        const t = 1 - (nowFrame - holdEnd) * invDecay;
+        if (t <= 0.04) return;
+        step = Math.round(baseStep * t);
+      }
+      const pal = ev.c ?? themePal;
+      let color = pal[step + 1];
+      if (color === undefined) {
+        color = `${pal[0]}${(step / 100).toFixed(2)})`;
+        pal[step + 1] = color;
+      }
+      const spans = ev.spans;
+      for (let j = 0; j + 1 < spans.length; j += 2) {
+        const from = spans[j];
+        const to = spans[j + 1];
+        if (to <= from) continue;
+        const key = from * 1_048_576 + to;
+        const prevIdx = seen.get(key);
+        if (prevIdx !== undefined) {
+          if (step > steps[prevIdx]) {
+            steps[prevIdx] = step;
+            out[prevIdx].color = color;
+          }
+          continue;
+        }
+        seen.set(key, outLen);
+        steps[outLen] = step;
+        const slot = out[outLen];
+        if (slot !== undefined) {
+          slot.from = from;
+          slot.to = to;
+          slot.color = color;
+        } else {
+          out.push({ from, to, color });
+        }
+        outLen += 1;
+      }
+    };
+
     if (this.monotonic) {
       let head = this.head;
       while (head < len) {
@@ -465,44 +506,7 @@ export class HighlightTracker {
         if (ev.f > nowFrame) break;
         const holdEnd = ev.f + (ev.d > MIN_HOLD_FRAMES ? ev.d : MIN_HOLD_FRAMES);
         if (ev.g < this.activeGen || holdEnd + decayFrames < nowFrame) continue;
-        let step = baseStep;
-        if (nowFrame > holdEnd) {
-          const t = 1 - (nowFrame - holdEnd) * invDecay;
-          if (t <= 0.04) continue;
-          step = Math.round(baseStep * t);
-        }
-        const pal = ev.c ?? themePal;
-        let color = pal[step + 1];
-        if (color === undefined) {
-          color = `${pal[0]}${(step / 100).toFixed(2)})`;
-          pal[step + 1] = color;
-        }
-        const spans = ev.spans;
-        for (let j = 0; j + 1 < spans.length; j += 2) {
-          const from = spans[j];
-          const to = spans[j + 1];
-          if (to <= from) continue;
-          const key = from * 1_048_576 + to;
-          const prevIdx = seen.get(key);
-          if (prevIdx !== undefined) {
-            if (step > steps[prevIdx]) {
-              steps[prevIdx] = step;
-              out[prevIdx].color = color;
-            }
-            continue;
-          }
-          seen.set(key, outLen);
-          steps[outLen] = step;
-          const slot = out[outLen];
-          if (slot !== undefined) {
-            slot.from = from;
-            slot.to = to;
-            slot.color = color;
-          } else {
-            out.push({ from, to, color });
-          }
-          outLen += 1;
-        }
+        emit(ev, holdEnd);
       }
       if (this.head >= 256 || (this.head >= 64 && this.head >= len >> 1)) {
         events.splice(0, this.head);
@@ -521,45 +525,7 @@ export class HighlightTracker {
         if (write !== i) events[write] = ev;
         write += 1;
         if (nowFrame < ev.f) continue;
-
-        let step = baseStep;
-        if (nowFrame > holdEnd) {
-          const t = 1 - (nowFrame - holdEnd) * invDecay;
-          if (t <= 0.04) continue;
-          step = Math.round(baseStep * t);
-        }
-        const pal = ev.c ?? themePal;
-        let color = pal[step + 1];
-        if (color === undefined) {
-          color = `${pal[0]}${(step / 100).toFixed(2)})`;
-          pal[step + 1] = color;
-        }
-        const spans = ev.spans;
-        for (let j = 0; j + 1 < spans.length; j += 2) {
-          const from = spans[j];
-          const to = spans[j + 1];
-          if (to <= from) continue;
-          const key = from * 1_048_576 + to;
-          const prevIdx = seen.get(key);
-          if (prevIdx !== undefined) {
-            if (step > steps[prevIdx]) {
-              steps[prevIdx] = step;
-              out[prevIdx].color = color;
-            }
-            continue;
-          }
-          seen.set(key, outLen);
-          steps[outLen] = step;
-          const slot = out[outLen];
-          if (slot !== undefined) {
-            slot.from = from;
-            slot.to = to;
-            slot.color = color;
-          } else {
-            out.push({ from, to, color });
-          }
-          outLen += 1;
-        }
+        emit(ev, holdEnd);
       }
       events.length = write;
       this.head = 0;

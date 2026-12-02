@@ -605,10 +605,13 @@ function startPump(context: AudioContext): void {
     clearTimeout(timerId);
     tick();
     if (!halted && context.state !== "closed") {
-      rafId = requestAnimationFrame(step);
-      timerId = setTimeout(step, 50);
+      if (!document.hidden) rafId = requestAnimationFrame(step);
+      timerId = setTimeout(step, document.hidden ? 250 : 50);
     }
   };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !halted && context.state !== "closed") step();
+  });
   const tick = (): void => {
     const w = sBridge.words;
     if (readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) {
