@@ -525,7 +525,18 @@ export function computeCompletions(
   caret: number,
   catalog: CompletionCatalog,
   maxItems = 14,
+  auto = false,
 ): CompletionResult | null {
+  if (auto) {
+    const before = text.slice(Math.max(0, caret - 48), caret);
+    if (
+      !/(?:^|[^0-9.])\.(?:[A-Za-z_$][\w$]*)?$/.test(before) &&
+      !/(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*$/.test(before) &&
+      !/(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]+$/.test(before)
+    ) {
+      return null;
+    }
+  }
   const lexCtx = detectCaretContext(text, caret);
   if (lexCtx === "comment") return null;
   if (lexCtx !== null) {

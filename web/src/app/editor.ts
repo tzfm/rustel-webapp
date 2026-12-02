@@ -8,7 +8,6 @@
 
 import type { MinimapController } from "./minimap.ts";
 import {
-  findPlainStringStarts,
   type LineToken,
   scoreParser,
   statesEqual,
@@ -53,6 +52,7 @@ export interface EditorCompletionItem {
 export type CompletionProvider = (
   text: string,
   caret: number,
+  auto?: boolean,
 ) => { replaceFrom: number; replaceTo: number; items: readonly EditorCompletionItem[] } | null;
 
 export interface EditorOptions {
@@ -140,7 +140,7 @@ export interface Editor {
   setBlockWidgets(widgets: readonly EditorBlockWidget[]): void;
   setInlineWidgets(widgets: readonly EditorInlineWidget[]): void;
   redrawOverlay(): void;
-  setMiniLocations(ranges: readonly [number, number][] | null): void;
+  setMiniLocations(starts: ReadonlySet<number> | null): void;
   setVimEnabled(enabled: boolean): void;
   vimStatus(): VimStatus;
   setCompletionProvider(provider: CompletionProvider | null): void;
@@ -481,8 +481,8 @@ function renderLineNode(
     };
     let prevCol = 0;
     for (let i = 0; i < n; i += 1) {
-      const col = Math.max(prevCol, Math.min(len, inlineSlots[i].col));
-      const endCol = Math.max(col, Math.min(len, inlineSlots[i].endCol));
+      const col = clamp(inlineSlots[i].col, prevCol, len);
+      const endCol = clamp(inlineSlots[i].endCol, col, len);
       putSeg(i, fragAt(prevCol, col), inlineSlots[i].widget.el);
       prevCol = endCol;
     }
@@ -568,8 +568,10 @@ export function createEditor(options: EditorOptions): Editor {
   let lineRows: number[] = [1];
   const gutterLines: HTMLDivElement[] = [];
   let blockWidgets: readonly EditorBlockWidget[] = [];
-  const blocks = new Map<string, [HTMLDivElement, HTMLCanvasElement, number, number]>();
-  const activeBlockNodes: HTMLElement[] = [];
+  const blocks = new Map<
+    string,
+    [HTMLDivElement, HTMLCanvasElement, number, number, HTMLDivElement]
+  >();
   let lastBlockSig = "";
   let inlineWidgets: EditorInlineWidget[] = [];
   const inlineByLine = new Map<number, LineInlineSlot[]>();
@@ -649,29 +651,21 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function shiftInlineWidgetOffsets(from: number, to: number, insertLen: number): void {
-    if (inlineWidgets.length === 0) return;
     const delta = insertLen - (to - from);
-    if (delta === 0) return;
-    const shiftPos = (p: number) =>
+    if (inlineWidgets.length === 0 || delta === 0) return;
+    const shift = (p: number) =>
       to <= p ? Math.max(0, p + delta) : from < p ? Math.max(0, from + insertLen) : p;
-    for (let i = 0; i < inlineWidgets.length; i += 1) {
-      const w = inlineWidgets[i];
-      if (w.deleteEndOffset !== undefined) {
-        w.deleteEndOffset =
-          to <= w.deleteEndOffset ? Math.max(0, w.deleteEndOffset + delta) : w.deleteEndOffset;
+    for (const w of inlineWidgets) {
+      if (w.deleteEndOffset !== undefined && to <= w.deleteEndOffset) {
+        w.deleteEndOffset = Math.max(0, w.deleteEndOffset + delta);
       }
       if (w.endOffset !== undefined) {
-        if (to <= w.offset) {
-          w.offset = Math.max(0, w.offset + delta);
-          w.endOffset = Math.max(w.offset, w.endOffset + delta);
-        } else if (from >= w.offset && to <= w.endOffset) {
-          w.endOffset = Math.max(w.offset, w.endOffset + delta);
-        } else if (from < w.endOffset) {
-          if (from < w.offset) w.offset = Math.max(0, from + insertLen);
+        if (from < w.endOffset) {
+          w.offset = shift(w.offset);
           w.endOffset = Math.max(w.offset, w.endOffset + delta);
         }
       } else {
-        w.offset = shiftPos(w.offset);
+        w.offset = shift(w.offset);
       }
     }
   }
@@ -681,14 +675,13 @@ export function createEditor(options: EditorOptions): Editor {
     if (inlineWidgets.length === 0 || lineStarts.length === 0) return;
     for (let i = 0; i < inlineWidgets.length; i += 1) {
       const w = inlineWidgets[i];
-      const off = Math.max(0, Math.min(w.offset, docText.length));
+      const off = clamp(w.offset, 0, docText.length);
       const ln = findLineIndex(lineStarts, off);
       const col = off - lineStarts[ln];
       let endCol = col;
       if (w.endOffset !== undefined && w.endOffset > off) {
-        const endOff = Math.max(off, Math.min(w.endOffset, docText.length));
-        const endLn = findLineIndex(lineStarts, endOff);
-        if (endLn === ln) endCol = endOff - lineStarts[ln];
+        const endOff = clamp(w.endOffset, off, docText.length);
+        if (findLineIndex(lineStarts, endOff) === ln) endCol = endOff - lineStarts[ln];
       }
       let arr = inlineByLine.get(ln);
       if (arr === undefined) {
@@ -821,14 +814,16 @@ export function createEditor(options: EditorOptions): Editor {
     insert: string,
     nextA: number,
     nextB = nextA,
+    coalesceKey = "",
+    scroll = true,
   ): void {
-    pushUndo({ text: docText, start: input.selectionStart, end: input.selectionEnd });
+    pushUndo({ text: docText, start: input.selectionStart, end: input.selectionEnd }, coalesceKey);
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
     const a = clamp(nextA, 0, docText.length);
     input.setSelectionRange(a, clamp(nextB, a, docText.length));
-    closeAutocomplete();
-    finishEdit(from, to, insert.length);
+    if (scroll) closeAutocomplete();
+    finishEdit(from, to, insert.length, scroll);
   }
 
   const vimBuf: VimBuffer = {
@@ -1248,18 +1243,26 @@ export function createEditor(options: EditorOptions): Editor {
     return y + b[3] < -40 || y > cachedVpH + 40 ? null : b[1];
   }
 
-  function syncBlockSlots(force = false): boolean {
-    const len = cached.length;
+  function blockSig(len: number, list: readonly EditorBlockWidget[]): string {
+    if (list.length === 0) return "";
     let sig = `${len}|`;
-    for (let i = 0; i < blockWidgets.length; i += 1) {
-      const b = blockWidgets[i];
+    for (let i = 0; i < list.length; i += 1) {
+      const b = list[i];
       sig += `${b.id}@${b.line}:${b.kind},`;
     }
+    return sig;
+  }
+
+  function syncBlockSlots(force = false): boolean {
+    const len = cached.length;
+    const sig = blockSig(len, blockWidgets);
     if (!force && sig === lastBlockSig) return false;
     lastBlockSig = sig;
     const prev = new Map(blocks);
-    for (let i = 0; i < activeBlockNodes.length; i += 1) activeBlockNodes[i].remove();
-    activeBlockNodes.length = 0;
+    for (const b of blocks.values()) {
+      b[0].remove();
+      b[4].remove();
+    }
     blocks.clear();
     if (blockWidgets.length === 0 || len === 0) {
       refreshLineTops();
@@ -1268,7 +1271,7 @@ export function createEditor(options: EditorOptions): Editor {
     // Insert in reverse order per line so `.after()` preserves original declaration order
     for (let i = blockWidgets.length - 1; i >= 0; i -= 1) {
       const b = blockWidgets[i];
-      const ln = Math.max(0, Math.min(len - 1, b.line));
+      const ln = clamp(b.line, 0, len - 1);
       const slot = mk("div", `ed-viz-slot is-${b.kind}`);
       slot.dataset.vizId = b.id;
       const cv = prev.get(b.id)?.[1] ?? mk("canvas", "ed-viz-canvas");
@@ -1276,8 +1279,7 @@ export function createEditor(options: EditorOptions): Editor {
       cached[ln].el.after(slot);
       const pad = mk("div", `ed-gutter-pad is-${b.kind}`);
       gutterLines[ln]?.after(pad);
-      blocks.set(b.id, [slot, cv, 0, 0]);
-      activeBlockNodes.push(slot, pad);
+      blocks.set(b.id, [slot, cv, 0, 0, pad]);
     }
     refreshLineTops();
     return true;
@@ -1285,7 +1287,7 @@ export function createEditor(options: EditorOptions): Editor {
 
   function resetCaretBlink(): void {
     clearTimeout(caretBlinkTimer);
-    if (frame.classList.contains("ed-focused")) {
+    if (isFocused()) {
       caretEl.classList.add("ed-caret-solid");
       caretBlinkTimer = setTimeout(() => {
         caretEl.classList.remove("ed-caret-solid");
@@ -1381,10 +1383,7 @@ export function createEditor(options: EditorOptions): Editor {
       const relX = clientX - sr.left;
       const relY = clientY - sr.top;
       const baseTop = lineTopOf(ln);
-      const targetRow = Math.max(
-        0,
-        Math.min((lineRows[ln] ?? 1) - 1, Math.floor((relY - baseTop) / lineH)),
-      );
+      const targetRow = clamp(Math.floor((relY - baseTop) / lineH), 0, (lineRows[ln] ?? 1) - 1);
       const rowOf = (y: number) => Math.max(0, Math.round((y - baseTop) / lineH));
       let lo = 0;
       let hi = lineText.length;
@@ -1565,13 +1564,44 @@ export function createEditor(options: EditorOptions): Editor {
     rebuildInlineIndex();
     const activeLine = findLineIndex(lineStarts, input.selectionStart);
 
+    // Prefix/suffix line splice: inserting or deleting lines reuses unchanged trailing
+    // line DOM nodes & tokens in O(edited) instead of rebuilding the tail of the document.
+    let tailRefEl: HTMLDivElement | null = null;
+    let tail = 0;
+    let delta = 0;
+    let oldTail = 0;
+    if (!forceRetokenize && prevLen > 0 && lines.length !== prevLen) {
+      const minL = Math.min(prevLen, lines.length);
+      let head = 0;
+      while (head < minL && cached[head].text === lines[head]) head += 1;
+      while (
+        head + tail < minL &&
+        cached[prevLen - 1 - tail].text === lines[lines.length - 1 - tail]
+      ) {
+        tail += 1;
+      }
+      if (tail > 0) {
+        lastActiveLine = moveGutterClass(lastActiveLine, -1, "ed-active-line", true);
+        lastErrorLine = moveGutterClass(lastErrorLine, -1, "ed-err-line");
+        oldTail = prevLen - tail;
+        delta = lines.length - prevLen;
+        tailRefEl = cached[oldTail].el;
+        if (delta > 0) {
+          cached.splice(oldTail, 0, ...new Array<CachedLine>(delta));
+        } else {
+          for (let k = oldTail + delta; k < oldTail; k += 1) cached[k].el.remove();
+          cached.splice(oldTail + delta, -delta);
+        }
+      }
+    }
+
     let state = scoreParser.startState();
     const nextCache: CachedLine[] = new Array(lines.length);
     const dirtyLines: number[] = [];
     let newCodeFrag: DocumentFragment | null = null;
     for (let i = 0; i < lines.length; i += 1) {
       const text = lines[i];
-      const prev = cached[i];
+      const prev: CachedLine | undefined = cached[i];
       const errCol = errorMark !== null && errorMark.line === i ? errorMark.col : null;
       const slots = inlineByLine.get(i);
       const sig = slotSig(slots);
@@ -1609,7 +1639,10 @@ export function createEditor(options: EditorOptions): Editor {
       };
       state = endState;
     }
-    if (newCodeFrag !== null) codeEl.append(newCodeFrag);
+    if (newCodeFrag !== null) {
+      if (tailRefEl !== null) tailRefEl.before(newCodeFrag);
+      else codeEl.append(newCodeFrag);
+    }
 
     while (cached.length > lines.length) {
       cached.pop()?.el.remove();
@@ -1627,7 +1660,7 @@ export function createEditor(options: EditorOptions): Editor {
     bracketLinesRendered = [];
 
     // Match brackets from freshly cached tokens and decorate only the 1-2 touched lines.
-    const focused = frame.classList.contains("ed-focused");
+    const focused = isFocused();
     activeBracket = matchBracketCached(docText, cached, lineStarts, input.selectionStart);
     if (focused && activeBracket !== null) {
       applyBracketDecorations(true);
@@ -1649,14 +1682,62 @@ export function createEditor(options: EditorOptions): Editor {
     while (gutterLines.length > lines.length) {
       gutterLines.pop()?.remove();
     }
+
+    const newTail = oldTail + delta;
+    if (
+      tail > 0 &&
+      blockWidgets.length > 0 &&
+      !(delta < 0 && blockWidgets.some((b) => b.line >= newTail && b.line < oldTail))
+    ) {
+      blockWidgets = blockWidgets.map((b) =>
+        b.line >= oldTail ? { ...b, line: b.line + delta } : b,
+      );
+      lastBlockSig = blockSig(lines.length, blockWidgets);
+    }
+
     const blocksChanged = syncBlockSlots();
+    const canSpliceRows =
+      !blocksChanged &&
+      tail > 0 &&
+      wrapCss === "" &&
+      lineTops.length === prevLen &&
+      lineRows.length === prevLen;
+    if (canSpliceRows) {
+      const { lineH } = measureMetrics();
+      const shiftPx = delta * lineH;
+      if (delta > 0) {
+        const baseTop = lineTops[oldTail];
+        lineTops.splice(
+          oldTail,
+          0,
+          ...Array.from({ length: delta }, (_, k) => baseTop + k * lineH),
+        );
+        lineRows.splice(oldTail, 0, ...new Array<number>(delta).fill(1));
+      } else {
+        lineTops.splice(newTail, -delta);
+        lineRows.splice(newTail, -delta);
+      }
+      for (let j = newTail; j < lineTops.length; j += 1) lineTops[j] += shiftPx;
+      tileLayoutDirty = true;
+    }
+    if (tail > 0 && !blocksChanged && blockWidgets.length > 0) {
+      const shiftPx = canSpliceRows ? delta * measureMetrics().lineH : 0;
+      for (let i = blockWidgets.length - 1; i >= 0; i -= 1) {
+        const b = blockWidgets[i];
+        const e = blocks.get(b.id);
+        if (e !== undefined && b.line >= newTail) {
+          gutterLines[b.line]?.after(e[4]);
+          e[2] += shiftPx;
+        }
+      }
+    }
+
     if (wordWrap && !blocksChanged) {
       const len = cached.length;
       if (
-        prevLen === len &&
+        (prevLen === len || canSpliceRows) &&
         lineTops.length === len &&
         lineRows.length === len &&
-        blocks.size === 0 &&
         dirtyLines.length <= 8
       ) {
         // Incremental O(dirty) check: skip synchronous offsetHeight layout entirely for
@@ -1668,17 +1749,13 @@ export function createEditor(options: EditorOptions): Editor {
         for (let d = 0; d < dirtyLines.length; d += 1) {
           const ln = dirtyLines[d];
           const rowText = cached[ln].text;
-          if (lineRows[ln] === 1 && availW > 0) {
-            let ascii = true;
-            for (let k = 0; k < rowText.length; k += 1) {
-              if (rowText.charCodeAt(k) >= 128) {
-                ascii = false;
-                break;
-              }
-            }
-            if (ascii && (colToStageX(ln, rowText.length, false) - padX) * 1.05 < availW) {
-              continue;
-            }
+          if (
+            lineRows[ln] === 1 &&
+            availW > 0 &&
+            !/[^\x20-\x7e\t]/.test(rowText) &&
+            (colToStageX(ln, rowText.length, false) - padX) * 1.05 < availW
+          ) {
+            continue;
           }
           const oh = cached[ln].el.offsetHeight;
           if (oh <= 0) {
@@ -1705,6 +1782,9 @@ export function createEditor(options: EditorOptions): Editor {
         tileLayoutDirty = true;
         refreshLineTops();
       }
+    } else if (!wordWrap && !blocksChanged && !canSpliceRows && prevLen !== lines.length) {
+      tileLayoutDirty = true;
+      refreshLineTops();
     } else if (prevLen !== lines.length || blocksChanged || !wordWrap) {
       tileLayoutDirty = true;
     }
@@ -1912,7 +1992,7 @@ export function createEditor(options: EditorOptions): Editor {
 
         // Live Browser drag-and-drop insertion caret
         if (dropCaretOffset !== null) {
-          const at = Math.max(0, Math.min(dropCaretOffset, docText.length));
+          const at = clamp(dropCaretOffset, 0, docText.length);
           const ln = findLineIndex(lineStarts, at);
           const col = at - (lineStarts[ln] ?? 0);
           const [dx, dy] = caretStagePos(ln, col, stageRect);
@@ -1943,7 +2023,17 @@ export function createEditor(options: EditorOptions): Editor {
         overlayHasContent = false;
       }
     }
-    if (redrawMinimap && minimapEnabled) minimapCtrl?.draw();
+    if (redrawMinimap) scheduleMinimap();
+  }
+
+  let minimapRaf = false;
+  function scheduleMinimap(): void {
+    if (!minimapEnabled || minimapCtrl === null || minimapRaf) return;
+    minimapRaf = true;
+    requestAnimationFrame(() => {
+      minimapRaf = false;
+      if (!destroyed && minimapEnabled) minimapCtrl?.draw();
+    });
   }
 
   function ensureMinimapLoaded(): void {
@@ -2096,11 +2186,11 @@ export function createEditor(options: EditorOptions): Editor {
     acEl.replaceChildren();
   }
 
-  function openAutocomplete(): void {
+  function openAutocomplete(auto = false): void {
     const caret = input.selectionStart;
     const provided =
       caret === input.selectionEnd && completionProvider !== null
-        ? completionProvider(docText, caret)
+        ? completionProvider(docText, caret, auto)
         : null;
     if (provided === null || provided.items.length === 0) {
       closeAutocomplete();
@@ -2232,21 +2322,9 @@ export function createEditor(options: EditorOptions): Editor {
     docText = input.value;
     resetCaretBlink();
     emitDiffEdit(prev, docText);
-    if ((autoSuggest || acMatches.length > 0) && input.selectionStart === input.selectionEnd) {
-      const c = input.selectionStart;
-      const before = docText.slice(Math.max(0, c - 48), c);
-      if (
-        acMatches.length > 0 ||
-        (autoSuggest &&
-          docText.length > prev.length &&
-          (/(?:^|[^0-9.])\.(?:[A-Za-z_$][\w$]*)?$/.test(before) ||
-            /(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*$/.test(
-              before,
-            ) ||
-            /(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]+$/.test(before)))
-      ) {
-        openAutocomplete();
-      }
+    if (input.selectionStart === input.selectionEnd) {
+      if (acMatches.length > 0) openAutocomplete(false);
+      else if (autoSuggest && docText.length > prev.length) openAutocomplete(true);
     } else if (acMatches.length > 0) {
       closeAutocomplete();
     }
@@ -2316,19 +2394,18 @@ export function createEditor(options: EditorOptions): Editor {
       const e = input.selectionEnd;
       const sLn = findLineIndex(lineStarts, s);
       const eLn = findLineIndex(lineStarts, e > s && docText[e - 1] === "\n" ? e - 1 : e);
-      const lines = docText.split("\n");
-      const block = lines.slice(sLn, eLn + 1).join("\n");
-      const endOff = lineStarts[eLn] + (lines[eLn]?.length ?? 0);
+      const endOff = lineStarts[eLn] + (cached[eLn]?.text.length ?? 0);
+      const block = docText.slice(lineStarts[sLn], endOff);
       if (shift) {
         const at = dir > 0 ? lineStarts[sLn] : endOff;
         const d = dir > 0 ? 0 : block.length + 1;
         replaceRange(at, at, dir > 0 ? `${block}\n` : `\n${block}`, s + d, e + d);
       } else if (dir > 0 && sLn > 0) {
-        const up = lines[sLn - 1];
+        const up = cached[sLn - 1].text;
         const d = -(up.length + 1);
         replaceRange(lineStarts[sLn - 1], endOff, `${block}\n${up}`, s + d, e + d);
-      } else if (dir < 0 && eLn + 1 < lines.length) {
-        const dn = lines[eLn + 1];
+      } else if (dir < 0 && eLn + 1 < cached.length) {
+        const dn = cached[eLn + 1].text;
         const d = dn.length + 1;
         replaceRange(lineStarts[sLn], endOff + 1 + dn.length, `${dn}\n${block}`, s + d, e + d);
       }
@@ -2651,7 +2728,6 @@ export function createEditor(options: EditorOptions): Editor {
     updateCursorVisuals();
   });
 
-  let scrollRaf = false;
   scroller.addEventListener(
     "scroll",
     () => {
@@ -2659,13 +2735,7 @@ export function createEditor(options: EditorOptions): Editor {
       cachedScrollLeft = scroller.scrollLeft;
       clearHover();
       if (needsTileShift()) drawOverlay(false, true);
-      if (minimapEnabled && !scrollRaf) {
-        scrollRaf = true;
-        requestAnimationFrame(() => {
-          scrollRaf = false;
-          minimapCtrl?.draw();
-        });
-      }
+      scheduleMinimap();
     },
     { passive: true },
   );
@@ -2709,6 +2779,11 @@ export function createEditor(options: EditorOptions): Editor {
     minimapCtrl?.destroy();
     minimapCtrl = null;
   };
+  const relayout = (redrawMap = true) => {
+    invalidateMetrics();
+    updateCaretLayer();
+    drawOverlay(redrawMap);
+  };
 
   syncDOM();
 
@@ -2732,10 +2807,11 @@ export function createEditor(options: EditorOptions): Editor {
     focus: () => input.focus({ preventScroll: true }),
     blur: () => input.blur(),
     mark(line, column) {
-      const clampedLine = Math.min(Math.max(line - 1, 0), Math.max(0, cached.length - 1));
-      const rowLen = cached[clampedLine]?.text.length ?? 0;
-      const clampedCol = Math.min(Math.max(column - 1, 0), rowLen);
-      errorMark = { line: clampedLine, col: clampedCol };
+      const clampedLine = clamp(line - 1, 0, Math.max(0, cached.length - 1));
+      errorMark = {
+        line: clampedLine,
+        col: clamp(column - 1, 0, cached[clampedLine]?.text.length ?? 0),
+      };
       syncDOM();
       centerLine(clampedLine);
     },
@@ -2787,8 +2863,8 @@ export function createEditor(options: EditorOptions): Editor {
     redrawOverlay() {
       drawOverlay(false);
     },
-    setMiniLocations(ranges) {
-      plainStringStarts = ranges === null ? null : findPlainStringStarts(docText, ranges);
+    setMiniLocations(starts) {
+      plainStringStarts = starts === null ? null : new Set(starts);
       forceRetokenize = true;
       syncDOM();
     },
@@ -2798,28 +2874,18 @@ export function createEditor(options: EditorOptions): Editor {
         vim.setEnabled(enabled, vimBuf);
         return;
       }
-      if (!enabled) {
+      const syncVimUi = (st: VimStatus) => {
         syncBar();
         updateCaretLayer();
         drawOverlay();
-        options.onVimStatus?.(VIM_OFF);
-        return;
-      }
-      syncBar();
-      updateCaretLayer();
-      drawOverlay();
-      options.onVimStatus?.(getVimStatus());
-      if (vimLoading === null) {
+        options.onVimStatus?.(st);
+      };
+      syncVimUi(getVimStatus());
+      if (enabled && vimLoading === null) {
         vimLoading = import("./vim.ts")
           .then(({ VimController: VC }) => {
             if (destroyed) return;
-            const ctrl = new VC(() => {
-              const st = ctrl.status();
-              syncBar();
-              updateCaretLayer();
-              drawOverlay();
-              options.onVimStatus?.(st);
-            });
+            const ctrl = new VC(() => syncVimUi(ctrl.status()));
             vim = ctrl;
             if (vimWanted) ctrl.setEnabled(true, vimBuf);
           })
@@ -2850,34 +2916,23 @@ export function createEditor(options: EditorOptions): Editor {
       }
       input.focus({ preventScroll: true });
     },
-    replaceSlice(from, to, insert, coalesceKey) {
-      const prevStart = input.selectionStart;
-      const prevEnd = input.selectionEnd;
-      const delta = insert.length - (to - from);
-      const nextStart =
-        prevStart > to ? prevStart + delta : Math.min(prevStart, from + insert.length);
-      const nextEnd = prevEnd > to ? prevEnd + delta : Math.min(prevEnd, from + insert.length);
-      pushUndo({ text: docText, start: prevStart, end: prevEnd }, coalesceKey ?? "");
-      docText = docText.slice(0, from) + insert + docText.slice(to);
-      input.value = docText;
-      input.setSelectionRange(
-        Math.max(0, Math.min(nextStart, docText.length)),
-        Math.max(0, Math.min(nextEnd, docText.length)),
-      );
-      finishEdit(from, to, insert.length, false);
+    replaceSlice(from, to, insert, coalesceKey = "") {
+      const s = input.selectionStart;
+      const e = input.selectionEnd;
+      const d = insert.length - (to - from);
+      const map = (p: number) => (p > to ? p + d : Math.min(p, from + insert.length));
+      replaceRange(from, to, insert, map(s), map(e), coalesceKey, false);
     },
     offsetFromPoint,
     selectRange(from, to) {
-      const a = Math.max(0, Math.min(from, docText.length));
-      const b = Math.max(a, Math.min(to, docText.length));
-      input.setSelectionRange(a, b);
+      const a = clamp(from, 0, docText.length);
+      input.setSelectionRange(a, clamp(to, a, docText.length));
       updateCursorVisuals();
       centerLine(findLineIndex(lineStarts, a));
     },
     jumpToLine(line, column = 1) {
-      const ln = Math.min(Math.max(line - 1, 0), Math.max(0, lineStarts.length - 1));
-      const rowLen = cached[ln]?.text.length ?? 0;
-      const off = lineStarts[ln] + Math.min(Math.max(column - 1, 0), rowLen);
+      const ln = clamp(line - 1, 0, Math.max(0, lineStarts.length - 1));
+      const off = lineStarts[ln] + clamp(column - 1, 0, cached[ln]?.text.length ?? 0);
       input.setSelectionRange(off, off);
       input.focus({ preventScroll: true });
       updateCursorVisuals();
@@ -2905,23 +2960,18 @@ export function createEditor(options: EditorOptions): Editor {
     },
     setLineNumbers(show) {
       frame.classList.toggle("ed-no-gutter", !show);
-      invalidateMetrics();
-      updateCaretLayer();
-      drawOverlay(true);
+      relayout();
     },
     setMinimap(show) {
       minimapEnabled = show;
       frame.classList.toggle("ed-has-minimap", show);
-      invalidateMetrics();
-      updateCaretLayer();
       if (show) {
         ensureMinimapLoaded();
         minimapCtrl?.markAllDirty();
-        minimapCtrl?.draw();
       } else {
         dropMinimapBitmap();
-        drawOverlay();
       }
+      relayout(show);
     },
     setWordWrap(on) {
       if (wordWrap === on) return;
@@ -2929,9 +2979,7 @@ export function createEditor(options: EditorOptions): Editor {
       frame.classList.toggle("ed-wrap", on);
       if (touchNative) input.wrap = on ? "soft" : "off";
       if (on) scroller.scrollLeft = cachedScrollLeft = 0;
-      invalidateMetrics();
-      updateCaretLayer();
-      drawOverlay(true);
+      relayout();
     },
     undo: doUndo,
     redo: doRedo,

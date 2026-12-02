@@ -4,12 +4,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  findPlainStringStarts,
-  StringStream,
-  scoreParser,
-  tokenizeLine,
-} from "../../src/app/tokens.ts";
+import { findPlainStringStarts } from "../../src/app/highlights.ts";
+import { StringStream, scoreParser, tokenizeLine } from "../../src/app/tokens.ts";
 
 type Token = [text: string, name: string];
 

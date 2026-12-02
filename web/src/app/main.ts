@@ -15,9 +15,9 @@ import {
   type TraceEvent,
   type WidgetInfo,
 } from "../protocol.ts";
-import type { createEditor as CreateEditorFn, Editor } from "./editor.ts";
+import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
 import type {
-  convertByteRangesToUtf16 as ConvertByteRangesFn,
+  findPlainStringsFromBytes as FindPlainStringsFn,
   HighlightTracker,
 } from "./highlights.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
@@ -426,7 +426,7 @@ syncChromeVisibility();
 // ── Visuals & Live Sliders ───────────────────────────────────────────────────
 
 let highlightTracker: HighlightTracker | null = null;
-let convertByteRangesFn: typeof ConvertByteRangesFn | null = null;
+let findPlainStringsFn: typeof FindPlainStringsFn | null = null;
 let refreshHighlightThemeFn: (() => void) | null = null;
 let pendingHighlightGen: {
   gen: number;
@@ -434,7 +434,7 @@ let pendingHighlightGen: {
   miniLocations?: [number, number][];
   sceneId: number;
 } | null = null;
-const sceneMiniLocations = new Map<number, [number, number][]>();
+const sceneMiniLocations = new Map<number, Set<number>>();
 let visualsInstance: VisualEngine | null = null;
 let inlineVizInstance: InlineVizManager | null = null;
 let stageHydra: HydraEngine | null = null;
@@ -587,6 +587,23 @@ function buildMenuState(): MenuState {
   };
 }
 
+const provideCompletions: CompletionProvider = (text, caret, auto) =>
+  intelCatalog && computeCompletionsFn
+    ? computeCompletionsFn(text, caret, intelCatalog.complete, 14, auto)
+    : null;
+
+function applyMiniLocations(
+  sceneId: number,
+  text: string,
+  locs: [number, number][] | undefined,
+): void {
+  const starts = findPlainStringsFn?.(text, locs) ?? null;
+  if (starts !== null) {
+    sceneMiniLocations.set(sceneId, starts);
+    if (sceneId === primarySceneId) editor?.setMiniLocations(starts);
+  }
+}
+
 function ensureTools(): Promise<StudioTools> {
   if (toolsInstance !== null) return Promise.resolve(toolsInstance);
   if (toolsPromise !== null) return toolsPromise;
@@ -599,7 +616,7 @@ function ensureTools(): Promise<StudioTools> {
           InlineVizManager: InlineCls,
           InlineSliderManager: SliderCls,
           HighlightTracker: HighlightCls,
-          convertByteRangesToUtf16: convRangesFn,
+          findPlainStringsFromBytes: plainStringsFn,
           refreshHighlightTheme: refreshHlFn,
           MidiBridge: MidiCls,
           StudioMenuBar: MenuCls,
@@ -612,7 +629,7 @@ function ensureTools(): Promise<StudioTools> {
       ]) => {
         highlightTracker = new HighlightCls();
         highlightTracker.setFadeMs(prefs.highlightFadeMs);
-        convertByteRangesFn = convRangesFn;
+        findPlainStringsFn = plainStringsFn;
         refreshHighlightThemeFn = refreshHlFn;
         refreshHighlightThemeFn();
         smartInsertFn = insertFn;
@@ -644,11 +661,7 @@ function ensureTools(): Promise<StudioTools> {
             editor?.selectRange(from, to);
           },
         });
-        editor?.setCompletionProvider((text, caret) =>
-          intelCatalog && computeCompletionsFn
-            ? computeCompletionsFn(text, caret, intelCatalog.complete)
-            : null,
-        );
+        editor?.setCompletionProvider(provideCompletions);
         if (pendingWidgets !== null) {
           inlineSlidersInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
           inlineVizInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
@@ -658,14 +671,11 @@ function ensureTools(): Promise<StudioTools> {
         }
         if (pendingHighlightGen !== null) {
           highlightTracker.setGeneration(pendingHighlightGen.gen, pendingHighlightGen.text);
-          const utf16Mini = convertByteRangesFn(
+          applyMiniLocations(
+            pendingHighlightGen.sceneId,
             pendingHighlightGen.text,
             pendingHighlightGen.miniLocations,
           );
-          if (utf16Mini !== null) {
-            sceneMiniLocations.set(pendingHighlightGen.sceneId, utf16Mini);
-            if (pendingHighlightGen.sceneId === primarySceneId) editor?.setMiniLocations(utf16Mini);
-          }
           pendingHighlightGen = null;
         }
         if (pendingTraces.length > 0) {
@@ -1004,11 +1014,7 @@ async function initWorkstation(): Promise<void> {
       secondaryEditors.set(sceneId, secondary);
       applyEditorPrefs(secondary);
       secondary.setVimEnabled(prefs.vim);
-      secondary.setCompletionProvider((text, caret) =>
-        intelCatalog && computeCompletionsFn
-          ? computeCompletionsFn(text, caret, intelCatalog.complete)
-          : null,
-      );
+      secondary.setCompletionProvider(provideCompletions);
       return () => {
         if (secondaryEditors.get(sceneId) === secondary) {
           scene.text = secondary.text();
@@ -1417,13 +1423,9 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
   if (evaluatedText !== undefined) {
     stageHydra?.syncScore(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
-    if (highlightTracker !== null && convertByteRangesFn !== null) {
+    if (highlightTracker !== null && findPlainStringsFn !== null) {
       highlightTracker.setGeneration(reply.generation, evaluatedText);
-      const utf16Mini = convertByteRangesFn(evaluatedText, reply.miniLocations);
-      if (utf16Mini !== null) {
-        sceneMiniLocations.set(targetId, utf16Mini);
-        if (targetId === primarySceneId) editor?.setMiniLocations(utf16Mini);
-      }
+      applyMiniLocations(targetId, evaluatedText, reply.miniLocations);
     } else {
       pendingHighlightGen = {
         gen: reply.generation,

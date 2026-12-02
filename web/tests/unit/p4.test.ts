@@ -532,6 +532,14 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(resolveDocTarget(nested, nested.indexOf("c3") + 1, richMap)?.name, "note");
     assert.equal(resolveDocTarget("note().lpf()", 11, richMap)?.name, "lpf");
     assert.equal(resolveDocTarget("note().lp(400)", 11, richMap)?.name, "lpf");
+
+    // 6. Auto-suggest gate (`auto = true`) triggers on dots, role strings, and 2+ char idents only
+    assert.ok(computeCompletions('note("c3").', 11, richCat, 14, true) !== null);
+    assert.ok(computeCompletions('s("b', 4, drumCat, 14, true) !== null);
+    assert.ok(computeCompletions("sl", 2, richCat, 14, true) !== null);
+    assert.equal(computeCompletions("s", 1, richCat, 14, true), null);
+    assert.equal(computeCompletions("note( ", 6, richCat, 14, true), null);
+    assert.equal(computeCompletions("0.", 2, richCat, 14, true), null);
   });
 });
 

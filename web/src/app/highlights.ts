@@ -160,6 +160,75 @@ export function convertByteRangesToUtf16(
   return out;
 }
 
+/**
+ * Given source text and transpiler-verified UTF-16 `miniRanges`, returns the
+ * set of opening-quote offsets for double-quoted/backtick strings that are NOT
+ * mini-notation (for example `samples("...")` or `register("foo", ...)`).
+ */
+export function findPlainStringStarts(
+  text: string,
+  miniRanges: readonly [number, number][],
+): Set<number> {
+  const plain = new Set<number>();
+  const n = text.length;
+  let i = 0;
+  let miniCursor = 0;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? n : nl + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const open = i;
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        const c = text[i];
+        if (c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        if (c === "\n" && quote !== "`") break;
+        i += 1;
+      }
+      if (quote !== "'") {
+        const close = i;
+        while (miniCursor < miniRanges.length && miniRanges[miniCursor][1] <= open) {
+          miniCursor += 1;
+        }
+        const hasMini =
+          miniCursor < miniRanges.length &&
+          miniRanges[miniCursor][0] > open &&
+          miniRanges[miniCursor][1] <= close;
+        if (!hasMini) plain.add(open);
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return plain;
+}
+
+/** Converts transpiler byte ranges directly into UTF-16 opening-quote offsets for plain strings. */
+export function findPlainStringsFromBytes(
+  text: string,
+  byteRanges: readonly [number, number][] | undefined,
+): Set<number> | null {
+  const ranges = convertByteRangesToUtf16(text, byteRanges);
+  return ranges === null ? null : findPlainStringStarts(text, ranges);
+}
+
 interface TrackedHighlight {
   f: number;
   d: number;

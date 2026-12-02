@@ -22,7 +22,11 @@ import {
   resolveDocTarget,
   resolveHoverTarget,
 } from "./complete.ts";
-import { convertByteRangesToUtf16, HighlightTracker, refreshHighlightTheme } from "./highlights.ts";
+import {
+  findPlainStringsFromBytes,
+  HighlightTracker,
+  refreshHighlightTheme,
+} from "./highlights.ts";
 import type { HydraEngine, HydraPresetId } from "./hydra.ts";
 import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
@@ -57,10 +61,10 @@ export type {
 export {
   computeCompletions,
   computeSmartInsertion,
-  convertByteRangesToUtf16,
   createEditorMinimap,
   decodeScoreHash,
   encodeScoreHash,
+  findPlainStringsFromBytes,
   HighlightTracker,
   InlineSliderManager,
   InlineVizManager,

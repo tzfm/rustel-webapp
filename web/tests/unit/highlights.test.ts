@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import {
   colorWithAlpha,
   convertByteRangesToUtf16,
+  findPlainStringsFromBytes,
   HighlightTracker,
 } from "../../src/app/highlights.ts";
 
@@ -25,6 +26,17 @@ describe("convertByteRangesToUtf16", () => {
     const utf8Byte = new TextEncoder().encode(text.slice(0, u16)).length;
     assert.equal(utf8Byte, u16 + 1);
     assert.deepEqual(convertByteRangesToUtf16(text, [[utf8Byte, utf8Byte + 2]]), [[u16, u16 + 2]]);
+  });
+
+  test("findPlainStringsFromBytes identifies non-mini strings across UTF-8 byte offsets", () => {
+    const text = '// café\nsamples("github:x/y")\nnote("c3 e3")';
+    const c3U16 = text.indexOf("c3");
+    const c3Byte = new TextEncoder().encode(text.slice(0, c3U16)).length;
+    assert.equal(findPlainStringsFromBytes(text, undefined), null);
+    const plain = findPlainStringsFromBytes(text, [[c3Byte, c3Byte + 5]]);
+    assert.ok(plain !== null);
+    assert.equal(plain.has(text.indexOf('"github:x/y"')), true);
+    assert.equal(plain.has(text.indexOf('"c3 e3"')), false);
   });
 });
 
