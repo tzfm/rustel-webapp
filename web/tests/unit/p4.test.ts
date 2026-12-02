@@ -1261,4 +1261,74 @@ describe("SampleManager waveform preview", () => {
       (globalThis as unknown as { window: unknown }).window = origWin;
     }
   });
+
+  test("InlineSliderManager.onEdit fast-paths plain edits and rescans on adjacent or delimiter edits", () => {
+    const src = 'note("c3 e3").lpf(slider(1200, 100, 8000, 10)).gain(0.8)';
+    const mgr = new InlineSliderManager({
+      onLiveValue() {},
+      onRewriteLiteral() {},
+      onRedraw() {},
+    });
+    mgr.setWidgets(
+      [makeWidget("s0", src, "1200", "slider(1200, 100, 8000, 10)", 100, 8000, 10)],
+      src,
+    );
+    assert.equal(mgr.getEntries().length, 1);
+    const origCallFrom = mgr.getEntries()[0].callFrom;
+
+    // 1. Plain insertion before the slider shifts offsets via fast path without dropping the slider.
+    const insertAt = src.indexOf("e3");
+    const afterPlain = `${src.slice(0, insertAt)}g3 ${src.slice(insertAt)}`;
+    assert.equal(mgr.onEdit(insertAt, insertAt, 3, afterPlain), false);
+    assert.equal(mgr.getEntries().length, 1);
+    assert.equal(mgr.getEntries()[0].callFrom, origCallFrom + 3);
+    assert.equal(afterPlain.slice(mgr.getEntries()[0].from, mgr.getEntries()[0].to), "1200");
+
+    // 2. Editing the numeric literal inside the slider triggers rescan and updates value in place.
+    const valFrom = mgr.getEntries()[0].from;
+    const valTo = mgr.getEntries()[0].to;
+    const afterValEdit = `${afterPlain.slice(0, valFrom)}2400${afterPlain.slice(valTo)}`;
+    mgr.onEdit(valFrom, valTo, 4, afterValEdit);
+    assert.equal(mgr.getEntries().length, 1);
+    assert.equal(mgr.getEntries()[0].value, 2400);
+
+    // 3. Typing '//' before the slider triggers rescan and drops the commented-out slider immediately.
+    const afterComment = `// ${afterValEdit}`;
+    assert.equal(mgr.onEdit(0, 0, 3, afterComment), true);
+    assert.equal(mgr.getEntries().length, 0);
+
+    // 4. Typing a letter directly adjacent to `slider(` invalidates the identifier and drops the slider.
+    mgr.setWidgets(
+      [makeWidget("s1", src, "1200", "slider(1200, 100, 8000, 10)", 100, 8000, 10)],
+      src,
+    );
+    const adj = mgr.getEntries()[0].callFrom;
+    const afterBrokenName = `${src.slice(0, adj)}x${src.slice(adj)}`;
+    assert.equal(mgr.onEdit(adj, adj, 1, afterBrokenName), true);
+    assert.equal(mgr.getEntries().length, 0);
+  });
+
+  test("detectStringContext handles escaped quotes, backslashes, comments, and multiline templates", () => {
+    // Escaped quote inside string stays open; escaped backslash before quote closes string.
+    const s1 = 'const a = "hi \\"there\\""; const b = "ok\\\\"; s("bd ';
+    assert.equal(detectStringContext(s1, s1.length)?.role, "sound");
+    assert.equal(detectStringContext(s1, s1.indexOf("there"))?.role, null); // inside string, non-Strudel callee
+    assert.equal(detectStringContext(s1, s1.indexOf("const b")), null);
+
+    // Unclosed single-line quote resets on newline, while backtick template stays open across newlines.
+    const s2 = 'const bad = "unclosed\nbank("Roland';
+    assert.equal(detectStringContext(s2, s2.length)?.role, "bank");
+    const s3 = "scale(`c:major\n  dorian";
+    assert.equal(detectStringContext(s3, s3.length)?.role, "scale");
+
+    // Line & block comments ignore quotes inside them and suppress string context inside comments.
+    const s4 = '// s("not_open\n/* chord("also_ignored */ chord("m7';
+    assert.equal(detectStringContext(s4, 12), null);
+    assert.equal(detectStringContext(s4, 30), null);
+    assert.equal(detectStringContext(s4, s4.length)?.role, "chord");
+
+    // Escaped newline inside double-quoted string keeps the string open (matching JS syntax).
+    const s5 = 'color("cyan\\\nblue';
+    assert.equal(detectStringContext(s5, s5.length)?.role, "color");
+  });
 });

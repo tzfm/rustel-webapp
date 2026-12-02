@@ -151,48 +151,57 @@ function isChordAtomSepCode(c: number): boolean {
 
 type CaretLexContext = "comment" | { role: StringRole; strStart: number; strText: string } | null;
 
+const CTX_SCAN_RE = /\/\/|\/\*|["'`]/g;
+
 /** Determines whether `caret` lies inside a comment or a quoted string argument of a known call. */
 function detectCaretContext(text: string, caret: number): CaretLexContext {
   const limit = Math.max(0, Math.min(caret, text.length));
   if (limit === 0) return null;
-  let i = 0;
   let openQuote = 0;
   let strStart = -1;
+  CTX_SCAN_RE.lastIndex = 0;
 
-  while (i < limit) {
-    const ch = text.charCodeAt(i);
-    if (openQuote !== 0) {
-      if (ch === 92) {
-        i += 2;
-        continue;
+  for (;;) {
+    const m = CTX_SCAN_RE.exec(text);
+    if (m === null || m.index >= limit) break;
+    const at = m.index;
+    const ch = text.charCodeAt(at);
+    if (ch === 47) {
+      if (text.charCodeAt(at + 1) === 47) {
+        const nl = text.indexOf("\n", at + 2);
+        if (nl < 0 || nl >= limit) return "comment";
+        CTX_SCAN_RE.lastIndex = nl + 1;
+      } else {
+        const end = text.indexOf("*/", at + 2);
+        if (end < 0 || end + 2 > limit) return "comment";
+        CTX_SCAN_RE.lastIndex = end + 2;
       }
-      if (ch === openQuote || (ch === 10 && openQuote !== 96)) {
-        openQuote = 0;
-        strStart = -1;
-      }
-      i += 1;
       continue;
     }
-    if (ch === 47) {
-      const next = text.charCodeAt(i + 1);
-      if (next === 47) {
-        const nl = text.indexOf("\n", i + 2);
-        if (nl < 0 || nl >= limit) return "comment";
-        i = nl + 1;
+    const q = m[0];
+    let p = at + 1;
+    let closed = false;
+    while (p < limit) {
+      const nextQ = text.indexOf(q, p);
+      const nextNl = ch === 96 ? -1 : text.indexOf("\n", p);
+      let stop = nextQ;
+      if (nextNl >= 0 && (stop < 0 || nextNl < stop)) stop = nextNl;
+      if (stop < 0 || stop >= limit) break;
+      let bs = stop - 1;
+      while (bs >= at + 1 && text.charCodeAt(bs) === 92) bs -= 1;
+      if (((stop - 1 - bs) & 1) === 1) {
+        p = stop + 1;
         continue;
       }
-      if (next === 42) {
-        const end = text.indexOf("*/", i + 2);
-        if (end < 0 || end + 2 > limit) return "comment";
-        i = end + 2;
-        continue;
-      }
+      CTX_SCAN_RE.lastIndex = stop + 1;
+      closed = true;
+      break;
     }
-    if (ch === 34 || ch === 39 || ch === 96) {
+    if (!closed) {
       openQuote = ch;
-      strStart = i + 1;
+      strStart = at + 1;
+      break;
     }
-    i += 1;
   }
 
   if (openQuote === 0 || strStart < 0) return null;

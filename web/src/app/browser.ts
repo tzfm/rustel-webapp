@@ -133,6 +133,7 @@ const PREVIEW_SYNTHS: readonly [string, string][] = [
 interface SoundRow {
   name: string;
   search: string;
+  detail: string;
   count: number;
   kind: "local" | "synth" | "sample" | "gm";
   pitched: boolean;
@@ -244,6 +245,10 @@ export class StudioBrowser {
   }[] = [];
   private attachedCount = 0;
   private visibleCount = 0;
+  private listScrolled = false;
+  private docScrolled = false;
+  private lastPreviewDoc: RefItem | null | undefined = undefined;
+  private lastWavePreviewKey = "";
   private emptyEl: HTMLParagraphElement | null = null;
 
   constructor(host: BrowserHost) {
@@ -499,6 +504,7 @@ export class StudioBrowser {
       rows.push({
         name: local,
         search: `${local.toLowerCase()}\0local`,
+        detail: "local",
         count: 1,
         kind: "local",
         pitched: false,
@@ -510,6 +516,7 @@ export class StudioBrowser {
       rows.push({
         name: synth,
         search: `${synth.toLowerCase()}\0synth`,
+        detail: "synth",
         count: 1,
         kind: "synth",
         pitched: !["white", "pink", "brown", "crackle", "sbd"].includes(synth),
@@ -520,10 +527,12 @@ export class StudioBrowser {
         if (seen.has(item.name)) continue;
         seen.add(item.name);
         const kind = item.kind === "local" ? "local" : item.kind === "gm" ? "gm" : "sample";
+        const count = Math.max(1, item.count);
         rows.push({
           name: item.name,
           search: `${item.name.toLowerCase()}\0${kind}`,
-          count: Math.max(1, item.count),
+          detail: count > 1 ? `×${count}` : kind,
+          count,
           kind,
           pitched: item.kind === "gm" || item.name === "piano" || item.name === "arpy",
         });
@@ -535,6 +544,7 @@ export class StudioBrowser {
         rows.push({
           name: d,
           search: `${d.toLowerCase()}\0sample`,
+          detail: "sample",
           count: 1,
           kind: "sample",
           pitched: d === "piano" || d === "arpy" || d === "pluck" || d === "gtr" || d === "bass",
@@ -856,6 +866,13 @@ export class StudioBrowser {
 
       const docBody = document.createElement("div");
       docBody.className = "doc-card-body";
+      docBody.addEventListener(
+        "scroll",
+        () => {
+          this.docScrolled = docBody.scrollTop > 0;
+        },
+        { passive: true },
+      );
       const summaryEl = document.createElement("p");
       summaryEl.className = "doc-card-summary";
 
@@ -952,6 +969,13 @@ export class StudioBrowser {
         requestAnimationFrame(() => ghost.remove());
       }
     });
+    list.addEventListener(
+      "scroll",
+      () => {
+        this.listScrolled = list.scrollTop > 0;
+      },
+      { passive: true },
+    );
     this.listEl = list;
     if (this.selectedRowEl !== null) {
       this.selectedRowEl.classList.remove("is-selected");
@@ -960,6 +984,10 @@ export class StudioBrowser {
     }
     this.attachedCount = 0;
     this.visibleCount = 0;
+    this.listScrolled = false;
+    this.docScrolled = false;
+    this.lastPreviewDoc = undefined;
+    this.lastWavePreviewKey = "";
     this.emptyEl = null;
 
     // 6. Keyboard Navigation Hint Bar
@@ -1280,7 +1308,10 @@ export class StudioBrowser {
     if (next !== null) {
       next.classList.add("is-selected");
       next.setAttribute("aria-selected", "true");
-      if (scroll) next.scrollIntoView({ block: "nearest" });
+      if (scroll) {
+        next.scrollIntoView({ block: "nearest" });
+        this.listScrolled = true;
+      }
     }
   }
 
@@ -1288,6 +1319,9 @@ export class StudioBrowser {
     const row = this.currentRows[this.selectedIdx];
     if (this.tab === "sounds") {
       const count = row?.variantCount ?? 1;
+      const nextKey = row ? `${row.payload.name}:${this.selectedVariant}:${count}` : "";
+      if (nextKey === this.lastWavePreviewKey) return;
+      this.lastWavePreviewKey = nextKey;
       if (this.variantEl) {
         this.variantEl.textContent = count > 1 ? `:${this.selectedVariant} / ${count}` : ":0";
       }
@@ -1311,8 +1345,13 @@ export class StudioBrowser {
         key.classList.toggle("is-lit", (litMask & (1 << pc)) !== 0);
       }
     } else if (this.tab === "docs" && this.docSigEl && this.docSummaryEl && this.docMetaEl) {
-      if (this.docBodyEl) this.docBodyEl.scrollTop = 0;
-      const doc = row?.doc;
+      const doc = row?.doc ?? null;
+      if (doc === this.lastPreviewDoc) return;
+      this.lastPreviewDoc = doc;
+      if (this.docBodyEl && this.docScrolled) {
+        this.docBodyEl.scrollTop = 0;
+        this.docScrolled = false;
+      }
       if (!doc) {
         this.docSigEl.textContent = "";
         this.docSummaryEl.textContent =
@@ -1395,7 +1434,7 @@ export class StudioBrowser {
           sound: s,
           variantCount: s.count,
         });
-        putRow(idx++, s.name, s.count > 1 ? `×${s.count}` : s.kind);
+        putRow(idx++, s.name, s.detail);
       }
     } else if (this.tab === "scales") {
       const scales = this.scales;
@@ -1480,7 +1519,10 @@ export class StudioBrowser {
     }
     if (this.emptyEl !== null) this.emptyEl.hidden = true;
     if (this.selectedIdx >= count) this.selectedIdx = 0;
-    if (this.selectedIdx === 0) list.scrollTop = 0;
+    if (this.selectedIdx === 0 && this.listScrolled) {
+      list.scrollTop = 0;
+      this.listScrolled = false;
+    }
     this.highlightSelectedRow(false);
   }
 

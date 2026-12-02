@@ -502,7 +502,14 @@ function renderLineNode(
 export function createEditor(options: EditorOptions): Editor {
   const root = options.parent.attachShadow({ mode: "open" });
   const dynSheet = new CSSStyleSheet();
-  root.adoptedStyleSheets = [getSheet(), dynSheet];
+  dynSheet.replaceSync(".ed-hl{}.ed-caret{}.ed-ac{}.ed-tip{}");
+  const wrapSheet = new CSSStyleSheet();
+  root.adoptedStyleSheets = [getSheet(), dynSheet, wrapSheet];
+  const rule = (i: number) => (dynSheet.cssRules[i] as CSSStyleRule).style;
+  const hlStyle = rule(0);
+  const caretStyle = rule(1);
+  const acStyle = rule(2);
+  const tipStyle = rule(3);
 
   const touchNative =
     typeof matchMedia === "function" &&
@@ -534,12 +541,9 @@ export function createEditor(options: EditorOptions): Editor {
   const tipBadge = mk("span", "ed-tip-badge");
   const tipMsg = mk("span");
   tipEl.append(tipBadge, tipMsg);
-  let hlCss = "";
-  let caretCss = "";
-  let acCss = "";
-  let tipCss = "";
   let wrapCss = "";
-  const syncDynSheet = () => dynSheet.replaceSync(hlCss + caretCss + acCss + tipCss + wrapCss);
+  let caretCss = "";
+  let acScrolled = false;
   const bar = mk("div", "ed-bar");
   const barLeft = mk("span", "ed-vim-badge");
   const barRight = mk("span");
@@ -993,11 +997,7 @@ export function createEditor(options: EditorOptions): Editor {
       tileY = ny;
       tileW = nw;
       tileH = nh;
-      const nextCss = `.ed-hl{left:${nx}px;top:${ny}px;width:${nw}px;height:${nh}px}`;
-      if (nextCss !== hlCss) {
-        hlCss = nextCss;
-        syncDynSheet();
-      }
+      hlStyle.cssText = `left:${nx}px;top:${ny}px;width:${nw}px;height:${nh}px`;
     }
   }
 
@@ -1058,7 +1058,7 @@ export function createEditor(options: EditorOptions): Editor {
     }
     if (nextWrap !== wrapCss) {
       wrapCss = nextWrap;
-      syncDynSheet();
+      wrapSheet.replaceSync(nextWrap);
     }
     clearWrapCaches();
   }
@@ -1312,10 +1312,10 @@ export function createEditor(options: EditorOptions): Editor {
     const [cx, cy] = caretStagePos(ln, col, undefined, true);
     caretEl.classList.toggle("ed-caret-block", showVimBlock);
     const wCss = showVimBlock ? `;width:${Math.max(Math.round(charW), 7)}px` : "";
-    const nextCss = `.ed-caret{transform:translate3d(${Math.round(cx)}px,${Math.round(cy + 1)}px,0);height:${Math.max(4, Math.round(lineH - 2))}px${wCss}}`;
+    const nextCss = `transform:translate3d(${Math.round(cx)}px,${Math.round(cy + 1)}px,0);height:${Math.max(4, Math.round(lineH - 2))}px${wCss}`;
     if (nextCss !== caretCss) {
       caretCss = nextCss;
-      syncDynSheet();
+      caretStyle.cssText = nextCss;
     }
   }
 
@@ -1668,14 +1668,14 @@ export function createEditor(options: EditorOptions): Editor {
       ) {
         // Incremental O(dirty) check: skip synchronous offsetHeight layout entirely for
         // ASCII single-row lines that fit comfortably within the wrap width.
-        const { charW, lineH, padX } = measureMetrics();
+        const { lineH, padX } = measureMetrics();
         const availW = cachedScrollerW > 0 ? cachedScrollerW - cachedGutterW - padX * 2 - 24 : 0;
         let rowsChanged = false;
         let touchedWrapped = false;
         for (let d = 0; d < dirtyLines.length; d += 1) {
           const ln = dirtyLines[d];
           const rowText = cached[ln].text;
-          if (lineRows[ln] === 1 && !inlineByLine.has(ln) && availW > 0) {
+          if (lineRows[ln] === 1 && availW > 0) {
             let ascii = true;
             for (let k = 0; k < rowText.length; k += 1) {
               if (rowText.charCodeAt(k) >= 128) {
@@ -1683,7 +1683,7 @@ export function createEditor(options: EditorOptions): Editor {
                 break;
               }
             }
-            if (ascii && visualColumn(rowText, rowText.length) * charW * 1.05 < availW) {
+            if (ascii && (colToStageX(ln, rowText.length, false) - padX) * 1.05 < availW) {
               continue;
             }
           }
@@ -2064,8 +2064,7 @@ export function createEditor(options: EditorOptions): Editor {
     tipEl.title = tip.docName ? "Click to open docs" : "Click to view problems";
     tipEl.classList.toggle("ed-tip-warn", tip.severity === "warning");
     tipEl.classList.toggle("ed-tip-info", tip.severity === "info");
-    tipCss = `.ed-tip{left:${x}px;top:${y}px}`;
-    syncDynSheet();
+    tipStyle.cssText = `left:${x}px;top:${y}px`;
     tipEl.classList.add("ed-tip-open");
   }
   const clearHover = () => {
@@ -2089,8 +2088,17 @@ export function createEditor(options: EditorOptions): Editor {
     if (input.selectionStart === input.selectionEnd) setHoverTip(null);
   });
 
+  acEl.addEventListener("pointerdown", (e) => {
+    const item = (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item");
+    if (!item) return;
+    e.preventDefault();
+    acceptAutocomplete(Number(item.dataset.i));
+  });
+
   function closeAutocomplete(): void {
+    if (acMatches.length === 0) return;
     acMatches = [];
+    acScrolled = false;
     acEl.classList.remove("ed-ac-open");
     acEl.replaceChildren();
   }
@@ -2110,15 +2118,16 @@ export function createEditor(options: EditorOptions): Editor {
     acMatches = [...provided.items];
     acIndex = 0;
     const [x, y] = placeFloat(acPrefixStart, 240, clamp(acMatches.length * 24 + 8, 32, 208), false);
-    acCss = `.ed-ac{left:${x}px;top:${y}px}`;
-    syncDynSheet();
+    acStyle.cssText = `left:${x}px;top:${y}px`;
     renderAutocomplete();
   }
 
   function renderAutocomplete(): void {
-    acEl.replaceChildren();
-    acMatches.forEach((entry, i) => {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < acMatches.length; i += 1) {
+      const entry = acMatches[i];
       const item = mk("div", i === acIndex ? "ed-ac-item ed-ac-sel" : "ed-ac-item");
+      item.dataset.i = String(i);
       const label = mk("span");
       label.textContent = entry.label;
       item.append(label);
@@ -2127,19 +2136,13 @@ export function createEditor(options: EditorOptions): Editor {
         detail.textContent = entry.detail;
         item.append(detail);
       }
-      item.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        acceptAutocomplete(i);
-      });
-      acEl.append(item);
-    });
+      frag.append(item);
+    }
+    acEl.replaceChildren(frag);
     acEl.classList.add("ed-ac-open");
-    const sel = acEl.children[acIndex] as HTMLElement | undefined;
-    if (sel !== undefined) {
-      if (sel.offsetTop < acEl.scrollTop) acEl.scrollTop = sel.offsetTop;
-      else if (sel.offsetTop + sel.offsetHeight > acEl.scrollTop + acEl.clientHeight) {
-        acEl.scrollTop = sel.offsetTop + sel.offsetHeight - acEl.clientHeight;
-      }
+    if (acScrolled) {
+      acEl.scrollTop = 0;
+      acScrolled = false;
     }
   }
 
@@ -2264,8 +2267,14 @@ export function createEditor(options: EditorOptions): Editor {
       const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
       if (step !== 0) {
         event.preventDefault();
+        acEl.children[acIndex]?.classList.remove("ed-ac-sel");
         acIndex = (acIndex + step + acMatches.length) % acMatches.length;
-        renderAutocomplete();
+        const sel = acEl.children[acIndex] as HTMLElement | undefined;
+        if (sel !== undefined) {
+          sel.classList.add("ed-ac-sel");
+          sel.scrollIntoView({ block: "nearest" });
+          acScrolled = true;
+        }
         return;
       }
       if (key === "Enter" || key === "Tab") {

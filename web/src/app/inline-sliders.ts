@@ -857,11 +857,39 @@ export class InlineSliderManager {
   /** Keeps evaluated slider UTF-16 spans synced on user edits and drops deleted/invalid sliders immediately. */
   onEdit(from: number, to: number, insertLen: number, newText?: string): boolean {
     if (this.internalRewrite || this.entries.length === 0) return false;
-    remapSlidersOnEdit(this.entries, from, to, insertLen);
-    if (newText !== undefined) {
-      return this.syncFromText(newText);
+    let canSkipRescan = to === from && insertLen > 0 && newText !== undefined;
+    if (canSkipRescan) {
+      for (let i = 0; i < this.entries.length; i += 1) {
+        const e = this.entries[i];
+        if (from >= e.callFrom - 1 && from <= e.callTo + 1) {
+          canSkipRescan = false;
+          break;
+        }
+      }
     }
-    return false;
+    if (canSkipRescan && newText !== undefined) {
+      const end = Math.min(newText.length, from + insertLen);
+      for (let i = from; i < end; i += 1) {
+        const c = newText.charCodeAt(i);
+        // Comment, string, escape, or newline delimiters can change lexical visibility of sliders.
+        if (
+          c === 47 ||
+          c === 42 ||
+          c === 34 ||
+          c === 39 ||
+          c === 96 ||
+          c === 92 ||
+          c === 10 ||
+          c === 13
+        ) {
+          canSkipRescan = false;
+          break;
+        }
+      }
+    }
+    remapSlidersOnEdit(this.entries, from, to, insertLen);
+    if (canSkipRescan || newText === undefined) return false;
+    return this.syncFromText(newText);
   }
 
   /** Matches a Knobs panel literal range to an active live slider cell. */
