@@ -545,10 +545,53 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await ctx.newPage();
     const pageErrors: string[] = [];
+    const badResponses: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(String(e)));
+    page.on("console", (m) => {
+      const msg = m as { type(): string; text(): string };
+      if (msg.type() === "error") pageErrors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("response", (r) => {
+      const res = r as { status(): number; url(): string };
+      if (res.status() >= 400) badResponses.push(`${res.status()} ${res.url()}`);
+    });
 
     await page.goto(appOrigin, { waitUntil: "networkidle" });
+    await page.waitForTimeout(500);
+
+    // 0. COLD-BOOT checks (BEFORE opening any menu/settings/panel):
+    //    - Rustel brand logo renders cleanly
+    //    - Ctrl+Space immediately triggers autocomplete even before tools/catalog were loaded
+    const coldCheck = await page.evaluate(() => {
+      const logo = document.querySelector<HTMLImageElement>(".brand-logo");
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (ta) {
+        ta.focus();
+        ta.value = 'note("c3").';
+        ta.setSelectionRange(11, 11);
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return {
+        logoLoaded: Boolean(logo?.complete && logo.naturalWidth > 0),
+        focused: Boolean(root?.querySelector(".ed-root.ed-focused")),
+      };
+    });
+    await page.keyboard.press("Control+Space");
     await page.waitForTimeout(700);
+    const coldAc = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const open = Boolean(root?.querySelector(".ed-ac.ed-ac-open"));
+      const count = root?.querySelectorAll(".ed-ac-item").length ?? 0;
+      return { open, count };
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(80);
+    check(
+      "cold-boot page shows Rustel logo and opens autocomplete immediately on Ctrl+Space",
+      coldCheck.logoLoaded && coldCheck.focused && coldAc.open && coldAc.count >= 5,
+      JSON.stringify({ coldCheck, coldAc }),
+    );
 
     // 1. Settings window dimensions (+20% wider = 922px, +5% taller <= 645px) and 4 clean tabs
     await page.locator('[data-rail="settings"]').click();
@@ -867,7 +910,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.keyboard.press("Escape");
     await page.waitForTimeout(100);
 
-    // 9. Minimap renders live moving visualization frames while playing
+    // 9. Minimap renders crisp code overview strip cleanly (without busy visualizations)
     await setEditorText(page, scoreBeforeFind);
     await page.locator('.menu-trigger[data-m="4"]').click();
     await page.waitForTimeout(120);
@@ -875,9 +918,8 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       const items = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")];
       items.find((b) => b.textContent?.includes("Minimap"))?.click();
     });
-    await page.locator("#play").click();
-    await page.waitForTimeout(600);
-    const mm1 = await page.evaluate(() => {
+    await page.waitForTimeout(350);
+    const mmCheck = await page.evaluate(() => {
       const cv = document
         .getElementById("editor")
         ?.shadowRoot?.querySelector<HTMLCanvasElement>(".ed-minimap");
@@ -885,32 +927,20 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       const data = cv.getContext("2d")?.getImageData(0, 0, cv.width, cv.height).data;
       if (!data) return null;
       let nonZero = 0;
-      let hash = 0;
       for (let i = 0; i < data.length; i += 16) {
         if (data[i + 3] > 20) nonZero += 1;
-        hash = (hash * 31 + data[i] + data[i + 1] * 3 + data[i + 2] * 7) | 0;
       }
-      return { w: cv.width, h: cv.height, nonZero, hash };
+      return { w: cv.width, h: cv.height, nonZero };
     });
-    await page.waitForTimeout(450);
-    const mm2 = await page.evaluate(() => {
-      const cv = document
-        .getElementById("editor")
-        ?.shadowRoot?.querySelector<HTMLCanvasElement>(".ed-minimap");
-      if (!cv || cv.width === 0 || cv.height === 0) return null;
-      const data = cv.getContext("2d")?.getImageData(0, 0, cv.width, cv.height).data;
-      if (!data) return null;
-      let hash = 0;
-      for (let i = 0; i < data.length; i += 16) {
-        hash = (hash * 31 + data[i] + data[i + 1] * 3 + data[i + 2] * 7) | 0;
-      }
-      return { hash };
-    });
-    await maybeShot(page, "desktop-03-minimap-live");
     check(
-      "minimap displays live moving visualizations while playing",
-      Boolean(mm1 && mm2 && mm1.nonZero > 40 && mm1.hash !== mm2.hash),
-      JSON.stringify({ mm1, mm2 }),
+      "minimap renders clean syntax-colored code overview strip",
+      Boolean(mmCheck && mmCheck.nonZero > 20),
+      JSON.stringify(mmCheck),
+    );
+    check(
+      "desktop has zero HTTP >=400 responses",
+      badResponses.length === 0,
+      badResponses.join("; "),
     );
 
     await page.locator("#stop").click();

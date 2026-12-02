@@ -993,6 +993,20 @@ describe("SampleManager waveform preview", () => {
       assert.equal(createdCanvases.length, 1);
       assert.equal(createdCanvases[0].width, 360);
       assert.equal(createdCanvases[0].height, 120);
+
+      // Resizing the stage canvas or refreshing theme MUST NOT recreate or reset the spectrogram.
+      stageCanvas.clientWidth = 640;
+      stageCanvas.clientHeight = 360;
+      mgr.paintStage(stageCanvas as unknown as HTMLCanvasElement);
+      mgr.refreshTheme();
+      stageCanvas.clientWidth = 1024;
+      stageCanvas.clientHeight = 520;
+      mgr.paintStage(stageCanvas as unknown as HTMLCanvasElement);
+      assert.equal(
+        createdCanvases.length,
+        1,
+        "spectrogram waterfall canvas must persist across window resizes and theme changes",
+      );
     } finally {
       (globalThis as unknown as { document: unknown }).document = origDoc;
       (globalThis as unknown as { window: unknown }).window = origWin;

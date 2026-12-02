@@ -140,7 +140,6 @@ export interface Editor {
   setBlockWidgets(widgets: readonly EditorBlockWidget[]): void;
   setInlineWidgets(widgets: readonly EditorInlineWidget[]): void;
   redrawOverlay(): void;
-  redrawMinimap(): void;
   setMiniLocations(starts: ReadonlySet<number> | null): void;
   setVimEnabled(enabled: boolean): void;
   vimStatus(): VimStatus;
@@ -1222,7 +1221,6 @@ export function createEditor(options: EditorOptions): Editor {
   function visibleBlockCanvas(id: string): HTMLCanvasElement | null {
     const b = blocks.get(id);
     if (b === undefined || b[3] <= 0) return null;
-    if (minimapEnabled) return b[1];
     const y = b[2] - cachedScrollTop;
     return y + b[3] < -40 || y > cachedVpH + 40 ? null : b[1];
   }
@@ -2030,10 +2028,6 @@ export function createEditor(options: EditorOptions): Editor {
           canvas: minimapCanvas,
           scroller,
           getLines: () => cached,
-          getLineStarts: () => lineStarts,
-          getHighlights: () => highlights,
-          getBlocks: () => blockWidgets,
-          getBlockCanvas: visibleBlockCanvas,
           getActiveLine: () => findLineIndex(lineStarts, activeCaret()),
           getErrorLine: () => (errorMark !== null ? errorMark.line : -1),
           getScrollTop: () => cachedScrollTop,
@@ -2847,7 +2841,6 @@ export function createEditor(options: EditorOptions): Editor {
     redrawOverlay() {
       drawOverlay(false);
     },
-    redrawMinimap: scheduleMinimap,
     setMiniLocations(starts) {
       plainStringStarts = starts === null ? null : new Set(starts);
       forceRetokenize = true;

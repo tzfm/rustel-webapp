@@ -1,5 +1,5 @@
 // Rustel Studio PWA Service Worker (same-origin app shell only; never touches engine frame or external samples).
-const CACHE = "rustel-app-v1";
+const CACHE = "rustel-app-__BUILD_ID__";
 const SHELL = [
   "./",
   "./index.html",
@@ -23,7 +23,14 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => Promise.allSettled(SHELL.map((url) => cache.add(url))))
+      .then((cache) =>
+        Promise.allSettled(
+          SHELL.map(async (url) => {
+            const res = await fetch(new Request(url, { cache: "no-cache" }));
+            if (res.ok) await cache.put(url, res);
+          }),
+        ),
+      )
       .then(() => self.skipWaiting()),
   );
 });
@@ -58,9 +65,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first so deploys update immediately while offline launches serve the cached shell.
+  // Always revalidate against the server when online so deploys never mix stale/new JS modules.
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: "no-cache" })
       .then((res) => {
         if (res.ok && res.type === "basic") {
           const copy = res.clone();

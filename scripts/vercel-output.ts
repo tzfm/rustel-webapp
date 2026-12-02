@@ -66,10 +66,14 @@ stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
     headers: { ...appHeaders, "Content-Type": "application/manifest+json; charset=utf-8" },
     continue: true,
   },
-  { src: `^/${EMBED_ASSET_PATTERN}$`, headers: embedHeaders, continue: true },
+  {
+    src: `^/${EMBED_ASSET_PATTERN}$`,
+    headers: { ...embedHeaders, "Cache-Control": "no-cache" },
+    continue: true,
+  },
   {
     src: `^/(?!(?:sw\\.js|manifest\\.webmanifest|${EMBED_ASSET_PATTERN})$).*$`,
-    headers: appHeaders,
+    headers: { ...appHeaders, "Cache-Control": "no-cache" },
     continue: true,
   },
   { src: "^/embed/?$", dest: "/embed.html" },

@@ -395,6 +395,14 @@ input:focus-visible {
   font-weight: 700;
 }
 
+.brand-logo {
+  display: block;
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  image-rendering: pixelated;
+}
+
 .state-word {
   color: var(--muted);
   font-weight: 700;
@@ -729,19 +737,6 @@ input:focus-visible {
   white-space: nowrap;
 }
 
-.piano-bar {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.piano-text {
-  padding: 0 4px;
-  background: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 700;
-}
-
 .vim-badge {
   color: var(--accent);
   font-weight: 700;
@@ -1008,23 +1003,6 @@ input:focus-visible {
 .app.is-zen .stage-wrap:not(.viz-backdrop) > .viz-canvas,
 .app.is-zen #viz-splitter,
 .app [hidden] {
-  display: none;
-}
-
-.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) {
-  display: flex;
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 35;
-}
-
-.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .f1-right,
-.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .footer-row2,
-.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .mini-scope,
-.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .master-dock,
-.app.is-zen .studio-footer:has(#piano-bar:not([hidden])) .status-text {
   display: none;
 }
 

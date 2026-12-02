@@ -442,7 +442,6 @@ export class VisualEngine {
 
   refreshTheme(): void {
     this.theme = readVizTheme();
-    this.resetWaterfall();
     for (let i = this.eventsHead; i < this.events.length; i += 1) {
       this.eventColors[i] = colorFor(this.events[i], this.theme.palette);
     }
@@ -1086,17 +1085,12 @@ export class VisualEngine {
     }
 
     // Rolling spectrogram waterfall (time scrolling left, log frequency bottom -> top).
-    // Cap the offscreen backing texture (SPEC_BINS=64 -> 2px/bin at 128px tall) so full-viewport
-    // backdrop spectrum uses ~184 KB instead of 4 MB and shifts 22x fewer pixels per frame.
-    const wfW = Math.min(360, Math.max(16, Math.round(w)));
-    const wfH = Math.min(128, Math.max(16, Math.round(h)));
-    const stepPx = wfW < w * 0.5 ? 1 : 2;
-    if (
-      this.waterfallCanvas === null ||
-      this.waterfallCanvas.width !== wfW ||
-      this.waterfallCanvas.height !== wfH ||
-      (this.waterfallStrip !== null && this.waterfallStrip.width !== stepPx)
-    ) {
+    // Fixed internal circular ring (360x128, ~184 KB) allocated once so window/panel resizes
+    // never wipe spectrogram history; composite scales cleanly to any display (w, h).
+    const wfW = 360;
+    const wfH = 128;
+    const stepPx = 2;
+    if (this.waterfallCanvas === null) {
       const next = document.createElement("canvas");
       next.width = wfW;
       next.height = wfH;

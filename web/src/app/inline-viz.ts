@@ -185,7 +185,7 @@ interface InlineTheme {
 }
 
 function readInlineTheme(): InlineTheme {
-  if (typeof document === "undefined") {
+  if (typeof document === "undefined" || typeof getComputedStyle === "undefined") {
     return {
       surface: "#181b22",
       rule: "#303640",
@@ -396,7 +396,6 @@ export class InlineVizManager {
 
   refreshTheme(): void {
     this.theme = readInlineTheme();
-    this.waterfallCache.clear();
   }
 
   setSpectrumStyle(style: "spectrogram" | "bars"): void {
@@ -1319,17 +1318,13 @@ export class InlineVizManager {
     }
 
     // Rolling spectrogram waterfall (time scrolling left, 64 log-frequency bins low->high bottom->top).
-    // Cap the offscreen backing texture at 360x120 so full-viewport .spectrum() stays compact (~170 KB).
-    const wfW = Math.min(360, Math.max(16, Math.round(w)));
-    const wfH = Math.min(120, Math.max(16, Math.round(h)));
-    const stepPx = wfW < w * 0.5 ? 1 : 2;
+    // Fixed 360x120 circular ring (~170 KB) allocated once per widget so window/editor resizes
+    // never wipe spectrogram history; composite scales cleanly to any display (w, h).
+    const wfW = 360;
+    const wfH = 120;
+    const stepPx = 2;
     let surf = this.waterfallCache.get(widgetId);
-    if (
-      !surf ||
-      surf.canvas.width !== wfW ||
-      surf.canvas.height !== wfH ||
-      (surf.strip !== null && surf.strip.width !== stepPx)
-    ) {
+    if (!surf) {
       const canvas = document.createElement("canvas");
       canvas.width = wfW;
       canvas.height = wfH;

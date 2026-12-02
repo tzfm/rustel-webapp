@@ -592,10 +592,17 @@ function buildMenuState(): MenuState {
   };
 }
 
-const provideCompletions: CompletionProvider = (text, caret, auto) =>
-  intelCatalog && computeCompletionsFn
-    ? computeCompletionsFn(text, caret, intelCatalog.complete, 14, auto)
-    : null;
+let pendingManualAc = false;
+const provideCompletions: CompletionProvider = (text, caret, auto) => {
+  if (intelCatalog && computeCompletionsFn) {
+    return computeCompletionsFn(text, caret, intelCatalog.complete, 14, auto);
+  }
+  if (!auto) {
+    pendingManualAc = true;
+    void ensureTools();
+  }
+  return null;
+};
 
 function applyMiniLocations(
   sceneId: number,
@@ -873,6 +880,10 @@ function ensureTools(): Promise<StudioTools> {
           intelCatalog = cat;
           scheduleLint(0);
           syncHoverAndDoc(null);
+          if (pendingManualAc) {
+            pendingManualAc = false;
+            activeEditor()?.openAutocomplete();
+          }
         });
         scheduleLint(0);
         syncVisualConfig();
@@ -1299,10 +1310,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
               ? highlightTracker.active(f, sr)
               : [],
           );
-          if (isPlayingScene) {
-            inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
-            if (prefs.minimap) editor.redrawMinimap();
-          }
+          if (isPlayingScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
         }
       }
       break;
@@ -1536,7 +1544,6 @@ async function stop(): Promise<void> {
   inlineVizInstance?.clear();
   toolsInstance?.clearDetachedVisuals();
   editor?.setHighlights([]);
-  if (prefs.minimap) editor?.redrawMinimap();
   midiInstance?.panic();
   lastDotClass = "";
   lastTempoText = formatTempoText(currentCps.get(), 0);
@@ -1729,7 +1736,6 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   }
   if (patch.highlights !== undefined && !prefs.highlights) {
     editor?.setHighlights([]);
-    if (prefs.minimap) editor?.redrawMinimap();
   }
   if (
     hasAny(
@@ -2192,6 +2198,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   });
   editorHost.replaceChildren();
   editor = created;
+  created.setCompletionProvider(provideCompletions);
   applyEditorPrefs(created);
   if (prefs.masterMuted && !masterDock.isMuted()) masterDock.toggleMute();
   vimToggleBtn.hidden = !prefs.vim;

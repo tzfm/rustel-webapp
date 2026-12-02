@@ -4703,7 +4703,7 @@ export class StudioTools {
       );
       addRow(
         "Minimap",
-        "Code overview strip with live moving visuals and sounding token flashes",
+        "Code overview strip on right edge of editor",
         makeToggle(
           () => this.host.getPrefs().minimap,
           (v) => this.host.onUpdatePrefs({ minimap: v }),

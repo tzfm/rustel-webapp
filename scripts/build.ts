@@ -5,6 +5,7 @@
 //     node scripts/build.ts
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -590,7 +591,12 @@ export async function bundle(options: Options): Promise<void> {
     outdir: engine,
   });
 
-  copyFileSync(join(root, "web/app/index.html"), join(app, "index.html"));
+  // Compact inter-tag HTML indentation outside `<pre>` while preserving exact DOM & default score text.
+  const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8").replace(
+    /(<pre>[\s\S]*?<\/pre>)|>\s+</g,
+    (_m, pre) => (pre ? pre : "><"),
+  );
+  writeFileSync(join(app, "index.html"), indexHtml.trim());
   copyFileSync(join(root, "web/app/embed.html"), join(app, "embed.html"));
   const minCss = await transform(readFileSync(join(root, "web/app/style.css"), "utf8"), {
     loader: "css",
@@ -614,7 +620,17 @@ export async function bundle(options: Options): Promise<void> {
   copyFileSync(join(root, "web/app/icon-192.png"), join(app, "icon-192.png"));
   copyFileSync(join(root, "web/app/icon-512.png"), join(app, "icon-512.png"));
   copyFileSync(join(root, "web/app/manifest.webmanifest"), join(app, "manifest.webmanifest"));
-  copyFileSync(join(root, "web/app/sw.js"), join(app, "sw.js"));
+  const buildId = createHash("sha256")
+    .update(readFileSync(join(app, "main.js")))
+    .update(readFileSync(join(app, "editor.js")))
+    .update(readFileSync(join(app, "studio-tools.js")))
+    .update(readFileSync(join(app, "workstation.js")))
+    .digest("hex")
+    .slice(0, 12);
+  writeFileSync(
+    join(app, "sw.js"),
+    readFileSync(join(root, "web/app/sw.js"), "utf8").replace("__BUILD_ID__", buildId),
+  );
   copyFileSync(join(root, "web/app/examples.json"), join(app, "examples.json"));
   copyFileSync(join(root, "web/engine/frame.html"), join(engine, "frame.html"));
   const minFrameCss = await transform(readFileSync(join(root, "web/engine/frame.css"), "utf8"), {
