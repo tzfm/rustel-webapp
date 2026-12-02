@@ -1865,9 +1865,7 @@ mod tests {
         let mut tail_peak = 0.0_f32;
         for q in 0..130u64 {
             dsp_render((q * QUANTUM as u64) as f64, u32::from(q == 0));
-            if unsafe { *layout.reverb_need } != 0 {
-                rev_serviced += dsp_service_reverb();
-            }
+            rev_serviced += dsp_service_reverb();
             // Dry oscillator decays to 0 after ~0.04s (~q=20), so q=40..120 isolates the .FX() room tail.
             if (40..120).contains(&q) {
                 let slice = unsafe { std::slice::from_raw_parts(output.as_ptr(), QUANTUM * 2) };
