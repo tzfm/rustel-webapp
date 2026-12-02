@@ -19,4 +19,4 @@ const site = (origin: string, name: string) => {
   return { host: url.hostname, port: Number(url.port), root: join(dist, name) };
 };
 const running = await serve({ app: site(appOrigin, "app"), engine: site(engineOrigin, "engine") });
-console.log(`open ${running.appOrigin}/ in Firefox`);
+console.log(`open ${running.appOrigin}/ (embed: ${running.appOrigin}/embed)`);

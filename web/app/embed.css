@@ -1,0 +1,360 @@
+/* Lean embeddable Rustel player stylesheet: exact rustel-dark / light palette,
+ * sharp 0px corners, zero shadows, zero inline styles (`style-src 'self'`). */
+:root {
+  color-scheme: dark;
+  --bg: #121419;
+  --surface: #181b22;
+  --overlay: #1f2430;
+  --rule: #303640;
+  --border: var(--rule);
+  --fg: #e2e7ef;
+  --muted: #7b8495;
+  --accent: #55d6e8;
+  --accent-fg: #121419;
+  --ok: #70d98b;
+  --warn: #ffca28;
+  --error: #ff6b6b;
+  --focus: #55d6e8;
+  --meter-track: #242833;
+  --meter-fader: #e2e7ef;
+  --editor-bg: #121419;
+  --editor-fg: #e2e7ef;
+  --editor-gutter-bg: #121419;
+  --editor-gutter-fg: #5b6371;
+  --editor-match: #2a3140;
+  --editor-mismatch: #4c232d;
+  --editor-error: #ff6b6b;
+  --editor-error-bg: rgba(255, 107, 107, 0.18);
+  --editor-selection: #37465e;
+  --editor-hl: #ffca28;
+  --tok-comment: #5b6371;
+  --tok-string: #70d98b;
+  --tok-number: #ffca28;
+  --tok-punctuation: #d986ff;
+  --tok-keyword: #d986ff;
+  --tok-function: #7491d2;
+  --tok-name: #70d98b;
+  --editor-font-size: 13px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --overlay: #eef1f5;
+  --rule: #d0d7de;
+  --fg: #1f2328;
+  --muted: #656d76;
+  --accent: #0969da;
+  --accent-fg: #ffffff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --error: #cf222e;
+  --focus: #0969da;
+  --meter-track: #e6ebf1;
+  --meter-fader: #1f2328;
+  --editor-bg: #ffffff;
+  --editor-fg: #1f2328;
+  --editor-gutter-bg: #ffffff;
+  --editor-gutter-fg: #6e7781;
+  --editor-match: #cfe8d9;
+  --editor-mismatch: #f6d3d0;
+  --editor-error: #cf222e;
+  --editor-error-bg: #fde7e5;
+  --editor-selection: rgba(9, 105, 218, 0.2);
+  --editor-hl: #0969da;
+  --tok-comment: #6e7781;
+  --tok-string: #116329;
+  --tok-number: #953800;
+  --tok-punctuation: #8250df;
+  --tok-keyword: #8250df;
+  --tok-function: #0550ae;
+  --tok-name: #116329;
+}
+
+* {
+  box-sizing: border-box;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    12.5px / 1.35 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.embed-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  background: var(--bg);
+}
+
+.embed-bar {
+  flex: 0 0 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--rule);
+  min-width: 0;
+  user-select: none;
+}
+
+.embed-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.embed-eval-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.embed-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--rule);
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.embed-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.embed-btn:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
+
+.embed-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.embed-btn.is-eval {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.embed-btn.is-eval:hover:not(:disabled) {
+  background: var(--ok);
+  color: var(--accent-fg);
+  border-color: var(--ok);
+}
+
+.embed-btn.is-eval.is-playing {
+  background: var(--ok);
+  color: var(--accent-fg);
+  border-color: var(--ok);
+}
+
+.embed-btn.is-stop:not(:disabled) {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.embed-btn.is-stop:hover:not(:disabled) {
+  background: var(--error);
+  color: var(--accent-fg);
+  border-color: var(--error);
+}
+
+.embed-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  padding: 0 2px;
+}
+
+.embed-check:hover {
+  color: var(--fg);
+}
+
+.embed-check input {
+  margin: 0;
+  width: 12px;
+  height: 12px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.embed-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+}
+
+.embed-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  background: var(--muted);
+}
+
+.embed-status.is-playing {
+  color: var(--ok);
+}
+
+.embed-status.is-playing .embed-dot {
+  background: var(--ok);
+}
+
+.embed-status.is-loading {
+  color: var(--warn);
+}
+
+.embed-status.is-loading .embed-dot {
+  background: var(--warn);
+}
+
+.embed-status.is-error {
+  color: var(--error);
+}
+
+.embed-status.is-error .embed-dot {
+  background: var(--error);
+}
+
+.embed-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.embed-open {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+}
+
+.embed-open:hover {
+  color: var(--accent);
+  border-color: var(--rule);
+}
+
+.embed-open:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
+
+.embed-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--editor-bg);
+}
+
+.embed-viz {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.45;
+}
+
+.embed-viz.viz-hidden {
+  display: none;
+}
+
+.embed-editor {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+.embed-body.has-stage .embed-editor {
+  --editor-bg: transparent;
+  --editor-gutter-bg: transparent;
+}
+
+/* Cross-origin engine iframe placement (zero inline styles; never reparented) */
+.engine-parked {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  border: 0;
+  pointer-events: none;
+  left: -9999px;
+  top: 0;
+}
+
+.engine-cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  border: 0;
+  z-index: 5;
+  cursor: pointer;
+}
+
+.engine-banner {
+  position: fixed;
+  top: 34px;
+  left: 0;
+  right: 0;
+  height: 28px;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--warn);
+  z-index: 20;
+  background: var(--surface);
+}

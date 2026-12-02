@@ -33,6 +33,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { build } from "esbuild";
 import { type Position, recoveryText } from "../web/src/protocol.ts";
+import type { EmbedSessionResult } from "../web/tests/browser/embed-run.ts";
 import type { Episode, Refused, Result } from "../web/tests/browser/run.ts";
 import { bundle, root } from "./build.ts";
 import { type Kind, type Send, serve, WORKER_PATH } from "./serve.ts";
@@ -372,11 +373,50 @@ function recoveryNumbers(result: Result): string {
   ].join(", ");
 }
 
-function checks(session: Session, result: Result): Check[] {
+function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
+  const em = result.embed;
+  return [
+    [
+      "route headers keep / none and grant /embed + /embed.js cross-origin headers",
+      em?.headersOk === true,
+    ],
+    ["zero engine iframes booted before first Eval", em?.noEngineBeforeEval === true],
+    [
+      "both <rustel-embed> elements ready and auto-resized",
+      num(em?.readyCount) >= 2 &&
+        num(em?.resizeCount) >= 2 &&
+        num(em?.heights.e1Initial) >= 88 &&
+        num(em?.heights.e2) >= 88,
+    ],
+    ["Auto-eval checkbox is checked by default", em?.autoEvalDefaultChecked === true],
+    ["Open in app link uses #z= share hash", em?.openLinkHasZHash === true],
+    ["embed page has 0 inline [style] attributes", em?.embedInlineStyles === 0],
+    [
+      "first Eval lazily boots engine, mounts inline slider + _scope(), and auto-grows height",
+      em?.e1Played === true &&
+        em?.e1HasEngineAfterEval === true &&
+        em?.e1HasInlineSlider === true &&
+        em?.e1HasInlineScope === true &&
+        em?.e1GrewForScope === true,
+    ],
+    [
+      "auto-eval reports syntax error without stopping and recovers on valid edit",
+      em?.e1SyntaxErrored === true && em?.e1RecoveredByAutoEval === true,
+    ],
+    [
+      "starting a second <rustel-embed> automatically stops the first",
+      em?.e2PlayedAndStoppedE1 === true,
+    ],
+    ["Stop button / API halts playback cleanly", em?.e2StoppedCleanly === true],
+  ];
+}
+
+function checks(session: Session, result: Result & Partial<EmbedSessionResult>): Check[] {
   const own = {
-    scores: (result: Result) => [...scoreChecks(result), ...editorChecks(result)],
+    scores: (r: Result) => [...scoreChecks(r), ...editorChecks(r)],
     closed: closedChecks,
     recovery: recoveryChecks,
+    embed: embedChecks,
   }[session.name];
   return [
     ["no error in the page", result.error === undefined],
@@ -387,7 +427,7 @@ function checks(session: Session, result: Result): Check[] {
 }
 
 interface Session {
-  name: "scores" | "closed" | "recovery";
+  name: "scores" | "closed" | "recovery" | "embed";
   /** False sends the Worker script with no policy header. */
   workerPolicy: boolean;
   /** True puts the test hook in front of the Worker script. */
@@ -398,6 +438,7 @@ const SESSIONS: Session[] = [
   { name: "scores", workerPolicy: true },
   { name: "closed", workerPolicy: false },
   { name: "recovery", workerPolicy: true, hook: true },
+  { name: "embed", workerPolicy: true },
 ];
 
 const outDir = join(root, "out/browser-test");
@@ -454,6 +495,34 @@ async function intercept(kind: Kind, request: IncomingMessage, send: Send): Prom
     );
     return true;
   }
+  if (pathname === "/embed-host.html") {
+    const html = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>embed host test</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <script src="/embed.js"></script>
+    <script type="module" src="/embed-test.js"></script>
+  </head>
+  <body>
+    <rustel-embed id="e1">
+      setcps(0.5)
+      note("c3 e3 g3").s("sawtooth").lpf(slider(900, 200, 4000))._scope()
+    </rustel-embed>
+    <rustel-embed id="e2">
+      setcps(0.5)
+      note("g3 b3 d4").s("triangle")
+    </rustel-embed>
+  </body>
+</html>`;
+    send(200, "text/html; charset=utf-8", html, ["Content-Security-Policy"]);
+    return true;
+  }
+  if (pathname === "/embed-test.js") {
+    send(200, "text/javascript; charset=utf-8", readFileSync(join(outDir, "test/embed-run.js")));
+    return true;
+  }
   if (pathname === "/watcher.js") {
     send(200, "text/javascript; charset=utf-8", WATCHER);
     return true;
@@ -487,7 +556,8 @@ async function runSession(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let result: Result;
   try {
-    const url = `${origin}/?session=${which.name}`;
+    const url =
+      which.name === "embed" ? `${origin}/embed-host.html` : `${origin}/?session=${which.name}`;
     let proc: ChildProcess;
     if (browser === "chrome") {
       const chromeBin =
@@ -593,10 +663,13 @@ try {
     },
   );
   await bundle({ outDir, appOrigin: running.appOrigin, engineOrigin: running.engineOrigin });
-  // The bundle step clears outDir, so the test script comes after.
+  // The bundle step clears outDir, so the test scripts come after.
   await build({
-    entryPoints: [join(root, "web/tests/browser/run.ts")],
-    outfile: join(outDir, "test/run.js"),
+    entryPoints: [
+      join(root, "web/tests/browser/run.ts"),
+      join(root, "web/tests/browser/embed-run.ts"),
+    ],
+    outdir: join(outDir, "test"),
     bundle: true,
     format: "esm",
     logLevel: "warning",

@@ -68,14 +68,17 @@ export interface Running {
   close(): Promise<void>;
 }
 
+/** Paths on the app site served with cross-origin embed headers (while `/` stays `frame-ancestors 'none'`). */
+const EMBED_APP_PATH_RE =
+  /^\/(?:embed(?:\/|\.html|\.js|\.css|-app\.js|-widgets\.js)?|editor\.js|chunk-[^/]+\.js|style\.css|icon\.svg)$/;
+
 /** Starts both servers. */
 export async function serve(
   sites: { app: Site; engine: Site },
   hooks: Hooks = {},
 ): Promise<Running> {
-  const headers: { app: Headers; engine: Headers; engineWorker: Headers } = JSON.parse(
-    readFileSync(join(import.meta.dirname, "..", "headers.json"), "utf8"),
-  );
+  const headers: { app: Headers; embed: Headers; engine: Headers; engineWorker: Headers } =
+    JSON.parse(readFileSync(join(import.meta.dirname, "..", "headers.json"), "utf8"));
   const origins = { app: "", engine: "" };
 
   // A header value holds {appOrigin} and {engineOrigin} as placeholders.
@@ -85,7 +88,12 @@ export async function serve(
   const start = async (kind: Kind, site: Site) => {
     const server = createServer(async (request, reply) => {
       const path = pathOf(request);
-      const set = kind === "engine" && path === WORKER_PATH ? headers.engineWorker : headers[kind];
+      const set =
+        kind === "engine" && path === WORKER_PATH
+          ? headers.engineWorker
+          : kind === "app" && EMBED_APP_PATH_RE.test(path)
+            ? headers.embed
+            : headers[kind];
       const send: Send = (status, type, body, omit = []) => {
         const sent = Object.fromEntries(
           Object.entries(set)
@@ -99,7 +107,13 @@ export async function serve(
         if (hooks.intercept && (await hooks.intercept(kind, request, send))) {
           return;
         }
-        const file = join(site.root, path === "/" ? "index.html" : path);
+        const rel =
+          path === "/"
+            ? "index.html"
+            : kind === "app" && (path === "/embed" || path === "/embed/")
+              ? "embed.html"
+              : path;
+        const file = join(site.root, rel);
         if (!file.startsWith(site.root + sep)) {
           send(404, "text/plain", "not found");
           return;

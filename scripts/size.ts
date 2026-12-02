@@ -19,6 +19,11 @@ const GROUPS: Record<string, string[]> = {
   "transpiler.wasm": ["engine/transpiler.wasm"],
 };
 const LAZY = new Set([
+  "app/embed.html",
+  "app/embed.css",
+  "app/embed.js",
+  "app/embed-app.js",
+  "app/embed-widgets.js",
   "app/hydra.js",
   "app/vim.js",
   "app/studio-tools.js",

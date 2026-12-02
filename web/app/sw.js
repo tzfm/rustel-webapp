@@ -47,7 +47,16 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin || url.search !== "") return;
+  if (
+    url.origin !== self.location.origin ||
+    url.search !== "" ||
+    url.pathname === "/embed" ||
+    url.pathname === "/embed/" ||
+    url.pathname.startsWith("/embed.") ||
+    url.pathname.startsWith("/embed-")
+  ) {
+    return;
+  }
 
   // Network-first so deploys update immediately while offline launches serve the cached shell.
   event.respondWith(

@@ -554,6 +554,34 @@ export async function bundle(options: Options): Promise<void> {
     splitting: true,
     outdir: app,
   });
+  // Lean embeddable player bundles (0 first-load bytes on `/`; shares cached `editor.js`).
+  await build({
+    ...common,
+    entryPoints: [join(root, "web/src/app/embed-app.ts")],
+    outfile: join(app, "embed-app.js"),
+    plugins: [
+      {
+        name: "embed-externals",
+        setup(b) {
+          b.onResolve({ filter: /^\.\/(editor|embed-widgets)\.ts$/ }, (args) => ({
+            path: args.path.replace(/\.ts$/, ".js"),
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+  await build({
+    ...common,
+    entryPoints: [join(root, "web/src/app/embed-widgets.ts")],
+    outfile: join(app, "embed-widgets.js"),
+  });
+  await build({
+    ...common,
+    format: "iife",
+    entryPoints: [join(root, "web/src/app/embed-loader.ts")],
+    outfile: join(app, "embed.js"),
+  });
   await build({
     ...common,
     entryPoints: ["frame", "worker", "worklet"].map((name) =>
@@ -563,12 +591,19 @@ export async function bundle(options: Options): Promise<void> {
   });
 
   copyFileSync(join(root, "web/app/index.html"), join(app, "index.html"));
+  copyFileSync(join(root, "web/app/embed.html"), join(app, "embed.html"));
   const minCss = await transform(readFileSync(join(root, "web/app/style.css"), "utf8"), {
     loader: "css",
     minify: true,
     legalComments: "none",
   });
   writeFileSync(join(app, "style.css"), minCss.code);
+  const minEmbedCss = await transform(readFileSync(join(root, "web/app/embed.css"), "utf8"), {
+    loader: "css",
+    minify: true,
+    legalComments: "none",
+  });
+  writeFileSync(join(app, "embed.css"), minEmbedCss.code);
   const minToolsCss = await transform(readFileSync(join(root, "web/app/tools.css"), "utf8"), {
     loader: "css",
     minify: true,

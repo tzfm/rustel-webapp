@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <meta name="darkreader-lock">
+    <title>rustel embed</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="embed.css">
+    <link rel="modulepreload" href="editor.js">
+    <script type="module" src="embed-app.js"></script>
+  </head>
+  <body>
+    <div id="embed-shell" class="embed-shell">
+      <header class="embed-bar">
+        <div class="embed-left">
+          <div id="embed-eval-wrap" class="embed-eval-wrap">
+            <button id="embed-eval" class="embed-btn is-eval" type="button" title="Eval (Ctrl+Enter / Cmd+Enter)">▶ Eval</button>
+          </div>
+          <button id="embed-stop" class="embed-btn is-stop" type="button" disabled title="Stop (Ctrl+. / Cmd+.)">■ Stop</button>
+          <label class="embed-check" title="Re-evaluate edits automatically while playing">
+            <input id="embed-autoeval" type="checkbox" checked>
+            <span>Auto-eval</span>
+          </label>
+          <span id="embed-status" class="embed-status" role="status" aria-live="polite">
+            <span id="embed-dot" class="embed-dot" aria-hidden="true"></span>
+            <span id="embed-status-text" class="embed-status-text">ready</span>
+          </span>
+        </div>
+        <a id="embed-open" class="embed-open" href="/" target="_blank" rel="noopener noreferrer" title="Open in Rustel Studio">Open in app ↗</a>
+      </header>
+      <main id="embed-body" class="embed-body">
+        <canvas id="embed-viz" class="embed-viz viz-hidden" aria-hidden="true"></canvas>
+        <div id="embed-editor" class="embed-editor"></div>
+      </main>
+    </div>
+  </body>
+</html>

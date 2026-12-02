@@ -193,11 +193,24 @@ export async function encodeScoreHash(text: string): Promise<string> {
   return `#${toBase64Url(raw)}`;
 }
 
+/** Encodes a score into the standard `#z=<deflate-raw-base64url>` share hash accepted by app.rustel.cc. */
+export async function encodeScoreZHash(text: string): Promise<string> {
+  const raw = new TextEncoder().encode(text);
+  if (typeof CompressionStream !== "undefined") {
+    const compressed = await runTransform(new CompressionStream("deflate-raw"), raw);
+    return `#z=${toBase64Url(compressed)}`;
+  }
+  return `#${toBase64Url(raw)}`;
+}
+
 export async function decodeScoreHash(hash: string): Promise<string | null> {
   if (!hash || hash.length < 2) return null;
   const body = hash.slice(1);
   const decoder = new TextDecoder("utf-8", { fatal: true });
   try {
+    if (body.startsWith("code=")) {
+      return decodeURIComponent(body.slice(5));
+    }
     if (
       (body.startsWith("r=") || body.startsWith("z=")) &&
       typeof DecompressionStream !== "undefined"

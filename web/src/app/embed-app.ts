@@ -1,0 +1,597 @@
+// Lean embeddable Rustel player entry point (`/embed.html`, aliased at `/embed`).
+// Renders the highlighted editor immediately and boots the cross-origin engine
+// iframe, Worker, and AudioContext lazily on first Eval.
+
+import type { FromFrame, Refusal, ToFrame, WidgetInfo } from "../protocol.ts";
+import { createEditor, type Editor } from "./editor.ts";
+import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
+import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
+import { playerFacingError } from "./share.ts";
+import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
+
+const APP_ORIGIN = __APP_ORIGIN__;
+const ENGINE_ORIGIN = __ENGINE_ORIGIN__;
+const ANSWER_MS = 20_000;
+const AUTO_EVAL_MS = 350;
+const DEFAULT_CODE = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth")';
+const HAS_WIDGET_RE =
+  /\b(?:slider|_(?:scope|tscope|fscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)|scope|tscope|fscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)\s*\(/;
+
+function el<T extends HTMLElement>(id: string): T {
+  const found = document.getElementById(id);
+  if (found === null) throw new Error(`Missing #${id}`);
+  return found as T;
+}
+
+const evalWrap = el("embed-eval-wrap");
+const evalBtn = el<HTMLButtonElement>("embed-eval");
+const stopBtn = el<HTMLButtonElement>("embed-stop");
+const autoEvalBox = el<HTMLInputElement>("embed-autoeval");
+const statusEl = el("embed-status");
+const statusTextEl = el("embed-status-text");
+const openLink = el<HTMLAnchorElement>("embed-open");
+const bodyEl = el("embed-body");
+const vizCanvas = el<HTMLCanvasElement>("embed-viz");
+const editorHost = el("embed-editor");
+
+// ── Init params (query + hash) ───────────────────────────────────────────────
+
+const params = new URLSearchParams(location.search);
+const embedId = params.get("id") ?? "";
+const themeParam = params.get("theme");
+if (themeParam === "light") {
+  document.documentElement.dataset.theme = "light";
+}
+const autoEvalParam = params.get("autoeval");
+let autoEvalEnabled = autoEvalParam !== "0" && autoEvalParam !== "false";
+autoEvalBox.checked = autoEvalEnabled;
+
+// Determine safe parent origin from referrer when embedded; fall back to "*" for non-sensitive UI events.
+const parentTargetOrigin = (() => {
+  try {
+    if (document.referrer) {
+      const u = new URL(document.referrer);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+    }
+  } catch {}
+  return "*";
+})();
+
+function postToParent(msg: Record<string, unknown>): void {
+  if (window.parent === window) return;
+  try {
+    window.parent.postMessage({ ...msg, id: embedId }, parentTargetOrigin);
+  } catch {
+    try {
+      window.parent.postMessage({ ...msg, id: embedId }, "*");
+    } catch {}
+  }
+}
+
+// ── Status UI ────────────────────────────────────────────────────────────────
+
+type EmbedPhase = "ready" | "loading" | "playing" | "error";
+let playing = false;
+let audioState = "suspended";
+let engineBroken: string | null = null;
+
+function setStatus(kind: EmbedPhase, text: string, fullTitle?: string): void {
+  statusEl.className = kind === "ready" ? "embed-status" : `embed-status is-${kind}`;
+  statusTextEl.textContent = text;
+  if (fullTitle) statusEl.title = fullTitle;
+  else statusEl.removeAttribute("title");
+  evalBtn.classList.toggle("is-playing", playing);
+  stopBtn.disabled = !playing && kind !== "loading";
+}
+
+// ── Lazy Cross-Origin Engine Frame (0 RAM / 0 Workers until first Eval) ─────
+
+let engineFrame: HTMLIFrameElement | null = null;
+let engineLoaded: Promise<void> | null = null;
+let engineFrameReady = false;
+let unlockBannerTimer: ReturnType<typeof setTimeout> | undefined;
+let showUnlockBanner = false;
+let nextReqId = 1;
+const waiting = new Map<number, (reply: FromFrame) => void>();
+
+function syncEngineFramePlacement(): void {
+  if (engineFrame === null) return;
+  if (!engineFrameReady || audioState === "running") {
+    showUnlockBanner = false;
+    clearTimeout(unlockBannerTimer);
+    engineFrame.className = "engine-parked";
+    return;
+  }
+  if (playing && (showUnlockBanner || audioState === "interrupted")) {
+    engineFrame.className = "engine-banner";
+    return;
+  }
+  engineFrame.className = "engine-parked";
+}
+
+function ensureEngineFrame(): Promise<void> {
+  if (engineLoaded !== null) return engineLoaded;
+  const frame = document.createElement("iframe");
+  frame.id = "engine";
+  frame.title = "audio engine";
+  frame.allow = "cross-origin-isolated; autoplay";
+  frame.src = `${ENGINE_ORIGIN}/frame.html`;
+  frame.className = "engine-parked";
+  engineFrame = frame;
+  engineLoaded = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Engine frame timed out.")), ANSWER_MS);
+    frame.addEventListener(
+      "load",
+      () => {
+        clearTimeout(timer);
+        engineFrameReady = true;
+        syncEngineFramePlacement();
+        resolve();
+      },
+      { once: true },
+    );
+  });
+  evalWrap.append(frame);
+  return engineLoaded;
+}
+
+function askEngine(build: (id: number) => ToFrame): Promise<FromFrame> {
+  if (engineBroken !== null) return Promise.reject(new Error(engineBroken));
+  const id = nextReqId++;
+  const readyP = ensureEngineFrame();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      waiting.delete(id);
+      reject(new Error("Engine did not answer."));
+    }, ANSWER_MS);
+    waiting.set(id, (reply) => {
+      clearTimeout(timer);
+      resolve(reply);
+    });
+    readyP.then(
+      () => {
+        engineFrame?.contentWindow?.postMessage(build(id), ENGINE_ORIGIN);
+      },
+      (err) => {
+        clearTimeout(timer);
+        waiting.delete(id);
+        reject(err);
+      },
+    );
+  });
+}
+
+function sendEngine(build: (id: number) => ToFrame): void {
+  if (engineBroken !== null || engineLoaded === null) return;
+  const id = nextReqId++;
+  void engineLoaded.then(() => {
+    engineFrame?.contentWindow?.postMessage(build(id), ENGINE_ORIGIN);
+  });
+}
+
+// ── Highlights & Lazy Inline Sliders / Visualizers ───────────────────────────
+
+const highlights = new HighlightTracker();
+let sliders: InlineSliderManager | null = null;
+let inlineViz: InlineVizManager | null = null;
+let widgetsLoading: Promise<void> | null = null;
+let pendingWidgets: { widgets: WidgetInfo[]; text: string } | null = null;
+let currentCps = 0.5;
+let editor: Editor | null = null;
+
+function syncVisualSubscriptions(): void {
+  if (engineLoaded === null) return;
+  const mask = inlineViz?.audioMask() ?? { maskLo: 0, maskHi: 0, needsTap: false };
+  sendEngine((id) => ({
+    type: "visuals",
+    id,
+    maskLo: playing ? mask.maskLo : 0,
+    maskHi: playing ? mask.maskHi : 0,
+    tap: playing && mask.needsTap,
+    stereo: false,
+  }));
+}
+
+function syncEditorWidgets(): void {
+  if (editor === null) return;
+  if (sliders !== null) {
+    editor.setInlineWidgets(sliders.getEditorWidgets());
+  }
+  if (inlineViz !== null) {
+    const blocks = inlineViz.getBlockWidgets();
+    editor.setBlockWidgets(blocks);
+    const hasStage = inlineViz.hasStageWidgets();
+    vizCanvas.classList.toggle("viz-hidden", !hasStage);
+    bodyEl.classList.toggle("has-stage", hasStage);
+    if (blocks.length > 0) inlineViz.paintBlockWidgets(editor.blockCanvas);
+  }
+  scheduleResize();
+}
+
+function ensureWidgetsLoaded(): Promise<void> {
+  if (sliders !== null && inlineViz !== null) return Promise.resolve();
+  if (widgetsLoading !== null) return widgetsLoading;
+  widgetsLoading = import("./embed-widgets.ts")
+    .then(({ InlineSliderManager: SCls, InlineVizManager: VCls }) => {
+      sliders = new SCls({
+        onLiveValue(sliderId, value) {
+          sendEngine((id) => ({ type: "slider", id, sliderId, value }));
+        },
+        onRewriteLiteral(from, to, formatted, coalesceKey) {
+          editor?.replaceSlice(from, to, formatted, coalesceKey);
+        },
+        onRedraw() {
+          editor?.redrawOverlay();
+        },
+        onEditCode(from, to) {
+          editor?.focus();
+          editor?.selectRange(from, to);
+        },
+      });
+      inlineViz = new VCls();
+      inlineViz.setCps(currentCps);
+      if (pendingWidgets !== null) {
+        sliders.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
+        inlineViz.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
+        pendingWidgets = null;
+      }
+      syncEditorWidgets();
+      syncVisualSubscriptions();
+    })
+    .catch(() => {
+      widgetsLoading = null;
+    });
+  return widgetsLoading;
+}
+
+// ── Open-in-App Link Sync (`https://app.rustel.cc/#z=<encoded>`) ─────────────
+
+let openSyncSeq = 0;
+let openSyncTimer: ReturnType<typeof setTimeout> | undefined;
+
+function updateOpenLink(code: string, immediate = false): void {
+  clearTimeout(openSyncTimer);
+  const seq = ++openSyncSeq;
+  const run = () => {
+    void encodeScoreZHash(code)
+      .then((hash) => {
+        if (seq !== openSyncSeq) return;
+        openLink.href = `${APP_ORIGIN}/${hash}`;
+      })
+      .catch(() => {
+        if (seq !== openSyncSeq) return;
+        openLink.href = `${APP_ORIGIN}/#code=${encodeURIComponent(code)}`;
+      });
+  };
+  if (immediate) {
+    openLink.href = `${APP_ORIGIN}/#code=${encodeURIComponent(code)}`;
+    run();
+  } else {
+    openSyncTimer = setTimeout(run, 250);
+  }
+}
+
+// ── Auto-Resize Reporting to Parent ──────────────────────────────────────────
+
+let lastReportedHeight = 0;
+let resizeRaf = 0;
+
+function measureDesiredHeight(): number {
+  const barH = 34;
+  const root = editorHost.shadowRoot;
+  if (root === null) return 120;
+  const stage = root.querySelector<HTMLElement>(".ed-stage");
+  const codeEl = root.querySelector<HTMLElement>(".ed-code");
+  if (stage === null || codeEl === null) return 120;
+  // Measure actual code + block widget slots cleanly without nested scrollbars.
+  const cs = getComputedStyle(stage);
+  const padTop = Number.parseFloat(cs.paddingTop) || 6;
+  const padBot = Number.parseFloat(cs.paddingBottom) || 10;
+  const contentH = Math.max(codeEl.scrollHeight, codeEl.offsetHeight);
+  return Math.max(88, Math.ceil(barH + padTop + padBot + contentH + 2));
+}
+
+function scheduleResize(): void {
+  if (resizeRaf !== 0) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    const h = measureDesiredHeight();
+    if (h !== lastReportedHeight) {
+      lastReportedHeight = h;
+      postToParent({ type: "rustel-embed:resize", height: h });
+    }
+  });
+}
+
+// ── Evaluation & Debounced Auto-Eval ─────────────────────────────────────────
+
+let evalSeq = 0;
+let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
+let lastGoodCode = "";
+
+function clearAutoEval(): void {
+  clearTimeout(autoEvalTimer);
+  autoEvalTimer = undefined;
+}
+
+function failureOf(reply: FromFrame): Refusal {
+  if (reply.type === "failed") {
+    return Object.assign(new Error(reply.error), { position: reply.position });
+  }
+  return new Error(reply.type === "fatal" ? reply.error : "Unexpected engine reply.");
+}
+
+function formatError(err: Refusal): string {
+  const msg = playerFacingError(err.message);
+  return err.position !== undefined ? `${err.position.line}:${err.position.column} ${msg}` : msg;
+}
+
+async function runEval(isAuto = false): Promise<void> {
+  if (editor === null) return;
+  clearAutoEval();
+  const code = editor.text();
+  if (isAuto && code === lastGoodCode) return;
+  const seq = ++evalSeq;
+  const mode: "play" | "set" = playing ? "set" : "play";
+  if (!playing) {
+    setStatus("loading", engineLoaded === null ? "loading engine…" : "evaluating…");
+  }
+  try {
+    const reply = await askEngine((id) => ({ type: mode, id, text: code }));
+    if (seq !== evalSeq) return;
+    if (reply.type !== "done") throw failureOf(reply);
+    playing = true;
+    lastGoodCode = code;
+    editor.clearMark();
+    if (reply.cps !== undefined) {
+      currentCps = reply.cps;
+      inlineViz?.setCps(reply.cps);
+    }
+    highlights.setGeneration(reply.generation, code);
+    editor.setMiniLocations(
+      reply.miniLocations !== undefined
+        ? findPlainStringsFromBytes(code, reply.miniLocations)
+        : null,
+    );
+    if (reply.widgets !== undefined) {
+      if (sliders !== null && inlineViz !== null) {
+        sliders.setWidgets(reply.widgets, code);
+        inlineViz.setWidgets(reply.widgets, code);
+        syncEditorWidgets();
+      } else if (reply.widgets.length > 0) {
+        pendingWidgets = { widgets: reply.widgets, text: code };
+        void ensureWidgetsLoaded();
+      }
+    }
+    syncVisualSubscriptions();
+    if (!isAuto) editor.flashEval("flash");
+    setStatus("playing", "playing");
+    postToParent({ type: "rustel-embed:playing" });
+    if (mode === "play") {
+      clearTimeout(unlockBannerTimer);
+      unlockBannerTimer = setTimeout(() => {
+        if (playing && audioState !== "running") {
+          showUnlockBanner = true;
+          syncEngineFramePlacement();
+        }
+      }, 400);
+    }
+  } catch (err) {
+    if (seq !== evalSeq) return;
+    const ref = err as Refusal;
+    const msg = formatError(ref);
+    if (ref.position !== undefined) {
+      editor.mark(ref.position.line, ref.position.column);
+    }
+    // Keep last good score playing on syntax/eval error when already playing.
+    setStatus("error", msg, ref.message);
+    postToParent({ type: "rustel-embed:error", message: msg });
+  }
+}
+
+async function stopPlayback(): Promise<void> {
+  clearAutoEval();
+  evalSeq += 1;
+  clearTimeout(unlockBannerTimer);
+  showUnlockBanner = false;
+  syncEngineFramePlacement();
+  const wasPlaying = playing;
+  playing = false;
+  lastGoodCode = "";
+  highlights.clear();
+  inlineViz?.clear();
+  editor?.setHighlights([]);
+  editor?.clearMark();
+  setStatus("ready", "ready");
+  if (engineLoaded !== null) {
+    try {
+      await askEngine((id) => ({ type: "stop", id }));
+    } catch {}
+    syncVisualSubscriptions();
+  }
+  if (wasPlaying) postToParent({ type: "rustel-embed:stopped" });
+}
+
+// ── Message Listeners (Engine Frame + Parent Host) ───────────────────────────
+
+addEventListener("message", (event: MessageEvent) => {
+  // 1. Messages from the cross-origin audio engine iframe
+  if (
+    engineFrame !== null &&
+    event.origin === ENGINE_ORIGIN &&
+    event.source === engineFrame.contentWindow
+  ) {
+    const data = event.data as FromFrame;
+    switch (data.type) {
+      case "audioGesture":
+        audioState = data.state;
+        syncEngineFramePlacement();
+        if (data.tapped === true && !playing) void runEval(false);
+        break;
+      case "telemetry":
+        audioState = data.audio;
+        syncEngineFramePlacement();
+        if (playing && !document.hidden) {
+          const { frame: f, sampleRate: sr, audioTap, slotTaps } = data;
+          inlineViz?.updateFrame(f, sr, audioTap, slotTaps);
+          if (inlineViz?.hasStageWidgets()) inlineViz.paintStage(vizCanvas);
+          if (editor !== null) {
+            editor.setHighlights(highlights.active(f, sr));
+            inlineViz?.paintBlockWidgets(editor.blockCanvas);
+          }
+        }
+        break;
+      case "traces":
+        highlights.push(data.events);
+        inlineViz?.pushTraces(data.events);
+        break;
+      case "fatal":
+        engineBroken = data.error;
+        playing = false;
+        setStatus("error", playerFacingError(data.error), data.error);
+        postToParent({ type: "rustel-embed:error", message: playerFacingError(data.error) });
+        for (const fn of waiting.values()) fn(data);
+        waiting.clear();
+        break;
+      case "sampleStatus":
+      case "sampleWaveform":
+      case "scalesStatus":
+      case "recovered":
+        break;
+      default:
+        waiting.get(data.id)?.(data);
+        waiting.delete(data.id);
+        break;
+    }
+    return;
+  }
+
+  // 2. Host -> Embed control contract
+  if (window.parent === window || event.source !== window.parent) return;
+  const msg = event.data as Record<string, unknown> | null;
+  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+  switch (msg.type) {
+    case "rustel-embed:set-code":
+      if (typeof msg.code === "string" && editor !== null) {
+        editor.setText(msg.code);
+        editor.clearMark();
+        updateOpenLink(msg.code, true);
+        if (HAS_WIDGET_RE.test(msg.code) && sliders === null) {
+          void ensureWidgetsLoaded();
+        }
+        scheduleResize();
+        if (playing && autoEvalEnabled) {
+          clearAutoEval();
+          autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
+        }
+      }
+      break;
+    case "rustel-embed:eval":
+      void runEval(false);
+      break;
+    case "rustel-embed:stop":
+      void stopPlayback();
+      break;
+    case "rustel-embed:set-autoeval":
+      if (typeof msg.enabled === "boolean") {
+        autoEvalEnabled = msg.enabled;
+        autoEvalBox.checked = autoEvalEnabled;
+        if (!autoEvalEnabled) clearAutoEval();
+      }
+      break;
+  }
+});
+
+// ── UI Wiring & Boot ─────────────────────────────────────────────────────────
+
+evalBtn.addEventListener("click", () => void runEval(false));
+stopBtn.addEventListener("click", () => void stopPlayback());
+autoEvalBox.addEventListener("change", () => {
+  autoEvalEnabled = autoEvalBox.checked;
+  if (!autoEvalEnabled) clearAutoEval();
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented) return;
+  const mod = event.ctrlKey || event.metaKey || event.altKey;
+  if (!mod) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void runEval(false);
+  } else if (event.key === "." || event.code === "Period") {
+    event.preventDefault();
+    void stopPlayback();
+  }
+});
+
+async function resolveInitialCode(): Promise<string> {
+  if (location.hash.length > 1) {
+    const decoded = await decodeScoreHash(location.hash);
+    if (decoded !== null) return decoded;
+  }
+  return DEFAULT_CODE;
+}
+
+async function boot(): Promise<void> {
+  const initialCode = await resolveInitialCode();
+  const ed = createEditor({
+    parent: editorHost,
+    text: initialCode,
+    label: "Rustel score",
+    onPlay: () => void runEval(false),
+    onStop: () => void stopPlayback(),
+    onStepSlider: (dir, fine) => {
+      if (sliders === null || editor === null) return false;
+      return sliders.stepAtCaret(editor.caret(), dir, fine);
+    },
+    onChange: (nextText) => {
+      updateOpenLink(nextText);
+      scheduleResize();
+      if (playing && autoEvalEnabled && !sliders?.isRewriting()) {
+        clearAutoEval();
+        autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
+      }
+    },
+    onEdit: (from, to, insertLen) => {
+      const nextText = ed.text();
+      highlights.onEdit(from, to, insertLen);
+      let widgetsChanged = false;
+      if (sliders?.onEdit(from, to, insertLen, nextText)) {
+        widgetsChanged = true;
+      } else if (sliders === null && HAS_WIDGET_RE.test(nextText)) {
+        void ensureWidgetsLoaded();
+      }
+      if (inlineViz?.onEdit(from, to, insertLen, nextText)) {
+        widgetsChanged = true;
+      }
+      if (widgetsChanged) syncEditorWidgets();
+    },
+  });
+  editor = ed;
+  ed.setLineNumbers(true);
+  ed.setWordWrap(true);
+  ed.setAutoSuggest(false);
+
+  // Tighten embed editor min-height via adoptedStyleSheets (zero inline styles, 0 bytes in editor.js).
+  const shadow = editorHost.shadowRoot;
+  if (shadow !== null && typeof CSSStyleSheet === "function") {
+    const compact = new CSSStyleSheet();
+    compact.replaceSync(".ed-code{min-height:2.9em}.ed-stage{padding:6px 10px 10px}");
+    shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, compact];
+    const stageEl = shadow.querySelector<HTMLElement>(".ed-stage");
+    if (stageEl !== null && typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => scheduleResize()).observe(stageEl);
+    }
+  }
+
+  updateOpenLink(initialCode, true);
+  if (HAS_WIDGET_RE.test(initialCode)) {
+    void ensureWidgetsLoaded();
+  }
+  setStatus("ready", "ready");
+  scheduleResize();
+  window.addEventListener("resize", scheduleResize);
+  postToParent({ type: "rustel-embed:ready" });
+}
+
+void boot();

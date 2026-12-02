@@ -11,12 +11,14 @@ type HeaderMap = Record<string, string>;
 
 interface HeaderSpec {
   app: HeaderMap;
+  embed: HeaderMap;
   engine: HeaderMap;
   engineWorker: HeaderMap;
 }
 
 interface Route {
   src?: string;
+  dest?: string;
   headers?: HeaderMap;
   continue?: boolean;
   handle?: "filesystem";
@@ -50,8 +52,12 @@ const { appOrigin, engineOrigin } = origins();
 const spec: HeaderSpec = JSON.parse(readFileSync(join(root, "headers.json"), "utf8"));
 
 const appHeaders = fillHeaders(spec.app, appOrigin, engineOrigin);
+const embedHeaders = fillHeaders(spec.embed, appOrigin, engineOrigin);
 const engineHeaders = fillHeaders(spec.engine, appOrigin, engineOrigin);
 const workerHeaders = fillHeaders(spec.engineWorker, appOrigin, engineOrigin);
+
+const EMBED_ASSET_PATTERN =
+  "(?:embed(?:/|\\.html|\\.js|\\.css|-app\\.js|-widgets\\.js)?|editor\\.js|chunk-[^/]+\\.js|style\\.css|icon\\.svg)";
 
 stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
   { src: "^/sw\\.js$", headers: { ...appHeaders, "Cache-Control": "no-cache" }, continue: true },
@@ -60,7 +66,13 @@ stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
     headers: { ...appHeaders, "Content-Type": "application/manifest+json; charset=utf-8" },
     continue: true,
   },
-  { src: "^/(.*)$", headers: appHeaders, continue: true },
+  { src: `^/${EMBED_ASSET_PATTERN}$`, headers: embedHeaders, continue: true },
+  {
+    src: `^/(?!(?:sw\\.js|manifest\\.webmanifest|${EMBED_ASSET_PATTERN})$).*$`,
+    headers: appHeaders,
+    continue: true,
+  },
+  { src: "^/embed/?$", dest: "/embed.html" },
 ]);
 
 stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
