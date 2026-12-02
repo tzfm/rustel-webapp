@@ -520,6 +520,44 @@ function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: 
   return cachedLocalResult;
 }
 
+const JS_KEYWORDS = new Set([
+  "async",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "default",
+  "delete",
+  "else",
+  "export",
+  "false",
+  "finally",
+  "for",
+  "from",
+  "function",
+  "import",
+  "instanceof",
+  "let",
+  "new",
+  "null",
+  "return",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "undefined",
+  "var",
+  "void",
+  "while",
+  "yield",
+]);
+
 /** Computes context-aware fuzzy completions at `caret`. */
 export function computeCompletions(
   text: string,
@@ -528,12 +566,17 @@ export function computeCompletions(
   maxItems = 14,
   auto = false,
 ): CompletionResult | null {
+  const nextCc = caret < text.length ? text.charCodeAt(caret) : 0;
   if (auto) {
+    // Never auto-popup while editing in front of / inside an existing identifier (e.g. `.|fscope` -> `._|fscope`).
+    if (nextCc !== 0 && isWordCode(nextCc)) return null;
     const before = text.slice(Math.max(0, caret - 48), caret);
     if (
-      !/(?:^|[^0-9.])\.(?:[A-Za-z_$][\w$]*)?$/.test(before) &&
-      !/(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*$/.test(before) &&
-      !/(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]+$/.test(before)
+      !/(?:^|[^0-9.])\.(?:_[A-Za-z$][\w$]*|[A-Za-z$][\w$]+)$/.test(before) &&
+      !/(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*[A-Za-z0-9_#+-]$/.test(
+        before,
+      ) &&
+      !/(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]{2,}$/.test(before)
     ) {
       return null;
     }
@@ -542,6 +585,7 @@ export function computeCompletions(
   if (lexCtx === "comment") return null;
   if (lexCtx !== null) {
     if (lexCtx.role === null) return null;
+    if (auto && nextCc !== 0 && isSoundCharCode(nextCc)) return null;
     const strCtx = lexCtx;
 
     // Find the current atom before caret inside the string
@@ -592,6 +636,7 @@ export function computeCompletions(
           });
         }
       }
+      if (auto && top.length === 1 && top[0].item.label.toLowerCase() === scaleQuery) return null;
       return finishTopK(replaceFrom, caret, top);
     }
 
@@ -625,6 +670,14 @@ export function computeCompletions(
             detail: `${ch.semis.length} voices`,
           });
         }
+      }
+      if (
+        auto &&
+        qualQuery !== "" &&
+        top.length === 1 &&
+        top[0].item.insert.toLowerCase() === qualQuery
+      ) {
+        return null;
       }
       return finishTopK(replaceFrom, caret, top);
     }
@@ -688,6 +741,9 @@ export function computeCompletions(
       }
     }
 
+    if (auto && prefix !== "" && top.length === 1 && top[0].item.insert.toLowerCase() === prefix) {
+      return null;
+    }
     return finishTopK(replaceFrom, caret, top);
   }
 
@@ -702,6 +758,7 @@ export function computeCompletions(
   if (afterDot && start >= 2 && isDigitCode(text.charCodeAt(start - 2))) return null;
   if (prefix.length < 1 && !afterDot) return null;
   const qLower = prefix.toLowerCase();
+  if (auto && !afterDot && JS_KEYWORDS.has(qLower)) return null;
   const wantUnderscore = qLower.startsWith("_");
 
   // Match Rustel Studio Landing::Call: insert `name()` with caret inside unless `(` already follows.
@@ -841,6 +898,7 @@ export function computeCompletions(
     }
   }
 
+  if (auto && top.length === 1 && top[0].item.label.toLowerCase() === qLower) return null;
   return finishTopK(start, caret, top);
 }
 

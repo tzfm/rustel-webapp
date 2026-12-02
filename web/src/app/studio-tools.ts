@@ -249,7 +249,7 @@ export interface ToolsHost {
   ): void;
   onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
   hasLiveSlider?(from: number, to: number): boolean;
-  onJumpOffset(offset: number, selectEnd?: number): void;
+  onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
   onInsertSnippet(snippet: string): void;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
   onAudition(req: AuditionReq): void;
@@ -1923,6 +1923,7 @@ export class StudioTools {
   private findCase = false;
   private findMatches: [number, number][] = [];
   private findIdx = 0;
+  private settingsTab = "appearance";
 
   private readonly piano: PianoSynth;
   private readonly browser: StudioBrowser;
@@ -4211,7 +4212,7 @@ export class StudioTools {
         if (e.key === "Escape") {
           e.preventDefault();
           this.closeFind();
-        } else if (e.key === "Enter") {
+        } else if (e.key === "Enter" || e.key === "F3") {
           e.preventDefault();
           this.stepFind(e.shiftKey ? -1 : 1);
         }
@@ -4228,6 +4229,17 @@ export class StudioTools {
     this.findOpen = false;
     this.findBar.hidden = true;
     this.host.onFocusEditor();
+  }
+
+  private jumpFindMatch(): void {
+    const match = this.findMatches[this.findIdx];
+    if (match === undefined) return;
+    const keepFindFocus = this.findInput !== null && document.activeElement === this.findInput;
+    this.host.onJumpOffset(match[0], match[1], false);
+    // WebKit/Safari may focus the editor textarea on setSelectionRange(); keep typing in Find.
+    if (keepFindFocus && this.findInput !== null && document.activeElement !== this.findInput) {
+      this.findInput.focus({ preventScroll: true });
+    }
   }
 
   private runFind(jump: boolean): void {
@@ -4253,18 +4265,14 @@ export class StudioTools {
     }
     if (this.findIdx >= this.findMatches.length) this.findIdx = 0;
     this.updateFindCounter();
-    if (jump && this.findMatches.length > 0) {
-      const [a, b] = this.findMatches[this.findIdx];
-      this.host.onJumpOffset(a, b);
-    }
+    if (jump && this.findMatches.length > 0) this.jumpFindMatch();
   }
 
   private stepFind(delta: number): void {
     if (this.findMatches.length === 0) return;
     this.findIdx = (this.findIdx + delta + this.findMatches.length) % this.findMatches.length;
     this.updateFindCounter();
-    const [a, b] = this.findMatches[this.findIdx];
-    this.host.onJumpOffset(a, b);
+    this.jumpFindMatch();
   }
 
   private updateFindCounter(): void {
@@ -4362,6 +4370,7 @@ export class StudioTools {
 
     const body = document.createElement("div");
     body.className = "sheet-body";
+    let tabsBar: HTMLElement | null = null;
 
     if (sheet === "help") {
       title.textContent = "keyboard reference";
@@ -4509,14 +4518,69 @@ export class StudioTools {
       }, 0);
     } else if (sheet === "settings") {
       title.textContent = "settings";
+      if (focusField === "theme") this.settingsTab = "appearance";
       const grid = document.createElement("div");
       grid.className = "settings-grid";
 
-      const section = (label: string) => {
-        const h = document.createElement("div");
-        h.className = "settings-sec";
-        h.textContent = label;
-        grid.append(h);
+      const tabList = document.createElement("div");
+      tabList.className = "settings-tabs";
+      tabList.setAttribute("role", "tablist");
+      tabList.setAttribute("aria-label", "Settings categories");
+      tabsBar = tabList;
+
+      const tabDefs: { id: string; label: string; btn: HTMLButtonElement; panel: HTMLElement }[] =
+        [];
+      let curPanel: HTMLElement = grid;
+
+      const selectTab = (id: string, focusBtn = false): void => {
+        this.settingsTab = id;
+        for (let i = 0; i < tabDefs.length; i += 1) {
+          const td = tabDefs[i];
+          const active = td.id === id;
+          td.btn.setAttribute("aria-selected", String(active));
+          td.btn.tabIndex = active ? 0 : -1;
+          td.panel.hidden = !active;
+          if (active && focusBtn) td.btn.focus();
+        }
+        body.scrollTop = 0;
+      };
+
+      const startTab = (id: string, label: string): void => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = `settings-tab-${id}`;
+        btn.className = "settings-tab";
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-controls", `settings-panel-${id}`);
+        btn.dataset.settingsTab = id;
+        btn.textContent = label;
+        const panel = document.createElement("div");
+        panel.id = `settings-panel-${id}`;
+        panel.className = "settings-panel";
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", btn.id);
+        btn.addEventListener("click", () => selectTab(id));
+        btn.addEventListener("keydown", (e) => {
+          const idx = tabDefs.findIndex((t) => t.id === id);
+          if (idx < 0) return;
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            selectTab(tabDefs[(idx + 1) % tabDefs.length].id, true);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            selectTab(tabDefs[(idx - 1 + tabDefs.length) % tabDefs.length].id, true);
+          } else if (e.key === "Home") {
+            e.preventDefault();
+            selectTab(tabDefs[0].id, true);
+          } else if (e.key === "End") {
+            e.preventDefault();
+            selectTab(tabDefs[tabDefs.length - 1].id, true);
+          }
+        });
+        tabDefs.push({ id, label, btn, panel });
+        tabList.append(btn);
+        grid.append(panel);
+        curPanel = panel;
       };
 
       const addRow = (label: string, hint: string, control: HTMLElement): HTMLElement => {
@@ -4535,7 +4599,7 @@ export class StudioTools {
           info.append(h);
         }
         row.append(info, control);
-        grid.append(row);
+        curPanel.append(row);
         return row;
       };
 
@@ -4585,7 +4649,7 @@ export class StudioTools {
         return grp;
       };
 
-      section("appearance");
+      startTab("appearance", "Appearance");
       const themeSel = document.createElement("select");
       themeSel.className = "act-sel";
       for (const [id, lbl] of [
@@ -4639,7 +4703,7 @@ export class StudioTools {
       );
       addRow(
         "Minimap",
-        "Code overview strip on right edge of editor",
+        "Code overview strip with live moving visuals and sounding token flashes",
         makeToggle(
           () => this.host.getPrefs().minimap,
           (v) => this.host.onUpdatePrefs({ minimap: v }),
@@ -4662,7 +4726,7 @@ export class StudioTools {
         ),
       );
 
-      section("editor & autocomplete");
+      startTab("editor", "Editor");
       addRow(
         "Word wrap",
         "Wrap long score lines to fit the editor width",
@@ -4673,7 +4737,7 @@ export class StudioTools {
       );
       addRow(
         "Auto-suggest (Autocomplete)",
-        "Show completions while typing · manual trigger: Alt+Space or Ctrl+I / Cmd+I",
+        "Only suggests at end of tokens (Tab accepts) · Manual trigger: Ctrl+Space, Alt+Space, or Ctrl+I",
         makeToggle(
           () => this.host.getPrefs().intellisense,
           (v) => this.host.onUpdatePrefs({ intellisense: v }),
@@ -4726,7 +4790,7 @@ export class StudioTools {
         ),
       );
 
-      section("visualizers & highlights");
+      startTab("visuals", "Visuals");
       addRow(
         "Sounding highlights",
         "Highlight active mini-notation tokens in the editor while playing",
@@ -4798,7 +4862,7 @@ export class StudioTools {
         ),
       );
 
-      section("audio & master limiter");
+      startTab("audio", "Audio");
       addRow(
         "Master limiter",
         "Brickwall lookahead safety limiter on master output",
@@ -4830,6 +4894,10 @@ export class StudioTools {
         ),
       );
 
+      const initialTab = tabDefs.some((t) => t.id === this.settingsTab)
+        ? this.settingsTab
+        : tabDefs[0].id;
+      selectTab(initialTab);
       body.append(grid);
     } else if (sheet === "about") {
       title.textContent = "about rustel";
@@ -4842,7 +4910,8 @@ export class StudioTools {
       body.append(p1, p2);
     }
 
-    box.append(head, body);
+    if (tabsBar !== null) box.append(head, tabsBar, body);
+    else box.append(head, body);
     backdrop.append(box);
     this.modalHost.append(backdrop);
     if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();

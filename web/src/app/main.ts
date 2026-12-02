@@ -582,6 +582,7 @@ function buildMenuState(): MenuState {
     vizMode,
     sidePanel: toolsInstance?.getSidePanel() ?? "closed",
     bottomPanel: toolsInstance?.getBottomPanel() ?? "closed",
+    visualsOpen: workstationInstance?.hasVisualsPane() ?? false,
     pianoMode: toolsInstance?.isPianoMode() ?? false,
     zen: zenMode.get(),
     masterMuted: masterDock.isMuted(),
@@ -770,11 +771,11 @@ function ensureTools(): Promise<StudioTools> {
                 ? (inlineSlidersInstance?.setById(matched.id, value, true, fine) ?? false)
                 : false;
             },
-            onJumpOffset(offset, selectEnd) {
+            onJumpOffset(offset, selectEnd, focus = true) {
               const ed = activeEditor();
               if (ed === undefined) return;
               ed.selectRange(offset, selectEnd ?? offset);
-              ed.focus();
+              if (focus) ed.focus();
             },
             onInsertSnippet(snippet) {
               activeEditor()?.insertSnippet(snippet);
@@ -1298,7 +1299,10 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
               ? highlightTracker.active(f, sr)
               : [],
           );
-          if (isPlayingScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
+          if (isPlayingScene) {
+            inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
+            if (prefs.minimap) editor.redrawMinimap();
+          }
         }
       }
       break;
@@ -1532,6 +1536,7 @@ async function stop(): Promise<void> {
   inlineVizInstance?.clear();
   toolsInstance?.clearDetachedVisuals();
   editor?.setHighlights([]);
+  if (prefs.minimap) editor?.redrawMinimap();
   midiInstance?.panic();
   lastDotClass = "";
   lastTempoText = formatTempoText(currentCps.get(), 0);
@@ -1724,6 +1729,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   }
   if (patch.highlights !== undefined && !prefs.highlights) {
     editor?.setHighlights([]);
+    if (prefs.minimap) editor?.redrawMinimap();
   }
   if (
     hasAny(
@@ -1799,7 +1805,14 @@ const ACTIONS: Record<string, () => void> = {
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),
-  "edit:find": () => void ensureTools().then((t) => t.openFind()),
+  "edit:find": () => {
+    if (toolsInstance !== null) {
+      toolsInstance.openFind();
+      return;
+    }
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    void ensureTools().then((t) => t.openFind());
+  },
   "edit:autocomplete": () => void ensureTools().then(() => activeEditor()?.openAutocomplete()),
   "edit:jump-error": jumpToError,
   "scene:new": () => createScene(),
@@ -1836,7 +1849,7 @@ const ACTIONS: Record<string, () => void> = {
   "pane:split": () => workstationInstance?.splitRight(),
   "pane:hop": () => workstationInstance?.hopPane(),
   "viz:toggle": () => handleAction(vizMode === "off" ? "viz:pianoroll" : "viz:off"),
-  "viz:tab": () => workstationInstance?.openPanelAsTab("visuals", "row"),
+  "viz:tab": () => workstationInstance?.toggleVisualsPane(),
 };
 
 function handleAction(action: string): void {

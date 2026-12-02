@@ -1659,8 +1659,9 @@
 }
 
 .sheet-box.is-settings {
-  width: min(768px, calc(100vw - 16px));
-  max-height: min(76dvh, calc(100dvh - 36px));
+  width: min(922px, calc(100vw - 16px));
+  height: min(580px, 80dvh, calc(100dvh - 36px));
+  max-height: min(80dvh, calc(100dvh - 36px));
 }
 
 .sheet-head {
@@ -1669,6 +1670,7 @@
   justify-content: space-between;
   padding: 3px 8px;
   border-bottom: 1px solid var(--rule);
+  flex: 0 0 auto;
 }
 
 .sheet-title {
@@ -1677,6 +1679,8 @@
 }
 
 .sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 8px 10px;
   overflow: auto;
 }
@@ -2491,12 +2495,70 @@
   padding: 0 4px;
 }
 
+.settings-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--bg);
+  flex: 0 0 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.settings-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-tab {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 14px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.settings-tab:hover {
+  color: var(--fg);
+}
+
+.settings-tab[aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.settings-tab:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .settings-grid {
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: 100%;
   box-sizing: border-box;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 2px;
+}
+
+.settings-panel[hidden] {
+  display: none;
 }
 
 .settings-sec {

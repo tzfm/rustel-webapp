@@ -12,6 +12,7 @@ export interface MenuState {
   theme: ThemeId;
   sidePanel: string;
   bottomPanel: string;
+  visualsOpen: boolean;
   pianoMode: boolean;
   lineNumbers: boolean;
   minimap: boolean;
@@ -170,6 +171,12 @@ const MENUS: MenuGroup[] = [
         key: "Ctrl+D / Alt+R",
         checked: (s) => s.sidePanel === "reference",
       },
+      {
+        id: "viz:tab",
+        label: "Visuals",
+        key: "Shift+F2",
+        checked: (s) => s.visualsOpen,
+      },
       { sep: true },
       {
         id: "panel:mixer",
@@ -200,35 +207,6 @@ const MENUS: MenuGroup[] = [
         key: "F9",
         checked: (s) => s.bottomPanel === "log",
       },
-      { sep: true },
-      {
-        id: "viz:pianoroll",
-        label: "Visuals: Pianoroll",
-        checked: (s) => s.vizMode === "pianoroll",
-      },
-      {
-        id: "viz:punchcard",
-        label: "Visuals: Punchcard",
-        checked: (s) => s.vizMode === "punchcard",
-      },
-      { id: "viz:scope", label: "Visuals: Scope", checked: (s) => s.vizMode === "scope" },
-      { id: "viz:spectrum", label: "Visuals: Spectrum", checked: (s) => s.vizMode === "spectrum" },
-      {
-        id: "viz:vectorscope",
-        label: "Visuals: Vectorscope",
-        checked: (s) => s.vizMode === "vectorscope",
-      },
-      { id: "viz:spiral", label: "Visuals: Spiral", checked: (s) => s.vizMode === "spiral" },
-      {
-        id: "viz:pitchwheel",
-        label: "Visuals: Pitchwheel",
-        checked: (s) => s.vizMode === "pitchwheel",
-      },
-      { id: "viz:wordfall", label: "Visuals: Wordfall", checked: (s) => s.vizMode === "wordfall" },
-      { id: "viz:events", label: "Visuals: Events", checked: (s) => s.vizMode === "events" },
-      { id: "viz:hydra", label: "Visuals: Hydra (WebGL)", checked: (s) => s.vizMode === "hydra" },
-      { id: "viz:off", label: "Visuals: Off", checked: (s) => s.vizMode === "off" },
-      { id: "viz:backdrop", label: "Backdrop Visuals", checked: (s) => s.vizBackdrop },
       { sep: true },
       { id: "view:piano", label: "Piano Mode", key: "Alt+P", checked: (s) => s.pianoMode },
       { id: "view:linenumbers", label: "Line Numbers", checked: (s) => s.lineNumbers },

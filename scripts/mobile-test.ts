@@ -169,7 +169,7 @@ async function runMobileProfile(
         overflowX: doc.scrollWidth > doc.clientWidth + 1,
         scrollW: doc.scrollWidth,
         clientW: doc.clientWidth,
-        inlineStyles: document.querySelectorAll("[style]").length,
+        inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
         touchMode: edRoot?.classList.contains("ed-touch") ?? false,
         fontSize,
         mobBarVisible: Boolean(mobBar && mobBar.height >= 36),
@@ -550,7 +550,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.goto(appOrigin, { waitUntil: "networkidle" });
     await page.waitForTimeout(700);
 
-    // 1. Settings window dimensions (+20% width = 768px, -20% height = <= 610px at 800px tall)
+    // 1. Settings window dimensions (+20% wider = 922px, +5% taller <= 645px) and 4 clean tabs
     await page.locator('[data-rail="settings"]').click();
     await page.waitForTimeout(250);
     await maybeShot(page, "desktop-01-settings");
@@ -558,11 +558,36 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       const el = document.querySelector(".sheet-box");
       if (!el) return null;
       const r = el.getBoundingClientRect();
-      return { w: Math.round(r.width), h: Math.round(r.height), cls: el.className };
+      const tabs = [...document.querySelectorAll<HTMLButtonElement>(".settings-tab")];
+      const panels = [...document.querySelectorAll<HTMLElement>(".settings-panel")];
+      const initialVis = panels.filter((p) => !p.hidden).length;
+      tabs[1]?.click();
+      const editorSelected = tabs[1]?.getAttribute("aria-selected") === "true";
+      const editorPanelVis = panels[1] ? !panels[1].hidden : false;
+      tabs[0]?.click();
+      return {
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        cls: el.className,
+        tabLabels: tabs.map((t) => t.textContent?.trim() ?? ""),
+        initialVis,
+        editorSelected,
+        editorPanelVis,
+      };
     });
     check(
-      "desktop settings window is 20% wider (768px) and 20% shorter (<=610px)",
-      Boolean(box && box.w >= 760 && box.w <= 776 && box.h <= 615),
+      "desktop settings window is 20% wider (922px), 5% taller, and tabbed cleanly",
+      Boolean(
+        box &&
+          box.w >= 914 &&
+          box.w <= 930 &&
+          box.h >= 540 &&
+          box.h <= 645 &&
+          box.tabLabels.join(",") === "Appearance,Editor,Visuals,Audio" &&
+          box.initialVis === 1 &&
+          box.editorSelected &&
+          box.editorPanelVis,
+      ),
       JSON.stringify(box),
     );
     await page.keyboard.press("Escape");
@@ -747,13 +772,145 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         bufTipOk:
           bufTipText.includes("Lookahead Buffer") &&
           Boolean(bufTipBox && bufTipBox.top >= 0 && bufTipBox.bottom <= window.innerHeight),
-        inlineStyles: document.querySelectorAll("[style]").length,
+        inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
       };
     });
     check(
       "desktop metric tooltips explain DSP Load and Lookahead Buffer with zero inline styles",
       deskTip.dspTipOk && deskTip.bufTipOk && deskTip.inlineStyles === 0,
       JSON.stringify(deskTip),
+    );
+
+    // 6. Ctrl+F Find keeps focus in Find input and NEVER edits score text while typing/stepping
+    const scoreBeforeFind =
+      'setcps(1)\nnote("c3 e3 g3 c4").s("sawtooth").gain(0.4).fscope()._fscope()';
+    await setEditorText(page, scoreBeforeFind);
+    await page.waitForTimeout(120);
+    await page.keyboard.press("Control+f");
+    await page.waitForTimeout(180);
+    await page.keyboard.type("sawtooth");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(120);
+    const findState = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const inp = document.querySelector<HTMLInputElement>(".find-input");
+      const cnt = document.querySelector(".find-count")?.textContent?.trim() ?? "";
+      const edVal = root?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "";
+      return {
+        findFocused: document.activeElement === inp,
+        findValue: inp?.value ?? "",
+        cnt,
+        edVal,
+      };
+    });
+    check(
+      "Ctrl+F Find keeps focus in search input and preserves editor text untouched",
+      findState.findFocused &&
+        findState.findValue === "sawtooth" &&
+        findState.cnt === "1/1" &&
+        findState.edVal === scoreBeforeFind,
+      JSON.stringify(findState),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+
+    // 7. Autocomplete does NOT nag mid-word (`.|fscope` -> `._|fscope`), while Ctrl+Space still triggers
+    const acMid = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (!ta) return null;
+      ta.focus();
+      ta.value = 'note("c3").fscope()';
+      ta.setSelectionRange(11, 11);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      // Insert `_` right after `.` before `fscope()`
+      ta.value = 'note("c3")._fscope()';
+      ta.setSelectionRange(12, 12);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      const autoOpenedMidWord = Boolean(root?.querySelector(".ed-ac.ed-ac-open"));
+      // Bare `.` should not auto-open either
+      ta.value = 'note("c3").';
+      ta.setSelectionRange(11, 11);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      const autoOpenedBareDot = Boolean(root?.querySelector(".ed-ac.ed-ac-open"));
+      // Explicit Ctrl+Space on bare `.` MUST open
+      ta.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      const manualOpened = Boolean(root?.querySelector(".ed-ac.ed-ac-open"));
+      ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      return { autoOpenedMidWord, autoOpenedBareDot, manualOpened };
+    });
+    check(
+      "autocomplete does not nag mid-word (._fscope) or on bare dot, but opens on Ctrl+Space",
+      Boolean(acMid && !acMid.autoOpenedMidWord && !acMid.autoOpenedBareDot && acMid.manualOpened),
+      JSON.stringify(acMid),
+    );
+
+    // 8. View menu omits 12-item Visuals: list and offers clean Visuals panel toggle
+    await page.locator('.menu-trigger[data-m="4"]').click();
+    await page.waitForTimeout(150);
+    const viewMenuCheck = await page.evaluate(() => {
+      const labels = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")].map(
+        (b) => b.children[1]?.textContent?.trim() ?? b.textContent?.trim() ?? "",
+      );
+      return {
+        hasLegacyVizList: labels.some((l) => l.startsWith("Visuals:")),
+        hasVisualsToggle: labels.some((l) => l === "Visuals"),
+      };
+    });
+    check(
+      "View menu replaces Visuals:* list with clean Visuals panel toggle",
+      !viewMenuCheck.hasLegacyVizList && viewMenuCheck.hasVisualsToggle,
+      JSON.stringify(viewMenuCheck),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+
+    // 9. Minimap renders live moving visualization frames while playing
+    await setEditorText(page, scoreBeforeFind);
+    await page.locator('.menu-trigger[data-m="4"]').click();
+    await page.waitForTimeout(120);
+    await page.evaluate(() => {
+      const items = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")];
+      items.find((b) => b.textContent?.includes("Minimap"))?.click();
+    });
+    await page.locator("#play").click();
+    await page.waitForTimeout(600);
+    const mm1 = await page.evaluate(() => {
+      const cv = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLCanvasElement>(".ed-minimap");
+      if (!cv || cv.width === 0 || cv.height === 0) return null;
+      const data = cv.getContext("2d")?.getImageData(0, 0, cv.width, cv.height).data;
+      if (!data) return null;
+      let nonZero = 0;
+      let hash = 0;
+      for (let i = 0; i < data.length; i += 16) {
+        if (data[i + 3] > 20) nonZero += 1;
+        hash = (hash * 31 + data[i] + data[i + 1] * 3 + data[i + 2] * 7) | 0;
+      }
+      return { w: cv.width, h: cv.height, nonZero, hash };
+    });
+    await page.waitForTimeout(450);
+    const mm2 = await page.evaluate(() => {
+      const cv = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLCanvasElement>(".ed-minimap");
+      if (!cv || cv.width === 0 || cv.height === 0) return null;
+      const data = cv.getContext("2d")?.getImageData(0, 0, cv.width, cv.height).data;
+      if (!data) return null;
+      let hash = 0;
+      for (let i = 0; i < data.length; i += 16) {
+        hash = (hash * 31 + data[i] + data[i + 1] * 3 + data[i + 2] * 7) | 0;
+      }
+      return { hash };
+    });
+    await maybeShot(page, "desktop-03-minimap-live");
+    check(
+      "minimap displays live moving visualizations while playing",
+      Boolean(mm1 && mm2 && mm1.nonZero > 40 && mm1.hash !== mm2.hash),
+      JSON.stringify({ mm1, mm2 }),
     );
 
     await page.locator("#stop").click();

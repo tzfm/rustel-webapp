@@ -140,6 +140,7 @@ export interface Editor {
   setBlockWidgets(widgets: readonly EditorBlockWidget[]): void;
   setInlineWidgets(widgets: readonly EditorInlineWidget[]): void;
   redrawOverlay(): void;
+  redrawMinimap(): void;
   setMiniLocations(starts: ReadonlySet<number> | null): void;
   setVimEnabled(enabled: boolean): void;
   vimStatus(): VimStatus;
@@ -605,6 +606,8 @@ export function createEditor(options: EditorOptions): Editor {
   let acIndex = 0;
   let acPrefixStart = 0;
   let acPrefixEnd = 0;
+  let acAuto = false;
+  let acPicked = false;
   let autoSuggest = true;
   let minimapEnabled = false;
   let wordWrap = true;
@@ -887,14 +890,9 @@ export function createEditor(options: EditorOptions): Editor {
   let tileH = 0;
   let cachedStageW = 0;
   let cachedStageH = 0;
-  let cachedFg = "";
-  let cachedVpColor = "";
-  let cachedGutterFg = "";
-  let cachedErrColor = "";
   let overlayHasContent = false;
   let dropCaretOffset: number | null = null;
   let cachedAccent = "";
-  let cachedTokColors: Record<string, string> = {};
   let minimapCtrl: MinimapController | null = null;
   let minimapLoading: Promise<void> | null = null;
   let lastActiveLine = -1;
@@ -996,24 +994,8 @@ export function createEditor(options: EditorOptions): Editor {
   function readThemeColors(): void {
     const cs = getComputedStyle(frame);
     const css = (v: string, fb: string) => cs.getPropertyValue(v).trim() || fb;
-    cachedFg = cs.color || "#58a6ff";
-    cachedVpColor = css("--minimap-vp", "rgba(85,214,232,0.16)");
-    cachedGutterFg = css("--editor-gutter-fg", "#5b6371");
-    cachedErrColor = css("--editor-error", "#ff6b6b");
     cachedAccent = css("--accent", "#55d6e8");
     cachedSelColor = css("--editor-selection", "rgba(88,166,255,0.28)");
-    const punc = css("--tok-punctuation", "#d986ff");
-    cachedTokColors = {
-      comment: css("--tok-comment", cachedGutterFg),
-      string: css("--tok-string", "#70d98b"),
-      number: css("--tok-number", "#ffca28"),
-      punctuation: punc,
-      structure: punc,
-      keyword: css("--tok-keyword", "#d986ff"),
-      function: css("--tok-function", "#7491d2"),
-      name: css("--tok-name", "#70d98b"),
-      "": cachedFg,
-    };
     minimapCtrl?.markAllDirty();
   }
 
@@ -1240,6 +1222,7 @@ export function createEditor(options: EditorOptions): Editor {
   function visibleBlockCanvas(id: string): HTMLCanvasElement | null {
     const b = blocks.get(id);
     if (b === undefined || b[3] <= 0) return null;
+    if (minimapEnabled) return b[1];
     const y = b[2] - cachedScrollTop;
     return y + b[3] < -40 || y > cachedVpH + 40 ? null : b[1];
   }
@@ -2047,22 +2030,16 @@ export function createEditor(options: EditorOptions): Editor {
           canvas: minimapCanvas,
           scroller,
           getLines: () => cached,
+          getLineStarts: () => lineStarts,
+          getHighlights: () => highlights,
+          getBlocks: () => blockWidgets,
+          getBlockCanvas: visibleBlockCanvas,
           getActiveLine: () => findLineIndex(lineStarts, activeCaret()),
           getErrorLine: () => (errorMark !== null ? errorMark.line : -1),
           getScrollTop: () => cachedScrollTop,
           setScrollTop(top) {
             scroller.scrollTop = top;
             cachedScrollTop = scroller.scrollTop;
-          },
-          getColors() {
-            if (cachedFg === "") readThemeColors();
-            return {
-              fg: cachedFg,
-              vp: cachedVpColor,
-              err: cachedErrColor,
-              accent: cachedAccent,
-              toks: cachedTokColors,
-            };
           },
         });
         minimapCtrl.draw();
@@ -2201,6 +2178,8 @@ export function createEditor(options: EditorOptions): Editor {
     acPrefixEnd = provided.replaceTo;
     acMatches = [...provided.items];
     acIndex = 0;
+    acAuto = auto;
+    acPicked = !auto;
     renderAutocomplete();
     const acW = acEl.offsetWidth || 240;
     const acH = Math.min(acEl.offsetHeight || acMatches.length * 24 + 8, 208);
@@ -2326,7 +2305,7 @@ export function createEditor(options: EditorOptions): Editor {
     resetCaretBlink();
     emitDiffEdit(prev, docText);
     if (input.selectionStart === input.selectionEnd) {
-      if (acMatches.length > 0) openAutocomplete(false);
+      if (acMatches.length > 0) openAutocomplete(acAuto);
       else if (autoSuggest && docText.length > prev.length) openAutocomplete(true);
     } else if (acMatches.length > 0) {
       closeAutocomplete();
@@ -2341,6 +2320,7 @@ export function createEditor(options: EditorOptions): Editor {
       const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
       if (step !== 0) {
         event.preventDefault();
+        acPicked = true;
         acEl.children[acIndex]?.classList.remove("ed-ac-sel");
         acIndex = (acIndex + step + acMatches.length) % acMatches.length;
         const sel = acEl.children[acIndex] as HTMLElement | undefined;
@@ -2351,11 +2331,12 @@ export function createEditor(options: EditorOptions): Editor {
         }
         return;
       }
-      if (key === "Enter" || key === "Tab") {
+      if (key === "Tab" || (key === "Enter" && acPicked)) {
         event.preventDefault();
         acceptAutocomplete(acIndex);
         return;
       }
+      if (key === "Enter") closeAutocomplete();
       if (key === "Escape") {
         event.preventDefault();
         closeAutocomplete();
@@ -2866,6 +2847,7 @@ export function createEditor(options: EditorOptions): Editor {
     redrawOverlay() {
       drawOverlay(false);
     },
+    redrawMinimap: scheduleMinimap,
     setMiniLocations(starts) {
       plainStringStarts = starts === null ? null : new Set(starts);
       forceRetokenize = true;

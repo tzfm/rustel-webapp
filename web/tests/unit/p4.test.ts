@@ -533,13 +533,25 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(resolveDocTarget("note().lpf()", 11, richMap)?.name, "lpf");
     assert.equal(resolveDocTarget("note().lp(400)", 11, richMap)?.name, "lpf");
 
-    // 6. Auto-suggest gate (`auto = true`) triggers on dots, role strings, and 2+ char idents only
-    assert.ok(computeCompletions('note("c3").', 11, richCat, 14, true) !== null);
+    // 6. Auto-suggest gate (`auto = true`) avoids nagging: never mid-word, never bare `.` or `._`,
+    // never JS keywords, never <3-char top-level words, and closes on sole exact matches.
+    assert.equal(computeCompletions('note("c3").', 11, richCat, 14, true), null);
+    assert.equal(computeCompletions('note("c3")._', 12, richCat, 14, true), null);
+    assert.equal(computeCompletions('note("c3")._pianoroll()', 12, richCat, 14, true), null);
+    assert.equal(computeCompletions('s("bdrums")', 4, drumCat, 14, true), null);
+    assert.equal(computeCompletions("sl", 2, richCat, 14, true), null);
+    assert.equal(computeCompletions("const", 5, richCat, 14, true), null);
+    assert.equal(computeCompletions('note("c3").slider', 17, richCat, 14, true), null);
+    assert.ok(computeCompletions('note("c3").pi', 13, richCat, 14, true) !== null);
+    assert.ok(computeCompletions('note("c3")._p', 13, richCat, 14, true) !== null);
     assert.ok(computeCompletions('s("b', 4, drumCat, 14, true) !== null);
-    assert.ok(computeCompletions("sl", 2, richCat, 14, true) !== null);
+    assert.ok(computeCompletions("sli", 3, richCat, 14, true) !== null);
     assert.equal(computeCompletions("s", 1, richCat, 14, true), null);
     assert.equal(computeCompletions("note( ", 6, richCat, 14, true), null);
     assert.equal(computeCompletions("0.", 2, richCat, 14, true), null);
+    // Explicit manual trigger (`auto = false`) still opens on bare `.` and `._`
+    assert.ok(computeCompletions('note("c3").', 11, richCat, 14, false) !== null);
+    assert.ok(computeCompletions('note("c3")._', 12, richCat, 14, false) !== null);
   });
 });
 

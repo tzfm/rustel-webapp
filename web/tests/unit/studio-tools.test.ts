@@ -578,6 +578,64 @@ test("createEditorMinimap batches token fills by color and repaints dirty lines 
     for (const set of listeners.values()) {
       assert.equal(set.size, 0, "destroy() must detach all canvas listeners");
     }
+
+    // Live block widgets and sounding highlights blit onto the main minimap canvas
+    const drawnSources: unknown[] = [];
+    const mainFills: { style: string; y: number }[] = [];
+    const widgetCanvas = { width: 200, height: 60 };
+    const mainCanvas2 = {
+      ...mainCanvas,
+      getContext() {
+        return {
+          fillStyle: "",
+          globalAlpha: 1,
+          setTransform() {},
+          clearRect() {},
+          save() {},
+          restore() {},
+          beginPath() {},
+          rect() {},
+          clip() {},
+          fill() {},
+          fillRect(_x: number, y: number) {
+            mainFills.push({ style: this.fillStyle, y });
+          },
+          drawImage(src: unknown) {
+            drawnSources.push(src);
+          },
+        };
+      },
+    };
+    const mmLive = createEditorMinimap({
+      canvas: mainCanvas2 as unknown as HTMLCanvasElement,
+      scroller: scroller as unknown as HTMLElement,
+      getLines: () => lines.slice(0, 3),
+      getLineStarts: () => [0, 32, 64],
+      getHighlights: () => [{ from: 3, to: 8, color: "#ff0" }],
+      getBlocks: () => [{ id: "w1", line: 0, kind: "fscope" }],
+      getBlockCanvas: (id) => (id === "w1" ? (widgetCanvas as unknown as HTMLCanvasElement) : null),
+      getActiveLine: () => 1,
+      getErrorLine: () => -1,
+      getScrollTop: () => 0,
+      setScrollTop() {},
+      getColors: () => ({
+        fg: "#ccc",
+        vp: "#222",
+        err: "#f00",
+        accent: "#0ff",
+        toks: { function: "#5af", string: "#7d8", number: "#fa5" },
+      }),
+    });
+    mmLive.draw();
+    assert.ok(
+      drawnSources.includes(widgetCanvas),
+      "minimap must blit live inline block widget canvas",
+    );
+    assert.ok(
+      mainFills.some((f) => f.style === "#ff0" && f.y === 0),
+      "minimap must draw live sounding highlight spans on their line",
+    );
+    mmLive.destroy();
   } finally {
     (globalThis as unknown as { document: unknown }).document = origDoc;
     (globalThis as unknown as { window: unknown }).window = origWin;

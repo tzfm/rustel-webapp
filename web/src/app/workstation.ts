@@ -380,23 +380,7 @@ export class Workstation {
         return;
       }
       if (target === "visuals") {
-        const vizTabs = allTabs(this.dock.getTree()).filter(
-          (t) => t.kind === "panel" && t.panelId === "visuals",
-        );
-        if (vizTabs.length === 0) {
-          if (window.innerWidth <= 760) {
-            if (this.host.getSidePanel() !== "closed") void this.host.onToggleSide("closed");
-            if (this.host.getBottomPanel() !== "closed") void this.host.onToggleBottom("closed");
-          }
-          this.dock.openNewVisualsTab("row");
-        } else if (e.shiftKey) {
-          this.dock.openNewVisualsTab("col");
-        } else {
-          // Close the open visuals panes cleanly on toggle click.
-          let next = this.dock.getTree();
-          for (const vt of vizTabs) next = removeTab(next, vt.id);
-          this.dock.setTree(next);
-        }
+        this.toggleVisualsPane(e.shiftKey);
         return;
       }
       const closeVizOnPhone = () => {
@@ -565,6 +549,29 @@ export class Workstation {
 
   closePanelTab(panelId: PanelTabId): void {
     this.dock.removePanelTab(panelId);
+  }
+
+  hasVisualsPane(): boolean {
+    return allTabs(this.dock.getTree()).some((t) => t.kind === "panel" && t.panelId === "visuals");
+  }
+
+  toggleVisualsPane(addSplit = false): void {
+    const vizTabs = allTabs(this.dock.getTree()).filter(
+      (t) => t.kind === "panel" && t.panelId === "visuals",
+    );
+    if (vizTabs.length === 0) {
+      if (window.innerWidth <= 760) {
+        if (this.host.getSidePanel() !== "closed") void this.host.onToggleSide("closed");
+        if (this.host.getBottomPanel() !== "closed") void this.host.onToggleBottom("closed");
+      }
+      this.dock.openNewVisualsTab("row");
+    } else if (addSplit) {
+      this.dock.openNewVisualsTab("col");
+    } else {
+      let next = this.dock.getTree();
+      for (const vt of vizTabs) next = removeTab(next, vt.id);
+      this.dock.setTree(next);
+    }
   }
 
   splitRight(): void {
