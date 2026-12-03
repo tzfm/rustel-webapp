@@ -2950,28 +2950,67 @@
   }
 
   .pane-bar {
-    height: 30px;
+    height: 32px;
   }
 
   .pane-tab {
-    height: 26px;
+    height: 28px;
     padding: 0 9px;
     font-size: 12px;
+    touch-action: manipulation;
   }
 
-  .pane-btn {
-    min-width: 26px;
-    min-height: 26px;
+  .pane-tab-close {
+    min-width: 24px;
+    min-height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+
+  .pane-act {
+    min-width: 28px;
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
   }
 
   .sliders-bar {
-    padding: 6px 8px;
-    gap: 10px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 5px 8px;
+    gap: 12px;
+  }
+
+  .sliders-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .slider-chip {
+    flex: 0 0 auto;
+    white-space: nowrap;
   }
 
   .sliders-bar input[type="range"] {
-    width: 120px;
-    height: 22px;
+    width: 116px;
+    height: 26px;
+    touch-action: none;
+  }
+
+  .sliders-bar input[type="range"]::-webkit-slider-thumb {
+    width: 8px;
+    height: 26px;
+  }
+
+  .sliders-bar input[type="range"]::-moz-range-thumb {
+    width: 8px;
+    height: 26px;
   }
 }
 
@@ -3050,9 +3089,36 @@ button.metric-chip {
 }
 
 @media (pointer: coarse) {
+  /* Protect landscape notched / Dynamic Island phones under viewport-fit=cover */
+  .app {
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+  .sheet-backdrop {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+      env(safe-area-inset-left);
+  }
   .status-metrics .metric-chip {
     padding: 2px 4px;
     touch-action: manipulation;
+  }
+  .tui-x {
+    min-width: 28px;
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+  .chip-link {
+    min-height: 24px;
+    padding: 2px 6px;
+    display: inline-flex;
+    align-items: center;
+    touch-action: manipulation;
+  }
+  .master-canvas {
+    height: 20px;
   }
   .settings-tab {
     min-height: 36px;
@@ -3099,13 +3165,16 @@ button.metric-chip {
     touch-action: manipulation;
   }
   .knob-range {
-    height: 24px;
+    height: 26px;
+    touch-action: none;
   }
   .knob-range::-webkit-slider-thumb {
-    height: 24px;
+    width: 8px;
+    height: 26px;
   }
   .knob-range::-moz-range-thumb {
-    height: 24px;
+    width: 8px;
+    height: 26px;
   }
   .aud-canvas {
     height: 22px;

@@ -689,24 +689,45 @@ export class InlineSliderManager {
       const min = w.min ?? 0;
       const max = w.max ?? 1;
       const step = w.step ?? (max - min) / 200;
-      const initial = Number(w.value ?? (min + max) / 2);
+      const parsedInitial = Number(w.value ?? (min + max) / 2);
+      const initial = Number.isFinite(parsedInitial) ? parsedInitial : min;
+      const entry = this.entries.find((e) => e.liveId === w.id || e.id === w.id);
+      const label = w.label || w.id;
+      const log = isLogTravel(entry?.frequency ?? FREQ_CALLEES.has(label.toLowerCase()), min, max);
       const group = document.createElement("label");
       group.className = "slider-chip";
       const title = document.createElement("span");
       title.className = "slider-name";
-      title.textContent = w.label || w.id;
+      title.textContent = label;
       const input = document.createElement("input");
       input.type = "range";
-      input.min = String(min);
-      input.max = String(max);
-      input.step = String(step > 0 ? step : "any");
-      input.value = String(Number.isFinite(initial) ? initial : min);
+      input.setAttribute("aria-label", label);
       const readout = document.createElement("span");
       readout.className = "slider-val";
-      readout.textContent = Number(input.value).toFixed(step >= 1 ? 0 : 2);
+      if (log) {
+        input.min = "0";
+        input.max = "1000";
+        input.step = "1";
+        input.value = String(Math.round(sliderTravelRatio(initial, min, max, true) * 1000));
+        input.dataset.log = "1";
+      } else {
+        input.min = String(min);
+        input.max = String(max);
+        input.step = String(step > 0 ? step : "any");
+        input.value = String(initial);
+      }
+      const syncReadout = (val: number) => {
+        const text = formatSliderValue(val, step);
+        readout.textContent = text;
+        input.setAttribute("aria-valuetext", text);
+      };
+      syncReadout(initial);
       input.addEventListener("input", () => {
-        const val = Number(input.value);
-        readout.textContent = val.toFixed(step >= 1 ? 0 : 2);
+        const raw = log
+          ? sliderTravelAt(Number(input.value) / 1000, min, max, true)
+          : Number(input.value);
+        const val = log ? snapSliderValue(raw, min, max, step, false) : raw;
+        syncReadout(val);
         if (!this.setById(w.id, val, true)) onDirectValue(w.id, val);
       });
       group.append(title, input, readout);

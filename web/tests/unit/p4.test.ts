@@ -198,6 +198,133 @@ describe("P4 inline sliders", () => {
     assert.equal(mgr.onEdit(editAt, editAt + 10, 10, invalidated), true);
     assert.equal(mgr.getEntries().length, 0);
   });
+
+  test("renderFallbackBar uses logarithmic travel for frequency sliders and clean formatting", () => {
+    // Minimal DOM stub for Node unit test environment
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      const listeners = new Map<string, (() => void)[]>();
+      const el = {
+        tag,
+        className: "",
+        textContent: "",
+        hidden: false,
+        type: "",
+        min: "",
+        max: "",
+        step: "",
+        value: "",
+        dataset: {} as Record<string, string>,
+        children: [] as unknown[],
+        replaceChildren(...nodes: unknown[]) {
+          this.children = [...nodes];
+        },
+        append(...nodes: unknown[]) {
+          this.children.push(...nodes);
+        },
+        setAttribute(k: string, v: string) {
+          attrs.set(k, v);
+        },
+        getAttribute(k: string) {
+          return attrs.get(k) ?? null;
+        },
+        addEventListener(ev: string, fn: () => void) {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch(ev: string) {
+          for (const fn of listeners.get(ev) ?? []) fn();
+        },
+      };
+      return el;
+    };
+
+    const direct: [string, number][] = [];
+    const mgr = new InlineSliderManager({
+      onLiveValue() {},
+      onRewriteLiteral() {},
+      onRedraw() {},
+    });
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const prevMM = (globalThis as Record<string, unknown>).matchMedia;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: makeEl,
+    };
+    (globalThis as Record<string, unknown>).window = { innerWidth: 390 };
+    (globalThis as Record<string, unknown>).matchMedia = (q: string) => ({
+      matches: q.includes("pointer: coarse"),
+    });
+    try {
+      const bar = makeEl("div");
+      mgr.renderFallbackBar(
+        bar as unknown as HTMLElement,
+        [
+          {
+            id: "s0",
+            widget_type: "slider",
+            label: "lpf",
+            value: "1000",
+            min: 100,
+            max: 10000,
+            step: 10,
+            from: 0,
+            to: 0,
+            call_from: 0,
+            call_to: 0,
+            index: 0,
+            visual_slot: null,
+            options: null,
+          },
+          {
+            id: "s1",
+            widget_type: "slider",
+            label: "gain",
+            value: "0.5",
+            min: 0,
+            max: 1,
+            step: 0.1,
+            from: 0,
+            to: 0,
+            call_from: 0,
+            call_to: 0,
+            index: 1,
+            visual_slot: null,
+            options: null,
+          },
+        ],
+        (id, val) => direct.push([id, val]),
+      );
+      assert.equal(bar.hidden, false);
+      assert.equal(bar.children.length, 2);
+      const lpfChip = bar.children[0] as ReturnType<typeof makeEl>;
+      const lpfInput = lpfChip.children[1] as ReturnType<typeof makeEl>;
+      const lpfVal = lpfChip.children[2] as ReturnType<typeof makeEl>;
+      assert.equal(lpfInput.dataset.log, "1");
+      // Geometric midpoint between 100 and 10000 is 1000 -> ratio 0.5 -> input value 500
+      assert.equal(lpfInput.value, "500");
+      assert.equal(lpfVal.textContent, "1000");
+      // Moving log slider to 75% (750) should hit ~3160 Hz (not linear 7525 Hz)
+      lpfInput.value = "750";
+      lpfInput.dispatch("input");
+      assert.deepEqual(direct.at(-1), ["s0", 3160]);
+      assert.equal(lpfVal.textContent, "3160");
+
+      const gainChip = bar.children[1] as ReturnType<typeof makeEl>;
+      const gainInput = gainChip.children[1] as ReturnType<typeof makeEl>;
+      const gainVal = gainChip.children[2] as ReturnType<typeof makeEl>;
+      assert.equal(gainInput.dataset.log, undefined);
+      assert.equal(gainVal.textContent, "0.5");
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWin;
+      if (prevMM === undefined) delete (globalThis as Record<string, unknown>).matchMedia;
+      else (globalThis as Record<string, unknown>).matchMedia = prevMM;
+    }
+  });
 });
 
 describe("P4 background linter", () => {

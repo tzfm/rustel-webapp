@@ -164,6 +164,21 @@ async function runMobileProfile(
       const railOverlapMob =
         rail && mobBar ? rail.bottom > mobBar.top + 1 && rail.left < mobBar.right : false;
       const railOverlapFooter = rail && footer ? rail.bottom > footer.top + 1 : false;
+      const paneActs = [...document.querySelectorAll<HTMLElement>(".pane-act")].map((el) =>
+        el.getBoundingClientRect(),
+      );
+      const paneActMin =
+        paneActs.length > 0
+          ? Math.min(...paneActs.map((r) => Math.min(Math.round(r.width), Math.round(r.height))))
+          : 0;
+      const masterH = Math.round(
+        document.getElementById("master-canvas")?.getBoundingClientRect().height ?? 0,
+      );
+      const chipLinks = [...document.querySelectorAll<HTMLElement>(".chip-link")]
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0);
+      const chipMinH =
+        chipLinks.length > 0 ? Math.min(...chipLinks.map((r) => Math.round(r.height))) : 24;
       return {
         vw,
         vh,
@@ -176,6 +191,9 @@ async function runMobileProfile(
         mobBarVisible: Boolean(mobBar && mobBar.height >= 36),
         railOverlapMob,
         railOverlapFooter,
+        paneActMin,
+        masterH,
+        chipMinH,
       };
     });
     await maybeShot(page, `${profile.id}-01-initial`);
@@ -186,6 +204,11 @@ async function runMobileProfile(
     check(
       "activity rail does not overlap mobile bar or footer",
       !boot.railOverlapMob && !boot.railOverlapFooter,
+    );
+    check(
+      "pane actions (>=28px), master fader (>=20px), and footer chips (>=24px) are touch-sized",
+      boot.paneActMin >= 28 && boot.masterH >= 20 && boot.chipMinH >= 24,
+      `paneAct=${boot.paneActMin} masterH=${boot.masterH} chipH=${boot.chipMinH}`,
     );
 
     // 2. Top menu bar opens visible, unclipped dropdowns (previously broken by overflow-x:auto!)
@@ -303,7 +326,7 @@ async function runMobileProfile(
       const search = dock?.querySelector<HTMLInputElement>(".panel-search");
       const inpFontPx = search ? Number.parseFloat(getComputedStyle(search).fontSize) : 0;
       const btns = dock
-        ? [...dock.querySelectorAll<HTMLElement>(".sub-tab, .b-ins")].filter(
+        ? [...dock.querySelectorAll<HTMLElement>(".sub-tab, .b-ins, .tui-x")].filter(
             (b) => b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0,
           )
         : [];
@@ -619,6 +642,59 @@ async function runMobileProfile(
       "mobile rewind button restarts playback with zero error",
       afterRewind.playText === "▶ eval" && afterRewind.err === "",
       JSON.stringify(afterRewind),
+    );
+
+    // 8b. Multi-slider score stays a single compact horizontal strip (<=44px) with touch-action:none & log frequency travel
+    await setEditorText(
+      page,
+      'setcps(0.5)\nnote("c3 eb3 g3 bb3").s("sawtooth").lpf(slider(900, 120, 6000, 10)).lpq(slider(4, 0.5, 18, 0.1)).fm(slider(1.5, 0, 10, 0.1)).gain(slider(0.0001, 0, 0.5, 0.01))',
+    );
+    await page.waitForTimeout(120);
+    await tapCenter(page, page.locator('#mobile-bar [data-mb="play"]'));
+    await page.waitForTimeout(500);
+    const slidersCheck = await page.evaluate(() => {
+      const bar = document.getElementById("sliders");
+      const br = bar?.getBoundingClientRect();
+      const ranges = [
+        ...document.querySelectorAll<HTMLInputElement>('.sliders-bar input[type="range"]'),
+      ];
+      const lpf = ranges[0];
+      let afterVal = "";
+      if (lpf) {
+        lpf.value = "500";
+        lpf.dispatchEvent(new Event("input", { bubbles: true }));
+        afterVal = lpf.nextElementSibling?.textContent?.trim() ?? "";
+      }
+      const doc = document.documentElement;
+      return {
+        hidden: bar?.hidden ?? true,
+        barH: Math.round(br?.height ?? 0),
+        count: ranges.length,
+        minRangeH:
+          ranges.length > 0
+            ? Math.min(...ranges.map((el) => Math.round(el.getBoundingClientRect().height)))
+            : 0,
+        allTouchNone: ranges.every((el) => getComputedStyle(el).touchAction === "none"),
+        lpfLog: lpf?.dataset.log === "1",
+        afterVal,
+        overflowX: doc.scrollWidth > doc.clientWidth + 1,
+        err: document.getElementById("error")?.textContent?.trim() ?? "",
+      };
+    });
+    check(
+      "4-slider bar stays compact single row (<=44px), touch-action:none, log frequency travel",
+      !slidersCheck.hidden &&
+        slidersCheck.count === 4 &&
+        slidersCheck.barH >= 30 &&
+        slidersCheck.barH <= 44 &&
+        slidersCheck.minRangeH >= 24 &&
+        slidersCheck.allTouchNone &&
+        slidersCheck.lpfLog &&
+        Number(slidersCheck.afterVal) >= 800 &&
+        Number(slidersCheck.afterVal) <= 900 &&
+        !slidersCheck.overflowX &&
+        slidersCheck.err === "",
+      JSON.stringify(slidersCheck),
     );
 
     // Stop playback
