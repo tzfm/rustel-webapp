@@ -897,7 +897,66 @@ async function runMobileProfile(
         !dockKbd.isKbd && dockKbd.isDockKbd && dockKbd.dockH >= 140 && dockKbd.inpVisible,
         JSON.stringify(dockKbd),
       );
+      await page.setViewportSize({ width: boot.vw, height: boot.vh });
+      await page.waitForTimeout(100);
     }
+
+    // 10. /embed.html mobile/tablet check: >=16px anti-zoom editor, live touch sliders, and live _scope() strip
+    const embedScore =
+      'setcps(0.6)\nnote("c3 e3 g3 c4").s("sawtooth").lpf(slider(900, 200, 4000, 10)).gain(0.0001)._scope()';
+    await page.goto(`${appOrigin}/embed.html#code=${encodeURIComponent(embedScore)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.waitForTimeout(350);
+    await tapCenter(page, page.locator("#embed-eval"));
+    await page.waitForTimeout(900);
+    const embedRes = await page.evaluate(() => {
+      const root = document.getElementById("embed-editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      const fontPx = ta ? Number.parseFloat(getComputedStyle(ta).fontSize) : 0;
+      const bar = document.getElementById("embed-sliders");
+      const br = bar?.getBoundingClientRect();
+      const range = bar?.querySelector<HTMLInputElement>('input[type="range"]');
+      let afterVal = "";
+      if (range) {
+        range.value = "500";
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+        afterVal = range.nextElementSibling?.textContent?.trim() ?? "";
+      }
+      const vizWrap = document.getElementById("embed-touch-viz");
+      const cv = vizWrap?.querySelector<HTMLCanvasElement>(".embed-touch-cv");
+      const cvr = cv?.getBoundingClientRect();
+      const doc = document.documentElement;
+      return {
+        fontPx,
+        overflowX: doc.scrollWidth > doc.clientWidth + 1,
+        inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
+        status: document.getElementById("embed-status-text")?.textContent?.trim() ?? "",
+        slidersVisible: Boolean(bar && !bar.hidden && br && br.height >= 30 && br.height <= 44),
+        lpfLog: range?.dataset.log === "1",
+        rangeTouchNone: range ? getComputedStyle(range).touchAction === "none" : false,
+        afterVal,
+        vizVisible: Boolean(
+          vizWrap && !vizWrap.hidden && cv && cvr && cvr.height >= 56 && cv.width > 0,
+        ),
+      };
+    });
+    check(
+      "/embed.html on touch renders >=16px anti-zoom editor, log touch slider, and _scope() strip",
+      embedRes.fontPx >= 16 &&
+        !embedRes.overflowX &&
+        embedRes.inlineStyles === 0 &&
+        embedRes.status === "playing" &&
+        embedRes.slidersVisible &&
+        embedRes.lpfLog &&
+        embedRes.rangeTouchNone &&
+        Number(embedRes.afterVal) >= 850 &&
+        Number(embedRes.afterVal) <= 950 &&
+        embedRes.vizVisible,
+      JSON.stringify(embedRes),
+    );
+    await tapCenter(page, page.locator("#embed-stop"));
+    await page.waitForTimeout(150);
 
     check("zero uncaught page errors", pageErrors.length === 0, pageErrors.join("; "));
   } finally {

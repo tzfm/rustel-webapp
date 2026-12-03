@@ -30,9 +30,11 @@ const autoEvalBox = el<HTMLInputElement>("embed-autoeval");
 const statusEl = el("embed-status");
 const statusTextEl = el("embed-status-text");
 const openLink = el<HTMLAnchorElement>("embed-open");
+const slidersBarEl = el("embed-sliders");
 const bodyEl = el("embed-body");
 const vizCanvas = el<HTMLCanvasElement>("embed-viz");
 const editorHost = el("embed-editor");
+const touchVizEl = el("embed-touch-viz");
 
 // ── Init params (query + hash) ───────────────────────────────────────────────
 
@@ -178,6 +180,62 @@ let widgetsLoading: Promise<void> | null = null;
 let pendingWidgets: { widgets: WidgetInfo[]; text: string } | null = null;
 let currentCps = 0.5;
 let editor: Editor | null = null;
+const touchVizCanvases = new Map<string, HTMLCanvasElement>();
+let lastTouchVizSig = "";
+
+function isTouchEditor(): boolean {
+  return editorHost.shadowRoot?.querySelector(".ed-root")?.classList.contains("ed-touch") ?? false;
+}
+
+function getBlockCanvas(id: string): HTMLCanvasElement | null {
+  return editor?.blockCanvas(id) ?? touchVizCanvases.get(id) ?? null;
+}
+
+function syncTouchVizSlots(blocks: readonly { id: string; kind: string }[]): void {
+  if (!isTouchEditor() || blocks.length === 0) {
+    if (lastTouchVizSig !== "") {
+      lastTouchVizSig = "";
+      touchVizCanvases.clear();
+      touchVizEl.replaceChildren();
+    }
+    touchVizEl.hidden = true;
+    return;
+  }
+  let sig = "";
+  for (let i = 0; i < blocks.length; i += 1) {
+    sig += `${blocks[i].id}:${blocks[i].kind},`;
+  }
+  if (sig !== lastTouchVizSig) {
+    lastTouchVizSig = sig;
+    const prev = new Map(touchVizCanvases);
+    touchVizCanvases.clear();
+    const nodes: HTMLCanvasElement[] = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i];
+      let cv = prev.get(b.id);
+      if (cv === undefined) {
+        cv = document.createElement("canvas");
+        cv.className = "embed-touch-cv";
+        cv.dataset.vizId = b.id;
+      }
+      touchVizCanvases.set(b.id, cv);
+      nodes.push(cv);
+    }
+    touchVizEl.replaceChildren(...nodes);
+  }
+  touchVizEl.hidden = false;
+}
+
+function renderTouchSliders(widgets: readonly WidgetInfo[]): void {
+  if (sliders !== null && isTouchEditor()) {
+    sliders.renderFallbackBar(slidersBarEl, widgets, (sliderId, value) =>
+      sendEngine((id) => ({ type: "slider", id, sliderId, value })),
+    );
+  } else {
+    slidersBarEl.replaceChildren();
+    slidersBarEl.hidden = true;
+  }
+}
 
 function syncVisualSubscriptions(): void {
   if (engineLoaded === null) return;
@@ -196,14 +254,19 @@ function syncEditorWidgets(): void {
   if (editor === null) return;
   if (sliders !== null) {
     editor.setInlineWidgets(sliders.getEditorWidgets());
+    if (sliders.getEntries().length === 0 && !slidersBarEl.hidden) {
+      slidersBarEl.replaceChildren();
+      slidersBarEl.hidden = true;
+    }
   }
   if (inlineViz !== null) {
     const blocks = inlineViz.getBlockWidgets();
     editor.setBlockWidgets(blocks);
+    syncTouchVizSlots(blocks);
     const hasStage = inlineViz.hasStageWidgets();
     vizCanvas.classList.toggle("viz-hidden", !hasStage);
     bodyEl.classList.toggle("has-stage", hasStage);
-    if (blocks.length > 0) inlineViz.paintBlockWidgets(editor.blockCanvas);
+    if (blocks.length > 0) inlineViz.paintBlockWidgets(getBlockCanvas);
   }
   scheduleResize();
 }
@@ -233,6 +296,7 @@ function ensureWidgetsLoaded(): Promise<void> {
       if (pendingWidgets !== null) {
         sliders.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
         inlineViz.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
+        renderTouchSliders(pendingWidgets.widgets);
         pendingWidgets = null;
       }
       syncEditorWidgets();
@@ -278,6 +342,8 @@ let resizeRaf = 0;
 
 function measureDesiredHeight(): number {
   const barH = document.querySelector<HTMLElement>(".embed-bar")?.offsetHeight || 34;
+  const slidersH = slidersBarEl.hidden ? 0 : slidersBarEl.offsetHeight;
+  const touchVizH = touchVizEl.hidden ? 0 : touchVizEl.offsetHeight;
   const root = editorHost.shadowRoot;
   if (root === null) return 120;
   const stage = root.querySelector<HTMLElement>(".ed-stage");
@@ -288,7 +354,7 @@ function measureDesiredHeight(): number {
   const padTop = Number.parseFloat(cs.paddingTop) || 6;
   const padBot = Number.parseFloat(cs.paddingBottom) || 10;
   const contentH = Math.max(codeEl.scrollHeight, codeEl.offsetHeight);
-  return Math.max(88, Math.ceil(barH + padTop + padBot + contentH + 2));
+  return Math.max(88, Math.ceil(barH + slidersH + touchVizH + padTop + padBot + contentH + 2));
 }
 
 function scheduleResize(): void {
@@ -357,10 +423,13 @@ async function runEval(isAuto = false): Promise<void> {
       if (sliders !== null && inlineViz !== null) {
         sliders.setWidgets(reply.widgets, code);
         inlineViz.setWidgets(reply.widgets, code);
+        renderTouchSliders(reply.widgets);
         syncEditorWidgets();
       } else if (reply.widgets.length > 0) {
         pendingWidgets = { widgets: reply.widgets, text: code };
         void ensureWidgetsLoaded();
+      } else {
+        renderTouchSliders([]);
       }
     }
     syncVisualSubscriptions();
@@ -437,7 +506,7 @@ addEventListener("message", (event: MessageEvent) => {
           if (inlineViz?.hasStageWidgets()) inlineViz.paintStage(vizCanvas);
           if (editor !== null) {
             editor.setHighlights(highlights.active(f, sr));
-            inlineViz?.paintBlockWidgets(editor.blockCanvas);
+            inlineViz?.paintBlockWidgets(getBlockCanvas);
           }
         }
         break;

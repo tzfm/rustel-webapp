@@ -2924,9 +2924,13 @@
     display: inline-flex;
   }
 
+  #engine.engine-banner {
+    height: 36px;
+  }
+
   html.is-kbd #engine.engine-banner {
     top: calc(36px + env(safe-area-inset-top));
-    height: 34px;
+    height: 36px;
   }
 
   /* Comfortable touch chrome sizes on phones & tablets */

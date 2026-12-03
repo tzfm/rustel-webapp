@@ -359,7 +359,117 @@ body {
   background: var(--surface);
 }
 
+.embed-sliders {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--rule);
+  flex: 0 0 auto;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.embed-sliders::-webkit-scrollbar {
+  display: none;
+}
+
+.embed-sliders[hidden],
+.embed-touch-viz[hidden] {
+  display: none;
+}
+
+.embed-sliders .slider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.embed-sliders .slider-name {
+  color: var(--muted);
+}
+
+.embed-sliders .slider-val {
+  min-width: 3rem;
+  text-align: right;
+  color: var(--accent);
+}
+
+.embed-sliders input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 116px;
+  height: 26px;
+  background: var(--meter-track);
+  border: 1px solid var(--rule);
+  overflow: hidden;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.embed-sliders input[type="range"]::-webkit-slider-runnable-track {
+  height: 100%;
+  background: transparent;
+}
+
+.embed-sliders input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 8px;
+  height: 26px;
+  margin: 0;
+  background: var(--accent);
+  border: 0;
+  box-shadow: -200px 0 0 200px color-mix(in srgb, var(--accent) 36%, var(--meter-track));
+}
+
+.embed-sliders input[type="range"]::-moz-range-track {
+  height: 100%;
+  background: transparent;
+  border: 0;
+}
+
+.embed-sliders input[type="range"]::-moz-range-progress {
+  height: 100%;
+  background: color-mix(in srgb, var(--accent) 36%, var(--meter-track));
+}
+
+.embed-sliders input[type="range"]::-moz-range-thumb {
+  width: 8px;
+  height: 26px;
+  background: var(--accent);
+  border: 0;
+}
+
+.embed-touch-viz {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 8px 6px;
+  background: var(--bg);
+  border-top: 1px solid var(--rule);
+}
+
+.embed-touch-cv {
+  display: block;
+  width: 100%;
+  height: 60px;
+}
+
 @media (pointer: coarse) {
+  .embed-editor {
+    --editor-font-size: 16px;
+  }
   .embed-bar {
     flex: 0 0 40px;
     height: 40px;
@@ -380,6 +490,7 @@ body {
   }
   .engine-banner {
     top: 40px;
+    height: 36px;
   }
 }
 
