@@ -808,7 +808,9 @@ export class Workstation {
             if (
               node instanceof HTMLInputElement ||
               node.classList.contains("ed-inline-slot") ||
+              node.classList.contains("ed-minimap") ||
               node.classList.contains("splitter") ||
+              node.classList.contains("mixer-strip-cv") ||
               node.classList.contains("master-canvas") ||
               node.classList.contains("aud-canvas")
             ) {

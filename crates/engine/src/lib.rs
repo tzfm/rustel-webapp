@@ -24,7 +24,7 @@ use samples::{FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
 pub const ERROR_CAPACITY: usize = 512;
-pub const RECORD_CAPACITY: usize = 256;
+pub const RECORD_CAPACITY: usize = 128;
 pub const PUBLISHED_WORDS: usize = CONTROL_WORDS - 1;
 pub const POSITION_WORDS: usize = 13;
 pub const LEAD_FRAMES: u64 = 384;
@@ -35,9 +35,9 @@ const HORIZON_SECS: f64 = 2.0;
 const REFILL_BATCH_SECS: f64 = 0.045;
 const FILL_SLICE_SECS: f64 = 0.05;
 const INITIAL_FILL_EVENT_CAP: usize = 96;
-const CATCHUP_FILL_EVENT_CAP: usize = 192;
+const CATCHUP_FILL_EVENT_CAP: usize = 128;
 pub const SEND_BUDGET: usize = 1984;
-const PENDING_CAP: usize = RECORD_CAPACITY;
+const PENDING_CAP: usize = 256;
 const MAX_HELD_ACTIVE: usize = rustel_audio::MAX_ACTIVE_VOICES;
 const SAMPLE_VOICE_SECS: f64 = 0.3;
 const FIRST_REACH_SECS: f64 = 0.5;
@@ -453,9 +453,7 @@ impl Engine {
         else {
             return;
         };
-        if self.pending.len() >= PENDING_CAP
-            || self.held.len().saturating_add(self.pending.len()) >= SEND_BUDGET
-        {
+        if !self.pending.is_empty() || self.held.len() >= SEND_BUDGET {
             return;
         }
         let now = frame as f64 / f64::from(self.sample_rate);

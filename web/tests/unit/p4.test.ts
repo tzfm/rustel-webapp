@@ -1815,4 +1815,91 @@ describe("SampleManager waveform preview", () => {
       ],
     );
   });
+
+  test("InlineVizManager skips painting off-screen canvases via IntersectionObserver and resumes when visible", () => {
+    const g = globalThis as unknown as { IntersectionObserver?: typeof IntersectionObserver };
+    const origIo = g.IntersectionObserver;
+    const ioBox: { cb?: (entries: { target: object; isIntersecting: boolean }[]) => void } = {};
+    const observed = new Set<object>();
+    g.IntersectionObserver = class {
+      constructor(cb: (entries: { target: object; isIntersecting: boolean }[]) => void) {
+        ioBox.cb = cb;
+      }
+      observe(el: object) {
+        observed.add(el);
+      }
+      disconnect() {
+        observed.clear();
+      }
+    } as unknown as typeof IntersectionObserver;
+    try {
+      const src = 'note("c3")._scope()';
+      const mgr = new InlineVizManager();
+      const call = src.indexOf("._scope()");
+      mgr.setWidgets(
+        [
+          {
+            id: "w-io",
+            widget_type: "_scope",
+            from: call,
+            to: call + 9,
+            call_from: call,
+            call_to: call + 9,
+            index: 0,
+            visual_slot: 0,
+            value: null,
+            min: null,
+            max: null,
+            step: null,
+            label: null,
+            options: null,
+          },
+        ],
+        src,
+      );
+      const tap = new Float32Array(256).fill(0.25);
+      mgr.updateFrame(48_000, 48_000, tap);
+      let paints = 0;
+      const ctx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineJoin: "miter",
+        lineCap: "butt",
+        globalAlpha: 1,
+        setTransform() {},
+        clearRect() {
+          paints += 1;
+        },
+        save() {},
+        restore() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+      };
+      const cv = {
+        clientWidth: 240,
+        clientHeight: 60,
+        width: 0,
+        height: 0,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+
+      mgr.paintBlockWidgets((id) => (id === "w-io" ? cv : null));
+      assert.equal(paints, 1, "initial visible paint executes and registers observer");
+      assert.equal(observed.has(cv), true);
+
+      ioBox.cb?.([{ target: cv, isIntersecting: false }]);
+      mgr.paintBlockWidgets((id) => (id === "w-io" ? cv : null));
+      assert.equal(paints, 1, "off-screen canvas paint must be skipped");
+
+      ioBox.cb?.([{ target: cv, isIntersecting: true }]);
+      mgr.paintBlockWidgets((id) => (id === "w-io" ? cv : null));
+      assert.equal(paints, 2, "scrolling canvas back into view resumes painting immediately");
+      mgr.destroy();
+    } finally {
+      g.IntersectionObserver = origIo;
+    }
+  });
 });

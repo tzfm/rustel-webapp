@@ -363,6 +363,7 @@ export class InlineVizManager {
   private readonly canvasContexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
   private readonly paintedCanvases = new Set<HTMLCanvasElement>();
   private canvasSizes = new WeakMap<HTMLCanvasElement, { w: number; h: number }>();
+  private offscreenCanvases = new WeakSet<HTMLCanvasElement>();
   private readonly canvasRo: ResizeObserver | null =
     typeof ResizeObserver !== "undefined"
       ? new ResizeObserver((entries) => {
@@ -382,6 +383,20 @@ export class InlineVizManager {
           }
         })
       : null;
+  private readonly canvasIo: IntersectionObserver | null =
+    typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver(
+          (entries) => {
+            for (let i = 0; i < entries.length; i += 1) {
+              const entry = entries[i];
+              const cv = entry.target as HTMLCanvasElement;
+              if (entry.isIntersecting) this.offscreenCanvases.delete(cv);
+              else this.offscreenCanvases.add(cv);
+            }
+          },
+          { rootMargin: "120px 0px" },
+        )
+      : null;
   private readonly scopeEnv = new Map<string, number>();
   private readonly waterfallCache = new Map<string, WaterfallSurface>();
   private theme: InlineTheme = readInlineTheme();
@@ -390,7 +405,9 @@ export class InlineVizManager {
 
   destroy(): void {
     this.canvasRo?.disconnect();
+    this.canvasIo?.disconnect();
     this.canvasSizes = new WeakMap();
+    this.offscreenCanvases = new WeakSet();
     this.clear();
   }
 
@@ -487,7 +504,9 @@ export class InlineVizManager {
       if (!alive.has(id)) this.specHolds.delete(id);
     }
     this.canvasRo?.disconnect();
+    this.canvasIo?.disconnect();
     this.canvasSizes = new WeakMap();
+    this.offscreenCanvases = new WeakSet();
     this.widgets = nextInline;
     this.stageWidgets = nextStage;
     this.occupiedLines.clear();
@@ -906,6 +925,9 @@ export class InlineVizManager {
       sz = { w: cv.clientWidth, h: cv.clientHeight };
       this.canvasSizes.set(cv, sz);
       this.canvasRo?.observe(cv);
+      this.canvasIo?.observe(cv);
+    } else if (this.offscreenCanvases.has(cv)) {
+      return;
     } else if (sz.w < 32 || sz.h < 16) {
       sz.w = cv.clientWidth;
       sz.h = cv.clientHeight;
@@ -1308,8 +1330,8 @@ export class InlineVizManager {
     ctx.lineTo(x + w, baseY);
     ctx.lineTo(x, baseY);
     ctx.closePath();
-    ctx.fillStyle = colorWithAlpha(accent, fullStage ? 0.14 : 0.22);
-    ctx.globalAlpha = 1;
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = fullStage ? 0.14 : 0.22;
     ctx.fill();
   }
 

@@ -582,6 +582,7 @@ function startPump(context: AudioContext): void {
   const audioTapR = new Float32Array(TAP_SEND_SAMPLES);
   const slotTapBufs = Array.from({ length: SLOT_TAP_MAX }, () => new Float32Array(SLOT_TAP_FRAMES));
   let idleFrames = 0;
+  let lastPost = 0;
   const p = {
     type: "telemetry",
     isolated: crossOriginIsolated,
@@ -649,6 +650,9 @@ function startPump(context: AudioContext): void {
     idleFrames = isIdle ? idleFrames + 1 : 0;
     // When idle/silent, throttle telemetry posts from 60 Hz down to ~7.5 Hz to save CPU.
     if (isIdle && idleFrames > 4 && (idleFrames & 7) !== 0) return;
+    const now = performance.now();
+    if (!isIdle && now - lastPost < 14) return;
+    lastPost = now;
     p.audio = context.state;
     p.sampleRate = sr;
     p.frame = frame;
