@@ -1230,8 +1230,9 @@ function updateHud(t: Telemetry): void {
   if (document.hidden) return;
   const isPlaying = phase.get() === "playing";
   const clockPlaying = isPlaying && t.playing === true;
-  masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying);
-  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks);
+  const now = performance.now();
+  const hudDue = now - lastStatMs >= 160 || isPlaying !== lastHudPlaying;
+  masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying, hudDue);
   toolsInstance?.onTelemetry(t, isPlaying);
 
   const cps = currentCps.get();
@@ -1252,10 +1253,10 @@ function updateHud(t: Telemetry): void {
     stateDot.className = phase.get() === "broken" ? "pulse-dot is-broken" : "pulse-dot";
   }
 
-  const now = performance.now();
-  if (now - lastStatMs < 160 && isPlaying === lastHudPlaying) return;
+  if (!hudDue) return;
   lastStatMs = now;
   lastHudPlaying = isPlaying;
+  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks);
 
   if (t.audio !== "running") {
     setStatusText(`audio ${t.audio}`);

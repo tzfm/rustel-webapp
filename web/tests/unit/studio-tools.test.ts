@@ -732,8 +732,23 @@ test("MasterDockMeter paints batched L/R zones and renderOrbitChips updates acti
     assert.equal(dbEl.textContent, "MUTE");
 
     const container = makeFakeEl("div");
+    let emptyWrites = 0;
+    let emptyVal = "";
+    Object.defineProperty(container.dataset, "empty", {
+      configurable: true,
+      enumerable: true,
+      get: () => emptyVal,
+      set: (v: string) => {
+        emptyWrites += 1;
+        emptyVal = v;
+      },
+    });
     renderOrbitChips(container as unknown as HTMLElement, [0, 0.9, 0, 0.1, 0, 0.0005]);
     assert.equal(container.dataset.empty, "0");
+    assert.equal(emptyWrites, 1);
+    // Repeated active frames must not rewrite data-empty on every 60 Hz telemetry tick.
+    renderOrbitChips(container as unknown as HTMLElement, [0, 0.9, 0, 0.1, 0, 0.0005]);
+    assert.equal(emptyWrites, 1);
     assert.equal(container.children.length, 2);
     assert.equal(container.children[0].firstElementChild?.textContent, "1");
     assert.equal(container.children[0].dataset.lit, "4");
@@ -742,6 +757,7 @@ test("MasterDockMeter paints batched L/R zones and renderOrbitChips updates acti
 
     renderOrbitChips(container as unknown as HTMLElement, [0, 0, 0, 0]);
     assert.equal(container.dataset.empty, "1");
+    assert.equal(emptyWrites, 2);
     assert.equal(container.children.length, 0);
   } finally {
     (globalThis as unknown as { document: unknown }).document = origDoc;

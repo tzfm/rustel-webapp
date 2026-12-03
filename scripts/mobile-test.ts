@@ -373,10 +373,14 @@ async function runMobileProfile(
       const search = dock?.querySelector<HTMLInputElement>(".panel-search");
       const inpFontPx = search ? Number.parseFloat(getComputedStyle(search).fontSize) : 0;
       const btns = dock
-        ? [...dock.querySelectorAll<HTMLElement>(".sub-tab, .b-ins, .tui-x")].filter(
+        ? [...dock.querySelectorAll<HTMLElement>(".sub-tab, .b-ins, .tui-act, .tui-x")].filter(
             (b) => b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0,
           )
         : [];
+      const minBtnW =
+        btns.length > 0
+          ? Math.min(...btns.map((b) => Math.round(b.getBoundingClientRect().width)))
+          : 0;
       const minBtnH =
         btns.length > 0
           ? Math.min(...btns.map((b) => Math.round(b.getBoundingClientRect().height)))
@@ -385,14 +389,16 @@ async function runMobileProfile(
       return {
         dockH: Math.round(r?.height ?? 0),
         inpFontPx,
+        minBtnW,
         minBtnH,
         overflowX: doc.scrollWidth > doc.clientWidth + 1,
       };
     });
     check(
-      "browser drawer usable height, >=16px anti-zoom search input, >=28px touch targets",
+      "browser drawer usable height, >=16px anti-zoom search input, >=28x28 touch targets",
       browserCheck.dockH >= 140 &&
         browserCheck.inpFontPx >= 16 &&
+        browserCheck.minBtnW >= 28 &&
         browserCheck.minBtnH >= 28 &&
         !browserCheck.overflowX,
       JSON.stringify(browserCheck),
@@ -414,16 +420,25 @@ async function runMobileProfile(
         btns.length > 0
           ? Math.min(...btns.map((b) => Math.round(b.getBoundingClientRect().height)))
           : 0;
+      const sel = dock?.querySelector<HTMLSelectElement>(".mixer-sel");
+      const selH = sel ? Math.round(sel.getBoundingClientRect().height) : 0;
+      const selFontPx = sel ? Number.parseFloat(getComputedStyle(sel).fontSize) : 0;
       const doc = document.documentElement;
       return {
         dockH: Math.round(r?.height ?? 0),
         minBtnH,
+        selH,
+        selFontPx,
         overflowX: doc.scrollWidth > doc.clientWidth + 1,
       };
     });
     check(
-      "mixer drawer usable height and >=28px M/S touch buttons",
-      mixerCheck.dockH >= 115 && mixerCheck.minBtnH >= 28 && !mixerCheck.overflowX,
+      "mixer drawer usable height, >=28px M/S buttons, and >=16px anti-zoom limiter select",
+      mixerCheck.dockH >= 115 &&
+        mixerCheck.minBtnH >= 28 &&
+        mixerCheck.selH >= 28 &&
+        mixerCheck.selFontPx >= 16 &&
+        !mixerCheck.overflowX,
       JSON.stringify(mixerCheck),
     );
     await tapCenter(page, page.locator('[data-rail="mixer"]'));

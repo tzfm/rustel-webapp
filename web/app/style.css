@@ -427,6 +427,11 @@ input:focus-visible {
 .hdr-tempo {
   overflow: hidden;
   text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.hdr-right {
+  contain: layout style;
 }
 
 .stats-btn {
@@ -628,6 +633,7 @@ input:focus-visible {
   flex: 0 0 auto;
   font-size: 12px;
   user-select: none;
+  contain: layout style;
 }
 
 .footer-main {
@@ -688,6 +694,7 @@ input:focus-visible {
   align-items: center;
   gap: 6px;
   padding: 0 2px;
+  contain: layout style;
 }
 
 .orbit-chip {
@@ -767,6 +774,7 @@ input:focus-visible {
   flex-direction: column;
   justify-content: space-between;
   gap: 1px;
+  contain: layout style;
 }
 
 .md-row1,
@@ -800,6 +808,7 @@ input:focus-visible {
 .md-num {
   min-width: 54px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .md-num.is-clip {

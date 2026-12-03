@@ -1639,8 +1639,12 @@ export class MetricsHud {
   }
 
   private setFooterMetricsVisible(visible: boolean): void {
-    if (this.metricsStatus !== null) this.metricsStatus.hidden = !visible;
-    if (this.statusEl !== null) this.statusEl.hidden = visible;
+    if (this.metricsStatus !== null && this.metricsStatus.hidden !== !visible) {
+      this.metricsStatus.hidden = !visible;
+    }
+    if (this.statusEl !== null && this.statusEl.hidden !== visible) {
+      this.statusEl.hidden = visible;
+    }
     if (!visible && this.tipTarget !== null && this.metricsStatus?.contains(this.tipTarget)) {
       this.hideTip();
     }

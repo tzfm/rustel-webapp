@@ -3203,10 +3203,12 @@ button.metric-chip {
   }
   .knob-val,
   .knob-fine-ind {
+    min-width: 28px;
     min-height: 28px;
     padding: 2px 8px;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     touch-action: manipulation;
   }
   .outline-row,
@@ -3224,15 +3226,21 @@ button.metric-chip {
   .sub-tabs::-webkit-scrollbar {
     display: none;
   }
-  /* Prevent iOS Safari viewport auto-zoom on focus across all panel/find/modal inputs */
+  /* Prevent iOS Safari viewport auto-zoom on focus across all panel/find/modal inputs & selects */
   .find-input,
   .panel-search,
   .log-search,
   .sheet-input,
   .browser-search,
-  .act-sel {
+  .act-sel,
+  .mixer-sel {
     font-size: 16px;
     min-height: 30px;
+  }
+  .act-sel,
+  .mixer-sel {
+    height: 30px;
+    padding: 2px 6px;
   }
   /* Comfortable touch hit targets across Mixer, Browser, Knobs, and Visuals pane */
   .ms-btn {
@@ -3258,9 +3266,15 @@ button.metric-chip {
   .sub-tab {
     padding: 2px 8px;
   }
-  .chip {
+  .chip,
+  .tui-act,
+  .b-ins {
     min-width: 28px;
     padding: 2px 8px;
+  }
+  .mini-piano {
+    height: 46px;
+    touch-action: manipulation;
   }
   .b-row {
     min-height: 32px;

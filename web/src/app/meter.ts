@@ -214,6 +214,7 @@ export class MasterDockMeter {
     lufs: number | undefined,
     audioTap: Float32Array | undefined,
     playing: boolean,
+    syncText?: boolean,
   ): void {
     const now = performance.now();
     const dt = this.lastDrawMs > 0 ? Math.min(0.1, (now - this.lastDrawMs) / 1000) : 0.016;
@@ -264,7 +265,7 @@ export class MasterDockMeter {
       this.lastClip = isClip;
       this.pkEl.classList.toggle("is-clip", isClip);
     }
-    if (!playing || now - this.lastReadoutMs >= 100) {
+    if (!playing || (syncText ?? now - this.lastReadoutMs >= 160)) {
       this.lastReadoutMs = now;
       const pkText = this.holdDb > FLOOR_DB + 0.5 ? `pk ${this.holdDb.toFixed(1)}` : "pk --";
       if (pkText !== this.lastPkText) {
@@ -504,7 +505,7 @@ export function renderOrbitChips(
     }
     return;
   }
-  container.dataset.empty = "0";
+  if (container.dataset.empty !== "0") container.dataset.empty = "0";
   while (container.children.length > count) {
     container.lastElementChild?.remove();
   }
