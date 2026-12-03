@@ -674,7 +674,7 @@ export class SplitDock {
 
     const splitR = document.createElement("button");
     splitR.type = "button";
-    splitR.className = "pane-act";
+    splitR.className = "pane-act pane-act-split";
     splitR.textContent = "◫";
     splitR.title = isVisualsLeaf
       ? "Split right with another visuals pane"
@@ -684,7 +684,7 @@ export class SplitDock {
 
     const splitD = document.createElement("button");
     splitD.type = "button";
-    splitD.className = "pane-act";
+    splitD.className = "pane-act pane-act-split";
     splitD.textContent = "⬓";
     splitD.title = isVisualsLeaf ? "Stack another visuals pane below" : "Split down";
     splitD.setAttribute("aria-label", splitD.title);

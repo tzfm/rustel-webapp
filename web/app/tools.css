@@ -1774,6 +1774,10 @@
     border-left-color: transparent;
     border-bottom-color: var(--accent);
   }
+  .pane-act.pane-act-split,
+  .rail-btn[data-rail="split"] {
+    display: none;
+  }
   #side-splitter {
     width: 100%;
     height: 8px;
@@ -1862,6 +1866,10 @@
   .rail-btn[aria-pressed="true"] {
     border-left-color: transparent;
     border-bottom-color: var(--accent);
+  }
+  .pane-act.pane-act-split,
+  .rail-btn[data-rail="split"] {
+    display: none;
   }
   .split-root {
     grid-column: 1;
@@ -2890,6 +2898,13 @@
   .mb-btn.mb-ac {
     color: var(--accent);
     border-color: color-mix(in srgb, var(--accent) 45%, var(--rule));
+    font-weight: 700;
+  }
+
+  .mb-btn.is-on {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: var(--accent);
     font-weight: 700;
   }
 

@@ -6,6 +6,7 @@
 // - Activity rail, 1-click Layout Presets (Code / Studio / Visual / Live), and localStorage persistence
 
 import type { Editor } from "./editor.ts";
+import { formatScore } from "./format.ts";
 import {
   endExternalDrag,
   isTabDragEvent,
@@ -106,7 +107,8 @@ export interface WorkstationHost {
   ): void | Promise<void>;
   onOpenVizMode(): void;
   onOpenSettings(): void;
-  onOpenFind?(): void;
+  onAction?(id: string): void;
+  getWordWrap?(): boolean;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
   mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
   getVisualsTabLabel?(tabId: string): string;
@@ -123,6 +125,7 @@ export class Workstation {
   private mobileDockHeight: number | null = null;
   private mobilePlayBtn: HTMLButtonElement | null = null;
   private mobileStopBtn: HTMLButtonElement | null = null;
+  private mobileWrapBtn: HTMLButtonElement | null = null;
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
@@ -659,6 +662,25 @@ export class Workstation {
     this.mobileStopBtn.disabled = !playing;
   }
 
+  syncWordWrap(on: boolean): void {
+    if (this.mobileWrapBtn === null) return;
+    this.mobileWrapBtn.classList.toggle("is-on", on);
+    this.mobileWrapBtn.setAttribute("aria-pressed", String(on));
+  }
+
+  formatActive(): void {
+    const ed = this.host.getEditor?.();
+    if (!ed) return;
+    const prev = ed.text();
+    const next = formatScore(prev);
+    if (next === prev) {
+      this.host.onToast?.("Already formatted");
+      return;
+    }
+    ed.replaceSlice(0, prev.length, next);
+    this.host.onToast?.("Formatted score");
+  }
+
   private mountMobileBar(): void {
     if (typeof document === "undefined") return;
     const app = document.getElementById("app");
@@ -741,6 +763,12 @@ export class Workstation {
       strip.append(sep);
     };
 
+    const wrapBtn = mkBtn("wrap", "wrap", "mb-btn", "Toggle word wrap", () => {
+      this.host.onAction?.("view:wordwrap");
+    });
+    this.mobileWrapBtn = wrapBtn;
+    this.syncWordWrap(this.host.getWordWrap?.() ?? false);
+
     strip.append(
       mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
         const ed = this.host.getEditor?.();
@@ -748,8 +776,12 @@ export class Workstation {
         ed.focus();
         ed.openAutocomplete();
       }),
+      wrapBtn,
+      mkBtn("fmt", "fmt", "mb-btn", "Autoformat score chains", () => {
+        this.formatActive();
+      }),
       mkBtn("find", "find", "mb-btn", "Find in score", () => {
-        this.host.onOpenFind?.();
+        this.host.onAction?.("edit:find");
       }),
       mkBtn("paste", "paste", "mb-btn", "Paste from clipboard", () => {
         const ed = this.host.getEditor?.();

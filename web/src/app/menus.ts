@@ -79,6 +79,7 @@ const MENUS: MenuGroup[] = [
       { id: "edit:redo", label: "Redo", key: "Ctrl+Y" },
       { sep: true },
       { id: "edit:comment", label: "Toggle Comment", key: "Ctrl+/" },
+      { id: "edit:format", label: "Format Score", key: "Shift+Alt+F" },
       { id: "edit:find", label: "Find...", key: "Ctrl+F" },
       { id: "edit:autocomplete", label: "Autocomplete", key: "Alt+Space / Ctrl+I" },
       { sep: true },

@@ -164,13 +164,20 @@ async function runMobileProfile(
       const railOverlapMob =
         rail && mobBar ? rail.bottom > mobBar.top + 1 && rail.left < mobBar.right : false;
       const railOverlapFooter = rail && footer ? rail.bottom > footer.top + 1 : false;
-      const paneActs = [...document.querySelectorAll<HTMLElement>(".pane-act")].map((el) =>
-        el.getBoundingClientRect(),
-      );
+      const paneActs = [...document.querySelectorAll<HTMLElement>(".pane-act")]
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0);
       const paneActMin =
         paneActs.length > 0
           ? Math.min(...paneActs.map((r) => Math.min(Math.round(r.width), Math.round(r.height))))
           : 0;
+      const splitBtnsVisible = [
+        ...document.querySelectorAll<HTMLElement>('.pane-act-split, [data-rail="split"]'),
+      ].filter((el) => el.getBoundingClientRect().width > 0).length;
+      const wrapBtn = document.querySelector<HTMLButtonElement>('[data-mb="wrap"]');
+      const fmtBtn = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      const wrapRect = wrapBtn?.getBoundingClientRect();
+      const fmtRect = fmtBtn?.getBoundingClientRect();
       const masterH = Math.round(
         document.getElementById("master-canvas")?.getBoundingClientRect().height ?? 0,
       );
@@ -192,6 +199,16 @@ async function runMobileProfile(
         railOverlapMob,
         railOverlapFooter,
         paneActMin,
+        splitBtnsVisible,
+        minimapOn: edRoot?.classList.contains("ed-has-minimap") ?? false,
+        wordWrapOn: edRoot?.classList.contains("ed-wrap") ?? false,
+        wrapBtnVis: Boolean(
+          wrapRect &&
+            wrapRect.width >= 30 &&
+            wrapRect.right <= vw + 1 &&
+            wrapBtn?.getAttribute("aria-pressed") === "false",
+        ),
+        fmtBtnVis: Boolean(fmtRect && fmtRect.width >= 30 && fmtRect.right <= vw + 1),
         masterH,
         chipMinH,
       };
@@ -200,6 +217,23 @@ async function runMobileProfile(
     check("no horizontal overflow", !boot.overflowX, `${boot.scrollW}/${boot.clientW}`);
     check("zero inline [style] attributes", boot.inlineStyles === 0, `count=${boot.inlineStyles}`);
     check("touch editor mode active (>=16px font)", boot.touchMode && boot.fontSize >= 16);
+    check(
+      "mobile defaults hide minimap & word wrap and expose visible wrap/fmt buttons",
+      !boot.minimapOn && !boot.wordWrapOn && boot.wrapBtnVis && boot.fmtBtnVis,
+      JSON.stringify({
+        minimapOn: boot.minimapOn,
+        wordWrapOn: boot.wordWrapOn,
+        wrapBtnVis: boot.wrapBtnVis,
+        fmtBtnVis: boot.fmtBtnVis,
+      }),
+    );
+    if (boot.vw <= 640 || boot.vh <= 480) {
+      check(
+        "small phones hide desktop split-pane buttons in tabbar and rail",
+        boot.splitBtnsVisible === 0,
+        `visible=${boot.splitBtnsVisible}`,
+      );
+    }
     check("mobile bar visible", boot.mobBarVisible);
     check(
       "activity rail does not overlap mobile bar or footer",
@@ -444,13 +478,69 @@ async function runMobileProfile(
     await tapCenter(page, page.locator('[data-rail="mixer"]'));
     await page.waitForTimeout(150);
 
-    // 5. Long wrapped score vertical alignment + no dirty flicker under auto-save
+    // 5. Unwrapped horizontal scroll + wrap toggle + fmt autoformat button + undo + no dirty flicker
+    const chainScore = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth").lpf(800).gain(0.0001)';
+    await setEditorText(page, chainScore);
+    await page.waitForTimeout(150);
+    await tapCenter(page, page.locator('[data-mb="fmt"]'));
+    await page.waitForTimeout(180);
+    const fmtAfter = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-mb="undo"]')?.scrollIntoView({ inline: "center" });
+    });
+    await page.waitForTimeout(80);
+    await tapCenter(page, page.locator('[data-mb="undo"]'));
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const s = document.querySelector<HTMLElement>("#mobile-bar .mb-strip");
+      if (s) s.scrollLeft = 0;
+    });
+    const fmtUndone = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    check(
+      "mobile fmt button formats chained score onto indented lines and Undo restores it",
+      fmtAfter ===
+        'setcps(0.5)\nnote("c3 e3 g3 c4")\n  .s("sawtooth")\n  .lpf(800)\n  .gain(0.0001)' &&
+        fmtUndone === chainScore,
+      JSON.stringify({ fmtAfter, fmtUndone }),
+    );
+
+    // Test long score alignment both unwrapped (default) and wrapped (after tapping wrap toggle)
     const longScore = Array.from({ length: 36 }, (_, i) =>
       i % 4 === 0
-        ? `// line ${i + 1}: long wrapped mobile comment checking textarea and syntax highlight vertical alignment`
+        ? `// line ${i + 1}: long mobile comment checking textarea and syntax highlight vertical alignment`
         : `// line ${i + 1}: note("c3 e3 g3 c4").s("sawtooth").gain(0.0001)`,
     ).join("\n");
     await setEditorText(page, longScore);
+    await page.waitForTimeout(200);
+    const unwrapCheck = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const scroller = root?.querySelector<HTMLElement>(".ed-scroller");
+      const doc = document.documentElement;
+      return {
+        pageOverflowX: doc.scrollWidth > doc.clientWidth + 1,
+        scrollerCanScrollX: Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 20),
+        wrapped: root?.querySelector(".ed-root")?.classList.contains("ed-wrap") ?? false,
+      };
+    });
+    check(
+      "unwrapped long score scrolls inside editor without overflowing viewport",
+      !unwrapCheck.wrapped &&
+        !unwrapCheck.pageOverflowX &&
+        (boot.vw > 900 || unwrapCheck.scrollerCanScrollX),
+      JSON.stringify(unwrapCheck),
+    );
+
+    await tapCenter(page, page.locator('[data-mb="wrap"]'));
     await page.waitForTimeout(250);
     const align = await page.evaluate(() => {
       const root = document.getElementById("editor")?.shadowRoot;
@@ -463,14 +553,18 @@ async function runMobileProfile(
           : 0;
       const taContentH = ta ? ta.scrollHeight - 32 : 0;
       const dirtyTabs = document.querySelectorAll(".is-dirty").length;
-      return { diff: Math.abs(taContentH - codeH), taContentH, codeH, dirtyTabs };
+      const wrapPressed = document.querySelector('[data-mb="wrap"]')?.getAttribute("aria-pressed");
+      return { diff: Math.abs(taContentH - codeH), taContentH, codeH, dirtyTabs, wrapPressed };
     });
     check(
-      "long wrapped score textarea/highlight vertically aligned",
-      align.diff <= 8,
+      "tapping wrap enables soft wrap with textarea/highlight vertically aligned",
+      align.wrapPressed === "true" && align.diff <= 8,
       JSON.stringify(align),
     );
     check("auto-save does not highlight dirty tabs while typing", align.dirtyTabs === 0);
+    // Toggle wrap back OFF to keep default state for remaining checks
+    await tapCenter(page, page.locator('[data-mb="wrap"]'));
+    await page.waitForTimeout(150);
 
     // 6. Autocomplete popup stays inside viewport and tapping inserts completion
     await setEditorText(page, 'note("c3").pia');

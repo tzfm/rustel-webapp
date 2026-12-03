@@ -286,11 +286,18 @@ export function saveStoredSet(set: StoredSet): boolean {
 }
 
 export function loadPrefs(): UserPrefs {
+  const mob =
+    typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
+  const fallback = (): UserPrefs =>
+    mob ? { ...DEFAULT_PREFS, wordWrap: false } : { ...DEFAULT_PREFS };
   try {
     const raw = localStorage.getItem(STORAGE_PREFS);
-    if (!raw) return { ...DEFAULT_PREFS };
-    const parsed = JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean };
+    const parsed = raw
+      ? (JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean; mobV1?: boolean })
+      : null;
     const prefs = { ...DEFAULT_PREFS, ...parsed };
+    if (mob && !parsed?.mobV1) prefs.wordWrap = prefs.minimap = prefs.vizBackdrop = false;
+    if (!parsed) return prefs;
     if (parsed.evalAnim === undefined && parsed.evalFlash === false) prefs.evalAnim = "off";
     if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
       prefs.evalAnim = "flash";
@@ -301,34 +308,20 @@ export function loadPrefs(): UserPrefs {
     if (![250, 500, 1000, 2000].includes(prefs.typingPauseMs)) {
       prefs.typingPauseMs = DEFAULT_PREFS.typingPauseMs;
     }
-    prefs.masterGain = Number.isFinite(prefs.masterGain)
-      ? Math.max(0, Math.min(2, prefs.masterGain))
-      : 1;
-    prefs.limiterCeilingDb = Number.isFinite(prefs.limiterCeilingDb)
-      ? Math.max(-24, Math.min(0, prefs.limiterCeilingDb))
-      : -1;
+    const clampNum = (v: number, lo: number, hi: number, fb: number) =>
+      Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fb;
+    prefs.masterGain = clampNum(prefs.masterGain, 0, 2, 1);
+    prefs.limiterCeilingDb = clampNum(prefs.limiterCeilingDb, -24, 0, -1);
     return prefs;
   } catch {
-    return { ...DEFAULT_PREFS };
+    return fallback();
   }
 }
 
 export function savePrefs(prefs: UserPrefs): void {
   try {
-    localStorage.setItem(STORAGE_PREFS, JSON.stringify(prefs));
+    localStorage.setItem(STORAGE_PREFS, JSON.stringify({ ...prefs, mobV1: true }));
   } catch {
     // Ignore storage errors.
   }
-}
-
-export function downloadBlob(filename: string, data: BlobPart, mime: string): void {
-  const blob = new Blob([data], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

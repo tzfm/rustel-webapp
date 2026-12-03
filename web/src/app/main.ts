@@ -16,13 +16,9 @@ import {
   type WidgetInfo,
 } from "../protocol.ts";
 import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
-import type {
-  findPlainStringsFromBytes as FindPlainStringsFn,
-  HighlightTracker,
-} from "./highlights.ts";
+import type { HighlightTracker } from "./highlights.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
 import {
-  downloadBlob,
   extractScoreTitle,
   loadPrefs,
   loadStoredSet,
@@ -37,31 +33,30 @@ import {
 } from "./share.ts";
 import { effect, signal } from "./signals.ts";
 import type {
-  applySmartInsert as ApplySmartInsertFn,
   BottomPanelId,
   CompletionCatalog,
-  computeCompletions as ComputeCompletionsFn,
   HydraEngine,
   InlineSliderManager,
   InlineVizManager,
   InsertPayload,
-  lintAndSyncChip as LintAndSyncChipFn,
   LintCatalog,
   LintDiagnostic,
   MenuState,
   MidiBridge,
   MidiDeviceInfo,
   MidiState,
-  paintDiagnosticSquiggles as PaintSquigglesFn,
   SheetId,
   SidePanelId,
   StudioMenuBar,
   StudioTools,
-  syncEditorHover as SyncEditorHoverFn,
   VisualEngine,
   VisualMode,
 } from "./studio-tools.ts";
 import type { Workstation } from "./workstation.ts";
+
+type ToolsMod = typeof import("./studio-tools.ts");
+let toolsMod: ToolsMod | null = null;
+const loadToolsMod = (): Promise<ToolsMod> => import("./studio-tools.ts");
 
 const ENGINE_ORIGIN = __ENGINE_ORIGIN__;
 const ANSWER_MS = 20_000;
@@ -270,7 +265,7 @@ function eachEditor(fn: (ed: Editor) => void): void {
 }
 
 function refreshAllThemeConsumers(): void {
-  refreshHighlightThemeFn?.();
+  toolsMod?.refreshHighlightTheme();
   masterDock?.refreshTheme();
   eachEditor((ed) => ed.refreshTheme());
   visualsInstance?.refreshTheme();
@@ -428,8 +423,6 @@ syncChromeVisibility();
 // ── Visuals & Live Sliders ───────────────────────────────────────────────────
 
 let highlightTracker: HighlightTracker | null = null;
-let findPlainStringsFn: typeof FindPlainStringsFn | null = null;
-let refreshHighlightThemeFn: (() => void) | null = null;
 let pendingHighlightGen: {
   gen: number;
   text: string;
@@ -524,12 +517,7 @@ function renderSliders(widgets: readonly WidgetInfo[]): void {
 
 let toolsInstance: StudioTools | null = null;
 let toolsPromise: Promise<StudioTools> | null = null;
-let smartInsertFn: typeof ApplySmartInsertFn | null = null;
 let inlineSlidersInstance: InlineSliderManager | null = null;
-let lintSyncFn: typeof LintAndSyncChipFn | null = null;
-let paintSquigglesFn: typeof PaintSquigglesFn | null = null;
-let computeCompletionsFn: typeof ComputeCompletionsFn | null = null;
-let syncHoverFn: typeof SyncEditorHoverFn | null = null;
 let curSelStart = 0;
 let curSelEnd = 0;
 let intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
@@ -539,8 +527,9 @@ let workstationInstance: Workstation | null = null;
 let createEditorFactory: typeof CreateEditorFn | null = null;
 
 function runLintNow(): void {
-  if (editor === undefined || lintSyncFn === null) return;
-  activeDiagnostics = lintSyncFn(
+  if (editor === undefined || toolsMod === null) return;
+  const mod = toolsMod;
+  activeDiagnostics = mod.lintAndSyncChip(
     editor.text(),
     intelCatalog?.lint ?? null,
     errorText.get(),
@@ -549,21 +538,19 @@ function runLintNow(): void {
   );
   toolsInstance?.setDiagnostics(activeDiagnostics);
   editor.setOverlayPainter(
-    activeDiagnostics.length > 0 && paintSquigglesFn !== null
-      ? (m) => paintSquigglesFn?.(m, activeDiagnostics)
-      : null,
+    activeDiagnostics.length > 0 ? (m) => mod.paintDiagnosticSquiggles(m, activeDiagnostics) : null,
   );
 }
 
 function scheduleLint(delayMs = 260): void {
-  if (lintSyncFn === null) void ensureTools();
+  if (toolsMod === null) void ensureTools();
   clearTimeout(lintTimer);
   lintTimer = setTimeout(runLintNow, delayMs);
 }
 
 function syncHoverAndDoc(hoverOffset: number | null): void {
-  if (editor !== undefined && syncHoverFn !== null) {
-    syncHoverFn(
+  if (editor !== undefined && toolsMod !== null) {
+    toolsMod.syncEditorHover(
       editor,
       hoverOffset,
       curSelStart,
@@ -593,8 +580,8 @@ function buildMenuState(): MenuState {
 
 let pendingManualAc = false;
 const provideCompletions: CompletionProvider = (text, caret, auto) => {
-  if (intelCatalog && computeCompletionsFn) {
-    return computeCompletionsFn(text, caret, intelCatalog.complete, 14, auto);
+  if (intelCatalog && toolsMod) {
+    return toolsMod.computeCompletions(text, caret, intelCatalog.complete, 14, auto);
   }
   if (!auto) {
     pendingManualAc = true;
@@ -608,7 +595,7 @@ function applyMiniLocations(
   text: string,
   locs: [number, number][] | undefined,
 ): void {
-  const starts = findPlainStringsFn?.(text, locs) ?? null;
+  const starts = toolsMod?.findPlainStringsFromBytes(text, locs) ?? null;
   if (starts !== null) {
     sceneMiniLocations.set(sceneId, starts);
     if (sceneId === primarySceneId) editor?.setMiniLocations(starts);
@@ -618,277 +605,252 @@ function applyMiniLocations(
 function ensureTools(): Promise<StudioTools> {
   if (toolsInstance !== null) return Promise.resolve(toolsInstance);
   if (toolsPromise !== null) return toolsPromise;
-  toolsPromise = Promise.all([import("./studio-tools.ts"), loadToolsStylesheet()])
-    .then(
-      ([
-        {
-          StudioTools: Cls,
-          VisualEngine: VisCls,
-          InlineVizManager: InlineCls,
-          InlineSliderManager: SliderCls,
-          HighlightTracker: HighlightCls,
-          findPlainStringsFromBytes: plainStringsFn,
-          refreshHighlightTheme: refreshHlFn,
-          MidiBridge: MidiCls,
-          StudioMenuBar: MenuCls,
-          applySmartInsert: insertFn,
-          lintAndSyncChip: lintFn,
-          paintDiagnosticSquiggles: squiggleFn,
-          computeCompletions: compFn,
-          syncEditorHover: hoverFn,
+  toolsPromise = Promise.all([loadToolsMod(), loadToolsStylesheet()])
+    .then(([mod]) => {
+      toolsMod = mod;
+      highlightTracker = new mod.HighlightTracker();
+      highlightTracker.setFadeMs(prefs.highlightFadeMs);
+      mod.refreshHighlightTheme();
+      visualsInstance = new mod.VisualEngine(vizCanvas);
+      visualsInstance.setMode(vizMode);
+      visualsInstance.setCps(currentCps.get());
+      visualsInstance.setSpectrumStyle(prefs.spectrumStyle);
+      visualsInstance.setScopeSamples(prefs.scopeSamples);
+      inlineVizInstance = new mod.InlineVizManager();
+      inlineVizInstance.setCps(currentCps.get());
+      inlineVizInstance.setSpectrumStyle(prefs.spectrumStyle);
+      inlineVizInstance.setScopeSamples(prefs.scopeSamples);
+      inlineSlidersInstance = new mod.InlineSliderManager({
+        onLiveValue(sliderId, value) {
+          sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
         },
-      ]) => {
-        highlightTracker = new HighlightCls();
-        highlightTracker.setFadeMs(prefs.highlightFadeMs);
-        findPlainStringsFn = plainStringsFn;
-        refreshHighlightThemeFn = refreshHlFn;
-        refreshHighlightThemeFn();
-        smartInsertFn = insertFn;
-        lintSyncFn = lintFn;
-        paintSquigglesFn = squiggleFn;
-        computeCompletionsFn = compFn;
-        syncHoverFn = hoverFn;
-        visualsInstance = new VisCls(vizCanvas);
-        visualsInstance.setMode(vizMode);
-        visualsInstance.setCps(currentCps.get());
-        visualsInstance.setSpectrumStyle(prefs.spectrumStyle);
-        visualsInstance.setScopeSamples(prefs.scopeSamples);
-        inlineVizInstance = new InlineCls();
-        inlineVizInstance.setCps(currentCps.get());
-        inlineVizInstance.setSpectrumStyle(prefs.spectrumStyle);
-        inlineVizInstance.setScopeSamples(prefs.scopeSamples);
-        inlineSlidersInstance = new SliderCls({
-          onLiveValue(sliderId, value) {
-            sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
-          },
-          onRewriteLiteral(from, to, formatted, coalesceKey) {
-            editor?.replaceSlice(from, to, formatted, coalesceKey);
-          },
-          onRedraw() {
-            editor?.redrawOverlay();
-          },
-          onEditCode(from, to) {
-            editor?.focus();
-            editor?.selectRange(from, to);
-          },
-        });
-        editor?.setCompletionProvider(provideCompletions);
-        if (pendingWidgets !== null) {
-          inlineSlidersInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
-          inlineVizInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
-          syncEditorWidgets();
-          renderSliders(pendingWidgets.widgets);
-          pendingWidgets = null;
-        }
-        if (pendingHighlightGen !== null) {
-          highlightTracker.setGeneration(pendingHighlightGen.gen, pendingHighlightGen.text);
-          applyMiniLocations(
-            pendingHighlightGen.sceneId,
-            pendingHighlightGen.text,
-            pendingHighlightGen.miniLocations,
-          );
-          pendingHighlightGen = null;
-        }
-        if (pendingTraces.length > 0) {
-          highlightTracker.push(pendingTraces);
-          visualsInstance.pushTraces(pendingTraces);
-          inlineVizInstance.pushTraces(pendingTraces);
-          pendingTraces.length = 0;
-        }
-
-        midiInstance = new MidiCls({
-          onStateChange(state, outputs, inputs) {
-            midiState = state;
-            midiOutputs = outputs;
-            midiInputs = inputs;
-            if (state === "ready") {
-              midiChip.textContent = `⌁ ${outputs.length} out · ${inputs.length} in`;
-              midiChip.className =
-                outputs.length > 0 || inputs.length > 0 ? "chip-link is-accent" : "chip-link";
-              appendLog(`Web MIDI ready (${outputs.length} out, ${inputs.length} in)`);
-            } else {
-              midiChip.textContent = "⌁ no midi";
-              midiChip.className = "chip-link";
-            }
-            toolsInstance?.onMidiUpdated();
-          },
-          onCcInput(channel, cc, value) {
-            sendFireAndForget((id) => ({ type: "midiCc", id, channel, cc, value }));
-          },
-        });
-
-        menuBarInstance = new MenuCls(menuBarEl, buildMenuState, handleAction, (preview) =>
-          applyThemeDom(preview ?? prefs.theme),
+        onRewriteLiteral(from, to, formatted, coalesceKey) {
+          editor?.replaceSlice(from, to, formatted, coalesceKey);
+        },
+        onRedraw() {
+          editor?.redrawOverlay();
+        },
+        onEditCode(from, to) {
+          editor?.focus();
+          editor?.selectRange(from, to);
+        },
+      });
+      editor?.setCompletionProvider(provideCompletions);
+      if (pendingWidgets !== null) {
+        inlineSlidersInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
+        inlineVizInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
+        syncEditorWidgets();
+        renderSliders(pendingWidgets.widgets);
+        pendingWidgets = null;
+      }
+      if (pendingHighlightGen !== null) {
+        highlightTracker.setGeneration(pendingHighlightGen.gen, pendingHighlightGen.text);
+        applyMiniLocations(
+          pendingHighlightGen.sceneId,
+          pendingHighlightGen.text,
+          pendingHighlightGen.miniLocations,
         );
+        pendingHighlightGen = null;
+      }
+      if (pendingTraces.length > 0) {
+        highlightTracker.push(pendingTraces);
+        visualsInstance.pushTraces(pendingTraces);
+        inlineVizInstance.pushTraces(pendingTraces);
+        pendingTraces.length = 0;
+      }
 
-        toolsInstance = new Cls(
-          sideDock,
-          sideTitle,
-          sideBody,
-          bottomDock,
-          bottomTitle,
-          bottomBody,
-          findBar,
-          modalHost,
-          {
-            getText: () => activeEditor()?.text() ?? "",
-            getCaret: () => activeEditor()?.caret() ?? 0,
-            getCps: () => currentCps.get(),
-            getSceneCount: () => set.scenes.length,
-            getSceneBytes: () => set.scenes.reduce((acc, s) => acc + s.text.length, 0),
-            getActiveSceneName: () => activeScene().name,
-            getTelemetry: () => latest.get(),
-            getLogs: () => logs,
-            getLocalSounds: () => localSounds,
-            getMidiInfo: () => ({
-              state: midiState,
-              outputs: midiOutputs,
-              inputs: midiInputs,
-              selectedOut: midiInstance?.getSelectedOutputId() ?? null,
-            }),
-            getMixerState: () => ({
-              master: masterDock.getGain(),
-              orbits: orbitGains,
-              muted: orbitMuted,
-              solo: orbitSolo,
-            }),
-            getPrefs: () => prefs,
-            onUpdatePrefs: updatePrefs,
-            onReplaceSlice(from, to, insert, liveEval, coalesceKey) {
-              const ed = activeEditor();
-              if (ed === undefined) return;
-              if (!liveEval) {
-                ed.replaceSlice(from, to, insert, coalesceKey);
-              } else if (phase.get() === "playing" && set.activeId === playingSceneId) {
-                const text = ed.text();
-                show(evaluate(text), text);
-              }
-            },
-            hasLiveSlider(from, to) {
-              return (
-                set.activeId === primarySceneId &&
-                inlineSlidersInstance?.matchByRange(from, to) !== null
-              );
-            },
-            onSliderLive(from, to, value, fine) {
-              if (set.activeId !== primarySceneId) return false;
-              const matched = inlineSlidersInstance?.matchByRange(from, to);
-              return matched
-                ? (inlineSlidersInstance?.setById(matched.id, value, true, fine) ?? false)
-                : false;
-            },
-            onJumpOffset(offset, selectEnd, focus = true) {
-              const ed = activeEditor();
-              if (ed === undefined) return;
-              ed.selectRange(offset, selectEnd ?? offset);
-              if (focus) ed.focus();
-            },
-            onInsertSnippet(snippet) {
-              activeEditor()?.insertSnippet(snippet);
-            },
-            onInsertItem(item: InsertPayload, keepFocus: boolean) {
-              const ed = activeEditor();
-              if (ed !== undefined && smartInsertFn !== null) {
-                smartInsertFn(ed, ed.caret(), item, keepFocus);
-              }
-            },
-            onAudition(req) {
-              primeAudioSession();
-              sendFireAndForget((id) => ({ type: "audition", id, ...req }));
-            },
-            onAuditionStop() {
-              sendFireAndForget((id) => ({ type: "auditionStop", id }));
-            },
-            onAuditionGain(gain) {
-              sendFireAndForget((id) => ({ type: "auditionGain", id, gain }));
-            },
-            async onFetchSampleCatalog() {
-              try {
-                const reply = await ask((id) => ({ type: "getSampleCatalog", id }));
-                return reply.type === "sampleCatalog" ? reply.items : [];
-              } catch {
-                return [];
-              }
-            },
-            onLoadExample(code) {
-              const ed = activeEditor();
-              if (ed === undefined) return;
-              clearAutoEval();
-              clearStaleHash();
-              ed.setText(code);
-              const cur = activeScene();
-              cur.text = code;
-              cur.savedText = code;
-              syncSceneNameFromTitle(cur);
-              setDirty = !saveStoredSet(set);
-              renderSceneTabs();
-              show(play(code, cur.id), code, cur.id);
-            },
-            onMixerChange(master, orbits, muted, solo) {
-              for (let i = 0; i < 16; i += 1) {
-                orbitGains[i] = orbits[i];
-                orbitMuted[i] = muted[i];
-              }
-              orbitSolo = solo;
-              masterDock.setGain(master, false);
-              prefs.masterGain = master;
-              savePrefs(prefs);
-              pushMixerToEngine();
-            },
-            onUploadFiles(files) {
-              void ingestFiles(files);
-            },
-            onClearSamples: clearSampleCache,
-            onClearLogs() {
-              logs.length = 0;
-              warnCount.set(0);
-            },
-            onEnableMidi() {
-              void midiInstance?.enable();
-            },
-            onSelectMidiOutput(id) {
-              midiInstance?.setSelectedOutput(id);
-            },
-            onMidiPanic() {
-              midiInstance?.panic();
-              appendLog("Sent MIDI All Notes Off.");
-            },
-            onExportWav(seconds, filename) {
-              void exportWav(seconds, filename);
-            },
-            onRenameScene(name) {
-              activeScene().name = name;
-              setDirty = !saveStoredSet(set);
-              renderSceneTabs();
-              showToast(`Renamed to "${name}"`);
-            },
-            onPianoStatus(text, chord) {
-              pianoChordSnippet = chord;
-              pianoBar.hidden = text === null;
-              pianoText.textContent = text ?? "";
-              pianoInsertBtn.hidden = chord === null;
-            },
-            onCloseSide: () => void setSide("closed"),
-            onCloseBottom: () => void setBottom("closed"),
-            onFocusEditor: () => activeEditor()?.focus(),
-          },
-        );
-        if (inlineVizInstance !== null) toolsInstance.setInlineViz(inlineVizInstance);
-        toolsInstance.setMetricsEnabled(prefs.showMetrics, latest.get(), phase.get() === "playing");
-        toolsInstance.ensureIntelligenceCatalog((cat) => {
-          intelCatalog = cat;
-          scheduleLint(0);
-          syncHoverAndDoc(null);
-          if (pendingManualAc) {
-            pendingManualAc = false;
-            activeEditor()?.openAutocomplete();
+      midiInstance = new mod.MidiBridge({
+        onStateChange(state, outputs, inputs) {
+          midiState = state;
+          midiOutputs = outputs;
+          midiInputs = inputs;
+          if (state === "ready") {
+            midiChip.textContent = `⌁ ${outputs.length} out · ${inputs.length} in`;
+            midiChip.className =
+              outputs.length > 0 || inputs.length > 0 ? "chip-link is-accent" : "chip-link";
+            appendLog(`Web MIDI ready (${outputs.length} out, ${inputs.length} in)`);
+          } else {
+            midiChip.textContent = "⌁ no midi";
+            midiChip.className = "chip-link";
           }
-        });
+          toolsInstance?.onMidiUpdated();
+        },
+        onCcInput(channel, cc, value) {
+          sendFireAndForget((id) => ({ type: "midiCc", id, channel, cc, value }));
+        },
+      });
+
+      menuBarInstance = new mod.StudioMenuBar(menuBarEl, buildMenuState, handleAction, (preview) =>
+        applyThemeDom(preview ?? prefs.theme),
+      );
+
+      toolsInstance = new mod.StudioTools(
+        sideDock,
+        sideTitle,
+        sideBody,
+        bottomDock,
+        bottomTitle,
+        bottomBody,
+        findBar,
+        modalHost,
+        {
+          getText: () => activeEditor()?.text() ?? "",
+          getCaret: () => activeEditor()?.caret() ?? 0,
+          getCps: () => currentCps.get(),
+          getSceneCount: () => set.scenes.length,
+          getSceneBytes: () => set.scenes.reduce((acc, s) => acc + s.text.length, 0),
+          getActiveSceneName: () => activeScene().name,
+          getTelemetry: () => latest.get(),
+          getLogs: () => logs,
+          getLocalSounds: () => localSounds,
+          getMidiInfo: () => ({
+            state: midiState,
+            outputs: midiOutputs,
+            inputs: midiInputs,
+            selectedOut: midiInstance?.getSelectedOutputId() ?? null,
+          }),
+          getMixerState: () => ({
+            master: masterDock.getGain(),
+            orbits: orbitGains,
+            muted: orbitMuted,
+            solo: orbitSolo,
+          }),
+          getPrefs: () => prefs,
+          onUpdatePrefs: updatePrefs,
+          onReplaceSlice(from, to, insert, liveEval, coalesceKey) {
+            const ed = activeEditor();
+            if (ed === undefined) return;
+            if (!liveEval) {
+              ed.replaceSlice(from, to, insert, coalesceKey);
+            } else if (phase.get() === "playing" && set.activeId === playingSceneId) {
+              const text = ed.text();
+              show(evaluate(text), text);
+            }
+          },
+          hasLiveSlider(from, to) {
+            return (
+              set.activeId === primarySceneId &&
+              inlineSlidersInstance?.matchByRange(from, to) !== null
+            );
+          },
+          onSliderLive(from, to, value, fine) {
+            if (set.activeId !== primarySceneId) return false;
+            const matched = inlineSlidersInstance?.matchByRange(from, to);
+            return matched
+              ? (inlineSlidersInstance?.setById(matched.id, value, true, fine) ?? false)
+              : false;
+          },
+          onJumpOffset(offset, selectEnd, focus = true) {
+            const ed = activeEditor();
+            if (ed === undefined) return;
+            ed.selectRange(offset, selectEnd ?? offset);
+            if (focus) ed.focus();
+          },
+          onInsertSnippet(snippet) {
+            activeEditor()?.insertSnippet(snippet);
+          },
+          onInsertItem(item: InsertPayload, keepFocus: boolean) {
+            const ed = activeEditor();
+            if (ed !== undefined && toolsMod !== null) {
+              toolsMod.applySmartInsert(ed, ed.caret(), item, keepFocus);
+            }
+          },
+          onAudition(req) {
+            primeAudioSession();
+            sendFireAndForget((id) => ({ type: "audition", id, ...req }));
+          },
+          onAuditionStop() {
+            sendFireAndForget((id) => ({ type: "auditionStop", id }));
+          },
+          onAuditionGain(gain) {
+            sendFireAndForget((id) => ({ type: "auditionGain", id, gain }));
+          },
+          async onFetchSampleCatalog() {
+            try {
+              const reply = await ask((id) => ({ type: "getSampleCatalog", id }));
+              return reply.type === "sampleCatalog" ? reply.items : [];
+            } catch {
+              return [];
+            }
+          },
+          onLoadExample(code) {
+            const ed = activeEditor();
+            if (ed === undefined) return;
+            clearAutoEval();
+            clearStaleHash();
+            ed.setText(code);
+            const cur = activeScene();
+            cur.text = code;
+            cur.savedText = code;
+            syncSceneNameFromTitle(cur);
+            setDirty = !saveStoredSet(set);
+            renderSceneTabs();
+            show(play(code, cur.id), code, cur.id);
+          },
+          onMixerChange(master, orbits, muted, solo) {
+            for (let i = 0; i < 16; i += 1) {
+              orbitGains[i] = orbits[i];
+              orbitMuted[i] = muted[i];
+            }
+            orbitSolo = solo;
+            masterDock.setGain(master, false);
+            prefs.masterGain = master;
+            savePrefs(prefs);
+            pushMixerToEngine();
+          },
+          onUploadFiles(files) {
+            void ingestFiles(files);
+          },
+          onClearSamples: clearSampleCache,
+          onClearLogs() {
+            logs.length = 0;
+            warnCount.set(0);
+          },
+          onEnableMidi() {
+            void midiInstance?.enable();
+          },
+          onSelectMidiOutput(id) {
+            midiInstance?.setSelectedOutput(id);
+          },
+          onMidiPanic() {
+            midiInstance?.panic();
+            appendLog("Sent MIDI All Notes Off.");
+          },
+          onExportWav(seconds, filename) {
+            void exportWav(seconds, filename);
+          },
+          onRenameScene(name) {
+            activeScene().name = name;
+            setDirty = !saveStoredSet(set);
+            renderSceneTabs();
+            showToast(`Renamed to "${name}"`);
+          },
+          onPianoStatus(text, chord) {
+            pianoChordSnippet = chord;
+            pianoBar.hidden = text === null;
+            pianoText.textContent = text ?? "";
+            pianoInsertBtn.hidden = chord === null;
+          },
+          onCloseSide: () => void setSide("closed"),
+          onCloseBottom: () => void setBottom("closed"),
+          onFocusEditor: () => activeEditor()?.focus(),
+        },
+      );
+      if (inlineVizInstance !== null) toolsInstance.setInlineViz(inlineVizInstance);
+      toolsInstance.setMetricsEnabled(prefs.showMetrics, latest.get(), phase.get() === "playing");
+      toolsInstance.ensureIntelligenceCatalog((cat) => {
+        intelCatalog = cat;
         scheduleLint(0);
-        syncVisualConfig();
-        return toolsInstance;
-      },
-    )
+        syncHoverAndDoc(null);
+        if (pendingManualAc) {
+          pendingManualAc = false;
+          activeEditor()?.openAutocomplete();
+        }
+      });
+      scheduleLint(0);
+      syncVisualConfig();
+      return toolsInstance;
+    })
     .catch((err) => {
       toolsPromise = null;
       throw err;
@@ -907,8 +869,8 @@ function clearSampleCache(): void {
 }
 
 function applyDropInsert(target: Editor | undefined, offset: number, rawPayload: string): void {
-  if (target !== undefined && smartInsertFn !== null && rawPayload) {
-    smartInsertFn(target, offset, rawPayload, false);
+  if (target !== undefined && toolsMod !== null && rawPayload) {
+    toolsMod.applySmartInsert(target, offset, rawPayload, false);
   }
 }
 
@@ -995,7 +957,8 @@ async function initWorkstation(): Promise<void> {
       if (vizMode === "off") setVizMode("pianoroll");
     },
     onOpenSettings: () => void openSheet("settings"),
-    onOpenFind: () => handleAction("edit:find"),
+    onAction: handleAction,
+    getWordWrap: () => prefs.wordWrap,
     mountSecondaryScene(sceneId, container) {
       const scene = set.scenes.find((s) => s.id === sceneId);
       const wrap = document.createElement("div");
@@ -1419,7 +1382,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
   if (evaluatedText !== undefined) {
     stageHydra?.syncScore(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
-    if (highlightTracker !== null && findPlainStringsFn !== null) {
+    if (highlightTracker !== null && toolsMod !== null) {
       highlightTracker.setGeneration(reply.generation, evaluatedText);
       applyMiniLocations(targetId, evaluatedText, reply.miniLocations);
     } else {
@@ -1609,6 +1572,9 @@ const stopScore = (): Promise<void> => show(stop());
 
 const focusedText = (): string => (activeEditor() ?? theEditor()).text();
 
+const saveFile = (name: string, data: BlobPart, mime: string) =>
+  void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
+
 async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<void> {
   if (exporting.get()) return;
   exporting.set(true);
@@ -1621,7 +1587,7 @@ async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<v
       seconds,
     }));
     if (reply.type === "wavReady") {
-      downloadBlob(filename, reply.bytes, "audio/wav");
+      saveFile(filename, reply.bytes, "audio/wav");
       showToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);
     } else {
       throw failureOf(reply);
@@ -1636,14 +1602,14 @@ async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<v
 async function copyShareLink(asMarkdown = false): Promise<void> {
   const text = focusedText();
   const label = extractScoreTitle(text) ?? activeScene().name;
-  const msg = await import("./studio-tools.ts")
+  const msg = await loadToolsMod()
     .then((m) => m.shareScore(text, label, asMarkdown))
     .catch(() => "Could not build share URL");
   showToast(msg);
 }
 
 async function ingestFiles(files: FileList): Promise<void> {
-  const { ingestFilesIntoStudio } = await import("./studio-tools.ts");
+  const { ingestFilesIntoStudio } = await loadToolsMod();
   await ingestFilesIntoStudio(files, {
     onCreateScene: createScene,
     onLoadSet(setName, scenes) {
@@ -1706,6 +1672,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   }
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
   if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) eachEditor(applyEditorPrefs);
+  if (patch.wordWrap !== undefined) workstationInstance?.syncWordWrap(prefs.wordWrap);
   if (patch.vim !== undefined) {
     vimToggleBtn.hidden = !prefs.vim;
     vimToggleBtn.setAttribute("aria-pressed", String(prefs.vim));
@@ -1801,16 +1768,12 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-set": () => pickSet.click(),
   "file:export-scene": () => {
     const cur = activeScene();
-    downloadBlob(`${cur.name}.strudel`, editor?.text() ?? cur.text, "text/plain");
+    saveFile(`${cur.name}.strudel`, editor?.text() ?? cur.text, "text/plain");
     showToast(`Exported ${cur.name}.strudel`);
   },
   "file:export-set": () => {
     if (editor !== undefined) activeScene().text = editor.text();
-    downloadBlob(
-      `${set.setName}.rustel-set.json`,
-      JSON.stringify(set, null, 2),
-      "application/json",
-    );
+    saveFile(`${set.setName}.rustel-set.json`, JSON.stringify(set, null, 2), "application/json");
     showToast(`Exported set "${set.setName}"`);
   },
   "file:share": () => void copyShareLink(false),
@@ -1819,6 +1782,7 @@ const ACTIONS: Record<string, () => void> = {
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),
+  "edit:format": () => workstationInstance?.formatActive(),
   "edit:find": () => {
     if (toolsInstance !== null) {
       toolsInstance.openFind();
@@ -1944,6 +1908,7 @@ for (const [act, keys] of Object.entries({
   "scene:rewind": "MS+u S+F7",
   "edit:jump-error": "S+F3 F8",
   "edit:comment": "M+/ M+7",
+  "edit:format": "AS+f",
   "edit:find": "M+f MS+f MS+y",
   "transport:play": "M+Enter A+Enter M+s",
   "transport:rewind": "MS+Enter AS+Enter MS+s S+F5",
@@ -2082,7 +2047,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   set = loadStoredSet(fallbackText);
   setLoaded = true;
   if (location.hash.length > 1) {
-    const hashScore = await import("./studio-tools.ts")
+    const hashScore = await loadToolsMod()
       .then((m) => m.decodeScoreHash(location.hash))
       .catch(() => null);
     if (hashScore !== null) {
@@ -2284,7 +2249,7 @@ effect(() => {
   const err = errorText.get();
   errorBtn.hidden = err === "";
   errorBtn.textContent = err ? `✗ ${err}` : "";
-  if (lintSyncFn !== null) scheduleLint(0);
+  if (toolsMod !== null) scheduleLint(0);
   const narrow = isNarrow.get();
   if (err === "") {
     problemBadge.className = "go-chip is-ok";
