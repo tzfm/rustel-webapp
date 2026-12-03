@@ -121,6 +121,7 @@ export class Workstation {
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private restoreSeq = 0;
   private restoring = false;
+  private mobileDockHeight: number | null = null;
   private mobilePlayBtn: HTMLButtonElement | null = null;
   private mobileStopBtn: HTMLButtonElement | null = null;
   readonly restored: Promise<void>;
@@ -219,6 +220,9 @@ export class Workstation {
     this.sheet.setVar("--side-w", `${this.layout.sideWidth}px`);
     this.sheet.setVar("--bottom-h", `${this.layout.bottomHeight}px`);
     this.sheet.setVar("--viz-h", `${this.layout.vizHeight}px`);
+    if (this.mobileDockHeight !== null) {
+      this.sheet.setVar("--mobile-dock-h", `${this.mobileDockHeight}px`);
+    }
     this.sheet.flush();
     this.host.sideSplitter.setAttribute("aria-valuenow", String(this.layout.sideWidth));
     this.host.bottomSplitter.setAttribute("aria-valuenow", String(this.layout.bottomHeight));
@@ -251,36 +255,64 @@ export class Workstation {
       onDragEnd: () => this.scheduleSave(),
     });
 
-    // 2. Side dock width splitter (dragging left grows right side dock -> sign = -1)
+    // 2. Side dock splitter: horizontal width on desktop/tablet/landscape, vertical height on portrait phones
+    const isSideStacked = (): boolean => {
+      const parent = this.host.sideDock.parentElement;
+      return parent !== null && getComputedStyle(parent).flexDirection === "column";
+    };
     attachSplitter(this.host.sideSplitter, {
-      axis: "col",
+      axis: () => (isSideStacked() ? "row" : "col"),
       sign: -1,
-      getSize: () => this.host.sideDock.getBoundingClientRect().width || this.layout.sideWidth,
+      getSize: () =>
+        isSideStacked()
+          ? this.host.sideDock.getBoundingClientRect().height ||
+            this.mobileDockHeight ||
+            Math.min(260, Math.round(window.innerHeight * 0.38))
+          : this.host.sideDock.getBoundingClientRect().width || this.layout.sideWidth,
       setSize: (px) => {
-        this.layout.sideWidth = Math.round(px);
+        if (isSideStacked()) {
+          this.mobileDockHeight = Math.round(px);
+        } else {
+          this.layout.sideWidth = Math.round(px);
+        }
         this.applyDimensions();
       },
-      min: 180,
-      max: () => Math.max(240, Math.round(window.innerWidth * 0.65)),
-      defaultSize: DEFAULT_SIDE_WIDTH,
-      snapCollapsePx: 110,
+      min: () => (isSideStacked() ? 110 : 180),
+      max: () =>
+        isSideStacked()
+          ? Math.max(160, Math.round(window.innerHeight * 0.65))
+          : Math.max(240, Math.round(window.innerWidth * 0.65)),
+      defaultSize: () =>
+        isSideStacked() ? Math.min(260, Math.round(window.innerHeight * 0.38)) : DEFAULT_SIDE_WIDTH,
+      snapCollapsePx: () => (isSideStacked() ? 70 : 110),
       onCollapse: () => this.host.onToggleSide("closed"),
       onDragEnd: () => this.scheduleSave(),
     });
 
     // 3. Bottom dock height splitter (dragging up grows bottom dock -> sign = -1)
+    const isPortraitPhone = (): boolean => window.innerWidth <= 640;
     attachSplitter(this.host.bottomSplitter, {
       axis: "row",
       sign: -1,
       getSize: () =>
-        this.host.bottomDock.getBoundingClientRect().height || this.layout.bottomHeight,
+        this.host.bottomDock.getBoundingClientRect().height ||
+        (isPortraitPhone()
+          ? (this.mobileDockHeight ?? Math.min(260, Math.round(window.innerHeight * 0.38)))
+          : this.layout.bottomHeight),
       setSize: (px) => {
-        this.layout.bottomHeight = Math.round(px);
+        if (isPortraitPhone()) {
+          this.mobileDockHeight = Math.round(px);
+        } else {
+          this.layout.bottomHeight = Math.round(px);
+        }
         this.applyDimensions();
       },
       min: 100,
       max: () => Math.max(160, Math.round(window.innerHeight * 0.65)),
-      defaultSize: DEFAULT_BOTTOM_HEIGHT,
+      defaultSize: () =>
+        isPortraitPhone()
+          ? Math.min(260, Math.round(window.innerHeight * 0.38))
+          : DEFAULT_BOTTOM_HEIGHT,
       snapCollapsePx: 70,
       onCollapse: () => this.host.onToggleBottom("closed"),
       onDragEnd: () => this.scheduleSave(),

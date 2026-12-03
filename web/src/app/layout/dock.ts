@@ -408,44 +408,29 @@ export class SplitDock {
     };
     applyRatio(node.ratio);
 
+    const isStacked = (): boolean => getComputedStyle(box).flexDirection === "column";
+    const boxSpan = (): number => (isStacked() ? box.clientHeight : box.clientWidth);
+
     const cleanup = attachSplitter(handle, {
-      axis: node.dir === "row" ? "col" : "row",
+      axis: () => (isStacked() ? "row" : "col"),
       sign: 1,
-      getSize: () => {
-        const total = node.dir === "row" ? box.clientWidth : box.clientHeight;
-        return total * node.ratio;
-      },
+      getSize: () => boxSpan() * node.ratio,
       setSize: (px) => {
-        const total = node.dir === "row" ? box.clientWidth : box.clientHeight;
+        const total = boxSpan();
         if (total <= 20) return;
         const nextRatio = clampRatio(px / total);
         node.ratio = nextRatio;
         applyRatio(nextRatio);
       },
       min: 90,
-      max: () => {
-        const total = node.dir === "row" ? box.clientWidth : box.clientHeight;
-        return Math.max(90, total - 90);
-      },
-      defaultSize: () =>
-        Math.round((node.dir === "row" ? box.clientWidth : box.clientHeight) * 0.5),
+      max: () => Math.max(90, boxSpan() - 90),
+      defaultSize: () => Math.round(boxSpan() * 0.5),
       onDragEnd: () => {
         this.tree = setSplitRatio(this.tree, node.id, node.ratio);
         this.host.onTreeChanged(this.tree, this.focusedLeafId);
       },
     });
-    // Override double-click to exact 50/50 ratio cleanly.
-    const onDbl = (): void => {
-      node.ratio = 0.5;
-      applyRatio(0.5);
-      this.tree = setSplitRatio(this.tree, node.id, 0.5);
-      this.host.onTreeChanged(this.tree, this.focusedLeafId);
-    };
-    handle.addEventListener("dblclick", onDbl);
-    this.cleanups.push(() => {
-      cleanup();
-      handle.removeEventListener("dblclick", onDbl);
-    });
+    this.cleanups.push(cleanup);
 
     return box;
   }

@@ -2,38 +2,68 @@
 // Disables iframe pointer-events while dragging so motion never stalls over #engine.
 
 export interface SplitterOptions {
-  /** "col" drags horizontally (changes width); "row" drags vertically (changes height). */
-  axis: "col" | "row";
+  /** "col" drags horizontally (changes width); "row" drags vertically (changes height). May vary dynamically across portrait/landscape layouts. */
+  axis: "col" | "row" | (() => "col" | "row");
   /** +1 when dragging right/down grows the target; -1 when dragging left/up grows it (right/bottom dock). */
   sign?: 1 | -1;
   getSize: () => number;
   setSize: (px: number) => void;
-  min: number;
+  min: number | (() => number);
   max: () => number;
   defaultSize: number | (() => number);
-  snapCollapsePx?: number;
+  snapCollapsePx?: number | (() => number);
   onCollapse?: () => void;
   onDragEnd?: () => void;
 }
 
 export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () => void {
   const sign = opts.sign ?? 1;
-  const bodyClass = opts.axis === "col" ? "is-resizing-col" : "is-resizing-row";
   let active = false;
+  let activeAxis: "col" | "row" = "col";
+  let activeBodyClass = "is-resizing-col";
   let startPos = 0;
+  let startCross = 0;
   let startSize = 0;
+  let moved = false;
+  let lastTapMs = 0;
 
+  const getAxis = (): "col" | "row" => (typeof opts.axis === "function" ? opts.axis() : opts.axis);
+  const getMin = (): number => (typeof opts.min === "function" ? opts.min() : opts.min);
+  const getSnapCollapse = (): number | undefined =>
+    typeof opts.snapCollapsePx === "function" ? opts.snapCollapsePx() : opts.snapCollapsePx;
   const getDefault = (): number =>
     typeof opts.defaultSize === "function" ? opts.defaultSize() : opts.defaultSize;
+
+  const resetToDefault = (): void => {
+    const minPx = getMin();
+    const maxPx = Math.max(minPx, opts.max());
+    opts.setSize(Math.max(minPx, Math.min(maxPx, getDefault())));
+    opts.onDragEnd?.();
+  };
 
   const finishDrag = (e?: PointerEvent): void => {
     if (!active) return;
     active = false;
-    if (e !== undefined && handle.hasPointerCapture(e.pointerId)) {
-      handle.releasePointerCapture(e.pointerId);
+    if (e !== undefined) {
+      try {
+        if (handle.hasPointerCapture?.(e.pointerId)) {
+          handle.releasePointerCapture(e.pointerId);
+        }
+      } catch {}
     }
     handle.classList.remove("is-dragging");
-    document.documentElement.classList.remove(bodyClass);
+    document.documentElement.classList.remove(activeBodyClass);
+    if (!moved && e !== undefined && e.type === "pointerup" && e.pointerType !== "mouse") {
+      const now = e.timeStamp || Date.now();
+      if (lastTapMs > 0 && now - lastTapMs <= 340) {
+        lastTapMs = 0;
+        resetToDefault();
+        return;
+      }
+      lastTapMs = now;
+    } else if (moved) {
+      lastTapMs = 0;
+    }
     opts.onDragEnd?.();
   };
 
@@ -41,28 +71,40 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
     if (e.button !== 0 && e.pointerType === "mouse") return;
     e.preventDefault();
     active = true;
-    startPos = opts.axis === "col" ? e.clientX : e.clientY;
+    moved = false;
+    activeAxis = getAxis();
+    activeBodyClass = activeAxis === "col" ? "is-resizing-col" : "is-resizing-row";
+    startPos = activeAxis === "col" ? e.clientX : e.clientY;
+    startCross = activeAxis === "col" ? e.clientY : e.clientX;
     startSize = opts.getSize();
-    handle.setPointerCapture(e.pointerId);
+    try {
+      handle.setPointerCapture?.(e.pointerId);
+    } catch {}
     handle.classList.add("is-dragging");
-    document.documentElement.classList.add(bodyClass);
+    document.documentElement.classList.add(activeBodyClass);
   };
 
   const onPointerMove = (e: PointerEvent): void => {
     if (!active) return;
-    const pos = opts.axis === "col" ? e.clientX : e.clientY;
+    const pos = activeAxis === "col" ? e.clientX : e.clientY;
+    const cross = activeAxis === "col" ? e.clientY : e.clientX;
+    if (Math.abs(pos - startPos) > 4 || Math.abs(cross - startCross) > 12) moved = true;
     const raw = startSize + (pos - startPos) * sign;
-    if (opts.snapCollapsePx !== undefined && raw < opts.snapCollapsePx && opts.onCollapse) {
+    const snapCollapse = getSnapCollapse();
+    if (snapCollapse !== undefined && raw < snapCollapse && opts.onCollapse) {
       active = false;
-      if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+      try {
+        if (handle.hasPointerCapture?.(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+      } catch {}
       handle.classList.remove("is-dragging");
-      document.documentElement.classList.remove(bodyClass);
+      document.documentElement.classList.remove(activeBodyClass);
       opts.onCollapse();
       opts.onDragEnd?.();
       return;
     }
-    const maxPx = Math.max(opts.min, opts.max());
-    const clamped = Math.max(opts.min, Math.min(maxPx, raw));
+    const minPx = getMin();
+    const maxPx = Math.max(minPx, opts.max());
+    const clamped = Math.max(minPx, Math.min(maxPx, raw));
     opts.setSize(clamped);
   };
 
@@ -70,23 +112,22 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
   const onBlur = (): void => finishDrag();
 
   const onDblClick = (): void => {
-    const maxPx = Math.max(opts.min, opts.max());
-    opts.setSize(Math.max(opts.min, Math.min(maxPx, getDefault())));
-    opts.onDragEnd?.();
+    resetToDefault();
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
     const step = e.shiftKey ? 40 : 16;
     const cur = opts.getSize();
-    const maxPx = Math.max(opts.min, opts.max());
+    const minPx = getMin();
+    const maxPx = Math.max(minPx, opts.max());
     if (e.key === "Home" || e.key === "Enter") {
       e.preventDefault();
-      opts.setSize(Math.max(opts.min, Math.min(maxPx, getDefault())));
-      opts.onDragEnd?.();
+      resetToDefault();
       return;
     }
+    const axis = getAxis();
     let delta = 0;
-    if (opts.axis === "col") {
+    if (axis === "col") {
       if (e.key === "ArrowRight") delta = step * sign;
       else if (e.key === "ArrowLeft") delta = -step * sign;
     } else {
@@ -95,7 +136,7 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
     }
     if (delta !== 0) {
       e.preventDefault();
-      opts.setSize(Math.max(opts.min, Math.min(maxPx, cur + delta)));
+      opts.setSize(Math.max(minPx, Math.min(maxPx, cur + delta)));
       opts.onDragEnd?.();
     }
   };
@@ -116,6 +157,6 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
     handle.removeEventListener("dblclick", onDblClick);
     handle.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("blur", onBlur);
-    document.documentElement.classList.remove(bodyClass);
+    document.documentElement.classList.remove("is-resizing-col", "is-resizing-row");
   };
 }

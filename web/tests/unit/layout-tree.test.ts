@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { computeDropZone } from "../../src/app/layout/dock.ts";
+import { attachSplitter } from "../../src/app/layout/resize.ts";
 import {
   activateTab,
   addTabToLeaf,
@@ -167,5 +168,160 @@ describe("binary split-tree layout model", () => {
       ["panel:mixer"],
     );
     assert.equal(leaves[1].activeTabId, "panel:mixer");
+  });
+
+  test("attachSplitter follows dynamic portrait/landscape axis and resets on touch double-tap", () => {
+    const docClasses = new Set<string>();
+    const handleClasses = new Set<string>();
+    const handleListeners = new Map<string, ((e: unknown) => void)[]>();
+    const winListeners = new Map<string, ((e: unknown) => void)[]>();
+    const handle = {
+      classList: {
+        add: (...c: string[]) => {
+          for (const x of c) handleClasses.add(x);
+        },
+        remove: (...c: string[]) => {
+          for (const x of c) handleClasses.delete(x);
+        },
+      },
+      addEventListener(ev: string, fn: (e: unknown) => void) {
+        const list = handleListeners.get(ev) ?? [];
+        list.push(fn);
+        handleListeners.set(ev, list);
+      },
+      removeEventListener(ev: string, fn: (e: unknown) => void) {
+        handleListeners.set(
+          ev,
+          (handleListeners.get(ev) ?? []).filter((f) => f !== fn),
+        );
+      },
+      dispatch(ev: string, payload: Record<string, unknown>) {
+        for (const fn of handleListeners.get(ev) ?? []) fn(payload);
+      },
+    };
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).document = {
+      documentElement: {
+        classList: {
+          add: (...c: string[]) => {
+            for (const x of c) docClasses.add(x);
+          },
+          remove: (...c: string[]) => {
+            for (const x of c) docClasses.delete(x);
+          },
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener(ev: string, fn: (e: unknown) => void) {
+        const list = winListeners.get(ev) ?? [];
+        list.push(fn);
+        winListeners.set(ev, list);
+      },
+      removeEventListener(ev: string, fn: (e: unknown) => void) {
+        winListeners.set(
+          ev,
+          (winListeners.get(ev) ?? []).filter((f) => f !== fn),
+        );
+      },
+    };
+    try {
+      let axis: "col" | "row" = "col";
+      let size = 240;
+      let collapsed = false;
+      const detach = attachSplitter(handle as unknown as HTMLElement, {
+        axis: () => axis,
+        sign: -1,
+        getSize: () => size,
+        setSize: (px) => {
+          size = px;
+        },
+        min: 100,
+        max: () => 500,
+        defaultSize: 240,
+        snapCollapsePx: 70,
+        onCollapse: () => {
+          collapsed = true;
+        },
+      });
+      // Landscape/desktop col axis drags horizontally (sign -1: moving left grows size)
+      handle.dispatch("pointerdown", {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 1,
+        clientX: 300,
+        clientY: 200,
+        preventDefault() {},
+      });
+      assert.equal(docClasses.has("is-resizing-col"), true);
+      handle.dispatch("pointermove", { pointerId: 1, clientX: 250, clientY: 100 });
+      handle.dispatch("pointerup", {
+        type: "pointerup",
+        pointerType: "touch",
+        pointerId: 1,
+        timeStamp: 100,
+      });
+      assert.equal(size, 290);
+      assert.equal(docClasses.has("is-resizing-col"), false);
+
+      // Switch dynamically to portrait row axis: moving UP grows drawer height
+      axis = "row";
+      handle.dispatch("pointerdown", {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 2,
+        clientX: 150,
+        clientY: 400,
+        preventDefault() {},
+      });
+      assert.equal(docClasses.has("is-resizing-row"), true);
+      handle.dispatch("pointermove", { pointerId: 2, clientX: 150, clientY: 330 });
+      handle.dispatch("pointerup", {
+        type: "pointerup",
+        pointerType: "touch",
+        pointerId: 2,
+        timeStamp: 300,
+      });
+      assert.equal(size, 360);
+
+      // Quick touch double-tap resets back to defaultSize (240)
+      handle.dispatch("pointerdown", {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 3,
+        clientX: 150,
+        clientY: 330,
+        preventDefault() {},
+      });
+      handle.dispatch("pointerup", {
+        type: "pointerup",
+        pointerType: "touch",
+        pointerId: 3,
+        timeStamp: 500,
+      });
+      handle.dispatch("pointerdown", {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 4,
+        clientX: 150,
+        clientY: 330,
+        preventDefault() {},
+      });
+      handle.dispatch("pointerup", {
+        type: "pointerup",
+        pointerType: "touch",
+        pointerId: 4,
+        timeStamp: 650,
+      });
+      assert.equal(size, 240);
+      assert.equal(collapsed, false);
+      detach();
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWin;
+    }
   });
 });

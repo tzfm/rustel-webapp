@@ -506,7 +506,7 @@ async function runMobileProfile(
     await page.keyboard.press("Escape");
     await page.waitForTimeout(100);
 
-    // 6c. Landscape phones keep Visuals split pane side-by-side (row) instead of crushing editor vertically
+    // 6c. Landscape phones keep Visuals split side-by-side; portrait phones resize stacked split & docks vertically by touch drag
     if (boot.vw > 640 && boot.vh <= 480) {
       await tapCenter(page, page.locator('[data-rail="visuals"]'));
       await page.waitForTimeout(300);
@@ -527,6 +527,114 @@ async function runMobileProfile(
       );
       await tapCenter(page, page.locator('[data-rail="visuals"]'));
       await page.waitForTimeout(150);
+    } else if (boot.vw <= 640) {
+      const dragVert = async (sel: string, dy: number) => {
+        await page.evaluate(
+          ({ s, deltaY }) => {
+            const el = document.querySelector<HTMLElement>(s);
+            if (!el) return;
+            const r = el.getBoundingClientRect();
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            el.dispatchEvent(
+              new PointerEvent("pointerdown", {
+                bubbles: true,
+                cancelable: true,
+                pointerId: 11,
+                pointerType: "touch",
+                clientX: x,
+                clientY: y,
+              }),
+            );
+            el.dispatchEvent(
+              new PointerEvent("pointermove", {
+                bubbles: true,
+                cancelable: true,
+                pointerId: 11,
+                pointerType: "touch",
+                clientX: x,
+                clientY: y + deltaY,
+              }),
+            );
+            el.dispatchEvent(
+              new PointerEvent("pointerup", {
+                bubbles: true,
+                cancelable: true,
+                pointerId: 11,
+                pointerType: "touch",
+                clientX: x,
+                clientY: y + deltaY,
+              }),
+            );
+          },
+          { s: sel, deltaY: dy },
+        );
+        await page.waitForTimeout(120);
+      };
+      // Visuals split pane vertical drag
+      await tapCenter(page, page.locator('[data-rail="visuals"]'));
+      await page.waitForTimeout(250);
+      const edBefore = await page.evaluate(() =>
+        Math.round(document.getElementById("editor")?.getBoundingClientRect().height ?? 0),
+      );
+      await dragVert(".split-box > .splitter", -60);
+      const edAfter = await page.evaluate(() =>
+        Math.round(document.getElementById("editor")?.getBoundingClientRect().height ?? 0),
+      );
+      await tapCenter(page, page.locator('[data-rail="visuals"]'));
+      await page.waitForTimeout(150);
+
+      // Side dock (Browser) full-width horizontal splitter & vertical drag
+      await tapCenter(page, page.locator('[data-rail="reference"]'));
+      await page.waitForTimeout(250);
+      const sideInfo = await page.evaluate(() => {
+        const sp = document.getElementById("side-splitter")?.getBoundingClientRect();
+        const dk = document.getElementById("side-dock")?.getBoundingClientRect();
+        return {
+          spW: Math.round(sp?.width ?? 0),
+          spH: Math.round(sp?.height ?? 0),
+          beforeH: Math.round(dk?.height ?? 0),
+        };
+      });
+      await dragVert("#side-splitter", -60);
+      const sideAfterH = await page.evaluate(() =>
+        Math.round(document.getElementById("side-dock")?.getBoundingClientRect().height ?? 0),
+      );
+      await dragVert("#side-splitter", 60);
+      await tapCenter(page, page.locator('[data-rail="reference"]'));
+      await page.waitForTimeout(150);
+
+      // Bottom dock (Mixer) vertical drag
+      await tapCenter(page, page.locator('[data-rail="mixer"]'));
+      await page.waitForTimeout(250);
+      const botBeforeH = await page.evaluate(() =>
+        Math.round(document.getElementById("bottom-dock")?.getBoundingClientRect().height ?? 0),
+      );
+      await dragVert("#bottom-splitter", -60);
+      const botAfterH = await page.evaluate(() =>
+        Math.round(document.getElementById("bottom-dock")?.getBoundingClientRect().height ?? 0),
+      );
+      await dragVert("#bottom-splitter", 60);
+      await tapCenter(page, page.locator('[data-rail="mixer"]'));
+      await page.waitForTimeout(150);
+
+      check(
+        "portrait phone splitters resize Visuals split, side dock, and bottom dock vertically",
+        edAfter <= edBefore - 30 &&
+          sideInfo.spW >= boot.vw - 20 &&
+          sideInfo.spH >= 8 &&
+          sideAfterH >= sideInfo.beforeH + 30 &&
+          botAfterH >= botBeforeH + 30,
+        JSON.stringify({
+          edBefore,
+          edAfter,
+          sideSp: `${sideInfo.spW}x${sideInfo.spH}`,
+          sideBeforeH: sideInfo.beforeH,
+          sideAfterH,
+          botBeforeH,
+          botAfterH,
+        }),
+      );
     }
 
     // 7. Footer error text does not overlap cursor readout or master meter
