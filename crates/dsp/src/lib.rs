@@ -40,9 +40,9 @@ const RING_RECORDS: usize = 64;
 const DEFAULT_WEB_POLYPHONY: usize = 128;
 const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REVERB_UNUSED_BYTES: usize = 6 * 1024 * 1024;
-const MAX_REVERB_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const MAX_REVERB_CACHE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_REVERB_UNUSED_BYTES: usize = 3 * 1024 * 1024;
+const MAX_REVERB_TOTAL_BYTES: usize = 18 * 1024 * 1024;
 const MAX_REVERB_RESPONSES: usize = 4;
 const FX_REVERB_ORBIT: u32 = u32::MAX;
 const MIN_SAMPLE_RATE: u32 = 8_000;
@@ -361,6 +361,7 @@ struct Dsp {
     sample_bytes: usize,
     reverb_cache: Vec<CachedReverb>,
     uncached_reverb_bytes: [usize; MAX_ORBITS],
+    orbit_reverb_state_bytes: [usize; MAX_ORBITS],
     fx_reverb_installed: Vec<ReverbParams>,
     fx_reverb_bytes: usize,
     layout: DspLayout,
@@ -552,8 +553,16 @@ impl Dsp {
             .filter(|(idx, _)| exclude_orbit != Some(*idx))
             .map(|(_, &bytes)| bytes)
             .sum();
+        let used_state: usize = self
+            .orbit_reverb_state_bytes
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| exclude_orbit != Some(*idx))
+            .map(|(_, &bytes)| bytes)
+            .sum();
         used_cached
             .saturating_add(used_uncached)
+            .saturating_add(used_state)
             .saturating_add(self.fx_reverb_bytes)
     }
 
@@ -579,7 +588,9 @@ impl Dsp {
             // history buffers in place for `existing.response.reverb()`.
             drop(self.live.clear_reverb(orbit));
             self.uncached_reverb_bytes[orbit] = 0;
+            self.orbit_reverb_state_bytes[orbit] = 0;
             let reverb = Box::new(existing.response.reverb());
+            self.orbit_reverb_state_bytes[orbit] = reverb.state_bytes();
             existing.last_gen = cur_gen;
             self.reverb_cache.push(existing);
             drop(self.live.install_reverb(orbit, reverb));
@@ -598,6 +609,7 @@ impl Dsp {
         // BEFORE generating the replacement IR so wasm's allocator reuses freed pages.
         drop(self.live.clear_reverb(orbit));
         self.uncached_reverb_bytes[orbit] = 0;
+        self.orbit_reverb_state_bytes[orbit] = 0;
         let rate = self.live.sample_rate();
         let est_bytes = estimate_reverb_response_bytes(rate, params.size_secs);
         self.evict_unused_reverbs(cur_gen, est_bytes);
@@ -612,6 +624,7 @@ impl Dsp {
         };
         let response = reverb.response();
         let approx_bytes = response.approx_bytes();
+        self.orbit_reverb_state_bytes[orbit] = reverb.state_bytes();
         drop(self.live.install_reverb(orbit, Box::new(reverb)));
         self.evict_unused_reverbs(cur_gen, approx_bytes);
         let total: usize = self
@@ -922,6 +935,7 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         sample_bytes: 0,
         reverb_cache: Vec::new(),
         uncached_reverb_bytes: [0; MAX_ORBITS],
+        orbit_reverb_state_bytes: [0; MAX_ORBITS],
         fx_reverb_installed: Vec::new(),
         fx_reverb_bytes: 0,
         layout: DspLayout {
@@ -1306,6 +1320,7 @@ pub extern "C" fn dsp_clear_reverbs() -> u32 {
     for orbit in 0..MAX_ORBITS {
         drop(dsp.live.clear_reverb(orbit));
         dsp.uncached_reverb_bytes[orbit] = 0;
+        dsp.orbit_reverb_state_bytes[orbit] = 0;
     }
     dsp.reverb_cache.clear();
     dsp.pending_fx_reverb = None;
@@ -1321,8 +1336,10 @@ pub extern "C" fn dsp_reverb_bytes() -> u32 {
         .map(|e| e.response.approx_bytes())
         .sum();
     let uncached: usize = dsp.uncached_reverb_bytes.iter().sum();
+    let state: usize = dsp.orbit_reverb_state_bytes.iter().sum();
     cached
         .saturating_add(uncached)
+        .saturating_add(state)
         .saturating_add(dsp.fx_reverb_bytes) as u32
 }
 

@@ -1909,6 +1909,8 @@ export class StudioTools {
   private logListEl: HTMLElement | null = null;
   private diagnostics: readonly LintDiagnostic[] = [];
   private knobsDebounce: ReturnType<typeof setTimeout> | undefined;
+  private editorChangeTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastEditorChangeMs = 0;
   private lastKnobSig = "";
   private lastOutlineText = "";
   private knobsFineLock = false;
@@ -1995,6 +1997,7 @@ export class StudioTools {
 
   destroy(): void {
     clearTimeout(this.knobsDebounce);
+    clearTimeout(this.editorChangeTimer);
     this.closeSheet();
     this.piano.destroy();
     for (const v of this.detachedVisuals) {
@@ -2842,13 +2845,38 @@ export class StudioTools {
     this.renderBottom();
   }
 
-  onEditorChanged(): void {
+  private syncEditorPanels(): void {
+    this.lastEditorChangeMs = performance.now();
     if (this.isPanelActive("knobs")) this.renderKnobs(false);
     if (this.isPanelActive("outline")) this.renderOutline();
     if (this.isPanelActive("mixer") && !this.mixerDragging) {
       if (this.computeActiveOrbitMask() !== this.activeOrbitMask) this.renderMixer();
     }
     if (this.findOpen) this.runFind(false);
+  }
+
+  onEditorChanged(): void {
+    if (
+      !this.isPanelActive("knobs") &&
+      !this.isPanelActive("outline") &&
+      !this.isPanelActive("mixer") &&
+      !this.findOpen
+    ) {
+      return;
+    }
+    const now = performance.now();
+    if (now - this.lastEditorChangeMs >= 64) {
+      clearTimeout(this.editorChangeTimer);
+      this.editorChangeTimer = undefined;
+      this.syncEditorPanels();
+      return;
+    }
+    if (this.editorChangeTimer === undefined) {
+      this.editorChangeTimer = setTimeout(() => {
+        this.editorChangeTimer = undefined;
+        this.syncEditorPanels();
+      }, 64);
+    }
   }
 
   onCursorChanged(): void {

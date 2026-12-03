@@ -258,6 +258,7 @@ let silence: PatternObject;
 let turning: ReturnType<typeof every> | undefined;
 let policy = false;
 let stops = 0;
+let lastGen = 0;
 
 function send(message: FromWorker, transfer?: Transferable[]): void {
   if (transfer !== undefined) {
@@ -368,15 +369,19 @@ function readSliderBindings(): SliderBindings {
   return parseJsonBytes<SliderBindings>(engine.engine_slider_bindings()) ?? {};
 }
 
-function turn(): void {
+function turn(notifyGen = true): void {
   const count = engine.engine_turn(audioFrame(bridge), ringFree(bridge));
   if (!enter(bridge, owner)) {
     stopTurns();
     return;
   }
   let playing = false;
+  let nextGen = lastGen;
+  let nextTakeover = 0;
   try {
     ensureEngineViews();
+    nextGen = engCtrlView[0];
+    nextTakeover = wordsValue(engCtrlView, 2);
     lockWrite(bridge.words, CONTROL_SEQ, CONTROL, engCtrlView);
     writePosition(bridge, engPosView);
     playing = engPosView[P_PLAYING] !== 0;
@@ -386,6 +391,11 @@ function turn(): void {
     countTurn(bridge);
   } finally {
     leave(bridge, owner);
+  }
+
+  if (nextGen !== lastGen) {
+    lastGen = nextGen;
+    if (notifyGen) send({ type: "generation", generation: nextGen, frame: nextTakeover });
   }
 
   if (!playing && count === 0) return;
@@ -472,7 +482,7 @@ async function evaluate(message: Extract<ToWorker, { type: "play" | "set" }>): P
     }
     engine.engine_play(audioFrame(bridge));
   }
-  turn();
+  turn(false);
   send({
     type: "done",
     id: message.id,
@@ -512,7 +522,7 @@ function promote(message: Extract<ToWorker, { type: "promote" }>): void {
   phase = "active";
   ensureTranspiler();
   startTurns();
-  turn();
+  turn(false);
   send({ type: "promoted", id: message.id, playing: words[P_PLAYING] !== 0 });
 }
 
@@ -556,7 +566,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   if (message.replays) for (const m of message.replays) await handle(m);
 
   const dsp = new Wasm.Instance(message.dsp, {}).exports as unknown as OfflineDspExports;
-  const dspAddr = dsp.dsp_init(sr, 192);
+  const dspAddr = dsp.dsp_init(sr, 128);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
   const dspInbox = df[1];
@@ -712,17 +722,12 @@ function runFast(message: ToWorker): boolean {
       turn();
     }
   } else if (message.type === "setSlider") {
-    const prev = generation();
     engine.engine_set_slider(
       writeScratchStr(message.sliderId),
       message.value,
       phase === "active" ? audioFrame(bridge) : 0,
     );
-    const next = generation();
-    if (phase === "active" && next !== prev) {
-      send({ type: "generation", generation: next, frame: wordsValue(engCtrlView, 2) });
-      turn();
-    }
+    if (phase === "active" && generation() !== lastGen) turn();
   } else {
     return false;
   }
@@ -818,6 +823,7 @@ async function handle(message: ToWorker): Promise<void> {
       else if (action === "transpose" && lane !== undefined) {
         engine.engine_set_lane_transpose(lane, Math.trunc(value ?? 0));
       } else if (action === "clear") engine.engine_clear_lane_controls();
+      if (phase === "active" && generation() !== lastGen) turn();
       break;
     }
     case "midiCc":

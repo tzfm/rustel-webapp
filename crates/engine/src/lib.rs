@@ -43,6 +43,7 @@ const SAMPLE_VOICE_SECS: f64 = 0.3;
 const FIRST_REACH_SECS: f64 = 0.5;
 const REACH_STEP_SECS: f64 = 0.5;
 const DEFAULT_CPS: f64 = 0.5;
+const SLIDER_REQUERY_SECS: f64 = 0.1;
 const AUDITION_VISUAL_BIT: u64 = 1u64 << 63;
 const AUDITION_GAIN_BINDING: u64 = 0xA0D1_710A_0000_0001;
 const WAVEFORMS: [&str; 4] = ["sine", "sawtooth", "square", "triangle"];
@@ -101,6 +102,8 @@ struct Engine {
     audition_onset_id: u64,
     held: Vec<(u64, u64)>,
     turned: u64,
+    slider_requery_frame: Option<u64>,
+    slider_requery_pending: bool,
     catalog: SampleCatalog,
     horizon_secs: f64,
     needs_fill: bool,
@@ -245,11 +248,31 @@ impl Engine {
     fn adopt(&mut self, pattern: Pattern, frame: f64) -> i32 {
         self.layout.error_len.set(0);
         self.last_query_error = None;
+        self.slider_requery_frame = None;
+        self.slider_requery_pending = false;
         self.pattern = pattern;
         if self.state.is_playing() {
             self.take_over(whole_frame(frame));
         }
         i32::try_from(self.engine_generation()).unwrap_or(i32::MAX)
+    }
+
+    fn slider_requery_due(&self, frame: u64) -> bool {
+        let Some(prev) = self.slider_requery_frame else {
+            return true;
+        };
+        let interval = (SLIDER_REQUERY_SECS * f64::from(self.sample_rate)).round() as u64;
+        frame < prev || frame.saturating_sub(prev) >= interval
+    }
+
+    fn apply_lane_change(&mut self) {
+        if self.state.is_playing() {
+            self.slider_requery_pending = false;
+            self.take_over(self.turned);
+            self.publish();
+        } else {
+            self.needs_fill = true;
+        }
     }
 
     fn engine_generation(&self) -> u64 {
@@ -278,6 +301,8 @@ impl Engine {
         self.pending_dirty = false;
         self.held.clear();
         self.last_query_error = None;
+        self.slider_requery_frame = None;
+        self.slider_requery_pending = false;
         self.state = PlaybackState::Playing {
             takeover_frame: 0,
             covered: 0,
@@ -334,6 +359,8 @@ impl Engine {
         self.anchor = (second, cycle);
         self.pending.clear();
         self.pending_dirty = false;
+        self.slider_requery_frame = None;
+        self.slider_requery_pending = false;
         if self.position[10] != 0 {
             let takeover = covered.max(frame.saturating_add(LEAD_FRAMES));
             let edge = onset_frame_edge(takeover, self.sample_rate);
@@ -678,6 +705,8 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         audition_onset_id: 1 << 60,
         held: Vec::new(),
         turned: 0,
+        slider_requery_frame: None,
+        slider_requery_pending: false,
         catalog: SampleCatalog::default(),
         horizon_secs: HORIZON_SECS,
         needs_fill: true,
@@ -789,6 +818,8 @@ pub extern "C" fn engine_stop() {
         engine.held.clear();
         engine.trace_json.clear();
         engine.last_query_error = None;
+        engine.slider_requery_frame = None;
+        engine.slider_requery_pending = false;
     }
 }
 
@@ -797,6 +828,14 @@ pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
     let Some(engine) = engine() else { return 0 };
     let frame_u64 = whole_frame(frame);
     engine.trace_json.clear();
+    if engine.slider_requery_pending
+        && engine.state.is_playing()
+        && engine.slider_requery_due(frame_u64)
+    {
+        engine.slider_requery_pending = false;
+        engine.slider_requery_frame = Some(frame_u64);
+        engine.take_over(frame_u64);
+    }
     engine.prune_pending();
     engine.prune_held(frame_u64);
     engine.turned = frame_u64;
@@ -1034,8 +1073,15 @@ pub extern "C" fn engine_set_slider(name_len: u32, value: f64, frame: f64) -> u6
     };
     let (binding, changed) = sliders::set_value(id, value);
     if changed && engine.state.is_playing() && frame.is_finite() && frame >= 0.0 {
-        engine.take_over(whole_frame(frame));
-        engine.publish();
+        let frame_u64 = whole_frame(frame);
+        if engine.slider_requery_due(frame_u64) {
+            engine.slider_requery_pending = false;
+            engine.slider_requery_frame = Some(frame_u64);
+            engine.take_over(frame_u64);
+            engine.publish();
+        } else {
+            engine.slider_requery_pending = true;
+        }
     }
     binding
 }
@@ -1056,7 +1102,7 @@ pub extern "C" fn engine_set_lane_mute(lane: u32, muted: u32) {
             .scheduler
             .lane_controls_mut()
             .set_mute(lane, muted != 0);
-        engine.needs_fill = true;
+        engine.apply_lane_change();
     }
 }
 
@@ -1065,7 +1111,7 @@ pub extern "C" fn engine_set_lane_solo(lane: i32) {
     if let Some(engine) = engine() {
         let solo = u32::try_from(lane).ok();
         engine.scheduler.lane_controls_mut().set_solo(solo);
-        engine.needs_fill = true;
+        engine.apply_lane_change();
     }
 }
 
@@ -1077,7 +1123,7 @@ pub extern "C" fn engine_set_lane_transpose(lane: u32, semitones: i32) {
             .scheduler
             .lane_controls_mut()
             .set_transpose(lane, clamped);
-        engine.needs_fill = true;
+        engine.apply_lane_change();
     }
 }
 
@@ -1085,7 +1131,7 @@ pub extern "C" fn engine_set_lane_transpose(lane: u32, semitones: i32) {
 pub extern "C" fn engine_clear_lane_controls() {
     if let Some(engine) = engine() {
         engine.scheduler.lane_controls_mut().clear();
-        engine.needs_fill = true;
+        engine.apply_lane_change();
     }
 }
 
@@ -1518,5 +1564,95 @@ mod tests {
                     .is_some_and(|rv| (rv.wet - 0.85).abs() < 0.01)),
             "expected immediate room=0.85 event within <1s instead of waiting 2s horizon"
         );
+    }
+
+    #[test]
+    fn slider_drag_coalesces_intermediate_takeovers_and_flushes_final_value() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
+        engine_set_cps(2.0, 0.0);
+        sliders::begin_score();
+        let slider_pat = sliders::register("drag0", 0.1);
+        let steps = rustel_mini::mini("c3 e3 g3 c4").unwrap();
+        let notes = control("note").standalone(&steps);
+        let note_pat = control("room").apply(&notes, Some(slider_pat));
+        let handle = binding::state::keep(note_pat);
+        assert!(engine_set_score(handle, 0.0) >= 0);
+        engine_play(0.0);
+        let _ = engine_turn(0.0, RECORD_CAPACITY as u32);
+        let gen0 = engine().unwrap().engine_generation();
+
+        let id = b"drag0";
+        let set_at = |val: f64, frame: f64| {
+            let ptr = engine_scratch(id.len() as u32);
+            unsafe { ptr::copy_nonoverlapping(id.as_ptr(), ptr, id.len()) };
+            engine_set_slider(id.len() as u32, val, frame)
+        };
+
+        // Leading edge fires immediately at t=0.10s (frame 4800).
+        set_at(0.2, 4800.0);
+        let gen1 = engine().unwrap().engine_generation();
+        assert_eq!(
+            gen1,
+            gen0 + 1,
+            "leading drag move must take over immediately"
+        );
+        let _ = engine_turn(4800.0, RECORD_CAPACITY as u32);
+
+        // Rapid 60 Hz drag moves inside the 100ms window must coalesce (no extra takeover seams).
+        for step in 1..=5u64 {
+            let frame = 4800.0 + (step as f64) * 768.0; // +16ms per step (< 100ms total)
+            set_at(0.2 + (step as f64) * 0.1, frame);
+            let _ = engine_turn(frame, RECORD_CAPACITY as u32);
+        }
+        assert_eq!(
+            engine().unwrap().engine_generation(),
+            gen1,
+            "moves inside SLIDER_REQUERY_SECS must coalesce instead of flipping every 16ms"
+        );
+
+        // Once 100ms elapses (4800 + 4800 = 9600), engine_turn flushes the final value (0.7).
+        let count = engine_turn(9600.0, RECORD_CAPACITY as u32) as usize;
+        assert_eq!(
+            engine().unwrap().engine_generation(),
+            gen1 + 1,
+            "trailing edge must flush pending slider value after interval"
+        );
+        let records =
+            unsafe { std::slice::from_raw_parts(layout.records.cast::<WireEvent>(), count) };
+        assert!(
+            records.iter().any(|r| r.target_frame < 57_600
+                && r.controls
+                    .reverb
+                    .as_ref()
+                    .is_some_and(|rv| (rv.wet - 0.7).abs() < 0.01)),
+            "trailing flush must emit events with final slider value 0.7"
+        );
+    }
+
+    #[test]
+    fn lane_mute_immediately_requeries_prefetched_horizon() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
+        engine_set_cps(2.0, 0.0);
+        let steps = rustel_mini::mini("c3 e3 g3 c4").unwrap();
+        let notes = control("note").standalone(&steps).with_lane(0);
+        let handle = binding::state::keep(notes);
+        assert!(engine_set_score(handle, 0.0) >= 0);
+        engine_play(0.0);
+        assert!(engine_turn(4800.0, RECORD_CAPACITY as u32) > 0);
+        let gen_before = engine().unwrap().engine_generation();
+
+        engine_set_lane_mute(0, 1);
+        let gen_after = engine().unwrap().engine_generation();
+        assert_eq!(
+            gen_after,
+            gen_before + 1,
+            "muting a lane while playing must immediately advance generation"
+        );
+        // Requerying after mute emits zero future events for muted lane 0.
+        let count = engine_turn(4800.0, RECORD_CAPACITY as u32);
+        assert_eq!(count, 0, "muted lane 0 must emit zero upcoming events");
+        engine_clear_lane_controls();
     }
 }

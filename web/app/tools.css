@@ -1261,6 +1261,21 @@
   border-radius: 0;
   overflow: hidden;
   cursor: ew-resize;
+  touch-action: pan-y;
+}
+
+@media (pointer: coarse) {
+  .knob-range {
+    height: 22px;
+    margin: 4px 0 0;
+  }
+  .knob-range::-webkit-slider-thumb {
+    width: 6px;
+    height: 22px;
+  }
+  .knob-range::-moz-range-thumb {
+    width: 6px;
+  }
 }
 
 .knob-range:hover,
