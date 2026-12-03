@@ -264,12 +264,16 @@ function eachEditor(fn: (ed: Editor) => void): void {
   for (const s of secondaryEditors.values()) fn(s);
 }
 
+function forViz(fn: (v: VisualEngine | InlineVizManager) => void): void {
+  if (visualsInstance) fn(visualsInstance);
+  if (inlineVizInstance) fn(inlineVizInstance);
+}
+
 function refreshAllThemeConsumers(): void {
   toolsMod?.refreshHighlightTheme();
   masterDock?.refreshTheme();
   eachEditor((ed) => ed.refreshTheme());
-  visualsInstance?.refreshTheme();
-  inlineVizInstance?.refreshTheme();
+  forViz((v) => v.refreshTheme());
   inlineSlidersInstance?.refreshTheme();
   toolsInstance?.refreshTheme();
 }
@@ -316,17 +320,19 @@ frame.allow = "cross-origin-isolated; autoplay";
 frame.src = `${ENGINE_ORIGIN}/frame.html`;
 frame.className = "engine-parked";
 let frameLoaded = false;
+const engineArmed = signal(false);
+let markFrameLoaded!: () => void;
 const loaded = new Promise<void>((resolve) => {
-  frame.addEventListener(
-    "load",
-    () => {
-      frameLoaded = true;
-      syncEngineFramePlacement();
-      resolve();
-    },
-    { once: true },
-  );
+  markFrameLoaded = () => {
+    if (frameLoaded) return;
+    frameLoaded = true;
+    engineArmed.set(true);
+    syncEngineFramePlacement();
+    resolve();
+  };
+  frame.addEventListener("load", markFrameLoaded, { once: true });
 });
+setTimeout(() => engineArmed.set(true), 4000);
 transportWrap.append(frame);
 
 function syncEngineFramePlacement(): void {
@@ -613,13 +619,12 @@ function ensureTools(): Promise<StudioTools> {
       mod.refreshHighlightTheme();
       visualsInstance = new mod.VisualEngine(vizCanvas);
       visualsInstance.setMode(vizMode);
-      visualsInstance.setCps(currentCps.get());
-      visualsInstance.setSpectrumStyle(prefs.spectrumStyle);
-      visualsInstance.setScopeSamples(prefs.scopeSamples);
       inlineVizInstance = new mod.InlineVizManager();
-      inlineVizInstance.setCps(currentCps.get());
-      inlineVizInstance.setSpectrumStyle(prefs.spectrumStyle);
-      inlineVizInstance.setScopeSamples(prefs.scopeSamples);
+      forViz((v) => {
+        v.setCps(currentCps.get());
+        v.setSpectrumStyle(prefs.spectrumStyle);
+        v.setScopeSamples(prefs.scopeSamples);
+      });
       inlineSlidersInstance = new mod.InlineSliderManager({
         onLiveValue(sliderId, value) {
           sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
@@ -959,6 +964,7 @@ async function initWorkstation(): Promise<void> {
     onOpenSettings: () => void openSheet("settings"),
     onAction: handleAction,
     getWordWrap: () => prefs.wordWrap,
+    getAutoEval: () => prefs.autoEvaluate,
     mountSecondaryScene(sceneId, container) {
       const scene = set.scenes.find((s) => s.id === sceneId);
       const wrap = document.createElement("div");
@@ -1244,13 +1250,22 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
   if (event.origin !== ENGINE_ORIGIN || event.source !== frame.contentWindow) return;
   const data = event.data;
   switch (data.type) {
+    case "frameReady":
+      markFrameLoaded();
+      break;
     case "audioGesture":
       audioState.set(data.state);
       syncEngineFramePlacement();
-      // Only a direct user tap on the engine overlay starts playback when stopped.
-      if (data.tapped === true && editor !== undefined && phase.get() === "ready") {
-        sendScore();
+      if (data.tapped === true && editor !== undefined) {
+        const p = phase.get();
+        if (p === "ready" || (p === "broken" && !hasTelemetry)) sendScore();
+        else if (p === "playing" && (latest.get()?.frame ?? 0) === 0) sendScore();
       }
+      break;
+    case "generation":
+      highlightTracker?.adoptGeneration(data.generation, data.frame);
+      forViz((v) => v.pruneFuture(data.generation, data.frame));
+      toolsInstance?.pruneDetachedVisuals(data.generation, data.frame);
       break;
     case "telemetry":
       hasTelemetry = true;
@@ -1375,8 +1390,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
   }
   if (reply.cps !== undefined) {
     currentCps.set(reply.cps);
-    visualsInstance?.setCps(reply.cps);
-    inlineVizInstance?.setCps(reply.cps);
+    forViz((v) => v.setCps(reply.cps as number));
     toolsInstance?.setDetachedCps(reply.cps);
   }
   if (evaluatedText !== undefined) {
@@ -1408,7 +1422,7 @@ function clearStaleHash(): void {
 }
 
 function syncShareHash(text: string): void {
-  void import("./studio-tools.ts").then((m) => {
+  void loadToolsMod().then((m) => {
     cancelHashSyncFn = m.cancelScoreUrlSync;
     m.syncScoreUrl(text, () => activeEditor()?.text() ?? "");
   });
@@ -1510,8 +1524,7 @@ async function stop(): Promise<void> {
   pendingTraces.length = 0;
   pendingHighlightGen = null;
   highlightTracker?.clear();
-  visualsInstance?.clear();
-  inlineVizInstance?.clear();
+  forViz((v) => v.clear());
   toolsInstance?.clearDetachedVisuals();
   editor?.setHighlights([]);
   midiInstance?.panic();
@@ -1559,6 +1572,14 @@ function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Prom
 }
 
 function sendScore(rewind = false): void {
+  if (phase.get() === "broken" && !hasTelemetry) {
+    broken.set(null);
+    phase.set("ready");
+  }
+  if (phase.get() === "playing" && audioState.get() !== "running") {
+    showUnlockBanner = true;
+    syncEngineFramePlacement();
+  }
   const targetId = set.activeId;
   const ed = activeEditor() ?? theEditor();
   const text = ed.text();
@@ -1578,20 +1599,16 @@ const saveFile = (name: string, data: BlobPart, mime: string) =>
 async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<void> {
   if (exporting.get()) return;
   exporting.set(true);
-  showToast(`Rendering ${seconds}s WAV...`);
   try {
-    const reply = await ask((id) => ({
-      type: "exportWav",
-      id,
-      text: focusedText(),
+    await (await loadToolsMod()).runExportWav(
       seconds,
-    }));
-    if (reply.type === "wavReady") {
-      saveFile(filename, reply.bytes, "audio/wav");
-      showToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);
-    } else {
-      throw failureOf(reply);
-    }
+      filename,
+      () => ask((id) => ({ type: "exportWav", id, text: focusedText(), seconds })),
+      (r) => {
+        throw failureOf(r as FromFrame);
+      },
+      showToast,
+    );
   } catch (error) {
     errorText.set(describe(error as Refusal));
   } finally {
@@ -1673,6 +1690,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
   if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) eachEditor(applyEditorPrefs);
   if (patch.wordWrap !== undefined) workstationInstance?.syncWordWrap(prefs.wordWrap);
+  if (patch.autoEvaluate !== undefined) workstationInstance?.syncAutoEval(prefs.autoEvaluate);
   if (patch.vim !== undefined) {
     vimToggleBtn.hidden = !prefs.vim;
     vimToggleBtn.setAttribute("aria-pressed", String(prefs.vim));
@@ -1696,10 +1714,10 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
     }
   }
   if (hasAny("spectrumStyle", "scopeSamples")) {
-    for (const v of [visualsInstance, inlineVizInstance]) {
-      v?.setSpectrumStyle(prefs.spectrumStyle);
-      v?.setScopeSamples(prefs.scopeSamples);
-    }
+    forViz((v) => {
+      v.setSpectrumStyle(prefs.spectrumStyle);
+      v.setScopeSamples(prefs.scopeSamples);
+    });
     toolsInstance?.syncVisualPrefs(prefs.spectrumStyle, prefs.scopeSamples);
   }
   if (patch.masterMuted !== undefined && masterDock.isMuted() !== prefs.masterMuted) {
@@ -2047,30 +2065,25 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   set = loadStoredSet(fallbackText);
   setLoaded = true;
   if (location.hash.length > 1) {
-    const hashScore = await loadToolsMod()
-      .then((m) => m.decodeScoreHash(location.hash))
-      .catch(() => null);
-    if (hashScore !== null) {
-      const cur = activeScene();
-      const existing = cur.text === hashScore ? cur : set.scenes.find((s) => s.text === hashScore);
-      if (existing !== undefined) {
-        set.activeId = existing.id;
-      } else if (set.scenes.length === 1 && cur.text === fallbackText) {
-        cur.text = hashScore;
-        cur.savedText = hashScore;
-        syncSceneNameFromTitle(cur);
-      } else {
-        const id = set.nextId++;
-        const raw = extractScoreTitle(hashScore);
-        const name = (raw !== null ? sanitizeSceneName(raw) : null) ?? "shared";
-        set.scenes.push({ id, name, text: hashScore, savedText: hashScore });
-        set.activeId = id;
-      }
-      saveStoredSet(set);
-    } else if (/^#[rz]=/.test(location.hash)) {
-      showToast("Invalid or corrupt share link");
-      clearStaleHash();
-    }
+    const ok = await loadToolsMod()
+      .then((m) =>
+        m.applyScoreHash(
+          location.hash,
+          set,
+          fallbackText,
+          (t) => {
+            const raw = extractScoreTitle(t);
+            return raw !== null ? sanitizeSceneName(raw) : null;
+          },
+          syncSceneNameFromTitle,
+          () => {
+            showToast("Invalid or corrupt share link");
+            clearStaleHash();
+          },
+        ),
+      )
+      .catch(() => false);
+    if (ok) saveStoredSet(set);
   }
   primarySceneId = set.activeId;
   const initialText = activeScene().text;
@@ -2288,14 +2301,21 @@ effect(() => {
 
 effect(() => {
   const p = phase.get();
-  const unavailable = p === "booting" || p === "broken";
+  const armed = engineArmed.get();
+  const unavailable = p === "booting" || !armed || (p === "broken" && hasTelemetry);
   playBtn.disabled = unavailable;
   rewindBtn.disabled = unavailable;
   stopBtn.disabled = unavailable || p !== "playing";
   playTag.textContent = p === "playing" ? "▶ eval" : "▶ play";
   stateWord.className = p === "playing" ? "state-word playing" : "state-word";
   stateWord.textContent =
-    p === "playing" ? "PLAYING" : p === "broken" ? "ERROR" : p === "booting" ? "BOOT" : "STOPPED";
+    p === "playing"
+      ? "PLAYING"
+      : p === "broken"
+        ? "ERROR"
+        : p === "booting" || !armed
+          ? "BOOT"
+          : "STOPPED";
   if (p !== "playing") {
     stateDot.className = p === "broken" ? "pulse-dot is-broken" : "pulse-dot";
   }

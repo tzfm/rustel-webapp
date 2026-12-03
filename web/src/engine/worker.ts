@@ -35,6 +35,7 @@ import {
   readPosition,
   ringFree,
   ringPushBatch,
+  wordsValue,
   writePosition,
 } from "./bridge.ts";
 import { createEvaluator, type Player } from "./evaluate.ts";
@@ -134,6 +135,7 @@ export type FromWorker =
       transpiled?: Transpiled;
     }
   | { type: "traces"; events: TraceEvent[] }
+  | { type: "generation"; generation: number; frame: number }
   | { type: "sampleRequests"; items: [string, number][] }
   | { type: "offNeeds"; specs: SampleSpec[]; items: [string, number][] }
   | { type: "scalesInstalled"; count: number }
@@ -186,7 +188,7 @@ interface EngineExports {
   engine_set_sample_state(nameLen: number, variant: number, state: number): void;
   engine_clear_samples(): void;
   engine_take_sample_requests(): number;
-  engine_set_slider(nameLen: number, value: number): bigint;
+  engine_set_slider(nameLen: number, value: number, frame: number): bigint;
   engine_slider_bindings(): number;
   engine_set_lane_mute(lane: number, muted: number): void;
   engine_set_lane_solo(lane: number): void;
@@ -710,7 +712,17 @@ function runFast(message: ToWorker): boolean {
       turn();
     }
   } else if (message.type === "setSlider") {
-    engine.engine_set_slider(writeScratchStr(message.sliderId), message.value);
+    const prev = generation();
+    engine.engine_set_slider(
+      writeScratchStr(message.sliderId),
+      message.value,
+      phase === "active" ? audioFrame(bridge) : 0,
+    );
+    const next = generation();
+    if (phase === "active" && next !== prev) {
+      send({ type: "generation", generation: next, frame: wordsValue(engCtrlView, 2) });
+      turn();
+    }
   } else {
     return false;
   }

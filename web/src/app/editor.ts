@@ -204,7 +204,7 @@ const SHEET_CSS =
   ".ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none}" +
   ".ed-has-minimap .ed-minimap{display:block}" +
   ".ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}" +
-  ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
+  ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;overscroll-behavior:contain;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
   ".ed-scroller::-webkit-scrollbar{width:8px;height:8px}" +
   ".ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:transparent}" +
   ".ed-scroller::-webkit-scrollbar-thumb{background:var(--rule);border:2px solid transparent;background-clip:content-box}" +
@@ -213,6 +213,7 @@ const SHEET_CSS =
   ".ed-wrap .ed-inner{width:100%;min-width:0}" +
   ".ed-gutters{position:sticky;left:0;z-index:3;flex:0 0 auto;min-width:2.3rem;padding:6px 8px 6px 6px;text-align:right;cursor:default;background:var(--editor-gutter-bg);color:var(--editor-gutter-fg)}" +
   ".ed-gutter-line,.ed-line{height:1.45em;line-height:1.45em;contain:layout style}" +
+  ".ed-line-w{contain:style}" +
   ".ed-wrap .ed-line{height:auto;min-height:1.45em}" +
   ".ed-gutters .ed-active-line{color:var(--editor-fg);font-weight:600}" +
   ".ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,.035))}" +
@@ -235,20 +236,16 @@ const SHEET_CSS =
   ".ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:none}" +
   ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
   ".ed-slider-cv{display:block;width:100%;height:100%}" +
-  ".ed-ac,.ed-tip{display:none;position:absolute;left:10px;top:24px;background:var(--surface)}" +
-  ".ed-ac-open,.ed-tip-open{display:block}" +
-  ".ed-tip{z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;color:var(--editor-fg);border:1px solid var(--editor-error);font-size:.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}" +
-  ".ed-tip:hover{border-color:var(--editor-fg)}" +
-  ".ed-tip-warn{border-color:var(--warn)}" +
-  ".ed-tip-info{border-color:var(--accent)}" +
-  ".ed-tip-badge{font-weight:700;margin-right:6px;color:var(--editor-error)}" +
-  ".ed-tip-warn .ed-tip-badge{color:var(--warn)}" +
-  ".ed-tip-info .ed-tip-badge{color:var(--accent)}" +
+  ".ed-ac{display:none;position:absolute;left:10px;top:24px;background:var(--surface)}" +
+  ".ed-ac-open{display:block}" +
   ".ed-input{width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;font-size:16px}" +
-  ".ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto}" +
+  ".ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto;isolation:isolate}" +
+  ".ed-touch .ed-hl{z-index:-1}.ed-touch .ed-code{z-index:auto}" +
+  ".ed-touch .ed-inline-slot{position:relative;z-index:5;width:7ch;height:1.22em;margin:0;touch-action:none}" +
+  '.ed-touch .ed-inline-slot::after{content:"";position:absolute;inset:-6px -4px}' +
   ".ed-touch .ed-caret{display:none}" +
   ".ed-touch .ed-code,.ed-touch .ed-input{font-kerning:none;font-variant-ligatures:none;letter-spacing:0;word-spacing:0}" +
-  ".ed-touch .ed-input{inset:0;width:100%;height:100%;padding:6px 10px 26px;font:inherit;line-height:1.45em;tab-size:2;white-space:pre;overflow-wrap:normal;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:transparent;opacity:1;pointer-events:auto;z-index:4;-webkit-user-select:text;user-select:text}" +
+  ".ed-touch .ed-input{inset:0;width:100%;height:100%;padding:6px 10px 26px;font:inherit;line-height:1.45em;tab-size:2;white-space:pre;overflow-wrap:normal;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:transparent;opacity:1;pointer-events:auto;z-index:2;-webkit-user-select:text;user-select:text}" +
   ".ed-touch.ed-wrap .ed-input{white-space:pre-wrap;overflow-wrap:anywhere}" +
   ".ed-touch .ed-input::selection{background:color-mix(in srgb,var(--editor-selection) 65%,transparent);color:transparent;-webkit-text-fill-color:transparent}" +
   ".tok-comment{color:var(--tok-comment)}.tok-string{color:var(--tok-string)}.tok-number{color:var(--tok-number)}.tok-punctuation,.tok-structure{color:var(--tok-punctuation)}.tok-keyword{color:var(--tok-keyword)}.tok-function{color:var(--tok-function)}.tok-name{color:var(--tok-name)}" +
@@ -468,6 +465,7 @@ function renderLineNode(
   };
 
   if (inlineSlots !== undefined && inlineSlots.length > 0) {
+    el.classList.add("ed-line-w");
     el.removeAttribute("aria-hidden");
     const n = inlineSlots.length;
     const isSeg = (nd: Node | undefined): nd is HTMLSpanElement =>
@@ -506,6 +504,7 @@ function renderLineNode(
     return;
   }
 
+  el.classList.remove("ed-line-w");
   el.setAttribute("aria-hidden", "true");
   if (len === 0 && !hasErrorAtEnd) {
     el.replaceChildren("\n");
@@ -517,14 +516,13 @@ function renderLineNode(
 export function createEditor(options: EditorOptions): Editor {
   const root = options.parent.attachShadow({ mode: "open" });
   const dynSheet = new CSSStyleSheet();
-  dynSheet.replaceSync(".ed-hl{}.ed-caret{}.ed-ac{}.ed-tip{}");
+  dynSheet.replaceSync(".ed-hl{}.ed-caret{}.ed-ac{}");
   const wrapSheet = new CSSStyleSheet();
   root.adoptedStyleSheets = [getSheet(), dynSheet, wrapSheet];
   const rule = (i: number) => (dynSheet.cssRules[i] as CSSStyleRule).style;
   const hlStyle = rule(0);
   const caretStyle = rule(1);
   const acStyle = rule(2);
-  const tipStyle = rule(3);
 
   const touchNative =
     typeof matchMedia === "function" &&
@@ -551,11 +549,6 @@ export function createEditor(options: EditorOptions): Editor {
   input.setAttribute("enterkeyhint", "enter");
   input.wrap = touchNative ? "soft" : "off";
   const acEl = mk("div", "ed-ac");
-  const tipEl = mk("div", "ed-tip");
-  tipEl.setAttribute("role", "tooltip");
-  const tipBadge = mk("span", "ed-tip-badge");
-  const tipMsg = mk("span");
-  tipEl.append(tipBadge, tipMsg);
   let wrapCss = "";
   let caretCss = "";
   let acScrolled = false;
@@ -573,7 +566,7 @@ export function createEditor(options: EditorOptions): Editor {
   } else {
     viewport.append(scroller, input, minimapCanvas);
   }
-  frame.append(viewport, acEl, tipEl, bar);
+  frame.append(viewport, acEl, bar);
   root.append(frame);
 
   let docText = options.text;
@@ -598,8 +591,10 @@ export function createEditor(options: EditorOptions): Editor {
   let lastSelStart = 0;
   let lastSelEnd = 0;
   let lastSelDir: string | null = null;
-  let lastTipKey = "";
-  let activeTip: EditorHoverTip | null = null;
+  let tipCtrl: { set(tip: EditorHoverTip | null): void; contains(node: Node): boolean } | null =
+    null;
+  let tipLoading = false;
+  let pendingTip: EditorHoverTip | null = null;
   let lastCoalesceKey = "";
   let lastCoalesceAt = 0;
   let caretBlinkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1230,7 +1225,7 @@ export function createEditor(options: EditorOptions): Editor {
     const { charW, padX } = measureMetrics();
     const text = cached[ln]?.text ?? "";
     const ws = inlineByLine.get(ln);
-    if (ws === undefined || ws.length === 0) {
+    if (touchNative || ws === undefined || ws.length === 0) {
       return padX + visualColumn(text, col) * charW;
     }
     let x = padX;
@@ -1445,7 +1440,7 @@ export function createEditor(options: EditorOptions): Editor {
       return ls + col;
     }
     const x = clientX - rect.left - cachedGutterW + scroller.scrollLeft - padX;
-    const ws = inlineByLine.get(ln);
+    const ws = touchNative ? undefined : inlineByLine.get(ln);
     let targetVCol = 0;
     if (ws !== undefined && ws.length > 0) {
       let px = 0;
@@ -2129,53 +2124,37 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function setHoverTip(tip: EditorHoverTip | null): void {
-    activeTip = tip;
-    if (tip === null) {
-      if (lastTipKey === "") return;
-      lastTipKey = "";
-      tipEl.classList.remove("ed-tip-open");
+    pendingTip = tip;
+    if (tipCtrl !== null) {
+      tipCtrl.set(tip);
       return;
     }
-    const badge =
-      tip.badge ??
-      (tip.severity === "error" ? "✕ error " : tip.severity === "warning" ? "⚠ warning " : "");
-    const key = `${tip.severity}|${tip.offset}|${badge}|${tip.message}`;
-    if (key === lastTipKey) return;
-    lastTipKey = key;
-    const [x, y] = placeFloat(
-      tip.offset,
-      clamp((badge.length + tip.message.length) * 7.5 + 36, 180, 440),
-      36,
-      true,
-    );
-    tipBadge.textContent = badge;
-    tipMsg.textContent = tip.message;
-    tipEl.title = tip.docName ? "Click to open docs" : "Click to view problems";
-    tipEl.classList.toggle("ed-tip-warn", tip.severity === "warning");
-    tipEl.classList.toggle("ed-tip-info", tip.severity === "info");
-    tipStyle.cssText = `left:${x}px;top:${y}px`;
-    tipEl.classList.add("ed-tip-open");
+    if (tip === null || tipLoading) return;
+    tipLoading = true;
+    void import("./studio-tools.ts")
+      .then(({ createEditorTip }) => {
+        tipLoading = false;
+        if (destroyed) return;
+        tipCtrl = createEditorTip({
+          root,
+          frame,
+          stage,
+          placeFloat,
+          clearHover,
+          clearHoverTimer: () => clearTimeout(hoverTimer),
+          isCollapsed: () => input.selectionStart === input.selectionEnd,
+          onTipClick: options.onTipClick,
+        });
+        tipCtrl.set(pendingTip);
+      })
+      .catch(() => {
+        tipLoading = false;
+      });
   }
   const clearHover = () => {
     clearTimeout(hoverTimer);
     setHoverTip(null);
   };
-  on(tipEl, "pointerdown", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-  });
-  on(tipEl, "click", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const cur = activeTip;
-    clearHover();
-    if (cur !== null) options.onTipClick?.(cur);
-  });
-  on(tipEl, "pointerleave", (e) => {
-    if (e.relatedTarget instanceof Node && stage.contains(e.relatedTarget)) return;
-    clearTimeout(hoverTimer);
-    if (input.selectionStart === input.selectionEnd) setHoverTip(null);
-  });
 
   on(acEl, "pointerdown", (e) => {
     const item = (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item");
@@ -2289,11 +2268,33 @@ export function createEditor(options: EditorOptions): Editor {
     );
   }
 
+  function insertNewline(): void {
+    const s = input.selectionStart;
+    const e = input.selectionEnd;
+    const ln = findLineIndex(lineStarts, s);
+    const ls = lineStarts[ln] ?? 0;
+    const row = cached[ln]?.text ?? "";
+    if (s === e && row.length > 0 && /^[ \t]+$/.test(row)) {
+      replaceRange(ls, ls + row.length, "", ls);
+      return;
+    }
+    const head = s === e ? s : activeCaret();
+    const hLn = findLineIndex(lineStarts, head);
+    const hRow = cached[hLn]?.text ?? "";
+    const ins = `\n${/^[ \t]*/.exec(hRow.slice(0, Math.max(0, head - (lineStarts[hLn] ?? 0))))?.[0] ?? ""}`;
+    replaceRange(s, e, ins, s + ins.length);
+  }
+
   on(input, "beforeinput", (e) => {
     if (e.inputType === "historyUndo" || e.inputType === "historyRedo") {
       e.preventDefault();
       if (e.inputType === "historyUndo") doUndo();
       else doRedo();
+      return;
+    }
+    if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+      e.preventDefault();
+      insertNewline();
       return;
     }
     // Normalize iOS Smart Punctuation curly quotes while typing into straight ASCII quotes.
@@ -2328,8 +2329,23 @@ export function createEditor(options: EditorOptions): Editor {
 
   on(input, "input", () => {
     const prev = docText;
+    const next = input.value;
+    const p = input.selectionStart;
+    if (
+      touchNative &&
+      !composing &&
+      next.length === prev.length + 1 &&
+      p === input.selectionEnd &&
+      next[p - 1] === "\n" &&
+      prev.startsWith(next.slice(0, p - 1)) &&
+      next.slice(p) === prev.slice(p - 1)
+    ) {
+      setSel(p - 1);
+      insertNewline();
+      return;
+    }
     pushUndo({ text: prev, start: lastSelStart, end: lastSelEnd });
-    docText = input.value;
+    docText = next;
     resetCaretBlink();
     emitDiffEdit(prev, docText);
     if (input.selectionStart === input.selectionEnd) {
@@ -2466,18 +2482,7 @@ export function createEditor(options: EditorOptions): Editor {
     const e = input.selectionEnd;
     if (key === "Enter" && !mod && !alt && !shift) {
       event.preventDefault();
-      const ln = findLineIndex(lineStarts, s);
-      const ls = lineStarts[ln] ?? 0;
-      const row = cached[ln]?.text ?? "";
-      if (s === e && row.length > 0 && /^[ \t]+$/.test(row)) {
-        replaceRange(ls, ls + row.length, "", ls);
-      } else {
-        const head = s === e ? s : activeCaret();
-        const hLn = findLineIndex(lineStarts, head);
-        const hRow = cached[hLn]?.text ?? "";
-        const ins = `\n${/^[ \t]*/.exec(hRow.slice(0, Math.max(0, head - (lineStarts[hLn] ?? 0))))?.[0] ?? ""}`;
-        replaceRange(s, e, ins, s + ins.length);
-      }
+      insertNewline();
       return;
     }
     if (inlineWidgets.length > 0 && !mod && !alt && !shift && s === e) {
@@ -2665,7 +2670,7 @@ export function createEditor(options: EditorOptions): Editor {
   on(stage, "pointerup", endStagePointer);
   on(stage, "pointercancel", endStagePointer);
   on(stage, "pointerleave", (e) => {
-    if (e.relatedTarget instanceof Node && tipEl.contains(e.relatedTarget)) return;
+    if (e.relatedTarget instanceof Node && tipCtrl?.contains(e.relatedTarget)) return;
     clearTimeout(hoverTimer);
     if (input.selectionStart === input.selectionEnd) setHoverTip(null);
     options.onHover?.(null);
@@ -2850,7 +2855,6 @@ export function createEditor(options: EditorOptions): Editor {
       }
     },
     setInlineWidgets(widgets) {
-      if (touchNative) return;
       const prevLines = new Set<number>(inlineByLine.keys());
       inlineWidgets = widgets.map((w) => ({ ...w }));
       rebuildInlineIndex();

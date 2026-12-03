@@ -296,6 +296,34 @@ export class HighlightTracker {
     }
   }
 
+  /** Advances generation on live slider requery without dropping active spans or pending edit offsets. */
+  adoptGeneration(generation: number, takeoverFrame: number): void {
+    if (generation <= this.activeGen) return;
+    this.activeGen = generation;
+    let write = 0;
+    let mono = true;
+    let prevF = 0;
+    for (let i = this.head; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      if (ev.g >= generation || ev.f < takeoverFrame) {
+        if (ev.g < generation) ev.g = generation;
+        if (write > 0 && ev.f < prevF) mono = false;
+        prevF = ev.f;
+        this.events[write] = ev;
+        write += 1;
+      }
+    }
+    this.events.length = write;
+    this.head = 0;
+    this.monotonic = mono;
+    this.lastPushedFrame = prevF;
+    if (this.earlyTraces.length > 0) {
+      const buffered = this.earlyTraces;
+      this.earlyTraces = [];
+      this.push(buffered);
+    }
+  }
+
   clear(): void {
     this.events.length = 0;
     this.head = 0;

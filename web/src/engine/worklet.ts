@@ -321,11 +321,8 @@ function createRenderer(
       vVisualMask[0] = vLo;
       vVisualMask[1] = vHi;
       let sc = 0;
-      for (let b = 0; b < 32 && sc < SLOT_TAP_MAX; b += 1) {
-        if ((vLo & (1 << b)) !== 0) armedSlots[sc++] = b;
-      }
-      for (let b = 0; b < 31 && sc < SLOT_TAP_MAX; b += 1) {
-        if ((vHi & (1 << b)) !== 0) armedSlots[sc++] = 32 + b;
+      for (let b = 0; b < 63 && sc < SLOT_TAP_MAX; b += 1) {
+        if ((((b < 32 ? vLo : vHi) >>> (b & 31)) & 1) !== 0) armedSlots[sc++] = b;
       }
       armedSlotCount = sc;
       for (let k = 0; k < SLOT_TAP_MAX; k += 1) {

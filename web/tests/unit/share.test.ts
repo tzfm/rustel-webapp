@@ -7,6 +7,7 @@ import {
   loadStoredSet,
   playerFacingError,
   sanitizeSceneName,
+  savePrefs,
   saveStoredSet,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
@@ -111,6 +112,52 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
   } finally {
     if (orig) Object.defineProperty(globalThis, "localStorage", orig);
     else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
+
+test("loadPrefs applies mobile mobV2 defaults and preserves subsequent user toggles", () => {
+  const store = new Map<string, string>();
+  const origStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const origMatch = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+    },
+  });
+  Object.defineProperty(globalThis, "matchMedia", {
+    configurable: true,
+    value: (q: string) => ({ matches: q.includes("pointer:coarse") || q.includes("760px") }),
+  });
+  try {
+    // Fresh mobile visit: autoEvaluate ON, wordWrap/minimap/vizBackdrop OFF.
+    const fresh = loadPrefs();
+    assert.equal(fresh.autoEvaluate, true);
+    assert.equal(fresh.wordWrap, false);
+    assert.equal(fresh.minimap, false);
+    assert.equal(fresh.vizBackdrop, false);
+
+    // Migrates older mobV1 state where autoEvaluate was disabled.
+    store.set(
+      "rustel.prefs.v2",
+      JSON.stringify({ mobV1: true, autoEvaluate: false, wordWrap: true, minimap: true }),
+    );
+    const migrated = loadPrefs();
+    assert.equal(migrated.autoEvaluate, true);
+    assert.equal(migrated.wordWrap, false);
+    assert.equal(migrated.minimap, false);
+
+    // Once saved with mobV2, explicit user toggles stay intact.
+    savePrefs({ ...migrated, autoEvaluate: false, wordWrap: true });
+    const customized = loadPrefs();
+    assert.equal(customized.autoEvaluate, false);
+    assert.equal(customized.wordWrap, true);
+  } finally {
+    if (origStorage) Object.defineProperty(globalThis, "localStorage", origStorage);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+    if (origMatch) Object.defineProperty(globalThis, "matchMedia", origMatch);
+    else delete (globalThis as { matchMedia?: unknown }).matchMedia;
   }
 });
 

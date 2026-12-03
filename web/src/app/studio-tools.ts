@@ -22,6 +22,7 @@ import {
   resolveDocTarget,
   resolveHoverTarget,
 } from "./complete.ts";
+import type { EditorHoverTip } from "./editor.ts";
 import {
   findPlainStringsFromBytes,
   HighlightTracker,
@@ -40,7 +41,15 @@ import {
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
-import type { EvalAnim, LimiterCharacter, SpectrumStyle, ThemeId, UserPrefs } from "./share.ts";
+import type {
+  EvalAnim,
+  LimiterCharacter,
+  SceneItem,
+  SpectrumStyle,
+  StoredSet,
+  ThemeId,
+  UserPrefs,
+} from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
@@ -2750,6 +2759,12 @@ export class StudioTools {
     }
   }
 
+  pruneDetachedVisuals(generation: number, takeoverFrame: number): void {
+    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
+      this.detachedVisuals[i].engine.pruneFuture(generation, takeoverFrame);
+    }
+  }
+
   clearDetachedVisuals(): void {
     for (let i = 0; i < this.detachedVisuals.length; i += 1) {
       this.detachedVisuals[i].engine.clear();
@@ -5086,4 +5101,138 @@ export function downloadBlob(filename: string, data: BlobPart, mime: string): vo
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function runExportWav(
+  seconds: number,
+  filename: string,
+  render: () => Promise<{ type: string; bytes?: ArrayBuffer }>,
+  onFail: (reply: { type: string }) => never,
+  onToast: (msg: string) => void,
+): Promise<void> {
+  onToast(`Rendering ${seconds}s WAV...`);
+  const reply = await render();
+  if (reply.type === "wavReady" && reply.bytes !== undefined) {
+    downloadBlob(filename, reply.bytes, "audio/wav");
+    onToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);
+  } else {
+    onFail(reply);
+  }
+}
+
+const TIP_CSS =
+  ".ed-tip{display:none;position:absolute;left:10px;top:24px;z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}" +
+  ".ed-tip-open{display:block}" +
+  ".ed-tip:hover{border-color:var(--editor-fg)}" +
+  ".ed-tip-warn{border-color:var(--warn)}" +
+  ".ed-tip-info{border-color:var(--accent)}" +
+  ".ed-tip-badge{font-weight:700;margin-right:6px;color:var(--editor-error)}" +
+  ".ed-tip-warn .ed-tip-badge{color:var(--warn)}" +
+  ".ed-tip-info .ed-tip-badge{color:var(--accent)}";
+
+let tipBaseSheet: CSSStyleSheet | undefined;
+
+export function createEditorTip(host: {
+  root: ShadowRoot;
+  frame: HTMLElement;
+  stage: HTMLElement;
+  placeFloat(offset: number, w: number, h: number, preferAbove: boolean): [number, number];
+  clearHover(): void;
+  clearHoverTimer(): void;
+  isCollapsed(): boolean;
+  onTipClick?(tip: EditorHoverTip): void;
+}): { set(tip: EditorHoverTip | null): void; contains(node: Node): boolean } {
+  if (tipBaseSheet === undefined) {
+    tipBaseSheet = new CSSStyleSheet();
+    tipBaseSheet.replaceSync(TIP_CSS);
+  }
+  const posSheet = new CSSStyleSheet();
+  posSheet.replaceSync(".ed-tip{}");
+  host.root.adoptedStyleSheets = [...host.root.adoptedStyleSheets, tipBaseSheet, posSheet];
+  const tipStyle = (posSheet.cssRules[0] as CSSStyleRule).style;
+  const tipEl = document.createElement("div");
+  tipEl.className = "ed-tip";
+  tipEl.setAttribute("role", "tooltip");
+  const tipBadge = document.createElement("span");
+  tipBadge.className = "ed-tip-badge";
+  const tipMsg = document.createElement("span");
+  tipEl.append(tipBadge, tipMsg);
+  host.frame.append(tipEl);
+
+  let activeTip: EditorHoverTip | null = null;
+  let lastTipKey = "";
+  const set = (tip: EditorHoverTip | null): void => {
+    activeTip = tip;
+    if (tip === null) {
+      if (lastTipKey === "") return;
+      lastTipKey = "";
+      tipEl.classList.remove("ed-tip-open");
+      return;
+    }
+    const badge =
+      tip.badge ??
+      (tip.severity === "error" ? "✕ error " : tip.severity === "warning" ? "⚠ warning " : "");
+    const key = `${tip.severity}|${tip.offset}|${badge}|${tip.message}`;
+    if (key === lastTipKey) return;
+    lastTipKey = key;
+    const estW = Math.max(180, Math.min(440, (badge.length + tip.message.length) * 7.5 + 36));
+    const [x, y] = host.placeFloat(tip.offset, estW, 36, true);
+    tipBadge.textContent = badge;
+    tipMsg.textContent = tip.message;
+    tipEl.title = tip.docName ? "Click to open docs" : "Click to view problems";
+    tipEl.classList.toggle("ed-tip-warn", tip.severity === "warning");
+    tipEl.classList.toggle("ed-tip-info", tip.severity === "info");
+    tipStyle.cssText = `left:${x}px;top:${y}px`;
+    tipEl.classList.add("ed-tip-open");
+  };
+  tipEl.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  tipEl.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const cur = activeTip;
+    host.clearHover();
+    if (cur !== null) host.onTipClick?.(cur);
+  });
+  tipEl.addEventListener("pointerleave", (e) => {
+    if (e.relatedTarget instanceof Node && host.stage.contains(e.relatedTarget)) return;
+    host.clearHoverTimer();
+    if (host.isCollapsed()) set(null);
+  });
+  return { set, contains: (node) => tipEl.contains(node) };
+}
+
+export async function applyScoreHash(
+  hash: string,
+  set: StoredSet,
+  fallbackText: string,
+  titleName: (text: string) => string | null,
+  syncName: (s: SceneItem) => boolean,
+  onInvalid: () => void,
+): Promise<boolean> {
+  const hashScore = await decodeScoreHash(hash).catch(() => null);
+  if (hashScore === null) {
+    if (/^#[rz]=/.test(hash)) onInvalid();
+    return false;
+  }
+  const cur = set.scenes.find((s) => s.id === set.activeId) ?? set.scenes[0];
+  const existing = cur.text === hashScore ? cur : set.scenes.find((s) => s.text === hashScore);
+  if (existing !== undefined) {
+    set.activeId = existing.id;
+  } else if (set.scenes.length === 1 && cur.text === fallbackText) {
+    cur.text = cur.savedText = hashScore;
+    syncName(cur);
+  } else {
+    const id = set.nextId++;
+    set.scenes.push({
+      id,
+      name: titleName(hashScore) ?? "shared",
+      text: hashScore,
+      savedText: hashScore,
+    });
+    set.activeId = id;
+  }
+  return true;
 }

@@ -91,6 +91,7 @@ function setStatus(kind: EmbedPhase, text: string, fullTitle?: string): void {
 let engineFrame: HTMLIFrameElement | null = null;
 let engineLoaded: Promise<void> | null = null;
 let engineFrameReady = false;
+let markEngineReady: (() => void) | null = null;
 let unlockBannerTimer: ReturnType<typeof setTimeout> | undefined;
 let showUnlockBanner = false;
 let nextReqId = 1;
@@ -122,16 +123,15 @@ function ensureEngineFrame(): Promise<void> {
   engineFrame = frame;
   engineLoaded = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("Engine frame timed out.")), ANSWER_MS);
-    frame.addEventListener(
-      "load",
-      () => {
-        clearTimeout(timer);
-        engineFrameReady = true;
-        syncEngineFramePlacement();
-        resolve();
-      },
-      { once: true },
-    );
+    const done = () => {
+      if (engineFrameReady) return;
+      clearTimeout(timer);
+      engineFrameReady = true;
+      syncEngineFramePlacement();
+      resolve();
+    };
+    markEngineReady = done;
+    frame.addEventListener("load", done, { once: true });
   });
   evalWrap.append(frame);
   return engineLoaded;
@@ -492,10 +492,17 @@ addEventListener("message", (event: MessageEvent) => {
   ) {
     const data = event.data as FromFrame;
     switch (data.type) {
+      case "frameReady":
+        markEngineReady?.();
+        break;
       case "audioGesture":
         audioState = data.state;
         syncEngineFramePlacement();
         if (data.tapped === true && !playing) void runEval(false);
+        break;
+      case "generation":
+        highlights.adoptGeneration(data.generation, data.frame);
+        inlineViz?.pruneFuture(data.generation, data.frame);
         break;
       case "telemetry":
         audioState = data.audio;

@@ -567,6 +567,7 @@ async function runSession(
           : "google-chrome");
       const flags = [
         "--headless=new",
+        "--window-size=1280,800",
         "--no-first-run",
         "--no-default-browser-check",
         "--mute-audio",
@@ -581,7 +582,12 @@ async function runSession(
       proc = spawn("firefox", flags, {
         detached: true,
         stdio: "ignore",
-        env: { ...process.env, MOZ_DISABLE_UPDATE_PROCESSING: "1" },
+        env: {
+          ...process.env,
+          MOZ_DISABLE_UPDATE_PROCESSING: "1",
+          MOZ_HEADLESS_WIDTH: "1280",
+          MOZ_HEADLESS_HEIGHT: "800",
+        },
       });
     }
     child = proc;

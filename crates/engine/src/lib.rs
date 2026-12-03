@@ -1024,7 +1024,7 @@ pub extern "C" fn engine_take_sample_requests() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_set_slider(name_len: u32, value: f64) -> u64 {
+pub extern "C" fn engine_set_slider(name_len: u32, value: f64, frame: f64) -> u64 {
     let Some(engine) = engine() else { return 0 };
     if !value.is_finite() {
         return 0;
@@ -1032,7 +1032,12 @@ pub extern "C" fn engine_set_slider(name_len: u32, value: f64) -> u64 {
     let Some(id) = scratch_str(&engine.scratch, name_len) else {
         return 0;
     };
-    sliders::set_value(id, value)
+    let (binding, changed) = sliders::set_value(id, value);
+    if changed && engine.state.is_playing() && frame.is_finite() && frame >= 0.0 {
+        engine.take_over(whole_frame(frame));
+        engine.publish();
+    }
+    binding
 }
 
 #[unsafe(no_mangle)]
@@ -1462,5 +1467,56 @@ mod tests {
             "expected small in-flight pool under 40ms horizon, got {max_held}"
         );
         assert_eq!(layout.refused.get(), 0);
+    }
+
+    #[test]
+    fn slider_update_immediately_requeries_prefetched_horizon() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
+        engine_set_cps(2.0, 0.0);
+        sliders::begin_score();
+        let slider_pat = sliders::register("room0", 0.1);
+        let steps = rustel_mini::mini("c3 e3 g3 c4").unwrap();
+        let notes = control("note").standalone(&steps);
+        let note_pat = control("room").apply(&notes, Some(slider_pat));
+        let handle = binding::state::keep(note_pat);
+        assert!(engine_set_score(handle, 0.0) >= 0);
+        engine_play(0.0);
+
+        // Prefill the 2-second lookahead buffer with room = 0.1.
+        let mut initial = 0u32;
+        for t in 0..8u64 {
+            initial += engine_turn((t * 480) as f64, RECORD_CAPACITY as u32);
+        }
+        assert!(initial >= 8);
+        let gen_before = engine().unwrap().engine_generation();
+
+        // Update slider at frame 4800 (0.1s) to room = 0.85 -> must requery immediately at ~0.108s!
+        let id = b"room0";
+        let ptr = engine_scratch(id.len() as u32);
+        unsafe { ptr::copy_nonoverlapping(id.as_ptr(), ptr, id.len()) };
+        let b = engine_set_slider(id.len() as u32, 0.85, 4800.0);
+        assert_ne!(b, 0);
+        let gen_after = engine().unwrap().engine_generation();
+        assert!(
+            gen_after > gen_before,
+            "slider change must advance generation for requery"
+        );
+
+        let count = engine_turn(4800.0, RECORD_CAPACITY as u32) as usize;
+        assert!(
+            count > 0,
+            "requery turn must immediately emit updated upcoming events"
+        );
+        let records =
+            unsafe { std::slice::from_raw_parts(layout.records.cast::<WireEvent>(), count) };
+        assert!(
+            records.iter().any(|r| r.target_frame < 48_000
+                && r.controls
+                    .reverb
+                    .as_ref()
+                    .is_some_and(|rv| (rv.wet - 0.85).abs() < 0.01)),
+            "expected immediate room=0.85 event within <1s instead of waiting 2s horizon"
+        );
     }
 }

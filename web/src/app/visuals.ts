@@ -622,6 +622,44 @@ export class VisualEngine {
     return lo - 1;
   }
 
+  pruneFuture(generation: number, takeoverFrame: number): void {
+    if (this.events.length <= this.eventsHead) return;
+    let write = 0;
+    let nextLocs = 0;
+    let mono = true;
+    let prevF = 0;
+    let maxD = 0;
+    this.midiHist.fill(0);
+    for (let i = this.eventsHead; i < this.events.length; i += 1) {
+      const ev = this.events[i];
+      if (ev.g < generation && ev.f >= takeoverFrame) continue;
+      if (write > 0 && ev.f < prevF) mono = false;
+      prevF = ev.f;
+      if (ev.d > maxD) maxD = ev.d;
+      if (ev.n !== undefined) {
+        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+        this.midiHist[rn] += 1;
+      }
+      this.events[write] = ev;
+      this.eventColors[write] = this.eventColors[i];
+      this.eventColorIdx[write] = this.eventColorIdx[i];
+      if (ev.x !== undefined && ev.x.length >= 2) nextLocs += 1;
+      write += 1;
+    }
+    this.events.length = write;
+    this.eventColors.length = write;
+    this.eventColorIdx.length = write;
+    this.eventsHead = 0;
+    this.locCount = nextLocs;
+    this.eventsMonotonic = mono;
+    this.lastEventFrame = prevF;
+    this.maxEventDur = maxD;
+    this.midiDirty = true;
+    this.laneMap.clear();
+    this.lanesAssignedTo = 0;
+    this.eventLane.length = 0;
+  }
+
   prune(nowFrame: number, sampleRate: number): void {
     this.lastNowFrame = nowFrame;
     this.lastSampleRate = sampleRate;

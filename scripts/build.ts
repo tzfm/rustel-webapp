@@ -592,10 +592,9 @@ export async function bundle(options: Options): Promise<void> {
   });
 
   // Compact inter-tag HTML indentation outside `<pre>` while preserving exact DOM & default score text.
-  const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8").replace(
-    /(<pre>[\s\S]*?<\/pre>)|>\s+</g,
-    (_m, pre) => (pre ? pre : "><"),
-  );
+  const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8")
+    .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
+    .replace(/(<pre>[\s\S]*?<\/pre>)|>\s+</g, (_m, pre) => (pre ? pre : "><"));
   writeFileSync(join(app, "index.html"), indexHtml.trim());
   copyFileSync(join(root, "web/app/embed.html"), join(app, "embed.html"));
   const minCss = await transform(readFileSync(join(root, "web/app/style.css"), "utf8"), {

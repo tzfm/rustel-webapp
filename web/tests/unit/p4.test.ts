@@ -296,7 +296,7 @@ describe("P4 inline sliders", () => {
         ],
         (id, val) => direct.push([id, val]),
       );
-      assert.equal(bar.hidden, false);
+      assert.equal(bar.hidden, true);
       assert.equal(bar.children.length, 2);
       const lpfChip = bar.children[0] as ReturnType<typeof makeEl>;
       const lpfInput = lpfChip.children[1] as ReturnType<typeof makeEl>;
@@ -1779,6 +1779,40 @@ describe("SampleManager waveform preview", () => {
     assert.ok(
       fills >= 2,
       "both backdrop fscope() and inline _fscope() should fill area under curve",
+    );
+  });
+
+  test("VisualEngine and InlineVizManager pruneFuture drop stale prefetched events while keeping active ones", () => {
+    const ve = new VisualEngine({ getContext: () => null } as unknown as HTMLCanvasElement);
+    ve.pushTraces([
+      { f: 1000, d: 4000, g: 1, n: 60, c: "blue" },
+      { f: 20_000, d: 4000, g: 1, n: 72, c: "red" },
+      { f: 20_000, d: 4000, g: 2, n: 64, c: "yellow" },
+    ]);
+    ve.pruneFuture(2, 10_000);
+    const veEvents = (ve as unknown as { events: { f: number; g: number; n?: number }[] }).events;
+    assert.deepEqual(
+      veEvents.map((e) => [e.f, e.g, e.n]),
+      [
+        [1000, 1, 60],
+        [20_000, 2, 64],
+      ],
+    );
+
+    const iv = new InlineVizManager();
+    iv.pushTraces([
+      { f: 1000, d: 4000, g: 1, n: 60, v: 1 },
+      { f: 20_000, d: 4000, g: 1, n: 72, v: 1 },
+      { f: 20_000, d: 4000, g: 2, n: 64, v: 1 },
+    ]);
+    iv.pruneFuture(2, 10_000);
+    const ivEvents = (iv as unknown as { events: { f: number; g: number; n?: number }[] }).events;
+    assert.deepEqual(
+      ivEvents.map((e) => [e.f, e.g, e.n]),
+      [
+        [1000, 1, 60],
+        [20_000, 2, 64],
+      ],
     );
   });
 });

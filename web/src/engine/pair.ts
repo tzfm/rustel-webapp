@@ -193,6 +193,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         break;
       }
       case "traces":
+      case "generation":
         if (slot === active) send(data);
         break;
       case "sampleRequests":

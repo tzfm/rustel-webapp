@@ -293,10 +293,13 @@ export function loadPrefs(): UserPrefs {
   try {
     const raw = localStorage.getItem(STORAGE_PREFS);
     const parsed = raw
-      ? (JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean; mobV1?: boolean })
+      ? (JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean; mobV2?: boolean })
       : null;
     const prefs = { ...DEFAULT_PREFS, ...parsed };
-    if (mob && !parsed?.mobV1) prefs.wordWrap = prefs.minimap = prefs.vizBackdrop = false;
+    if (mob && !parsed?.mobV2) {
+      prefs.wordWrap = prefs.minimap = prefs.vizBackdrop = false;
+      prefs.autoEvaluate = true;
+    }
     if (!parsed) return prefs;
     if (parsed.evalAnim === undefined && parsed.evalFlash === false) prefs.evalAnim = "off";
     if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
@@ -320,7 +323,7 @@ export function loadPrefs(): UserPrefs {
 
 export function savePrefs(prefs: UserPrefs): void {
   try {
-    localStorage.setItem(STORAGE_PREFS, JSON.stringify({ ...prefs, mobV1: true }));
+    localStorage.setItem(STORAGE_PREFS, JSON.stringify({ ...prefs, mobV2: true }));
   } catch {
     // Ignore storage errors.
   }

@@ -151,23 +151,14 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   };
 
   // Safe Hydra visual chain stubs (app-side WebGL2 HydraEngine parses and renders the chain).
-  const hydraChain: Record<string, unknown> = Object.create(null);
+  const hydraChain: Record<string, unknown> = new Proxy(Object.freeze(Object.create(null)), {
+    get: (_, k) => (typeof k === "symbol" || k === "then" ? undefined : hydraSelf),
+  });
   const hydraSelf = () => hydraChain;
-  for (const m of "kaleid rotate scale color colorama contrast saturate invert pixelate posterize repeat scrollX scrollY modulate modulateKaleid modulateRotate modulateScale blend add mult diff layer mask luma thresh out".split(
-    " ",
-  )) {
-    hydraChain[m] = hydraSelf;
-  }
-  Object.freeze(hydraChain);
   const noop = () => undefined;
-  const hydraAudio = Object.freeze({
-    fft: Object.freeze([0, 0, 0, 0]),
-    setBins: noop,
-    setSmooth: noop,
-    setCutoff: noop,
-    setScale: noop,
-    show: noop,
-    hide: noop,
+  const fft = Object.freeze([0, 0, 0, 0]);
+  const hydraAudio = new Proxy(Object.freeze({ fft }), {
+    get: (_, k) => (k === "fft" ? fft : typeof k === "symbol" || k === "then" ? undefined : noop),
   });
   scope.initHydra = () => {
     hydraActive = true;

@@ -174,10 +174,17 @@ async function runMobileProfile(
       const splitBtnsVisible = [
         ...document.querySelectorAll<HTMLElement>('.pane-act-split, [data-rail="split"]'),
       ].filter((el) => el.getBoundingClientRect().width > 0).length;
+      const autoBtn = document.querySelector<HTMLButtonElement>('[data-mb="auto"]');
       const wrapBtn = document.querySelector<HTMLButtonElement>('[data-mb="wrap"]');
       const fmtBtn = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      const autoRect = autoBtn?.getBoundingClientRect();
       const wrapRect = wrapBtn?.getBoundingClientRect();
       const fmtRect = fmtBtn?.getBoundingClientRect();
+      const mobTransportCount = document.querySelectorAll(
+        '#mobile-bar [data-mb="play"], #mobile-bar [data-mb="stop"], #mobile-bar [data-mb="rewind"]',
+      ).length;
+      const htmlCs = getComputedStyle(document.documentElement);
+      const bodyCs = getComputedStyle(document.body);
       const masterH = Math.round(
         document.getElementById("master-canvas")?.getBoundingClientRect().height ?? 0,
       );
@@ -202,6 +209,12 @@ async function runMobileProfile(
         splitBtnsVisible,
         minimapOn: edRoot?.classList.contains("ed-has-minimap") ?? false,
         wordWrapOn: edRoot?.classList.contains("ed-wrap") ?? false,
+        autoBtnVis: Boolean(
+          autoRect &&
+            autoRect.width >= 30 &&
+            autoRect.right <= vw + 1 &&
+            autoBtn?.getAttribute("aria-pressed") === "true",
+        ),
         wrapBtnVis: Boolean(
           wrapRect &&
             wrapRect.width >= 30 &&
@@ -209,6 +222,11 @@ async function runMobileProfile(
             wrapBtn?.getAttribute("aria-pressed") === "false",
         ),
         fmtBtnVis: Boolean(fmtRect && fmtRect.width >= 30 && fmtRect.right <= vw + 1),
+        mobTransportCount,
+        noPullRefresh:
+          htmlCs.overscrollBehaviorY === "none" &&
+          bodyCs.overscrollBehaviorY === "none" &&
+          htmlCs.overflowY === "hidden",
         masterH,
         chipMinH,
       };
@@ -218,13 +236,22 @@ async function runMobileProfile(
     check("zero inline [style] attributes", boot.inlineStyles === 0, `count=${boot.inlineStyles}`);
     check("touch editor mode active (>=16px font)", boot.touchMode && boot.fontSize >= 16);
     check(
-      "mobile defaults hide minimap & word wrap and expose visible wrap/fmt buttons",
-      !boot.minimapOn && !boot.wordWrapOn && boot.wrapBtnVis && boot.fmtBtnVis,
+      "mobile defaults hide minimap & wrap, lock pull-to-refresh, and expose auto/wrap/fmt without duplicate transport",
+      !boot.minimapOn &&
+        !boot.wordWrapOn &&
+        boot.autoBtnVis &&
+        boot.wrapBtnVis &&
+        boot.fmtBtnVis &&
+        boot.mobTransportCount === 0 &&
+        boot.noPullRefresh,
       JSON.stringify({
         minimapOn: boot.minimapOn,
         wordWrapOn: boot.wordWrapOn,
+        autoBtnVis: boot.autoBtnVis,
         wrapBtnVis: boot.wrapBtnVis,
         fmtBtnVis: boot.fmtBtnVis,
+        mobTransportCount: boot.mobTransportCount,
+        noPullRefresh: boot.noPullRefresh,
       }),
     );
     if (boot.vw <= 640 || boot.vh <= 480) {
@@ -478,7 +505,47 @@ async function runMobileProfile(
     await tapCenter(page, page.locator('[data-rail="mixer"]'));
     await page.waitForTimeout(150);
 
-    // 5. Unwrapped horizontal scroll + wrap toggle + fmt autoformat button + undo + no dirty flicker
+    // 5. Auto-eval toggle + mobile Return auto-indent + fmt autoformat button + undo + unwrapped/wrapped alignment
+    await tapCenter(page, page.locator('[data-mb="auto"]'));
+    await page.waitForTimeout(100);
+    const autoOff = await page.evaluate(() =>
+      document.querySelector('[data-mb="auto"]')?.getAttribute("aria-pressed"),
+    );
+    await tapCenter(page, page.locator('[data-mb="auto"]'));
+    await page.waitForTimeout(100);
+    const autoOn = await page.evaluate(() =>
+      document.querySelector('[data-mb="auto"]')?.getAttribute("aria-pressed"),
+    );
+    check(
+      "mobile auto-eval button toggles cleanly and stays ON by default",
+      autoOff === "false" && autoOn === "true",
+      JSON.stringify({ autoOff, autoOn }),
+    );
+
+    await setEditorText(page, 'note("c3")\n  .lpf(800)');
+    await page.waitForTimeout(100);
+    const autoIndentVal = await page.evaluate(() => {
+      const ta = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (!ta) return "";
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      ta.dispatchEvent(
+        new InputEvent("beforeinput", {
+          inputType: "insertLineBreak",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      return ta.value;
+    });
+    check(
+      "mobile Return preserves previous line indentation via beforeinput",
+      autoIndentVal === 'note("c3")\n  .lpf(800)\n  ',
+      JSON.stringify(autoIndentVal),
+    );
+
     const chainScore = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth").lpf(800).gain(0.0001)';
     await setEditorText(page, chainScore);
     await page.waitForTimeout(150);
@@ -604,7 +671,7 @@ async function runMobileProfile(
       check("tapping autocomplete inserts item", afterAc !== 'note("c3").pian', afterAc);
     }
 
-    // 6b. Mobile bar `ac` triggers autocomplete on blank lines and `find` opens search bar cleanly
+    // 6b. Mobile bar `ac` triggers autocomplete on blank lines and Edit -> Find opens search bar cleanly
     await setEditorText(page, "\n");
     await page.waitForTimeout(100);
     await tapCenter(page, page.locator('[data-mb="ac"]'));
@@ -625,7 +692,9 @@ async function runMobileProfile(
       JSON.stringify(mbAc),
     );
     await page.keyboard.press("Escape");
-    await tapCenter(page, page.locator('[data-mb="find"]'));
+    await tapCenter(page, page.locator('.menu-trigger[data-m="1"]'));
+    await page.waitForTimeout(180);
+    await tapCenter(page, page.locator('.menu-item:has-text("Find")').first());
     await page.waitForTimeout(200);
     const mbFind = await page.evaluate(() => {
       const bar = document.getElementById("find-bar");
@@ -647,7 +716,7 @@ async function runMobileProfile(
       };
     });
     check(
-      "mobile bar find button opens search bar within viewport with >=28px buttons",
+      "Edit -> Find opens search bar within viewport with >=28px buttons",
       Boolean(mbFind?.fits && mbFind.minBtn >= 28),
       JSON.stringify(mbFind),
     );
@@ -983,74 +1052,91 @@ async function runMobileProfile(
     await page.keyboard.press("Escape");
     await page.waitForTimeout(150);
 
-    // Test mobile Rewind Update button (⟲) resets playback cleanly
-    await tapCenter(page, page.locator('#mobile-bar [data-mb="rewind"]'));
+    // Test header Rewind Update button (⟲) resets playback cleanly
+    await tapCenter(page, page.locator("#rewind"));
     await page.waitForTimeout(350);
     const afterRewind = await page.evaluate(() => ({
       playText: document.getElementById("play-tag")?.textContent?.trim(),
       err: document.getElementById("error")?.textContent?.trim() ?? "",
     }));
     check(
-      "mobile rewind button restarts playback with zero error",
+      "header rewind button restarts playback with zero error",
       afterRewind.playText === "▶ eval" && afterRewind.err === "",
       JSON.stringify(afterRewind),
     );
 
-    // 8b. Multi-slider score stays a single compact horizontal strip (<=44px) with touch-action:none & log frequency travel
+    // 8b. Multi-slider score renders inline sliders IN the code (0px top #sliders row!), draggable with log travel
     await setEditorText(
       page,
-      'setcps(0.5)\nnote("c3 eb3 g3 bb3").s("sawtooth").lpf(slider(900, 120, 6000, 10)).lpq(slider(4, 0.5, 18, 0.1)).fm(slider(1.5, 0, 10, 0.1)).gain(slider(0.0001, 0, 0.5, 0.01))',
+      'setcps(0.5)\nnote("c3 eb3 g3 bb3")\n  .s("sawtooth")\n  .lpf(slider(900, 120, 6000, 10))\n  .lpq(slider(4, 0.5, 18, 0.1))\n  .fm(slider(1.5, 0, 10, 0.1))\n  .gain(slider(0.0001, 0, 0.5, 0.01))',
     );
     await page.waitForTimeout(120);
-    await tapCenter(page, page.locator('#mobile-bar [data-mb="play"]'));
-    await page.waitForTimeout(500);
+    await tapCenter(page, page.locator("#play"));
+    await page.waitForTimeout(550);
     const slidersCheck = await page.evaluate(() => {
       const bar = document.getElementById("sliders");
       const br = bar?.getBoundingClientRect();
-      const ranges = [
-        ...document.querySelectorAll<HTMLInputElement>('.sliders-bar input[type="range"]'),
-      ];
-      const lpf = ranges[0];
-      let afterVal = "";
-      if (lpf) {
-        lpf.value = "500";
-        lpf.dispatchEvent(new Event("input", { bubbles: true }));
-        afterVal = lpf.nextElementSibling?.textContent?.trim() ?? "";
+      const root = document.getElementById("editor")?.shadowRoot;
+      const slots = [...(root?.querySelectorAll<HTMLElement>(".ed-inline-slot") ?? [])];
+      const lpfSlot = slots[0];
+      let afterCode = "";
+      let lpfVal = 0;
+      if (lpfSlot) {
+        const sr = lpfSlot.getBoundingClientRect();
+        // Simulate horizontal touch scrub to 50% of the inline log-frequency slider rail
+        const midX = sr.left + sr.width * 0.5;
+        const midY = sr.top + sr.height * 0.5;
+        lpfSlot.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            pointerId: 1,
+            pointerType: "touch",
+            clientX: midX,
+            clientY: midY,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        lpfSlot.dispatchEvent(
+          new PointerEvent("pointerup", {
+            pointerId: 1,
+            pointerType: "touch",
+            clientX: midX,
+            clientY: midY,
+            bubbles: true,
+          }),
+        );
+        afterCode = root?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "";
+        const m = /\.lpf\(slider\(([\d.]+),/.exec(afterCode);
+        lpfVal = m ? Number(m[1]) : 0;
       }
       const doc = document.documentElement;
       return {
-        hidden: bar?.hidden ?? true,
+        barHidden: bar?.hidden ?? true,
         barH: Math.round(br?.height ?? 0),
-        count: ranges.length,
-        minRangeH:
-          ranges.length > 0
-            ? Math.min(...ranges.map((el) => Math.round(el.getBoundingClientRect().height)))
-            : 0,
-        allTouchNone: ranges.every((el) => getComputedStyle(el).touchAction === "none"),
-        lpfLog: lpf?.dataset.log === "1",
-        afterVal,
+        inlineCount: slots.length,
+        allTouchNone: slots.every((el) => getComputedStyle(el).touchAction === "none"),
+        allAboveInput: slots.every((el) => Number(getComputedStyle(el).zIndex) >= 5),
+        lpfVal,
         overflowX: doc.scrollWidth > doc.clientWidth + 1,
         err: document.getElementById("error")?.textContent?.trim() ?? "",
       };
     });
     check(
-      "4-slider bar stays compact single row (<=44px), touch-action:none, log frequency travel",
-      !slidersCheck.hidden &&
-        slidersCheck.count === 4 &&
-        slidersCheck.barH >= 30 &&
-        slidersCheck.barH <= 44 &&
-        slidersCheck.minRangeH >= 24 &&
+      "4-slider score renders inline sliders inside code (no extra #sliders row) with touch-action:none & log drag",
+      slidersCheck.barHidden &&
+        slidersCheck.barH === 0 &&
+        slidersCheck.inlineCount === 4 &&
         slidersCheck.allTouchNone &&
-        slidersCheck.lpfLog &&
-        Number(slidersCheck.afterVal) >= 800 &&
-        Number(slidersCheck.afterVal) <= 900 &&
+        slidersCheck.allAboveInput &&
+        slidersCheck.lpfVal >= 800 &&
+        slidersCheck.lpfVal <= 900 &&
         !slidersCheck.overflowX &&
         slidersCheck.err === "",
       JSON.stringify(slidersCheck),
     );
 
     // Stop playback
-    await tapCenter(page, page.locator('#mobile-bar [data-mb="stop"]'));
+    await tapCenter(page, page.locator("#stop"));
     await page.waitForTimeout(250);
 
     // 9. Virtual keyboard open state (html.is-kbd + reduced height, portrait phones)
@@ -1144,13 +1230,31 @@ async function runMobileProfile(
       const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
       const fontPx = ta ? Number.parseFloat(getComputedStyle(ta).fontSize) : 0;
       const bar = document.getElementById("embed-sliders");
-      const br = bar?.getBoundingClientRect();
-      const range = bar?.querySelector<HTMLInputElement>('input[type="range"]');
-      let afterVal = "";
-      if (range) {
-        range.value = "500";
-        range.dispatchEvent(new Event("input", { bubbles: true }));
-        afterVal = range.nextElementSibling?.textContent?.trim() ?? "";
+      const slot = root?.querySelector<HTMLElement>(".ed-inline-slot");
+      let lpfVal = 0;
+      if (slot) {
+        const sr = slot.getBoundingClientRect();
+        slot.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            pointerId: 1,
+            pointerType: "touch",
+            clientX: sr.left + sr.width * 0.5,
+            clientY: sr.top + sr.height * 0.5,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        slot.dispatchEvent(
+          new PointerEvent("pointerup", {
+            pointerId: 1,
+            pointerType: "touch",
+            clientX: sr.left + sr.width * 0.5,
+            clientY: sr.top + sr.height * 0.5,
+            bubbles: true,
+          }),
+        );
+        const m = /\.lpf\(slider\(([\d.]+),/.exec(ta?.value ?? "");
+        lpfVal = m ? Number(m[1]) : 0;
       }
       const vizWrap = document.getElementById("embed-touch-viz");
       const cv = vizWrap?.querySelector<HTMLCanvasElement>(".embed-touch-cv");
@@ -1161,26 +1265,26 @@ async function runMobileProfile(
         overflowX: doc.scrollWidth > doc.clientWidth + 1,
         inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
         status: document.getElementById("embed-status-text")?.textContent?.trim() ?? "",
-        slidersVisible: Boolean(bar && !bar.hidden && br && br.height >= 30 && br.height <= 44),
-        lpfLog: range?.dataset.log === "1",
-        rangeTouchNone: range ? getComputedStyle(range).touchAction === "none" : false,
-        afterVal,
+        barHidden: bar?.hidden ?? true,
+        inlineSliderVisible: Boolean(slot && slot.getBoundingClientRect().width > 40),
+        slotTouchNone: slot ? getComputedStyle(slot).touchAction === "none" : false,
+        lpfVal,
         vizVisible: Boolean(
           vizWrap && !vizWrap.hidden && cv && cvr && cvr.height >= 56 && cv.width > 0,
         ),
       };
     });
     check(
-      "/embed.html on touch renders >=16px anti-zoom editor, log touch slider, and _scope() strip",
+      "/embed.html on touch renders >=16px anti-zoom editor, inline code slider, and _scope() strip",
       embedRes.fontPx >= 16 &&
         !embedRes.overflowX &&
         embedRes.inlineStyles === 0 &&
         embedRes.status === "playing" &&
-        embedRes.slidersVisible &&
-        embedRes.lpfLog &&
-        embedRes.rangeTouchNone &&
-        Number(embedRes.afterVal) >= 850 &&
-        Number(embedRes.afterVal) <= 950 &&
+        embedRes.barHidden &&
+        embedRes.inlineSliderVisible &&
+        embedRes.slotTouchNone &&
+        embedRes.lpfVal >= 850 &&
+        embedRes.lpfVal <= 950 &&
         embedRes.vizVisible,
       JSON.stringify(embedRes),
     );

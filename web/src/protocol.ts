@@ -208,6 +208,8 @@ export type FromFrame =
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | { type: "audioGesture"; state: string; tapped?: boolean }
+  | { type: "frameReady" }
+  | { type: "generation"; generation: number; frame: number }
   | Recovered
   | { type: "fatal"; error: string }
   | Telemetry;

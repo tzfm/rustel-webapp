@@ -429,8 +429,8 @@ export class InlineSliderManager {
     const ctx = slot.ctx;
     if (ctx === null) return;
     const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    const w = 86;
-    const h = 15;
+    const w = Math.max(40, Math.round(slot.wrap.clientWidth) || 86);
+    const h = Math.max(12, Math.round(slot.wrap.clientHeight) || 15);
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
     if (slot.canvas.width !== pw || slot.canvas.height !== ph) {
@@ -548,9 +548,10 @@ export class InlineSliderManager {
     });
     wrap.addEventListener("mousedown", (e) => e.stopPropagation());
     wrap.addEventListener("click", (e) => e.stopPropagation());
+    wrap.addEventListener("touchstart", (e) => e.stopPropagation(), { passive: true });
 
     wrap.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       const idx = this.entryIndexById(slot.id);
@@ -567,7 +568,7 @@ export class InlineSliderManager {
       try {
         wrap.setPointerCapture(e.pointerId);
       } catch {}
-      wrap.focus({ preventScroll: true });
+      if (e.pointerType !== "touch") wrap.focus({ preventScroll: true });
       const ratio = wasFine
         ? fineAnchorRatio
         : Math.max(0, Math.min(1, (e.clientX - trackLeft) / trackW));
@@ -650,6 +651,12 @@ export class InlineSliderManager {
 
     this.domSlots.set(entry.id, slot);
     this.paintSlot(entry);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        const idx = this.entryIndexById(slot.id);
+        if (idx >= 0) this.paintSlot(this.entries[idx]);
+      });
+    }
     return slot;
   }
 
@@ -672,7 +679,7 @@ export class InlineSliderManager {
     this.applyValue(idx, e.value + dir * step, fine, true);
   }
 
-  /** Renders fallback top-bar sliders (mobile / narrow screens when inline sliders are hidden). */
+  /** Keeps hidden fallback slider inputs synced (inline sliders render directly in code on all devices). */
   renderFallbackBar(
     slidersBar: HTMLElement,
     widgets: readonly WidgetInfo[],
@@ -680,11 +687,7 @@ export class InlineSliderManager {
   ): void {
     const sliders = widgets.filter((w) => w.widget_type === "slider");
     slidersBar.replaceChildren();
-    const touchOnly =
-      typeof matchMedia === "function" &&
-      (matchMedia("(pointer: coarse)").matches ||
-        (navigator.maxTouchPoints > 0 && matchMedia("(hover: none)").matches));
-    slidersBar.hidden = sliders.length === 0 || (!touchOnly && window.innerWidth > 720);
+    slidersBar.hidden = true;
     for (const w of sliders) {
       const min = w.min ?? 0;
       const max = w.max ?? 1;
@@ -747,7 +750,7 @@ export class InlineSliderManager {
       out.push({
         id: e.id,
         offset: e.callFrom,
-        endOffset: e.from,
+        endOffset: Math.min(e.from, e.callFrom + 7),
         deleteEndOffset: e.callTo,
         el: slot.wrap,
         widthPx: INLINE_SLIDER_WIDTH,

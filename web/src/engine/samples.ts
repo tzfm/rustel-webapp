@@ -139,14 +139,7 @@ export function isAllowedSampleUrl(raw: string): boolean {
   }
   if (url.protocol !== "https:" || url.username || url.password) return false;
   const host = url.hostname.toLowerCase().replace(/\.+$/, "");
-  return (
-    host !== "localhost" &&
-    !host.endsWith(".localhost") &&
-    !host.endsWith(".local") &&
-    !host.startsWith("[") &&
-    !/^\d+\.\d+\.\d+\.\d+$/.test(host) &&
-    host.includes(".")
-  );
+  return host.includes(".") && !/^(localhost|\d+(\.\d+){3})$|^\[|\.local(host)?$/.test(host);
 }
 
 async function fetchCapped(url: string, maxBytes: number): Promise<Uint8Array> {
@@ -440,54 +433,42 @@ export class SampleManager {
       if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1), outBatch);
     };
 
-    const ensureDefaults = (): Promise<void> => {
-      if (defaultsPromise === null) {
-        defaultsPromise = Promise.all(DEFAULT_PACKS.map(fetchManifest)).then((maps) => {
-          const merged = new Map<string, number>();
-          maps.forEach((m, i) => {
-            ingestFetched(DEFAULT_PACKS[i], m, merged);
-          });
-          emitVariantsBatch(merged);
-          if (fetchedManifests.size === 0) defaultsPromise = null;
+    const ensureDefaults = (): Promise<void> =>
+      (defaultsPromise ??= Promise.all(DEFAULT_PACKS.map(fetchManifest)).then((maps) => {
+        const merged = new Map<string, number>();
+        maps.forEach((m, i) => {
+          ingestFetched(DEFAULT_PACKS[i], m, merged);
         });
-      }
-      return defaultsPromise;
-    };
+        emitVariantsBatch(merged);
+        if (fetchedManifests.size === 0) defaultsPromise = null;
+      }));
 
-    const ensureGmFonts = (): Promise<void> => {
-      if (gmFontsPromise === null) {
-        gmFontsPromise = (async () => {
-          try {
-            const response = await fetch(new URL("gm-fonts.json", import.meta.url));
-            if (!response.ok) throw 0;
-            const json = (await response.json()) as {
-              base?: string;
-              fonts?: Record<string, string[]>;
-            };
-            if (typeof json.base !== "string" || !isAllowedSampleUrl(json.base)) throw 0;
-            gmBase = json.base.replace(/\/+$/, "");
-            const batch: [string, number][] = [];
-            for (const [name, files] of Object.entries(json.fonts ?? {})) {
-              if (Array.isArray(files) && files.length > 0) {
-                gmFonts.set(name, files);
-                batch.push([name, files.length]);
-              }
+    const ensureGmFonts = (): Promise<void> =>
+      (gmFontsPromise ??= (async () => {
+        try {
+          const response = await fetch(new URL("gm-fonts.json", import.meta.url));
+          if (!response.ok) throw 0;
+          const json = (await response.json()) as {
+            base?: string;
+            fonts?: Record<string, string[]>;
+          };
+          if (typeof json.base !== "string" || !isAllowedSampleUrl(json.base)) throw 0;
+          gmBase = json.base.replace(/\/+$/, "");
+          const batch: [string, number][] = [];
+          for (const [name, files] of Object.entries(json.fonts ?? {})) {
+            if (Array.isArray(files) && files.length > 0) {
+              gmFonts.set(name, files);
+              batch.push([name, files.length]);
             }
-            emitVariantsBatch(batch);
-          } catch {
-            gmFontsPromise = null;
           }
-        })();
-      }
-      return gmFontsPromise;
-    };
+          emitVariantsBatch(batch);
+        } catch {
+          gmFontsPromise = null;
+        }
+      })());
 
-    const allocateSlotId = (): number | null => {
-      const reused = freeSlotIds.pop();
-      if (reused !== undefined) return reused;
-      if (nextSlotId > MAX_SLOT_ID) return null;
-      return nextSlotId++;
-    };
+    const allocateSlotId = (): number | null =>
+      freeSlotIds.pop() ?? (nextSlotId > MAX_SLOT_ID ? null : nextSlotId++);
 
     const releaseSlotIds = (ids: readonly number[]): void => {
       for (const id of ids) {
@@ -691,31 +672,28 @@ export class SampleManager {
       const decodedZones = await Promise.all(
         rawZones.map(async (z): Promise<StagedZone | null> => {
           if (!fin(z.originalPitch) || !fin(z.keyRangeLow) || !fin(z.keyRangeHigh)) return null;
-          const coarse = num(z.coarseTune);
-          const fine = num(z.fineTune);
           const zoneRate = Math.max(1, num(z.sampleRate, 44_100));
           const loopStartRaw = num(z.loopStart);
           const loopEndRaw = num(z.loopEnd);
-          let pcm: Float32Array;
-          let channels = 1;
-          let sampleRate = zoneRate;
-          let durationSecs = 0;
-          const rawStr =
-            typeof z.file === "string" ? z.file : typeof z.sample === "string" ? z.sample : null;
+          const isFile = typeof z.file === "string";
+          const rawStr = isFile
+            ? (z.file as string)
+            : typeof z.sample === "string"
+              ? z.sample
+              : null;
           if (rawStr === null) return null;
+          let d: { pcm: Float32Array; channels: number; sampleRate: number; durationSecs: number };
           try {
             const b = decodeBase64Bytes(rawStr);
-            if (typeof z.file === "string") {
-              ({ pcm, channels, sampleRate, durationSecs } = await decodeOne(
-                b.buffer as ArrayBuffer,
-              ));
+            if (isFile) {
+              d = await decodeOne(b.buffer as ArrayBuffer);
             } else {
               const frames = b.byteLength >> 1;
+              if (frames * 4 > MAX_SINGLE_BYTES) return null;
               const i16 = new Int16Array(b.buffer, b.byteOffset, frames);
-              pcm = new Float32Array(frames);
+              const pcm = new Float32Array(frames);
               for (let f = 0; f < frames; f += 1) pcm[f] = i16[f] * (1 / 32_768);
-              if (pcm.byteLength > MAX_SINGLE_BYTES) return null;
-              durationSecs = frames / sampleRate;
+              d = { pcm, channels: 1, sampleRate: zoneRate, durationSecs: frames / zoneRate };
             }
           } catch {
             return null;
@@ -724,14 +702,11 @@ export class SampleManager {
           return {
             keyLo: z.keyRangeLow,
             keyHi: z.keyRangeHigh,
-            baseDetune: z.originalPitch - 100 * coarse - fine,
-            durationSecs,
+            baseDetune: z.originalPitch - 100 * num(z.coarseTune) - num(z.fineTune),
             loopStart: hasLoop ? loopStartRaw / zoneRate : 0,
             loopEnd: hasLoop ? loopEndRaw / zoneRate : 0,
             hasLoop,
-            sampleRate,
-            channels,
-            pcm,
+            ...d,
           };
         }),
       );
@@ -882,11 +857,7 @@ export class SampleManager {
       variant: number,
       bytes: ArrayBuffer,
     ): Promise<void> => {
-      const clean =
-        sound
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9_-]/g, "") || "local";
+      const clean = sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local";
       const v = Math.max(0, variant | 0);
       const lk = `${clean}:${v}`;
       const raw = bytes.byteLength <= MAX_FETCH_BYTES >> 1 ? bytes.slice(0) : null;
@@ -898,8 +869,7 @@ export class SampleManager {
           localRaw.set(lk, raw);
         }
       }
-      const prevCount = localNames.get(clean) ?? 0;
-      if (v + 1 > prevCount) localNames.set(clean, v + 1);
+      localNames.set(clean, Math.max(localNames.get(clean) ?? 0, v + 1));
     };
 
     this.clearAll = (): void => {

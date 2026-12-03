@@ -109,6 +109,7 @@ export interface WorkstationHost {
   onOpenSettings(): void;
   onAction?(id: string): void;
   getWordWrap?(): boolean;
+  getAutoEval?(): boolean;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
   mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
   getVisualsTabLabel?(tabId: string): string;
@@ -123,8 +124,7 @@ export class Workstation {
   private restoreSeq = 0;
   private restoring = false;
   private mobileDockHeight: number | null = null;
-  private mobilePlayBtn: HTMLButtonElement | null = null;
-  private mobileStopBtn: HTMLButtonElement | null = null;
+  private mobileAutoBtn: HTMLButtonElement | null = null;
   private mobileWrapBtn: HTMLButtonElement | null = null;
   readonly restored: Promise<void>;
 
@@ -532,7 +532,6 @@ export class Workstation {
       }
     });
     this.syncRailAndPresets();
-    this.syncMobileTransport();
   }
 
   syncScenes(): void {
@@ -575,7 +574,6 @@ export class Workstation {
       }
     }
     this.syncRailAndPresets();
-    this.syncMobileTransport();
   }
 
   openPanelAsTab(panelId: PanelTabId, splitDir: "row" | "col" = "row"): void {
@@ -654,12 +652,10 @@ export class Workstation {
     }
   }
 
-  private syncMobileTransport(): void {
-    if (this.mobilePlayBtn === null || this.mobileStopBtn === null) return;
-    const playing = this.host.isPlaying();
-    this.mobilePlayBtn.textContent = playing ? "▶ eval" : "▶ play";
-    this.mobilePlayBtn.classList.toggle("is-live", playing);
-    this.mobileStopBtn.disabled = !playing;
+  syncAutoEval(on: boolean): void {
+    if (this.mobileAutoBtn === null) return;
+    this.mobileAutoBtn.classList.toggle("is-on", on);
+    this.mobileAutoBtn.setAttribute("aria-pressed", String(on));
   }
 
   syncWordWrap(on: boolean): void {
@@ -712,49 +708,8 @@ export class Workstation {
       return btn;
     };
 
-    const transport = document.createElement("div");
-    transport.className = "mb-transport";
-    const playBtn = mkBtn("▶ play", "play", "mb-btn mb-play", "Play or evaluate score", () => {
-      if (this.host.onPlay) this.host.onPlay(false);
-      else document.getElementById("play")?.click();
-    });
-    const rewindBtn = mkBtn("⟲", "rewind", "mb-btn", "Rewind update (restart from cycle 0)", () => {
-      if (this.host.onPlay) this.host.onPlay(true);
-      else document.getElementById("rewind")?.click();
-    });
-    const stopBtn = mkBtn("■", "stop", "mb-btn mb-stop", "Stop playback", () => {
-      if (this.host.onStop) this.host.onStop();
-      else document.getElementById("stop")?.click();
-    });
-    stopBtn.disabled = !this.host.isPlaying();
-    this.mobilePlayBtn = playBtn;
-    this.mobileStopBtn = stopBtn;
-    transport.append(playBtn, rewindBtn, stopBtn);
-
     const strip = document.createElement("div");
     strip.className = "mb-strip";
-
-    const copyToClip = async (payload: string): Promise<boolean> => {
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(payload);
-          return true;
-        }
-      } catch {}
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = payload;
-        ta.className = "sr-only";
-        ta.setAttribute("readonly", "");
-        document.body.append(ta);
-        ta.select();
-        const ok = document.execCommand("copy");
-        ta.remove();
-        return ok;
-      } catch {
-        return false;
-      }
-    };
 
     const addSep = () => {
       const sep = document.createElement("span");
@@ -763,6 +718,12 @@ export class Workstation {
       strip.append(sep);
     };
 
+    const autoBtn = mkBtn("auto", "auto", "mb-btn", "Toggle auto-evaluate while typing", () => {
+      this.host.onAction?.("opt:autoeval");
+    });
+    this.mobileAutoBtn = autoBtn;
+    this.syncAutoEval(this.host.getAutoEval?.() ?? true);
+
     const wrapBtn = mkBtn("wrap", "wrap", "mb-btn", "Toggle word wrap", () => {
       this.host.onAction?.("view:wordwrap");
     });
@@ -770,59 +731,16 @@ export class Workstation {
     this.syncWordWrap(this.host.getWordWrap?.() ?? false);
 
     strip.append(
+      autoBtn,
+      wrapBtn,
+      mkBtn("fmt", "fmt", "mb-btn", "Autoformat score chains", () => {
+        this.formatActive();
+      }),
       mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
         const ed = this.host.getEditor?.();
         if (!ed) return;
         ed.focus();
         ed.openAutocomplete();
-      }),
-      wrapBtn,
-      mkBtn("fmt", "fmt", "mb-btn", "Autoformat score chains", () => {
-        this.formatActive();
-      }),
-      mkBtn("find", "find", "mb-btn", "Find in score", () => {
-        this.host.onAction?.("edit:find");
-      }),
-      mkBtn("paste", "paste", "mb-btn", "Paste from clipboard", () => {
-        const ed = this.host.getEditor?.();
-        if (!ed) return;
-        if (navigator.clipboard?.readText) {
-          navigator.clipboard
-            .readText()
-            .then((txt) => {
-              if (txt) {
-                ed.insertSnippet(txt);
-                this.host.onToast?.("Pasted");
-              } else {
-                this.host.onToast?.("Clipboard is empty");
-              }
-            })
-            .catch(() => {
-              ed.focus();
-              this.host.onToast?.("Tap & hold editor to paste");
-            });
-        } else {
-          ed.focus();
-          this.host.onToast?.("Tap & hold editor to paste");
-        }
-      }),
-      mkBtn("copy", "copy", "mb-btn", "Copy selection or score", () => {
-        const ed = this.host.getEditor?.();
-        if (!ed) return;
-        const [a, b] = ed.selection?.() ?? [0, 0];
-        const hasSel = b > a;
-        const payload = hasSel ? ed.text().slice(a, b) : ed.text();
-        void copyToClip(payload).then((ok) => {
-          this.host.onToast?.(
-            ok ? (hasSel ? "Copied selection" : "Copied score") : "Tap & hold editor to copy",
-          );
-        });
-      }),
-      mkBtn("all", "all", "mb-btn", "Select all", () => {
-        const ed = this.host.getEditor?.();
-        if (!ed) return;
-        ed.focus();
-        ed.selectRange(0, ed.text().length);
       }),
       mkBtn("↺", "undo", "mb-btn mb-ico", "Undo", () => {
         const ed = this.host.getEditor?.();
@@ -832,11 +750,6 @@ export class Workstation {
       mkBtn("↻", "redo", "mb-btn mb-ico", "Redo", () => {
         const ed = this.host.getEditor?.();
         ed?.redo();
-        ed?.focus();
-      }),
-      mkBtn("//", "comment", "mb-btn", "Toggle line comment", () => {
-        const ed = this.host.getEditor?.();
-        ed?.toggleComment();
         ed?.focus();
       }),
     );
@@ -849,10 +762,6 @@ export class Workstation {
       ["()", "paren", "()", 1, "Insert parentheses"],
       ["[]", "brack", "[]", 1, "Insert brackets"],
       ["<>", "angle", "<>", 1, "Insert angle brackets"],
-      [".", "dot", ".", 0, "Insert dot"],
-      [":", "colon", ":", 0, "Insert colon"],
-      ["*", "star", "*", 0, "Insert asterisk"],
-      ["/", "slash", "/", 0, "Insert slash"],
       ["⇥", "tab", "  ", 0, "Insert indent"],
     ];
     for (const [label, key, snippet, back, aria] of syms) {
@@ -867,11 +776,80 @@ export class Workstation {
       this.host.getEditor?.()?.blur?.();
     });
 
-    bar.append(transport, strip, doneBtn);
+    bar.append(strip, doneBtn);
     const footer = document.getElementById("studio-footer");
     if (footer !== null && footer.parentNode === app) footer.before(bar);
     else app.append(bar);
-    this.syncMobileTransport();
+
+    // Block iOS Chrome/Brave/Safari pull-to-refresh and viewport rubber-band jiggling while keeping
+    // inner vertical & horizontal scrollers silky-smooth.
+    if (
+      typeof window !== "undefined" &&
+      typeof matchMedia === "function" &&
+      matchMedia("(pointer: coarse)").matches
+    ) {
+      let startX = 0;
+      let startY = 0;
+      let vScroller: HTMLElement | null = null;
+      let skipGuard = false;
+      document.addEventListener(
+        "touchstart",
+        (e) => {
+          if (e.touches.length !== 1) {
+            skipGuard = true;
+            return;
+          }
+          startX = e.touches[0].clientX;
+          startY = e.touches[0].clientY;
+          vScroller = null;
+          skipGuard = false;
+          for (const node of e.composedPath()) {
+            if (!(node instanceof HTMLElement)) continue;
+            if (
+              node instanceof HTMLInputElement ||
+              node.classList.contains("ed-inline-slot") ||
+              node.classList.contains("splitter") ||
+              node.classList.contains("master-canvas") ||
+              node.classList.contains("aud-canvas")
+            ) {
+              skipGuard = true;
+              return;
+            }
+            if (node === document.body || node === document.documentElement) break;
+            if (node.scrollHeight > node.clientHeight + 1) {
+              const oy = getComputedStyle(node).overflowY;
+              if (oy === "auto" || oy === "scroll") {
+                vScroller = node;
+                return;
+              }
+            }
+          }
+        },
+        { passive: true },
+      );
+      document.addEventListener(
+        "touchmove",
+        (e) => {
+          if (skipGuard || e.touches.length !== 1 || !e.cancelable) return;
+          const dx = e.touches[0].clientX - startX;
+          const dy = e.touches[0].clientY - startY;
+          if (Math.abs(dy) < Math.abs(dx) || Math.abs(dy) < 2) return;
+          if (vScroller === null) {
+            e.preventDefault();
+            return;
+          }
+          if (dy > 0 && vScroller.scrollTop <= 0) {
+            e.preventDefault();
+          } else if (
+            dy < 0 &&
+            vScroller.scrollTop + vScroller.clientHeight >= vScroller.scrollHeight - 1
+          ) {
+            e.preventDefault();
+          }
+        },
+        { passive: false },
+      );
+    }
 
     // Keep the code editor + mobile action bar pinned above iOS/Android virtual keyboards.
     if (typeof window !== "undefined" && window.visualViewport) {

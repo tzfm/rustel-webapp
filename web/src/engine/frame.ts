@@ -96,15 +96,20 @@ const sReplays = new Map<string, Extract<ToWorker, { type: "setSlider" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
 
-const engineModP = compile("engine.wasm");
-const dspModP = compile("dsp.wasm");
-const transpilerModP = compile("transpiler.wasm");
-const modules = Promise.all([engineModP, dspModP, transpilerModP]);
-modules.catch(() => undefined);
+const WASMS = ["engine.wasm", "dsp.wasm", "transpiler.wasm"] as const;
+const modCache: Record<string, Promise<WebAssembly.Module> | undefined> = {};
 
-function compile(name: string): Promise<WebAssembly.Module> {
-  return WebAssembly.compileStreaming(fetch(engineUrl(name)));
+function getMod(name: string): Promise<WebAssembly.Module> {
+  if (modCache[name] === undefined) {
+    modCache[name] = WebAssembly.compileStreaming(fetch(engineUrl(name))).catch((err) => {
+      modCache[name] = undefined;
+      throw err;
+    });
+  }
+  return modCache[name];
 }
+
+for (const name of WASMS) void getMod(name).catch(() => {});
 
 function send(message: FromFrame, transfer?: Transferable[]): void {
   if (parent === window) return;
@@ -143,11 +148,14 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   }
   // Load worklet script in parallel with Wasm streaming compilation and active Worker startup.
   const workletAdded = context.audioWorklet.addModule(engineUrl(`worklet.js?${BOOT_NONCE}`));
-  const [engine, transpiler] = await Promise.all([engineModP, transpilerModP]);
+  const [engine, transpiler] = await Promise.all([
+    getMod("engine.wasm"),
+    getMod("transpiler.wasm"),
+  ]);
 
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
-  const commitWaiters = new Map<number, ((ok: boolean) => void)[]>();
+  const commitWaiters = new Map<number, (ok: boolean) => void>();
 
   const bcast = (msg: ToWorker) => pairRef?.broadcast(msg);
   const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
@@ -156,18 +164,15 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     decode: (bytes) => context.decodeAudioData(bytes),
     installToWorklet(id, sampleRate, channels, pcm, chunkSize) {
       if (nodeRef === undefined) return Promise.resolve(false);
+      commitWaiters.get(id)?.(false);
       const ack = new Promise<boolean>((resolve) => {
-        const list = commitWaiters.get(id) ?? [];
         const finish = (ok: boolean) => {
           clearTimeout(timer);
-          const idx = list.indexOf(finish);
-          if (idx >= 0) list.splice(idx, 1);
-          if (list.length === 0) commitWaiters.delete(id);
+          if (commitWaiters.get(id) === finish) commitWaiters.delete(id);
           resolve(ok);
         };
         const timer = setTimeout(() => finish(false), 3000);
-        list.push(finish);
-        commitWaiters.set(id, list);
+        commitWaiters.set(id, finish);
       });
       postW({ type: "sample-begin", id, sampleRate, channels, totalSamples: pcm.length });
       const direct =
@@ -219,7 +224,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
         lReplays.forEach(postToOne);
       },
     }),
-    dspModP,
+    getMod("dsp.wasm"),
     workletAdded,
   ]);
   pairRef = pair;
@@ -241,9 +246,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   };
   node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
     const data = event.data;
-    if (data?.type === "sample-committed") {
-      commitWaiters.get(data.id)?.[0]?.(data.ok);
-    }
+    if (data?.type === "sample-committed") commitWaiters.get(data.id)?.(data.ok);
   });
   node.port.start();
   const verdict = next<Extract<FromWorklet, { type: "canonical" }>>(node.port, "canonical");
@@ -280,15 +283,20 @@ function kickSilentBuffer(context: AudioContext): void {
   } catch {}
 }
 
+let pendingTap: ReturnType<typeof setTimeout> | undefined;
+
+const emitAudio = (state: AudioContextState, tapped?: boolean): void => {
+  if (tapped) send({ type: "audioGesture", state, tapped });
+  else if (pendingTap === undefined) send({ type: "audioGesture", state });
+};
+
 function start(): { context: AudioContext; ready: Promise<void> } {
-  if (startedCtx === undefined || startedReady === undefined) {
+  if (!startedCtx || !startedReady || startedCtx.state === "closed") {
     halted = false;
     setPlaybackSession();
     const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     const context = new AudioContext({ latencyHint: "interactive" });
-    context.addEventListener("statechange", () => {
-      send({ type: "audioGesture", state: context.state });
-    });
+    context.addEventListener("statechange", () => emitAudio(context.state));
     const p = bringUp(context, first);
     p.catch((error) => {
       startedCtx = startedReady = undefined;
@@ -307,7 +315,7 @@ function start(): { context: AudioContext; ready: Promise<void> } {
 function wakeAudio(context: AudioContext): void {
   setPlaybackSession();
   void context.resume().then(
-    () => send({ type: "audioGesture", state: context.state }),
+    () => emitAudio(context.state),
     () => undefined,
   );
   kickSilentBuffer(context);
@@ -316,26 +324,21 @@ function wakeAudio(context: AudioContext): void {
 // Direct synchronous user-gesture unlock inside the cross-origin engine frame (required by iOS Safari).
 function unlockFromGesture(notifyTap: boolean): void {
   const { context } = start();
+  clearTimeout(pendingTap);
+  pendingTap = notifyTap
+    ? undefined
+    : setTimeout(() => {
+        pendingTap = undefined;
+        emitAudio(context.state, true);
+      }, 140);
   wakeAudio(context);
-  if (notifyTap) {
-    send({ type: "audioGesture", state: context.state, tapped: true });
-  }
+  if (notifyTap) emitAudio(context.state, true);
 }
 
 const unlockBtn = document.getElementById("unlock");
 if (unlockBtn !== null) {
-  unlockBtn.addEventListener(
-    "touchend",
-    () => {
-      // Never preventDefault() or trigger score playback on touchend: WebKit requires
-      // the follow-up trusted `click` event for cross-origin WebAudio activation on iOS.
-      unlockFromGesture(false);
-    },
-    { passive: true },
-  );
-  unlockBtn.addEventListener("click", () => {
-    unlockFromGesture(true);
-  });
+  unlockBtn.addEventListener("touchend", () => unlockFromGesture(false), { passive: true });
+  unlockBtn.addEventListener("click", () => unlockFromGesture(true));
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -364,7 +367,7 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
   if (startedReady !== undefined && !ready) {
     await startedReady.catch(() => undefined);
   }
-  const [engineModule, dspModule, transpilerModule] = await modules;
+  const [engineModule, dspModule, transpilerModule] = await Promise.all(WASMS.map(getMod));
   let scalesJson = getLoadedScalesJson();
   if (scalesJson === null && scoreNeedsNamedScales(text)) {
     scalesJson = await loadScalesJson().catch(() => null);
@@ -439,22 +442,6 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
   }
 }
 
-function applySlider(sliderId: string, value: number, id: number): void {
-  const safeVal = Number.isFinite(value) ? value : 0;
-  const msg: Extract<ToWorker, { type: "setSlider" }> = {
-    type: "setSlider",
-    sliderId,
-    value: safeVal,
-  };
-  sReplays.set(sliderId, msg);
-  const binding = sSliders[sliderId];
-  if (binding !== undefined) {
-    liveControlPush(sBridge, binding[0], binding[1], safeVal);
-  }
-  sPair.broadcast(msg);
-  send({ type: "done", id, generation: controlGeneration(sBridge) });
-}
-
 function fastHandle(message: ToFrame): boolean {
   switch (message.type) {
     case "audition":
@@ -467,9 +454,20 @@ function fastHandle(message: ToFrame): boolean {
     case "auditionGain":
       liveControlPush(sBridge, AUDITION_GAIN_LO, AUDITION_GAIN_HI, message.gain);
       return true;
-    case "slider":
-      applySlider(message.sliderId, message.value, message.id);
+    case "slider": {
+      const value = fin(message.value, 0);
+      const msg: Extract<ToWorker, { type: "setSlider" }> = {
+        type: "setSlider",
+        sliderId: message.sliderId,
+        value,
+      };
+      sReplays.set(message.sliderId, msg);
+      const binding = sSliders[message.sliderId];
+      if (binding !== undefined) liveControlPush(sBridge, binding[0], binding[1], value);
+      sPair.broadcast(msg);
+      send({ type: "done", id: message.id, generation: controlGeneration(sBridge) });
       return true;
+    }
     default:
       return false;
   }
@@ -497,18 +495,14 @@ async function handle(message: ToFrame): Promise<void> {
       void context.resume().catch(() => undefined);
     }
     await readyP;
-    if (needsWake && context.state !== "running") {
-      wakeAudio(context);
-    }
+    if (needsWake && context.state !== "running") wakeAudio(context);
     if (fastHandle(message)) return;
     const done = () =>
       send({ type: "done", id: message.id, generation: controlGeneration(sBridge) });
     switch (message.type) {
       case "play":
       case "set":
-        if (scoreNeedsNamedScales(message.text)) {
-          await ensureScalesInstalled();
-        }
+        if (scoreNeedsNamedScales(message.text)) await ensureScalesInstalled();
         if (myOp !== scoreOp) throw new Error("superseded");
         sReplays.clear();
         await sPair.post(message);
@@ -521,47 +515,44 @@ async function handle(message: ToFrame): Promise<void> {
       case "allocations":
         send({ type: "allocations", id: message.id, count: await allocations(sNode) });
         break;
-      case "mixer":
-      case "visuals": {
+      case "mixer": {
         const mx = sMixer;
-        if (message.type === "mixer") {
-          mx[MX_MASTER] = floatBits(fin(message.master));
-          const orbits = Array.isArray(message.orbits) ? message.orbits : [];
-          for (let i = 0; i < MAX_ORBITS; i += 1) {
-            mx[MX_ORBITS + i] = floatBits(fin(orbits[i]));
-          }
-          if (message.limitFlags !== undefined) mx[MX_LIMIT_FLAGS] = message.limitFlags | 0;
-          if (message.limitCeiling !== undefined) {
-            mx[MX_LIMIT_CEILING] = floatBits(fin(message.limitCeiling, -1));
-          }
-        } else {
-          mx[MX_VISUAL_LO] = message.maskLo | 0;
-          mx[MX_VISUAL_HI] = message.maskHi | 0;
-          mx[MX_TAP_NEEDED] = message.tap ? 1 : 0;
-          sAudioTap = message.tap;
-          sStereoTap = message.stereo === true;
+        mx[MX_MASTER] = floatBits(fin(message.master));
+        const orbits = Array.isArray(message.orbits) ? message.orbits : [];
+        for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(orbits[i]));
+        if (message.limitFlags !== undefined) mx[MX_LIMIT_FLAGS] = message.limitFlags | 0;
+        if (message.limitCeiling !== undefined) {
+          mx[MX_LIMIT_CEILING] = floatBits(fin(message.limitCeiling, -1));
         }
         lockWrite(sBridge.words, MIXER_SEQ, MIXER, mx);
         done();
         break;
       }
+      case "visuals":
+        sMixer[MX_VISUAL_LO] = message.maskLo | 0;
+        sMixer[MX_VISUAL_HI] = message.maskHi | 0;
+        sMixer[MX_TAP_NEEDED] = message.tap ? 1 : 0;
+        sAudioTap = message.tap;
+        sStereoTap = message.stereo === true;
+        lockWrite(sBridge.words, MIXER_SEQ, MIXER, sMixer);
+        done();
+        break;
       case "lane":
-        if (message.action === "clear") {
-          lReplays.clear();
-        } else {
-          lReplays.set(`${message.action}:${message.lane ?? ""}`, message);
-        }
+        if (message.action === "clear") lReplays.clear();
+        else lReplays.set(`${message.action}:${message.lane ?? ""}`, message);
         sPair.broadcast(message);
         done();
         break;
       case "midiCc":
         sPair.broadcast(message);
         break;
-      case "getSampleCatalog": {
-        const items = (await sSamples?.getCatalog()) ?? [];
-        send({ type: "sampleCatalog", id: message.id, items });
+      case "getSampleCatalog":
+        send({
+          type: "sampleCatalog",
+          id: message.id,
+          items: (await sSamples?.getCatalog()) ?? [],
+        });
         break;
-      }
       case "uploadSample":
         await sSamples?.installLocalFile(message.sound, message.variant, message.bytes);
         done();
@@ -600,103 +591,101 @@ function startPump(context: AudioContext): void {
 
   let rafId = 0;
   let timerId: ReturnType<typeof setTimeout> | undefined;
+  const alive = () => !halted && context.state !== "closed";
   const step = (): void => {
     cancelAnimationFrame(rafId);
     clearTimeout(timerId);
     tick();
-    if (!halted && context.state !== "closed") {
+    if (alive()) {
       if (!document.hidden) rafId = requestAnimationFrame(step);
       timerId = setTimeout(step, document.hidden ? 250 : 50);
     }
   };
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !halted && context.state !== "closed") step();
+    if (!document.hidden && alive()) step();
   });
+  const f = (i: number) => bitsFloat(orbitPeaks[i]);
+  const u = (i: number) => orbitPeaks[i] >>> 0;
+  const wu = (i: number) => words[i] >>> 0;
   const tick = (): void => {
     const w = sBridge.words;
-    if (readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) {
-      const frame = (words[T_QUANTA] >>> 0) * QUANTUM;
-      const sr = context.sampleRate;
-      let playing = 0;
-      if (readSeq(w, POSITION_SEQ, POSITION, position)) {
-        playing = isStopped(sBridge) ? 0 : position[P_PLAYING];
-        const covered = wordsValue(position, P_COVERED);
-        p.ahead = playing === 0 ? 0 : Math.max(0, covered - frame);
-        p.playing = playing !== 0;
-        const anchorSecond = wordsFloat64(position, P_SECOND);
-        const anchorCycle = wordsFloat64(position, P_CYCLE);
-        const anchorCps = wordsFloat64(position, P_CPS);
-        if (
-          playing !== 0 &&
-          sr > 0 &&
-          Number.isFinite(anchorSecond + anchorCycle + anchorCps) &&
-          anchorCps > 0
-        ) {
-          p.cycle = anchorCycle + Math.max(0, frame / sr - anchorSecond) * anchorCps;
-        } else {
-          p.cycle = null;
-        }
-      }
-      if (
-        Atomics.load(w, ORBIT_PEAKS_SEQ) !== 0 &&
-        readSeq(w, ORBIT_PEAKS_SEQ, ORBIT_PEAKS, orbitPeaks)
-      ) {
-        for (let i = 0; i < MAX_ORBITS; i += 1) orbitOut[i] = bitsFloat(orbitPeaks[i]);
-        p.sampleBytes = orbitPeaks[OP_SAMPLE_BYTES] >>> 0;
-        p.reverbBytes = orbitPeaks[OP_REVERB_BYTES] >>> 0;
-        p.dspLoad = bitsFloat(orbitPeaks[OP_DSP_LOAD]);
-        p.dspPeakLoad = bitsFloat(orbitPeaks[OP_DSP_PEAK_LOAD]);
-        p.dspMemBytes = orbitPeaks[OP_DSP_MEM_BYTES] >>> 0;
-        p.peakL = bitsFloat(orbitPeaks[OP_PEAK_L]);
-        p.peakR = bitsFloat(orbitPeaks[OP_PEAK_R]);
-        p.lufs = bitsFloat(orbitPeaks[OP_LUFS]);
-        p.auditionPeak = bitsFloat(orbitPeaks[OP_AUDITION_PEAK]);
-        p.limitGr = bitsFloat(orbitPeaks[OP_LIMIT_GR]);
-      }
-      const peak = bitsFloat(words[T_PEAK]);
-      const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
-      idleFrames = isIdle ? idleFrames + 1 : 0;
-      // When idle/silent, throttle telemetry posts from 60 Hz down to ~7.5 Hz to save CPU.
-      if (!isIdle || idleFrames <= 4 || (idleFrames & 7) === 0) {
-        p.audio = context.state;
-        p.sampleRate = sr;
-        p.frame = frame;
-        p.generation = words[T_GENERATION] >>> 0;
-        p.accepted = words[T_ACCEPTED] >>> 0;
-        p.stale = words[T_STALE] >>> 0;
-        p.refused = words[T_REFUSED] >>> 0;
-        p.late = words[T_LATE] >>> 0;
-        p.ringRefused = words[T_RING_REFUSED] >>> 0;
-        p.roleConflicts = words[T_ROLE_CONFLICTS] >>> 0;
-        p.flushed = words[T_FLUSHED] >>> 0;
-        p.peak = peak;
-        if (!isIdle && sAudioTap && !document.hidden) {
-          const includeStereo = sStereoTap;
-          tapReadLatestStereo(
-            sBridge,
-            audioTap,
-            includeStereo ? audioTapL : undefined,
-            includeStereo ? audioTapR : undefined,
-          );
-          p.audioTap = audioTap;
-          p.audioTapL = includeStereo ? audioTapL : undefined;
-          p.audioTapR = includeStereo ? audioTapR : undefined;
-          let slotMap: Record<number, Float32Array> | undefined;
-          for (let k = 0; k < SLOT_TAP_MAX; k += 1) {
-            const slotId = Atomics.load(w, SLOT_TAP_IDS + k);
-            if (slotId < 0) continue;
-            const buf = slotTapBufs[k];
-            slotTapReadLatest(sBridge, k, buf);
-            slotMap ??= {};
-            slotMap[slotId] = buf;
-          }
-          p.slotTaps = slotMap;
-        } else {
-          p.audioTap = p.audioTapL = p.audioTapR = p.slotTaps = undefined;
-        }
-        send(p);
-      }
+    if (!readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) return;
+    const frame = wu(T_QUANTA) * QUANTUM;
+    const sr = context.sampleRate;
+    let playing = 0;
+    if (readSeq(w, POSITION_SEQ, POSITION, position)) {
+      playing = isStopped(sBridge) ? 0 : position[P_PLAYING];
+      p.ahead = playing === 0 ? 0 : Math.max(0, wordsValue(position, P_COVERED) - frame);
+      p.playing = playing !== 0;
+      const anchorSecond = wordsFloat64(position, P_SECOND);
+      const anchorCycle = wordsFloat64(position, P_CYCLE);
+      const anchorCps = wordsFloat64(position, P_CPS);
+      p.cycle =
+        playing !== 0 &&
+        sr > 0 &&
+        Number.isFinite(anchorSecond + anchorCycle + anchorCps) &&
+        anchorCps > 0
+          ? anchorCycle + Math.max(0, frame / sr - anchorSecond) * anchorCps
+          : null;
     }
+    if (
+      Atomics.load(w, ORBIT_PEAKS_SEQ) !== 0 &&
+      readSeq(w, ORBIT_PEAKS_SEQ, ORBIT_PEAKS, orbitPeaks)
+    ) {
+      for (let i = 0; i < MAX_ORBITS; i += 1) orbitOut[i] = f(i);
+      p.sampleBytes = u(OP_SAMPLE_BYTES);
+      p.reverbBytes = u(OP_REVERB_BYTES);
+      p.dspLoad = f(OP_DSP_LOAD);
+      p.dspPeakLoad = f(OP_DSP_PEAK_LOAD);
+      p.dspMemBytes = u(OP_DSP_MEM_BYTES);
+      p.peakL = f(OP_PEAK_L);
+      p.peakR = f(OP_PEAK_R);
+      p.lufs = f(OP_LUFS);
+      p.auditionPeak = f(OP_AUDITION_PEAK);
+      p.limitGr = f(OP_LIMIT_GR);
+    }
+    const peak = bitsFloat(words[T_PEAK]);
+    const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
+    idleFrames = isIdle ? idleFrames + 1 : 0;
+    // When idle/silent, throttle telemetry posts from 60 Hz down to ~7.5 Hz to save CPU.
+    if (isIdle && idleFrames > 4 && (idleFrames & 7) !== 0) return;
+    p.audio = context.state;
+    p.sampleRate = sr;
+    p.frame = frame;
+    p.generation = wu(T_GENERATION);
+    p.accepted = wu(T_ACCEPTED);
+    p.stale = wu(T_STALE);
+    p.refused = wu(T_REFUSED);
+    p.late = wu(T_LATE);
+    p.ringRefused = wu(T_RING_REFUSED);
+    p.roleConflicts = wu(T_ROLE_CONFLICTS);
+    p.flushed = wu(T_FLUSHED);
+    p.peak = peak;
+    if (!isIdle && sAudioTap && !document.hidden) {
+      const stereo = sStereoTap;
+      tapReadLatestStereo(
+        sBridge,
+        audioTap,
+        stereo ? audioTapL : undefined,
+        stereo ? audioTapR : undefined,
+      );
+      p.audioTap = audioTap;
+      p.audioTapL = stereo ? audioTapL : undefined;
+      p.audioTapR = stereo ? audioTapR : undefined;
+      let slotMap: Record<number, Float32Array> | undefined;
+      for (let k = 0; k < SLOT_TAP_MAX; k += 1) {
+        const slotId = Atomics.load(w, SLOT_TAP_IDS + k);
+        if (slotId < 0) continue;
+        const buf = slotTapBufs[k];
+        slotTapReadLatest(sBridge, k, buf);
+        slotMap ??= {};
+        slotMap[slotId] = buf;
+      }
+      p.slotTaps = slotMap;
+    } else {
+      p.audioTap = p.audioTapL = p.audioTapR = p.slotTaps = undefined;
+    }
+    send(p);
   };
   step();
 }
@@ -710,3 +699,4 @@ addEventListener("message", (event: MessageEvent<ToFrame>) => {
     void handle(event.data);
   }
 });
+send({ type: "frameReady" });

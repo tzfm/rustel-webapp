@@ -118,14 +118,15 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
     })
 }
 
-/// Updates the slider value and returns its live DSP binding token (0 if unknown).
-pub fn set_value(id: &str, value: f64) -> u64 {
+/// Updates the slider value and returns `(live DSP binding token, value changed)`.
+pub fn set_value(id: &str, value: f64) -> (u64, bool) {
     SLIDERS.with_borrow_mut(|store| {
         let Some(&index) = store.by_id.get(id) else {
-            return 0;
+            return (0, false);
         };
+        let changed = store.entries[index].value.to_bits() != value.to_bits();
         store.entries[index].value = value;
-        store.entries[index].binding
+        (store.entries[index].binding, changed)
     })
 }
 
@@ -163,7 +164,9 @@ mod tests {
             assert!(json.contains(&format!("\"s\\n\\t{i}\"")));
         }
         // Must still register new IDs and allow live updates beyond MAX_SLIDERS edits.
-        let binding = set_value("s\n\t299", 0.75);
+        let (binding, changed) = set_value("s\n\t299", 0.75);
         assert_ne!(binding, 0);
+        assert!(changed);
+        assert!(!set_value("s\n\t299", 0.75).1);
     }
 }

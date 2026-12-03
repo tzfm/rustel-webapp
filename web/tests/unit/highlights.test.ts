@@ -119,4 +119,33 @@ describe("HighlightTracker", () => {
     const ooo = tracker.active(600, 48_000);
     assert.ok(ooo.some((s) => s.from === 3 && s.to === 5));
   });
+
+  test("adoptGeneration preserves active spans before takeover, drops stale future, and replays early traces", () => {
+    const tracker = new HighlightTracker();
+    const score = 'note("c3 e3 g3")';
+    const c3 = score.indexOf("c3");
+    const e3 = score.indexOf("e3");
+    const g3 = score.indexOf("g3");
+
+    tracker.setGeneration(1, score);
+    // Past/active span before takeover (f=1000) and stale prefetched future span (f=20000).
+    tracker.push([
+      { f: 1000, d: 4800, g: 1, c: "blue", x: [c3, c3 + 2] },
+      { f: 20_000, d: 4800, g: 1, c: "red", x: [e3, e3 + 2] },
+    ]);
+    // Early trace for gen=2 arrives before adoptGeneration(2, 10_000).
+    tracker.push([{ f: 20_000, d: 4800, g: 2, c: "yellow", x: [g3, g3 + 2] }]);
+
+    tracker.adoptGeneration(2, 10_000);
+
+    // Active span at f=1000 survives seamlessly without flicker.
+    const cur = tracker.active(2000, 48_000);
+    assert.equal(cur.length, 1);
+    assert.equal(cur[0].from, c3);
+
+    // At f=21000, stale gen=1 e3 was pruned while replayed gen=2 g3 lights up.
+    const fut = tracker.active(21_000, 48_000);
+    assert.equal(fut.length, 1);
+    assert.equal(fut[0].from, g3);
+  });
 });

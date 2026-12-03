@@ -785,6 +785,44 @@ export class InlineVizManager {
     this.pruneExpired(nowFrame, sampleRate);
   }
 
+  pruneFuture(generation: number, takeoverFrame: number): void {
+    const evs = this.events;
+    if (evs.length <= this.eventsHead) return;
+    let write = 0;
+    let nextColors = 0;
+    let mono = true;
+    let prevF = 0;
+    let maxD = 0;
+    let lo = 0;
+    let hi = 0;
+    this.midiHist.fill(0);
+    for (let i = this.eventsHead; i < evs.length; i += 1) {
+      const ev = evs[i];
+      if (ev.g < generation && ev.f >= takeoverFrame) continue;
+      if (write > 0 && ev.f < prevF) mono = false;
+      prevF = ev.f;
+      if (ev.d > maxD) maxD = ev.d;
+      if (ev.c && ev.c.length > 0) nextColors += 1;
+      if (ev.v !== undefined) lo = (lo | ev.v) >>> 0;
+      if (ev.vh !== undefined) hi = (hi | ev.vh) >>> 0;
+      if (ev.n !== undefined) {
+        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
+        this.midiHist[rn] += 1;
+      }
+      evs[write] = ev;
+      write += 1;
+    }
+    evs.length = write;
+    this.eventsHead = 0;
+    this.colorCount = nextColors;
+    this.eventsMonotonic = mono;
+    this.lastEventFrame = prevF;
+    this.maxEventDur = maxD;
+    this.seenSlotLo = lo;
+    this.seenSlotHi = hi;
+    this.midiDirty = true;
+  }
+
   clear(): void {
     this.events.length = 0;
     this.eventsHead = 0;
