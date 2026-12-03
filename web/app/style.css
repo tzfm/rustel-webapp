@@ -252,8 +252,7 @@ input:focus-visible {
 }
 
 .menu-row,
-.header-row,
-.scene-row {
+.header-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -273,15 +272,9 @@ input:focus-visible {
   overflow: hidden;
 }
 
-.scene-row {
-  background: var(--bg);
-  border-bottom: 1px solid var(--rule);
-}
-
 .menu-bar,
 .hdr-left,
 .hdr-right,
-.scene-tabs,
 .f1-left,
 .f1-right,
 .footer-row2 {
@@ -455,58 +448,6 @@ input:focus-visible {
 
 .scene-crumb.is-dirty {
   color: var(--warn);
-}
-
-/* ── Scene Strip ─────────────────────────────────────────────────────────── */
-
-.scene-tabs {
-  overflow-x: auto;
-  scrollbar-width: none;
-  gap: 2px;
-  flex: 1 1 auto;
-}
-
-.scene-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 20px;
-  padding: 0 6px;
-  color: var(--muted);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.scene-tab:hover {
-  color: var(--fg);
-  background: var(--overlay);
-}
-
-.scene-tab.is-active {
-  background: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 700;
-}
-
-.scene-close {
-  padding: 0 2px;
-  font-size: 12px;
-  line-height: 1;
-  color: inherit;
-  opacity: 0.75;
-}
-
-.scene-close:hover {
-  opacity: 1;
-}
-
-.scene-add {
-  padding: 0 6px;
-  color: var(--muted);
-}
-
-.scene-add:hover {
-  color: var(--fg);
 }
 
 /* ── Inline TUI Slider Rail Bar (#sliders) ───────────────────────────────── */
@@ -946,8 +887,7 @@ input:focus-visible {
 
 @media (max-width: 640px) {
   .menu-row,
-  .header-row,
-  .scene-row {
+  .header-row {
     padding: 0 4px;
     gap: 4px;
   }
@@ -1001,7 +941,6 @@ input:focus-visible {
 /* Mobile virtual keyboard open: dedicate viewport above keyboard to the code editor */
 @media (max-width: 760px), (pointer: coarse) {
   html.is-kbd .menu-row,
-  html.is-kbd .scene-row,
   html.is-kbd .activity-rail,
   html.is-kbd .sliders-bar,
   html.is-kbd .viz-canvas,

@@ -325,6 +325,45 @@ async function runMobileProfile(
     await page.keyboard.press("Escape");
     await page.waitForTimeout(150);
 
+    // 4a. Export WAV modal fits cleanly inside viewport and duration .chip buttons are >=28x28
+    await tapCenter(page, page.locator('.menu-trigger:has-text("Transport")'));
+    await page.waitForTimeout(150);
+    await tapCenter(page, page.locator('.menu-item:has-text("Export WAV")'));
+    await page.waitForTimeout(250);
+    const exportBox = await page.evaluate(() => {
+      const b = document.querySelector(".sheet-box");
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      const chips = [...b.querySelectorAll<HTMLElement>(".chip")];
+      const minW =
+        chips.length > 0
+          ? Math.min(...chips.map((c) => Math.round(c.getBoundingClientRect().width)))
+          : 0;
+      const minH =
+        chips.length > 0
+          ? Math.min(...chips.map((c) => Math.round(c.getBoundingClientRect().height)))
+          : 0;
+      return {
+        fits:
+          r.left >= 0 &&
+          r.right <= window.innerWidth + 1 &&
+          r.top >= 0 &&
+          r.bottom <= window.innerHeight + 1,
+        chipCount: chips.length,
+        minW,
+        minH,
+      };
+    });
+    check(
+      "export WAV modal fits viewport and duration chips are >=28x28",
+      Boolean(
+        exportBox?.fits && exportBox.chipCount >= 4 && exportBox.minW >= 28 && exportBox.minH >= 28,
+      ),
+      JSON.stringify(exportBox),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+
     // 4b. Browser & Mixer drawers have usable height (even on landscape phones), >=16px anti-zoom inputs, and >=28px touch targets
     await tapCenter(page, page.locator('[data-rail="reference"]'));
     await page.waitForTimeout(300);
@@ -899,6 +938,30 @@ async function runMobileProfile(
       );
       await page.setViewportSize({ width: boot.vw, height: boot.vh });
       await page.waitForTimeout(100);
+
+      // 9c. Rotating narrow portrait phone -> landscape immediately updates reactive narrow header readouts
+      if (boot.vw < 520) {
+        await page.setViewportSize({ width: 734, height: 343 });
+        await page.waitForTimeout(120);
+        const rotHeader = await page.evaluate(() => ({
+          badge: document.getElementById("problem-badge")?.textContent?.trim() ?? "",
+          tempo: document.getElementById("tempo")?.textContent?.trim() ?? "",
+        }));
+        await page.setViewportSize({ width: boot.vw, height: boot.vh });
+        await page.waitForTimeout(120);
+        const rotBack = await page.evaluate(() => ({
+          badge: document.getElementById("problem-badge")?.textContent?.trim() ?? "",
+          tempo: document.getElementById("tempo")?.textContent?.trim() ?? "",
+        }));
+        check(
+          "rotating portrait <-> landscape updates header badge and tempo immediately",
+          rotHeader.badge === "✓ ready" &&
+            rotHeader.tempo.includes("cps") &&
+            rotBack.badge === "✓" &&
+            rotBack.tempo.endsWith("bpm"),
+          JSON.stringify({ rotHeader, rotBack }),
+        );
+      }
     }
 
     // 10. /embed.html mobile/tablet check: >=16px anti-zoom editor, live touch sliders, and live _scope() strip

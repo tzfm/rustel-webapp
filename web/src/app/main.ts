@@ -81,7 +81,6 @@ const menuBarEl = el("menu-bar");
 const presetBar = el("preset-bar");
 const headerRow = el("header-row");
 const transportWrap = el("transport-wrap");
-const sceneRow = el("scene-row");
 const footerEl = el("studio-footer");
 
 const playBtn = el<HTMLButtonElement>("play");
@@ -941,12 +940,12 @@ const setSide = (panel: SidePanelId, subTab?: "ref" | "sounds") => toggleDock(tr
 const setBottom = (panel: BottomPanelId) => toggleDock(false, panel);
 
 const workstationMod = import("./workstation.ts");
+const toolsCssBoot = loadToolsStylesheet();
 
 async function initWorkstation(): Promise<void> {
   if (workstationInstance !== null) return;
-  const [{ createWorkstation }] = await Promise.all([workstationMod, loadToolsStylesheet()]);
+  const [{ createWorkstation }] = await Promise.all([workstationMod, toolsCssBoot]);
   workstationInstance = createWorkstation({
-    sceneRow,
     splitRoot,
     stageWrap,
     vizCanvas,
@@ -1208,14 +1207,15 @@ function setStatusText(text: string): void {
 }
 
 const narrowMedia = typeof matchMedia === "function" ? matchMedia("(max-width: 519px)") : null;
-let isNarrow = narrowMedia ? narrowMedia.matches : window.innerWidth < 520;
+const isNarrow = signal(narrowMedia ? narrowMedia.matches : window.innerWidth < 520);
 narrowMedia?.addEventListener("change", (e) => {
-  isNarrow = e.matches;
+  lastTempoText = "";
+  isNarrow.set(e.matches);
 });
 
 function formatTempoText(cps: number, cycle: number): string {
   const bpm = cps * 240;
-  if (isNarrow) return `${Math.round(bpm)}bpm`;
+  if (isNarrow.get()) return `${Math.round(bpm)}bpm`;
   return `${bpm.toFixed(1)} bpm · ${cps.toFixed(2)} cps · cycle ${Math.max(0, cycle).toFixed(2)}`;
 }
 
@@ -1231,7 +1231,7 @@ function updateHud(t: Telemetry): void {
   const isPlaying = phase.get() === "playing";
   const clockPlaying = isPlaying && t.playing === true;
   masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying);
-  if (!isNarrow) renderOrbitChips(orbitStrip, t.orbitPeaks);
+  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks);
   toolsInstance?.onTelemetry(t, isPlaying);
 
   const cps = currentCps.get();
@@ -2213,11 +2213,8 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     created.setVimEnabled(true);
     vimToggleBtn.setAttribute("aria-pressed", "true");
   }
-  await initWorkstation().catch(() => {
-    sceneRow.hidden = false;
-  });
+  await initWorkstation().catch(() => {});
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  if (toolsCssPromise !== undefined) await Promise.race([toolsCssPromise, wait(400)]);
   if (toolsPromise !== null) {
     await toolsPromise.catch(() => {});
     await Promise.resolve();
@@ -2287,12 +2284,13 @@ effect(() => {
   errorBtn.hidden = err === "";
   errorBtn.textContent = err ? `✗ ${err}` : "";
   if (lintSyncFn !== null) scheduleLint(0);
+  const narrow = isNarrow.get();
   if (err === "") {
     problemBadge.className = "go-chip is-ok";
-    problemBadge.textContent = isNarrow ? "✓" : "✓ ready";
+    problemBadge.textContent = narrow ? "✓" : "✓ ready";
   } else {
     problemBadge.className = "go-chip is-err";
-    problemBadge.textContent = isNarrow ? "✗" : "✗ 1 problem";
+    problemBadge.textContent = narrow ? "✗" : "✗ 1 problem";
   }
 });
 
@@ -2308,7 +2306,7 @@ effect(() => {
   const p = phase.get();
   const a = audioState.get();
   if (!hasTelemetry) {
-    setStatusText(isNarrow ? "tap ▶ play" : "Alt+Enter play · Alt+. stop · F1 help");
+    setStatusText(isNarrow.get() ? "tap ▶ play" : "Alt+Enter play · Alt+. stop · F1 help");
   } else if (a !== "running") {
     setStatusText(`audio ${a}`);
   } else if (p !== "playing") {
@@ -2318,7 +2316,8 @@ effect(() => {
 });
 
 effect(() => {
-  tempoEl.textContent = formatTempoText(currentCps.get(), 0);
+  lastTempoText = formatTempoText(currentCps.get(), 0);
+  tempoEl.textContent = lastTempoText;
 });
 
 effect(() => {

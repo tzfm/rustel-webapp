@@ -3258,6 +3258,10 @@ button.metric-chip {
   .sub-tab {
     padding: 2px 8px;
   }
+  .chip {
+    min-width: 28px;
+    padding: 2px 8px;
+  }
   .b-row {
     min-height: 32px;
     padding: 4px 6px;
@@ -3283,7 +3287,6 @@ button.metric-chip {
 /* Virtual keyboard open while searching inside Browser/Log dock: hide outer chrome & give dock room */
 @media (max-width: 760px), (pointer: coarse) {
   html.is-dock-kbd .menu-row,
-  html.is-dock-kbd .scene-row,
   html.is-dock-kbd .activity-rail,
   html.is-dock-kbd .sliders-bar,
   html.is-dock-kbd .viz-canvas,

@@ -67,7 +67,6 @@ const BOTTOM_PANELS = new Set<PanelTabId>([
 ]);
 
 export interface WorkstationHost {
-  sceneRow: HTMLElement;
   splitRoot: HTMLElement;
   stageWrap: HTMLElement;
   vizCanvas: HTMLCanvasElement;
@@ -131,9 +130,6 @@ export class Workstation {
     this.sheet = new LayoutStyleSheet();
     const sceneIds = host.getScenes().map((s) => s.id);
     this.layout = loadLayout(sceneIds, host.getActiveSceneId());
-
-    // Hide legacy single-row scene strip; SplitDock renders per-pane draggable tabs inside #split-root.
-    host.sceneRow.hidden = true;
 
     this.applyDimensions();
 
