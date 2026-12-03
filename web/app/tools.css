@@ -1659,9 +1659,9 @@
 }
 
 .sheet-box.is-settings {
-  width: min(922px, calc(100vw - 16px));
-  height: min(580px, 80dvh, calc(100dvh - 36px));
-  max-height: min(80dvh, calc(100dvh - 36px));
+  width: min(580px, calc(100vw - 16px));
+  height: min(440px, 74dvh, calc(100dvh - 36px));
+  max-height: min(74dvh, calc(100dvh - 36px));
 }
 
 .sheet-head {
@@ -3140,7 +3140,7 @@ button.metric-chip {
 
 @media (max-height: 480px) {
   .sheet-box.is-settings {
-    height: min(580px, calc(100dvh - 16px));
+    height: min(440px, calc(100dvh - 16px));
     max-height: calc(100dvh - 16px);
   }
 }

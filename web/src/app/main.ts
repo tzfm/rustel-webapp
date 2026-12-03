@@ -1350,6 +1350,10 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       else if (data.error) appendLog(`Scale table error: ${data.error}`, true);
       break;
     case "recovered":
+      if (!data.kept) {
+        playingSceneId = null;
+        phase.set("ready");
+      }
       recovered.set(data);
       errorText.set(recoveryText(data.reason, data.kept));
       appendLog(recoveryText(data.reason, data.kept), true);
@@ -1452,14 +1456,11 @@ function clearAutoEval(): void {
 }
 
 function scheduleAutoEval(ownerId: number): void {
-  if (
-    inlineSlidersInstance?.isRewriting() ||
-    !prefs.autoEvaluate ||
-    phase.get() !== "playing" ||
-    ownerId !== playingSceneId
-  ) {
+  if (inlineSlidersInstance?.isRewriting() || !prefs.autoEvaluate || phase.get() !== "playing") {
     return;
   }
+  if (playingSceneId === null) playingSceneId = ownerId;
+  if (ownerId !== playingSceneId) return;
   clearAutoEval();
   autoEvalTimer = setTimeout(() => {
     autoEvalTimer = undefined;
@@ -1491,6 +1492,10 @@ async function runScore(
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
   const reply = await ask((id) => ({ type, id, text }));
+  if (reply.type === "done" && type === "play" && phase.get() !== "broken") {
+    playingSceneId = cur.id;
+    phase.set("playing");
+  }
   if (seq !== evalSeq) {
     if (reply.type === "done") return reply.generation;
     throw failureOf(reply);
@@ -1503,7 +1508,6 @@ async function runScore(
   setDirty = !saveStoredSet(set);
   workstationInstance?.syncPrimary();
   if (type === "play") {
-    phase.set("playing");
     void ensureTools();
     pushMixerToEngine();
   }
@@ -1772,6 +1776,7 @@ const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
   "view:linenumbers": "lineNumbers",
   "view:minimap": "minimap",
   "view:wordwrap": "wordWrap",
+  "opt:autoeval": "autoEvaluate",
   "opt:intellisense": "intellisense",
   "opt:limiter": "limiterOn",
   "chrome:header": "showHeader",

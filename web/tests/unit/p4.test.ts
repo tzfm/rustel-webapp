@@ -405,7 +405,7 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     const scaleCode = 'n("0").scale("D4:minor p")';
     const scaleCaret = scaleCode.lastIndexOf('")');
     const scaleRes = computeCompletions(scaleCode, scaleCaret, mwCatalog);
-    assert.equal(scaleRes?.items[0].label, "minor pentatonic");
+    assert.equal(scaleRes?.items[0].label, "minor:pentatonic");
     assert.equal(scaleRes?.items[0].insert, "minor:pentatonic");
     assert.equal(scaleCode.slice(0, scaleRes?.replaceFrom), 'n("0").scale("D4:');
     const colonScaleCode = 'n("0").scale("a:minor:p")';
@@ -414,7 +414,7 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
       colonScaleCode.lastIndexOf('")'),
       mwCatalog,
     );
-    assert.equal(colonScaleRes?.items[0].label, "minor pentatonic");
+    assert.equal(colonScaleRes?.items[0].label, "minor:pentatonic");
     assert.equal(colonScaleRes?.items[0].insert, "minor:pentatonic");
 
     // Empty chord("") inserts root + quality ("Cm"), not quality alone.

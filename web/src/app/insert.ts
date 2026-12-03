@@ -123,21 +123,29 @@ export function computeSmartInsertion(
 
   if (item.kind === "scale") {
     const root = item.root ?? "C";
-    const spec = `${root}:${item.name}`;
+    const norm = item.name.trim().replace(/\s+/g, ":");
+    const spec = `${root}:${norm}`;
+    const needsSingleQuote = spec.includes("'");
+    const quoted = needsSingleQuote ? `'${spec.replaceAll("'", "\\'")}'` : `"${spec}"`;
     if (ctx !== null && ctx.callName === "scale") {
       // Replace entire scale string content cleanly when dropping inside `.scale("...")`.
+      // Scales containing apostrophes (e.g. Messiaen's modes) require a JS single-quoted string
+      // because double-quoted mini-notation rejects apostrophes.
+      if (needsSingleQuote) {
+        return { from: ctx.openQuote, to: ctx.closeQuote + 1, text: quoted };
+      }
       return { from: ctx.openQuote + 1, to: ctx.closeQuote, text: spec };
     }
     if (ctx !== null) {
       return insertTokenInString(doc, offset, spec);
     }
     if (isAfterChain(doc, offset)) {
-      return { from: offset, to: offset, text: `.scale("${spec}")` };
+      return { from: offset, to: offset, text: `.scale(${quoted})` };
     }
     return {
       from: offset,
       to: offset,
-      text: `n("0 1 2 3 4 5 6 7").scale("${spec}").s("piano")`,
+      text: `n("0 1 2 3 4 5 6 7").scale(${quoted}).s("piano")`,
     };
   }
 

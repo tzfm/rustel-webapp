@@ -902,9 +902,18 @@ async function scores(result: Result): Promise<void> {
     stored1?.scenes[0]?.text === saveProbe &&
     stored1?.scenes[0]?.savedText === saveProbe;
 
-  // 2. Enable Auto-evaluate while typing + 250ms pause, play, edit -> generation & tempo update.
+  const setSettingsToggle = (label: string, wantOn: boolean): void => {
+    for (const row of document.querySelectorAll(".settings-row")) {
+      if (row.querySelector(".settings-lbl")?.textContent === label) {
+        const btn = row.querySelector("button") as HTMLButtonElement | null;
+        if (btn && (btn.textContent?.trim() === "on") !== wantOn) btn.click();
+      }
+    }
+  };
+
+  // 2. Ensure Auto-evaluate while typing is ON + 250ms pause, play, edit -> generation & tempo update.
   await openSettingsAndApply(() => {
-    clickSettingsToggle("Auto-evaluate while typing");
+    setSettingsToggle("Auto-evaluate while typing", true);
     for (const row of document.querySelectorAll(".settings-row")) {
       if (row.querySelector(".settings-lbl")?.textContent === "Typing pause") {
         const b = [...row.querySelectorAll("button")].find((x) => x.textContent === "250ms");
@@ -1005,7 +1014,7 @@ async function scores(result: Result): Promise<void> {
   await sleep(200);
   setEd('setcps(0.91)\nnote("a4").s("sawtooth")');
   await sleep(40);
-  await openSettingsAndApply(() => clickSettingsToggle("Auto-evaluate while typing"));
+  await openSettingsAndApply(() => setSettingsToggle("Auto-evaluate while typing", false));
   await sleep(500);
   const autoEvalOffCancelsPending = tempoText().includes("0.50 cps");
 

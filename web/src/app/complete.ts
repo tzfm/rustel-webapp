@@ -636,24 +636,33 @@ export function computeCompletions(
         .toLowerCase();
       const replaceFrom = strCtx.strStart + atomStart + tonicPrefix.length;
 
+      const openQuote = text[strCtx.strStart - 1];
       const { lowered, masks } = getLowered(catalog.scales, (sc) => sc.name);
       const qMask = charMask(scaleQuery);
       const q0 = scaleQuery.length > 0 ? scaleQuery.charCodeAt(0) : 0;
       for (let i = 0; i < catalog.scales.length; i += 1) {
         if ((masks[i] & qMask) !== qMask) continue;
         const sc = catalog.scales[i];
+        if (openQuote !== "'" && sc.name.includes("'")) continue;
         const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
         const s = fuzzyScoreWithLower(scaleQuery, q0, lowered[i], sc.name, cutoff);
         if (s > 0 && canEnterTopK(top, maxItems, s, sc.name, true)) {
+          const colonName = sc.name.replaceAll(" ", ":");
           insertTopK(top, maxItems, s, sc.name, true, {
-            label: sc.name,
-            insert: sc.name.replaceAll(" ", ":"),
+            label: colonName,
+            insert: openQuote === "'" ? colonName.replaceAll("'", "\\'") : colonName,
             kind: "scale",
             detail: sc.aliases?.length ? sc.aliases.join(", ") : `${sc.semis.length} notes`,
           });
         }
       }
-      if (auto && top.length === 1 && top[0].item.label.toLowerCase() === scaleQuery) return null;
+      if (
+        auto &&
+        top.length === 1 &&
+        top[0].item.label.replaceAll(":", " ").toLowerCase() === scaleQuery
+      ) {
+        return null;
+      }
       return finishTopK(replaceFrom, caret, top);
     }
 

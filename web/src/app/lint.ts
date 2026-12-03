@@ -715,10 +715,26 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       const rawContent = text.slice(contentStart, contentEnd);
       const content = rawContent.trim();
       if (content.length === 0 || /[<>[\],]/.test(content)) continue;
+      const openQuote = text[contentStart - 1];
       const colon = content.indexOf(":");
       const rawScale = (colon >= 0 ? content.slice(colon + 1) : content).trim();
-      const scaleName = rawScale.replaceAll(":", " ").toLowerCase();
-      if (scaleName.length === 0 || catalog.scales.has(scaleName)) continue;
+      const scaleName = rawScale.replaceAll(":", " ").replace(/\s+/g, " ").toLowerCase();
+      if (scaleName.length === 0) continue;
+      if (openQuote !== "'" && /\s/.test(rawScale) && catalog.scales.has(scaleName)) {
+        const from = contentStart + (colon >= 0 ? colon + 1 : 0);
+        const lc = offsetToLineCol(starts, from);
+        diags.push({
+          severity: "warning",
+          message: `scale name "${rawScale}" cannot contain spaces — use "${rawScale.replace(/\s+/g, ":")}"`,
+          line: lc.line,
+          column: lc.col,
+          from,
+          to: contentEnd,
+          source: "lint",
+        });
+        continue;
+      }
+      if (catalog.scales.has(scaleName)) continue;
       const hint = cachedSuggest("sc", scaleName, catalog.scaleList);
       const from = contentStart + (colon >= 0 ? colon + 1 : 0);
       const to = contentEnd;

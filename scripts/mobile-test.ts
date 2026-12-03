@@ -40,6 +40,7 @@ interface PwLocator {
   boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
   tap(opts?: Record<string, unknown>): Promise<void>;
   click(opts?: Record<string, unknown>): Promise<void>;
+  fill(value: string): Promise<void>;
 }
 
 interface PwPage {
@@ -48,7 +49,7 @@ interface PwPage {
   waitForTimeout(ms: number): Promise<void>;
   screenshot(opts: { path: string }): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
-  locator(sel: string): PwLocator;
+  locator(sel: string, opts?: Record<string, unknown>): PwLocator;
   touchscreen: { tap(x: number, y: number): Promise<void> };
   keyboard: { press(key: string): Promise<void>; type(text: string): Promise<void> };
   evaluate<T, A = undefined>(fn: (arg: A) => T | Promise<T>, arg?: A): Promise<T>;
@@ -708,10 +709,13 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.waitForTimeout(500);
 
     // 0. COLD-BOOT checks (BEFORE opening any menu/settings/panel):
-    //    - Rustel brand logo renders cleanly
+    //    - Clean terminal header (no inline logo image inside the webapp UI; favicon stays in <head>)
     //    - Ctrl+Space immediately triggers autocomplete even before tools/catalog were loaded
     const coldCheck = await page.evaluate(() => {
       const logo = document.querySelector<HTMLImageElement>(".brand-logo");
+      const iconHref = document
+        .querySelector<HTMLLinkElement>('link[rel="icon"]')
+        ?.getAttribute("href");
       const root = document.getElementById("editor")?.shadowRoot;
       const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
       if (ta) {
@@ -721,7 +725,8 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         ta.dispatchEvent(new Event("input", { bubbles: true }));
       }
       return {
-        logoLoaded: Boolean(logo?.complete && logo.naturalWidth > 0),
+        noInlineLogo: logo === null,
+        hasFavicon: iconHref === "icon.svg",
         focused: Boolean(root?.querySelector(".ed-root.ed-focused")),
       };
     });
@@ -736,12 +741,16 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.keyboard.press("Escape");
     await page.waitForTimeout(80);
     check(
-      "cold-boot page shows Rustel logo and opens autocomplete immediately on Ctrl+Space",
-      coldCheck.logoLoaded && coldCheck.focused && coldAc.open && coldAc.count >= 5,
+      "cold-boot page has no inline logo image, keeps icon.svg favicon, and opens autocomplete on Ctrl+Space",
+      coldCheck.noInlineLogo &&
+        coldCheck.hasFavicon &&
+        coldCheck.focused &&
+        coldAc.open &&
+        coldAc.count >= 5,
       JSON.stringify({ coldCheck, coldAc }),
     );
 
-    // 1. Settings window dimensions (+20% wider = 922px, +5% taller <= 645px) and 4 clean tabs
+    // 1. Settings window has compact tabbed dimensions (580x440) and 4 clean tabs
     await page.locator('[data-rail="settings"]').click();
     await page.waitForTimeout(250);
     await maybeShot(page, "desktop-01-settings");
@@ -755,6 +764,10 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       tabs[1]?.click();
       const editorSelected = tabs[1]?.getAttribute("aria-selected") === "true";
       const editorPanelVis = panels[1] ? !panels[1].hidden : false;
+      const autoEvalRow = [...document.querySelectorAll(".settings-row")].find((row) =>
+        row.textContent?.includes("Auto-evaluate while typing"),
+      );
+      const autoEvalDefaultOn = autoEvalRow?.querySelector("button")?.textContent?.trim() === "on";
       tabs[0]?.click();
       return {
         w: Math.round(r.width),
@@ -764,20 +777,22 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         initialVis,
         editorSelected,
         editorPanelVis,
+        autoEvalDefaultOn,
       };
     });
     check(
-      "desktop settings window is 20% wider (922px), 5% taller, and tabbed cleanly",
+      "desktop settings window is compact (580x440), tabbed cleanly, and defaults auto-evaluate ON",
       Boolean(
         box &&
-          box.w >= 914 &&
-          box.w <= 930 &&
-          box.h >= 540 &&
-          box.h <= 645 &&
+          box.w >= 560 &&
+          box.w <= 600 &&
+          box.h >= 400 &&
+          box.h <= 460 &&
           box.tabLabels.join(",") === "Appearance,Editor,Visuals,Audio" &&
           box.initialVis === 1 &&
           box.editorSelected &&
-          box.editorPanelVis,
+          box.editorPanelVis &&
+          box.autoEvalDefaultOn,
       ),
       JSON.stringify(box),
     );
@@ -847,28 +862,9 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       `before=${beforeRewindCycle} after=${afterRewindCycle}`,
     );
 
-    // 4. Auto-evaluate does NOT flash editor (while manual eval DOES flash)
-    await page.evaluate(() => {
-      const raw = localStorage.getItem("rustel.prefs.v1");
-      const p = raw ? JSON.parse(raw) : {};
-      p.autoEvaluate = true;
-      p.typingPauseMs = 150;
-      p.evalAnim = "flash";
-      localStorage.setItem("rustel.prefs.v1", JSON.stringify(p));
-    });
-    // Enable via Settings UI so in-memory prefs update cleanly
-    await page.locator('[data-rail="settings"]').click();
+    // 4. Default-ON Auto-evaluate updates tempo silently without flashing editor or dirty highlight
+    // Wait for #rewind's 360ms manual eval flash to finish before observing auto-eval
     await page.waitForTimeout(200);
-    await page.evaluate(() => {
-      const rows = [...document.querySelectorAll(".settings-row")];
-      const row = rows.find((r) => r.textContent?.includes("Auto-evaluate while typing"));
-      const btn = row?.querySelector<HTMLButtonElement>("button");
-      if (btn && btn.textContent?.trim() === "off") btn.click();
-    });
-    await page.keyboard.press("Escape");
-    await page.waitForTimeout(200);
-
-    // Watch editor shadow root for any .ef-* class during auto-eval
     await page.evaluate(() => {
       const root = document.getElementById("editor")?.shadowRoot;
       const frame = root?.querySelector(".ed-root");
@@ -883,15 +879,20 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         (window as unknown as { __obs: MutationObserver }).__obs = obs;
       }
     });
-    await setEditorText(page, 'setcps(1)\nnote("d3 f3 a3 d4").s("sawtooth").gain(0.0001)');
+    await setEditorText(page, 'setcps(1.25)\nnote("d3 f3 a3 d4").s("sawtooth").gain(0.0001)');
     await page.waitForTimeout(900);
     const autoEvalCheck = await page.evaluate(() => ({
       flashed: (window as unknown as { __flashed: boolean }).__flashed,
       dirty: document.querySelectorAll(".is-dirty").length,
+      tempo: document.getElementById("tempo")?.textContent ?? "",
+      err: document.getElementById("error")?.textContent?.trim() ?? "",
     }));
     check(
-      "auto-evaluate updates silently without flashing editor or dirty highlight",
-      !autoEvalCheck.flashed && autoEvalCheck.dirty === 0,
+      "default-ON auto-evaluate applies tempo change silently without flashing editor or dirty highlight",
+      !autoEvalCheck.flashed &&
+        autoEvalCheck.dirty === 0 &&
+        autoEvalCheck.tempo.includes("1.25 cps") &&
+        autoEvalCheck.err === "",
       JSON.stringify(autoEvalCheck),
     );
 
@@ -972,38 +973,86 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       JSON.stringify(deskTip),
     );
 
-    // 6. Ctrl+F Find keeps focus in Find input and NEVER edits score text while typing/stepping
+    // 6. Ctrl+F Find keeps focus in Find input, NEVER edits score text, and suppresses floating tooltips while stepping matches
     const scoreBeforeFind =
       'setcps(1)\nnote("c3 e3 g3 c4").s("sawtooth").gain(0.4).fscope()._fscope()';
     await setEditorText(page, scoreBeforeFind);
     await page.waitForTimeout(120);
     await page.keyboard.press("Control+f");
     await page.waitForTimeout(180);
-    await page.keyboard.type("sawtooth");
+    await page.keyboard.type("gain");
     await page.keyboard.press("Enter");
-    await page.waitForTimeout(120);
+    await page.waitForTimeout(160);
     const findState = await page.evaluate(() => {
       const root = document.getElementById("editor")?.shadowRoot;
       const inp = document.querySelector<HTMLInputElement>(".find-input");
       const cnt = document.querySelector(".find-count")?.textContent?.trim() ?? "";
       const edVal = root?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "";
+      const tipOpen = Boolean(root?.querySelector(".ed-tip.ed-tip-open"));
       return {
         findFocused: document.activeElement === inp,
         findValue: inp?.value ?? "",
         cnt,
         edVal,
+        tipOpen,
       };
     });
     check(
-      "Ctrl+F Find keeps focus in search input and preserves editor text untouched",
+      "Ctrl+F Find keeps focus in search input, preserves editor text, and hides tooltips while stepping matches",
       findState.findFocused &&
-        findState.findValue === "sawtooth" &&
+        findState.findValue === "gain" &&
         findState.cnt === "1/1" &&
-        findState.edVal === scoreBeforeFind,
+        findState.edVal === scoreBeforeFind &&
+        !findState.tipOpen,
       JSON.stringify(findState),
     );
     await page.keyboard.press("Escape");
     await page.waitForTimeout(100);
+
+    // 6b. Browser Scale Picker has zero row tooltips and inserts valid colon-separated scales (e.g. C:neapolitan:major:pentatonic)
+    await setEditorText(page, 'n("0 1 2 3").scale("C:major").s("piano").gain(0.0001)');
+    await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (ta) {
+        const at = ta.value.indexOf("C:major") + 2;
+        ta.focus();
+        ta.setSelectionRange(at, at);
+      }
+    });
+    await page.locator('[data-rail="reference"]').click();
+    await page.waitForTimeout(250);
+    await page.locator("#side-body .sub-tab", { hasText: "Scales" }).click();
+    await page.waitForTimeout(250);
+    await page.locator("#side-body .panel-search").fill("neapolitan major pentatonic");
+    await page.waitForTimeout(200);
+    const scalePickerState = await page.evaluate(() => {
+      const row = document.querySelector<HTMLElement>("#side-body .b-row:not([hidden])");
+      const name = row?.querySelector(".b-name")?.textContent?.trim() ?? "";
+      const rowTitle = row?.getAttribute("title") ?? "";
+      const btnTitle = row?.querySelector(".b-ins")?.getAttribute("title") ?? "";
+      row?.querySelector<HTMLButtonElement>(".b-ins")?.click();
+      return { name, rowTitle, btnTitle };
+    });
+    await page.waitForTimeout(700);
+    const scaleAfterInsert = await page.evaluate(() => ({
+      text:
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+      err: document.getElementById("error")?.textContent?.trim() ?? "",
+    }));
+    check(
+      "Scale picker suppresses row tooltips and inserts valid C:neapolitan:major:pentatonic with zero error",
+      scalePickerState.name === "C:neapolitan:major:pentatonic" &&
+        scalePickerState.rowTitle === "" &&
+        scalePickerState.btnTitle === "" &&
+        scaleAfterInsert.text.includes('scale("C:neapolitan:major:pentatonic")') &&
+        scaleAfterInsert.err === "",
+      JSON.stringify({ scalePickerState, scaleAfterInsert }),
+    );
+    await page.locator('[data-rail="reference"]').click();
+    await page.waitForTimeout(150);
 
     // 7. Autocomplete does NOT nag mid-word (`.|fscope` -> `._|fscope`), while Ctrl+Space still triggers
     const acMid = await page.evaluate(() => {

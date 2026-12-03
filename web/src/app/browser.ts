@@ -392,12 +392,13 @@ export class StudioBrowser {
 
   private indexTheory(scales: readonly TheoryScale[], chords: readonly TheoryChord[]): void {
     this.scales = scales;
-    this.scaleSearch = scales.map((s) =>
-      (s.aliases && s.aliases.length > 0
-        ? `${s.name}\0${s.aliases.join("\0")}`
-        : s.name
-      ).toLowerCase(),
-    );
+    this.scaleSearch = scales.map((s) => {
+      const colon = s.name.trim().replace(/\s+/g, ":");
+      const base = colon !== s.name ? `${s.name}\0${colon}` : s.name;
+      return (
+        s.aliases && s.aliases.length > 0 ? `${base}\0${s.aliases.join("\0")}` : base
+      ).toLowerCase();
+    });
     this.chords = chords;
     this.chordSymLower = chords.map((c) => c.symbol.toLowerCase());
     this.chordUniquePcs = chords.map((c) => {
@@ -1410,9 +1411,6 @@ export class StudioBrowser {
         }
         if (slot.isDoc !== isDoc) {
           slot.isDoc = isDoc;
-          slot.row.title = isDoc
-            ? "Click to inspect · Enter / double-click / drag onto code to insert"
-            : "Click to preview · Enter / double-click / drag onto code to insert";
         }
       }
       if (idx >= this.visibleCount) slot.row.hidden = false;
@@ -1444,10 +1442,11 @@ export class StudioBrowser {
       for (let i = 0; i < scales.length && idx < 140; i += 1) {
         if (q && !search[i].includes(q)) continue;
         const s = scales[i];
-        const key = `${rootName}:${s.name}`;
+        const normName = s.name.trim().replace(/\s+/g, ":");
+        const key = `${rootName}:${normName}`;
         this.currentRows.push({
           key,
-          payload: { kind: "scale", name: s.name, root: rootName },
+          payload: { kind: "scale", name: normName, root: rootName },
           semis: s.semis,
         });
         let notesPreview = "";
@@ -1533,9 +1532,6 @@ export class StudioBrowser {
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", "false");
     row.draggable = true;
-    row.title = isDoc
-      ? "Click to inspect · Enter / double-click / drag onto code to insert"
-      : "Click to preview · Enter / double-click / drag onto code to insert";
 
     const nameEl = document.createElement("span");
     nameEl.className = "b-name";
@@ -1549,7 +1545,6 @@ export class StudioBrowser {
     insBtn.type = "button";
     insBtn.className = "b-ins";
     insBtn.textContent = "+";
-    insBtn.title = "Insert into editor (Enter)";
     insBtn.setAttribute("aria-label", `Insert ${title}`);
 
     row.append(nameEl, detEl, insBtn);

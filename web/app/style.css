@@ -395,14 +395,6 @@ input:focus-visible {
   font-weight: 700;
 }
 
-.brand-logo {
-  display: block;
-  width: 15px;
-  height: 15px;
-  flex: 0 0 auto;
-  image-rendering: pixelated;
-}
-
 .state-word {
   color: var(--muted);
   font-weight: 700;

@@ -92,12 +92,13 @@ export function syncEditorHover(
   diags: readonly LintDiagnostic[],
   refByName: CompletionCatalog["refByName"] | null,
 ): void {
+  const findOpen = !document.getElementById("find-bar")?.hidden;
   const { tip, docHint } = resolveHoverTarget(
     ed.text(),
     hoverOffset,
     ed.caret(),
     selStart,
-    selEnd,
+    hoverOffset === null && findOpen ? selStart : selEnd,
     diags,
     refByName,
   );

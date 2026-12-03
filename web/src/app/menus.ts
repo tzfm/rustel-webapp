@@ -24,6 +24,7 @@ export interface MenuState {
   showScope: boolean;
   showMetrics: boolean;
   masterMuted: boolean;
+  autoEvaluate: boolean;
   intellisense: boolean;
   limiterOn: boolean;
   sceneCount: number;
@@ -222,6 +223,11 @@ const MENUS: MenuGroup[] = [
     items: [
       { id: "opt:settings", label: "Settings...", key: "Ctrl+," },
       { sep: true },
+      {
+        id: "opt:autoeval",
+        label: "Auto-evaluate while typing",
+        checked: (s) => s.autoEvaluate,
+      },
       {
         id: "opt:intellisense",
         label: "Auto-suggest (Autocomplete)",

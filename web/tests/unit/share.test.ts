@@ -87,7 +87,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
     );
     const sanitized = loadPrefs();
     assert.equal(sanitized.autoSave, true);
-    assert.equal(sanitized.autoEvaluate, false);
+    assert.equal(sanitized.autoEvaluate, true);
     assert.equal(sanitized.syncNameFromTitle, true);
     assert.equal(sanitized.showMetrics, false);
     assert.equal(sanitized.typingPauseMs, 500);
@@ -96,7 +96,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
       "rustel.prefs.v2",
       JSON.stringify({
         autoSave: false,
-        autoEvaluate: true,
+        autoEvaluate: false,
         syncNameFromTitle: false,
         showMetrics: true,
         typingPauseMs: 250,
@@ -104,7 +104,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
     );
     const valid = loadPrefs();
     assert.equal(valid.autoSave, false);
-    assert.equal(valid.autoEvaluate, true);
+    assert.equal(valid.autoEvaluate, false);
     assert.equal(valid.syncNameFromTitle, false);
     assert.equal(valid.showMetrics, true);
     assert.equal(valid.typingPauseMs, 250);

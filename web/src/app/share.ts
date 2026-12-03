@@ -99,7 +99,7 @@ const DEFAULT_PREFS: UserPrefs = {
   limiterBypass: false,
   limiterMakeup: true,
   autoSave: true,
-  autoEvaluate: false,
+  autoEvaluate: true,
   typingPauseMs: 500,
   syncNameFromTitle: true,
   highlights: true,

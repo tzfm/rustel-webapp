@@ -53,6 +53,28 @@ describe("computeSmartInsertion", () => {
 
     const r3 = computeSmartInsertion("", 0, { kind: "scale", root: "C", name: "minor" });
     assert.equal(r3.text, 'n("0 1 2 3 4 5 6 7").scale("C:minor").s("piano")');
+
+    // Multi-word scales MUST replace spaces with colons so mini-notation does not split them.
+    const r4 = computeSmartInsertion("", 0, {
+      kind: "scale",
+      root: "C",
+      name: "neapolitan major pentatonic",
+    });
+    assert.equal(r4.text, 'n("0 1 2 3 4 5 6 7").scale("C:neapolitan:major:pentatonic").s("piano")');
+    const r5 = computeSmartInsertion(inScale, inside, {
+      kind: "scale",
+      root: "F#",
+      name: "harmonic minor",
+    });
+    assert.equal(apply(inScale, r5), 'n("0 2 4").scale("F#:harmonic:minor")');
+
+    // Apostrophe scales (Messiaen's modes) use single-quoted JS strings to avoid mini-notation parse errors.
+    const r6 = computeSmartInsertion(inScale, inside, {
+      kind: "scale",
+      root: "C",
+      name: "messiaen's mode #5",
+    });
+    assert.equal(apply(inScale, r6), `n("0 2 4").scale('C:messiaen\\'s:mode:#5')`);
   });
 
   test("inserts chords inside chord() or as full voicing line", () => {
