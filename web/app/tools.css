@@ -1746,7 +1746,7 @@
   }
 }
 
-@media (max-width: 640px), (max-height: 480px) and (pointer: coarse) {
+@media (max-width: 640px) {
   .main-split {
     flex-direction: column;
   }
@@ -1789,7 +1789,74 @@
     min-height: 0;
   }
   .find-input {
-    width: 130px;
+    flex: 1 1 110px;
+    min-width: 90px;
+    width: auto;
+    max-width: 190px;
+  }
+}
+
+@media (min-width: 641px) and (max-height: 480px) and (pointer: coarse) {
+  .menu-row {
+    height: 24px;
+  }
+  .header-row {
+    height: 30px;
+  }
+  .main-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: 26px minmax(0, 1fr);
+  }
+  .activity-rail {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    width: 100%;
+    height: 26px;
+    flex-direction: row;
+    padding: 0 4px;
+    gap: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--rule);
+    -webkit-overflow-scrolling: touch;
+  }
+  .rail-btn {
+    width: 30px;
+    height: 24px;
+    font-size: 13px;
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+  }
+  .rail-btn[aria-pressed="true"] {
+    border-left-color: transparent;
+    border-bottom-color: var(--accent);
+  }
+  .split-root {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+    min-height: 0;
+  }
+  #side-splitter {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .side-dock {
+    grid-column: 3;
+    grid-row: 2;
+    width: min(320px, 44vw);
+    max-height: none;
+    min-height: 0;
+    border-left: 1px solid var(--rule);
+    border-top: 0;
+  }
+  .bottom-dock {
+    height: min(54dvh, 168px);
+    flex: 0 0 min(54dvh, 168px);
+    max-height: 57%;
+    min-height: 116px;
   }
 }
 
@@ -2991,6 +3058,83 @@ button.metric-chip {
     min-height: 36px;
     padding: 8px 11px;
     touch-action: manipulation;
+  }
+  /* Prevent iOS Safari viewport auto-zoom on focus across all panel/find/modal inputs */
+  .find-input,
+  .panel-search,
+  .log-search,
+  .sheet-input,
+  .browser-search,
+  .act-sel {
+    font-size: 16px;
+    min-height: 30px;
+  }
+  /* Comfortable touch hit targets across Mixer, Browser, Knobs, and Visuals pane */
+  .ms-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 2px 6px;
+    font-size: 12px;
+    touch-action: manipulation;
+  }
+  .sub-tab,
+  .chip,
+  .tui-act,
+  .file-btn,
+  .b-ins,
+  .knob-name,
+  .root-btn {
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+  .sub-tab {
+    padding: 2px 8px;
+  }
+  .b-row {
+    min-height: 32px;
+    padding: 4px 6px;
+    touch-action: manipulation;
+  }
+  .knob-range {
+    height: 24px;
+  }
+  .knob-range::-webkit-slider-thumb {
+    height: 24px;
+  }
+  .knob-range::-moz-range-thumb {
+    height: 24px;
+  }
+  .aud-canvas {
+    height: 22px;
+  }
+}
+
+/* Virtual keyboard open while searching inside Browser/Log dock: hide outer chrome & give dock room */
+@media (max-width: 760px), (pointer: coarse) {
+  html.is-dock-kbd .menu-row,
+  html.is-dock-kbd .scene-row,
+  html.is-dock-kbd .activity-rail,
+  html.is-dock-kbd .sliders-bar,
+  html.is-dock-kbd .viz-canvas,
+  html.is-dock-kbd .splitter,
+  html.is-dock-kbd .studio-footer,
+  html.is-dock-kbd .mobile-bar,
+  html.is-dock-kbd .aud-bar,
+  html.is-dock-kbd .browser-preview,
+  html.is-dock-kbd .doc-card {
+    display: none;
+  }
+  html.is-dock-kbd .split-root {
+    flex: 0 1 48px;
+    min-height: 0;
+  }
+  html.is-dock-kbd .side-dock,
+  html.is-dock-kbd .bottom-dock {
+    flex: 1 1 auto;
+    max-height: none;
   }
 }
 

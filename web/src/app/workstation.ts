@@ -826,8 +826,16 @@ export class Workstation {
           baseH = vv.height;
         }
         const zoomed = vv.scale > 1.05;
-        const kbd = !zoomed && baseH - vv.height > 120;
-        document.documentElement.classList.toggle("is-kbd", kbd);
+        const kbdOpen = !zoomed && baseH - vv.height > 120;
+        const ae = document.activeElement;
+        const kbdInDock = Boolean(ae?.closest?.("#side-dock, #bottom-dock"));
+        const kbdInEditor =
+          ae === null ||
+          ae === document.body ||
+          ae.id === "editor" ||
+          Boolean(ae.closest?.("#split-root, #find-bar"));
+        document.documentElement.classList.toggle("is-kbd", kbdOpen && kbdInEditor);
+        document.documentElement.classList.toggle("is-dock-kbd", kbdOpen && kbdInDock);
         const pin = !zoomed && (window.innerHeight - vv.height > 40 || vv.offsetTop > 1);
         const rule = pin
           ? `.app{position:fixed;left:0;right:0;top:${Math.round(vv.offsetTop)}px;height:${Math.round(vv.height)}px}`
@@ -841,6 +849,8 @@ export class Workstation {
       vv.addEventListener("resize", syncVp);
       vv.addEventListener("scroll", syncVp);
       window.addEventListener("resize", syncVp);
+      document.addEventListener("focusin", syncVp);
+      document.addEventListener("focusout", () => setTimeout(syncVp, 0));
       syncVp();
     }
   }

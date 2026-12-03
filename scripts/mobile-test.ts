@@ -293,6 +293,71 @@ async function runMobileProfile(
     await page.keyboard.press("Escape");
     await page.waitForTimeout(150);
 
+    // 4b. Browser & Mixer drawers have usable height (even on landscape phones), >=16px anti-zoom inputs, and >=28px touch targets
+    await tapCenter(page, page.locator('[data-rail="reference"]'));
+    await page.waitForTimeout(300);
+    const browserCheck = await page.evaluate(() => {
+      const dock = document.getElementById("side-dock");
+      const r = dock?.getBoundingClientRect();
+      const search = dock?.querySelector<HTMLInputElement>(".panel-search");
+      const inpFontPx = search ? Number.parseFloat(getComputedStyle(search).fontSize) : 0;
+      const btns = dock
+        ? [...dock.querySelectorAll<HTMLElement>(".sub-tab, .b-ins")].filter(
+            (b) => b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0,
+          )
+        : [];
+      const minBtnH =
+        btns.length > 0
+          ? Math.min(...btns.map((b) => Math.round(b.getBoundingClientRect().height)))
+          : 0;
+      const doc = document.documentElement;
+      return {
+        dockH: Math.round(r?.height ?? 0),
+        inpFontPx,
+        minBtnH,
+        overflowX: doc.scrollWidth > doc.clientWidth + 1,
+      };
+    });
+    check(
+      "browser drawer usable height, >=16px anti-zoom search input, >=28px touch targets",
+      browserCheck.dockH >= 140 &&
+        browserCheck.inpFontPx >= 16 &&
+        browserCheck.minBtnH >= 28 &&
+        !browserCheck.overflowX,
+      JSON.stringify(browserCheck),
+    );
+    await tapCenter(page, page.locator('[data-rail="reference"]'));
+    await page.waitForTimeout(150);
+
+    await tapCenter(page, page.locator('[data-rail="mixer"]'));
+    await page.waitForTimeout(300);
+    const mixerCheck = await page.evaluate(() => {
+      const dock = document.getElementById("bottom-dock");
+      const r = dock?.getBoundingClientRect();
+      const btns = dock
+        ? [...dock.querySelectorAll<HTMLElement>(".ms-btn")].filter(
+            (b) => b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0,
+          )
+        : [];
+      const minBtnH =
+        btns.length > 0
+          ? Math.min(...btns.map((b) => Math.round(b.getBoundingClientRect().height)))
+          : 0;
+      const doc = document.documentElement;
+      return {
+        dockH: Math.round(r?.height ?? 0),
+        minBtnH,
+        overflowX: doc.scrollWidth > doc.clientWidth + 1,
+      };
+    });
+    check(
+      "mixer drawer usable height and >=28px M/S touch buttons",
+      mixerCheck.dockH >= 115 && mixerCheck.minBtnH >= 28 && !mixerCheck.overflowX,
+      JSON.stringify(mixerCheck),
+    );
+    await tapCenter(page, page.locator('[data-rail="mixer"]'));
+    await page.waitForTimeout(150);
+
     // 5. Long wrapped score vertical alignment + no dirty flicker under auto-save
     const longScore = Array.from({ length: 36 }, (_, i) =>
       i % 4 === 0
@@ -579,6 +644,34 @@ async function runMobileProfile(
         "virtual keyboard mode keeps editor, mobile bar, and done button visible",
         kbd.edH >= 100 && kbd.barVisible && kbd.doneVisible,
         JSON.stringify(kbd),
+      );
+
+      // 9b. Virtual keyboard open while searching inside Browser keeps #side-dock open & spacious
+      await page.setViewportSize({ width: boot.vw, height: boot.vh });
+      await page.waitForTimeout(150);
+      await tapCenter(page, page.locator('[data-rail="reference"]'));
+      await page.waitForTimeout(250);
+      await page.evaluate(() => {
+        document.querySelector<HTMLInputElement>("#side-body .panel-search")?.focus();
+      });
+      await page.setViewportSize({ width: boot.vw, height: 320 });
+      await page.waitForTimeout(200);
+      const dockKbd = await page.evaluate(() => {
+        const dock = document.getElementById("side-dock");
+        const dr = dock?.getBoundingClientRect();
+        const inp = document.querySelector<HTMLInputElement>("#side-body .panel-search");
+        const ir = inp?.getBoundingClientRect();
+        return {
+          isKbd: document.documentElement.classList.contains("is-kbd"),
+          isDockKbd: document.documentElement.classList.contains("is-dock-kbd"),
+          dockH: Math.round(dr?.height ?? 0),
+          inpVisible: Boolean(ir && ir.height >= 28 && ir.bottom <= 322),
+        };
+      });
+      check(
+        "virtual keyboard in browser search keeps side dock open instead of hiding it",
+        !dockKbd.isKbd && dockKbd.isDockKbd && dockKbd.dockH >= 140 && dockKbd.inpVisible,
+        JSON.stringify(dockKbd),
       );
     }
 
