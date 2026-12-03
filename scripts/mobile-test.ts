@@ -581,6 +581,63 @@ async function runMobileProfile(
       );
       await tapCenter(page, page.locator('[data-rail="visuals"]'));
       await page.waitForTimeout(150);
+
+      // Landscape phones resize side dock horizontally & bottom dock vertically via touch drag
+      const dragPtr = async (sel: string, dx: number, dy: number) => {
+        await page.evaluate(
+          ({ s, deltaX, deltaY }) => {
+            const el = document.querySelector<HTMLElement>(s);
+            if (!el) return;
+            const r = el.getBoundingClientRect();
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            const mkEv = (type: string, cx: number, cy: number) =>
+              new PointerEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                pointerId: 12,
+                pointerType: "touch",
+                clientX: cx,
+                clientY: cy,
+              });
+            el.dispatchEvent(mkEv("pointerdown", x, y));
+            el.dispatchEvent(mkEv("pointermove", x + deltaX, y + deltaY));
+            el.dispatchEvent(mkEv("pointerup", x + deltaX, y + deltaY));
+          },
+          { s: sel, deltaX: dx, deltaY: dy },
+        );
+        await page.waitForTimeout(120);
+      };
+      await tapCenter(page, page.locator('[data-rail="reference"]'));
+      await page.waitForTimeout(250);
+      const lSideBefore = await page.evaluate(() =>
+        Math.round(document.getElementById("side-dock")?.getBoundingClientRect().width ?? 0),
+      );
+      await dragPtr("#side-splitter", -50, 0);
+      const lSideAfter = await page.evaluate(() =>
+        Math.round(document.getElementById("side-dock")?.getBoundingClientRect().width ?? 0),
+      );
+      await dragPtr("#side-splitter", 50, 0);
+      await tapCenter(page, page.locator('[data-rail="reference"]'));
+      await page.waitForTimeout(150);
+
+      await tapCenter(page, page.locator('[data-rail="mixer"]'));
+      await page.waitForTimeout(250);
+      const lBotBefore = await page.evaluate(() =>
+        Math.round(document.getElementById("bottom-dock")?.getBoundingClientRect().height ?? 0),
+      );
+      await dragPtr("#bottom-splitter", 0, -40);
+      const lBotAfter = await page.evaluate(() =>
+        Math.round(document.getElementById("bottom-dock")?.getBoundingClientRect().height ?? 0),
+      );
+      await dragPtr("#bottom-splitter", 0, 40);
+      await tapCenter(page, page.locator('[data-rail="mixer"]'));
+      await page.waitForTimeout(150);
+      check(
+        "landscape phone splitters resize side dock horizontally and bottom dock vertically",
+        lSideAfter - lSideBefore >= 30 && lBotAfter - lBotBefore >= 25,
+        JSON.stringify({ lSideBefore, lSideAfter, lBotBefore, lBotAfter }),
+      );
     } else if (boot.vw <= 640) {
       const dragVert = async (sel: string, dy: number) => {
         await page.evaluate(

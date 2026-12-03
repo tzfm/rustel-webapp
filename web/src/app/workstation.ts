@@ -286,30 +286,33 @@ export class Workstation {
     });
 
     // 3. Bottom dock height splitter (dragging up grows bottom dock -> sign = -1)
-    const isPortraitPhone = (): boolean => window.innerWidth <= 640;
+    const isCompactBottom = (): boolean =>
+      window.innerWidth <= 640 ||
+      (window.innerHeight <= 480 &&
+        typeof matchMedia === "function" &&
+        matchMedia("(pointer: coarse)").matches);
+    const defaultCompactBottomH = (): number =>
+      window.innerWidth <= 640 ? Math.min(260, Math.round(window.innerHeight * 0.38)) : 118;
     attachSplitter(this.host.bottomSplitter, {
       axis: "row",
       sign: -1,
       getSize: () =>
         this.host.bottomDock.getBoundingClientRect().height ||
-        (isPortraitPhone()
-          ? (this.mobileDockHeight ?? Math.min(260, Math.round(window.innerHeight * 0.38)))
+        (isCompactBottom()
+          ? (this.mobileDockHeight ?? defaultCompactBottomH())
           : this.layout.bottomHeight),
       setSize: (px) => {
-        if (isPortraitPhone()) {
+        if (isCompactBottom()) {
           this.mobileDockHeight = Math.round(px);
         } else {
           this.layout.bottomHeight = Math.round(px);
         }
         this.applyDimensions();
       },
-      min: 100,
+      min: () => (isCompactBottom() ? 76 : 100),
       max: () => Math.max(160, Math.round(window.innerHeight * 0.65)),
-      defaultSize: () =>
-        isPortraitPhone()
-          ? Math.min(260, Math.round(window.innerHeight * 0.38))
-          : DEFAULT_BOTTOM_HEIGHT,
-      snapCollapsePx: 70,
+      defaultSize: () => (isCompactBottom() ? defaultCompactBottomH() : DEFAULT_BOTTOM_HEIGHT),
+      snapCollapsePx: 54,
       onCollapse: () => this.host.onToggleBottom("closed"),
       onDragEnd: () => this.scheduleSave(),
     });

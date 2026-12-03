@@ -1872,21 +1872,26 @@
   #side-splitter {
     grid-column: 2;
     grid-row: 2;
+    width: 8px;
   }
   .side-dock {
     grid-column: 3;
     grid-row: 2;
-    width: min(320px, 44vw);
+    width: clamp(180px, var(--side-w, min(320px, 44vw)), 65vw);
     max-height: none;
     min-height: 0;
     border-left: 1px solid var(--rule);
     border-top: 0;
   }
+  #bottom-splitter {
+    height: 8px;
+    flex: 0 0 8px;
+  }
   .bottom-dock {
-    height: min(54dvh, 168px);
-    flex: 0 0 min(54dvh, 168px);
-    max-height: 57%;
-    min-height: 116px;
+    height: auto;
+    flex: 0 0 var(--mobile-dock-h, 118px);
+    max-height: 75%;
+    min-height: 76px;
   }
 }
 
