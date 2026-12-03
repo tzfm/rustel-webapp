@@ -1788,6 +1788,10 @@
     max-height: 45%;
     min-height: 0;
   }
+  .find-bar {
+    gap: 4px;
+    padding: 4px 6px;
+  }
   .find-input {
     flex: 1 1 110px;
     min-width: 90px;
@@ -1802,6 +1806,15 @@
   }
   .header-row {
     height: 30px;
+  }
+  .split-box.is-row {
+    flex-direction: row;
+  }
+  .split-box.is-row > .splitter.is-col {
+    cursor: col-resize;
+    width: 8px;
+    height: auto;
+    flex: 0 0 8px;
   }
   .main-split {
     display: grid;
@@ -2912,8 +2925,11 @@
   }
 
   .menu-trigger {
+    min-height: 28px;
     padding: 4px 7px;
     font-size: 12px;
+    display: inline-flex;
+    align-items: center;
     flex: 0 0 auto;
     touch-action: manipulation;
   }
@@ -2937,11 +2953,23 @@
   }
 
   .header-row .tui-tag {
-    min-height: 26px;
+    min-width: 28px;
+    min-height: 28px;
     padding: 0 9px;
     font-size: 13px;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+
+  .go-chip,
+  .warn-chip {
+    min-width: 26px;
+    min-height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     touch-action: manipulation;
   }
 
@@ -3102,9 +3130,11 @@ button.metric-chip {
     padding: 2px 4px;
     touch-action: manipulation;
   }
-  .tui-x {
+  .tui-x,
+  .tui-btn {
     min-width: 28px;
     min-height: 28px;
+    padding: 2px 6px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3124,6 +3154,48 @@ button.metric-chip {
     min-height: 36px;
     padding: 8px 11px;
     touch-action: manipulation;
+  }
+  .settings-toggle {
+    min-width: 48px;
+    min-height: 28px;
+    padding: 3px 10px;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+  .knob-seg-btn {
+    min-width: 34px;
+    min-height: 28px;
+    padding: 2px 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+  .knob-val,
+  .knob-fine-ind {
+    min-height: 28px;
+    padding: 2px 8px;
+    display: inline-flex;
+    align-items: center;
+    touch-action: manipulation;
+  }
+  .outline-row,
+  .ref-row {
+    min-height: 30px;
+    align-items: center;
+    padding: 4px 6px;
+    touch-action: manipulation;
+  }
+  .sub-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .sub-tabs::-webkit-scrollbar {
+    display: none;
   }
   /* Prevent iOS Safari viewport auto-zoom on focus across all panel/find/modal inputs */
   .find-input,

@@ -285,6 +285,12 @@ async function runMobileProfile(
       if (!b) return null;
       const r = b.getBoundingClientRect();
       const tabs = [...b.querySelectorAll<HTMLElement>(".settings-tab")];
+      // Switch briefly to Editor tab (index 1) to verify both toggles and segmented controls
+      tabs[1]?.click();
+      const ctrlHeights = [...b.querySelectorAll<HTMLElement>(".settings-toggle, .knob-seg-btn")]
+        .map((el) => Math.round(el.getBoundingClientRect().height))
+        .filter((h) => h > 0);
+      tabs[0]?.click();
       return {
         w: Math.round(r.width),
         h: Math.round(r.height),
@@ -295,6 +301,7 @@ async function runMobileProfile(
           tabs.length > 0
             ? Math.min(...tabs.map((t) => Math.round(t.getBoundingClientRect().height)))
             : 0,
+        ctrlMinH: ctrlHeights.length > 0 ? Math.min(...ctrlHeights) : 0,
         fits:
           r.left >= 0 &&
           r.right <= window.innerWidth + 1 &&
@@ -303,11 +310,12 @@ async function runMobileProfile(
       };
     });
     check(
-      "settings sheet and tabs fit cleanly inside viewport with touch-sized tabs",
+      "settings sheet, tabs (>=34px), and controls (>=28px) fit cleanly inside viewport",
       Boolean(
         settingsBox?.fits &&
           settingsBox.tabCount === 4 &&
           settingsBox.tabMinH >= 34 &&
+          settingsBox.ctrlMinH >= 28 &&
           (settingsBox.vh <= 480
             ? settingsBox.h <= settingsBox.vh - 12
             : settingsBox.h <= Math.round(settingsBox.vh * 0.8) + 4),
@@ -475,20 +483,51 @@ async function runMobileProfile(
       const bar = document.getElementById("find-bar");
       if (!bar || bar.hidden) return null;
       const r = bar.getBoundingClientRect();
+      const btns = [...bar.querySelectorAll<HTMLElement>("button")].map((b) =>
+        b.getBoundingClientRect(),
+      );
+      const minBtn =
+        btns.length > 0
+          ? Math.min(...btns.map((br) => Math.min(Math.round(br.width), Math.round(br.height))))
+          : 0;
       return {
         w: Math.round(r.width),
         right: Math.round(r.right),
         vw: window.innerWidth,
+        minBtn,
         fits: r.left >= 0 && r.right <= window.innerWidth + 1,
       };
     });
     check(
-      "mobile bar find button opens search bar within viewport",
-      Boolean(mbFind?.fits),
+      "mobile bar find button opens search bar within viewport with >=28px buttons",
+      Boolean(mbFind?.fits && mbFind.minBtn >= 28),
       JSON.stringify(mbFind),
     );
     await page.keyboard.press("Escape");
     await page.waitForTimeout(100);
+
+    // 6c. Landscape phones keep Visuals split pane side-by-side (row) instead of crushing editor vertically
+    if (boot.vw > 640 && boot.vh <= 480) {
+      await tapCenter(page, page.locator('[data-rail="visuals"]'));
+      await page.waitForTimeout(300);
+      const landSplit = await page.evaluate(() => {
+        const box = document.querySelector<HTMLElement>(".split-box.is-row");
+        const ed = document.getElementById("editor")?.getBoundingClientRect();
+        const doc = document.documentElement;
+        return {
+          dir: box ? getComputedStyle(box).flexDirection : "",
+          edH: Math.round(ed?.height ?? 0),
+          overflowX: doc.scrollWidth > doc.clientWidth + 1,
+        };
+      });
+      check(
+        "landscape phone keeps Visuals split side-by-side with >=120px editor height",
+        landSplit.dir === "row" && landSplit.edH >= 120 && !landSplit.overflowX,
+        JSON.stringify(landSplit),
+      );
+      await tapCenter(page, page.locator('[data-rail="visuals"]'));
+      await page.waitForTimeout(150);
+    }
 
     // 7. Footer error text does not overlap cursor readout or master meter
     await setEditorText(page, 's("bd").nonexistent_method_causing_long_error_message()');
