@@ -16,7 +16,8 @@ import {
 } from "./tokens.ts";
 import type { VimBuffer, VimController, VimStatus } from "./vim.ts";
 
-const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+const clamp = (v: number, lo: number, hi: number): number =>
+  v < lo || hi <= lo ? lo : v > hi ? hi : v;
 
 function hasPairAt(text: string, idx: number): boolean {
   return (

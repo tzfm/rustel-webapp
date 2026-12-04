@@ -23,6 +23,17 @@ const TIDAL_BASE_OPS: Record<string, string> = {
   "*": "mul",
   "/": "div",
 };
+const MONDO_ALIASES: Record<string, string> = {
+  curly: "stepcat",
+  "*": "fast",
+  "/": "slow",
+  "!": "replicate",
+  "@": "expand",
+  "%": "pace",
+  "?": "degradeBy",
+  "&": "bjork",
+  or: "chooseIn",
+};
 const LANES = "d1 d2 d3 d4 d5 d6 d7 d8 d9".split(" ");
 
 type Env = Record<string, unknown>;
@@ -221,11 +232,12 @@ export function installLanguages(
   ): unknown {
     if (depth >= MAX_DEPTH) throw new RangeError("tidal: evaluation depth exceeded");
     const next = depth + 1;
+    const ev = (n: TidalExprNode, e = env) => evalTidal(n, e, baseOffset, next);
     switch (node[0]) {
       case "n":
         return node[1];
       case "-": {
-        const v = evalTidal(node[1], env, baseOffset, next);
+        const v = ev(node[1]);
         return typeof v === "number" ? -v : (reify(0).sub as Fn)(reify(v));
       }
       case "m":
@@ -233,35 +245,22 @@ export function installLanguages(
       case "v":
         return tidalGet(node[1], env);
       case "a":
-        return tidalApp(
-          evalTidal(node[1], env, baseOffset, next),
-          evalTidal(node[2], env, baseOffset, next),
-        );
+        return tidalApp(ev(node[1]), ev(node[2]));
       case "i":
-        return tidalOp(
-          node[1],
-          evalTidal(node[2], env, baseOffset, next),
-          evalTidal(node[3], env, baseOffset, next),
-        );
+        return tidalOp(node[1], ev(node[2]), ev(node[3]));
       case "o":
         return tidalOpFn(node[1]);
       case "ls":
-        return tidalOpFn(node[2], evalTidal(node[1], env, baseOffset, next), undefined, true);
+        return tidalOpFn(node[2], ev(node[1]), undefined, true);
       case "rs":
-        return tidalOpFn(
-          node[1],
-          undefined,
-          evalTidal(node[2], env, baseOffset, next),
-          false,
-          true,
-        );
+        return tidalOpFn(node[1], undefined, ev(node[2]), false, true);
       case "fn":
         return evalTidalBind(node[1], node[2], env, baseOffset, next);
       case "l":
-        return node[1].map((item) => evalTidal(item, env, baseOffset, next));
+        return node[1].map((item) => ev(item));
       case "r": {
-        const a = evalTidal(node[1], env, baseOffset, next);
-        const b = evalTidal(node[2], env, baseOffset, next);
+        const a = ev(node[1]);
+        const b = ev(node[2]);
         if (typeof a !== "number" || typeof b !== "number" || !Number.isFinite(a + b)) {
           throw new TypeError("tidal: list range endpoints must be finite numbers");
         }
@@ -275,7 +274,7 @@ export function installLanguages(
         for (const [name, params, rhs] of node[1]) {
           child[name] = evalTidalBind(params, rhs, child, baseOffset, next);
         }
-        return evalTidal(node[2], child, baseOffset, next);
+        return ev(node[2], child);
       }
       case "u":
         return undefined;
@@ -321,6 +320,8 @@ export function installLanguages(
   }
 
   function mondoLib(name: string): unknown {
+    const alias = MONDO_ALIASES[name];
+    if (alias !== undefined) return scope[alias];
     switch (name) {
       case "nope":
         return (...args: unknown[]) => args[args.length - 1];
@@ -331,32 +332,11 @@ export function installLanguages(
       case "_":
       case "~":
         return silence();
-      case "curly":
-        return scope.stepcat;
       case "square":
-        return (...args: unknown[]) => {
-          const cat = (scope.stepcat as Fn)(...args) as PatLike;
-          return (cat.setSteps as Fn)(1);
-        };
+        return (...args: unknown[]) =>
+          (((scope.stepcat as Fn)(...args) as PatLike).setSteps as Fn)(1);
       case "angle":
-        return (...args: unknown[]) => {
-          const cat = (scope.stepcat as Fn)(...args) as PatLike;
-          return (cat.pace as Fn)(1);
-        };
-      case "*":
-        return scope.fast;
-      case "/":
-        return scope.slow;
-      case "!":
-        return scope.replicate;
-      case "@":
-        return scope.expand;
-      case "%":
-        return scope.pace;
-      case "?":
-        return scope.degradeBy;
-      case "&":
-        return scope.bjork;
+        return (...args: unknown[]) => (((scope.stepcat as Fn)(...args) as PatLike).pace as Fn)(1);
       case ":":
         return (friend: unknown, pat: unknown) => {
           if (!exports.bind_mondo_tail) throw new Error("mondo: tail operator unavailable");
@@ -368,9 +348,7 @@ export function installLanguages(
           return wrapHandle(exports.bind_mondo_range(reify(maxVal).handle, reify(minVal).handle));
         };
       case "def":
-        return () => silence();
-      case "or":
-        return (...args: unknown[]) => (scope.chooseIn as Fn)(...args);
+        return silence;
       default:
         return undefined;
     }
@@ -407,6 +385,7 @@ export function installLanguages(
   function evalMondo(node: MondoExprNode, env: Env, depth: number): unknown {
     if (depth >= MAX_DEPTH) throw new RangeError("mondo: evaluation depth exceeded");
     const next = depth + 1;
+    const ev = (n: MondoExprNode, e = env) => evalMondo(n, e, next);
     switch (node[0]) {
       case "z":
         return silence();
@@ -423,11 +402,11 @@ export function installLanguages(
         }
         return withSpan(reify(name), node[2], node[3]);
       }
-      case "c": {
-        const fn = evalMondo(node[1], env, next);
-        const args = node[2].map((a) => evalMondo(a, env, next));
-        return evalMondoCall(fn, args);
-      }
+      case "c":
+        return evalMondoCall(
+          ev(node[1]),
+          node[2].map((a) => ev(a)),
+        );
       case "f": {
         const params = node[1];
         const body = node[2];
@@ -439,23 +418,21 @@ export function installLanguages(
       }
       case "l": {
         const child = cloneEnv(env);
-        for (const [name, valExpr] of node[1]) child[name] = evalMondo(valExpr, env, next);
+        for (const [name, valExpr] of node[1]) child[name] = ev(valExpr);
         return evalMondoBody(node[2], child, next);
       }
       case "d": {
-        env[node[1]] = evalMondo(node[2], env, next);
+        env[node[1]] = ev(node[2]);
         return silence();
       }
       case "m": {
         for (const [pred, branch] of node[1]) {
-          if (pred === null || evalMondo(pred, env, next)) return evalMondo(branch, env, next);
+          if (pred === null || ev(pred)) return ev(branch);
         }
         return undefined;
       }
       case "i":
-        return evalMondo(node[1], env, next)
-          ? evalMondo(node[2], env, next)
-          : evalMondo(node[3], env, next);
+        return ev(node[1]) ? ev(node[2]) : ev(node[3]);
     }
   }
 

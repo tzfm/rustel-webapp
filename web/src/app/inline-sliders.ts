@@ -65,6 +65,12 @@ interface DomSliderSlot {
   hovered: boolean;
   dragging: boolean;
   focused: boolean;
+  w: number;
+  h: number;
+  lastTitle: string;
+  lastVal: string;
+  lastMin: number;
+  lastMax: number;
 }
 
 export interface InlineSliderEntry {
@@ -384,6 +390,28 @@ export function parseSlidersFromText(text: string): ParsedSliderCall[] {
 export class InlineSliderManager {
   private entries: InlineSliderEntry[] = [];
   private readonly domSlots = new Map<string, DomSliderSlot>();
+  private readonly slotByWrap = new WeakMap<Element, DomSliderSlot>();
+  private readonly slotRo: ResizeObserver | null =
+    typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver((entries) => {
+          for (let i = 0; i < entries.length; i += 1) {
+            const entry = entries[i];
+            const slot = this.slotByWrap.get(entry.target);
+            if (slot === undefined) continue;
+            const w = Math.round(entry.contentRect.width);
+            const h = Math.round(entry.contentRect.height);
+            if (w <= 0 || h <= 0) continue;
+            const nw = Math.max(40, w);
+            const nh = Math.max(12, h);
+            if (nw !== slot.w || nh !== slot.h) {
+              slot.w = nw;
+              slot.h = nh;
+              const idx = this.entryIndexById(slot.id);
+              if (idx >= 0) this.paintSlot(this.entries[idx]);
+            }
+          }
+        })
+      : null;
   private internalRewrite = false;
   private theme: SliderTheme = readSliderTheme();
   private readonly cb: InlineSliderCallbacks;
@@ -418,19 +446,38 @@ export class InlineSliderManager {
     const slot = this.domSlots.get(entry.id);
     if (slot === undefined) return;
     const isLog = isLogTravel(entry.frequency, entry.min, entry.max);
-    const label = entry.label ? `${entry.label}: ` : "";
-    const scaleHint = isLog ? " · log" : "";
-    slot.wrap.title = `${label}${entry.formatted} [${entry.min}..${entry.max}${scaleHint}] · drag · Shift fine · wheel · dbl-click reset`;
-    slot.wrap.setAttribute("aria-valuemin", String(entry.min));
-    slot.wrap.setAttribute("aria-valuemax", String(entry.max));
-    slot.wrap.setAttribute("aria-valuenow", entry.formatted);
+    if (slot.lastMin !== entry.min) {
+      slot.lastMin = entry.min;
+      slot.wrap.setAttribute("aria-valuemin", String(entry.min));
+    }
+    if (slot.lastMax !== entry.max) {
+      slot.lastMax = entry.max;
+      slot.wrap.setAttribute("aria-valuemax", String(entry.max));
+    }
+    if (slot.lastVal !== entry.formatted) {
+      slot.lastVal = entry.formatted;
+      slot.wrap.setAttribute("aria-valuenow", entry.formatted);
+      const label = entry.label ? `${entry.label}: ` : "";
+      const scaleHint = isLog ? " · log" : "";
+      const nextTitle = `${label}${entry.formatted} [${entry.min}..${entry.max}${scaleHint}] · drag · Shift fine · wheel · dbl-click reset`;
+      if (nextTitle !== slot.lastTitle) {
+        slot.lastTitle = nextTitle;
+        slot.wrap.title = nextTitle;
+      }
+    }
     slot.wrap.classList.toggle("is-drag", slot.dragging);
 
     const ctx = slot.ctx;
     if (ctx === null) return;
     const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    const w = Math.max(40, Math.round(slot.wrap.clientWidth) || 86);
-    const h = Math.max(12, Math.round(slot.wrap.clientHeight) || 15);
+    if (slot.w === 0 || (this.slotRo === null && !slot.dragging)) {
+      const cw = Math.round(slot.wrap.clientWidth);
+      const ch = Math.round(slot.wrap.clientHeight);
+      if (cw > 0) slot.w = Math.max(40, cw);
+      if (ch > 0) slot.h = Math.max(12, ch);
+    }
+    const w = slot.w || 86;
+    const h = slot.h || 15;
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
     if (slot.canvas.width !== pw || slot.canvas.height !== ph) {
@@ -505,13 +552,25 @@ export class InlineSliderManager {
       hovered: false,
       dragging: false,
       focused: false,
+      w: 0,
+      h: 0,
+      lastTitle: "",
+      lastVal: "",
+      lastMin: Number.NaN,
+      lastMax: Number.NaN,
     };
+    this.slotByWrap.set(wrap, slot);
+    this.slotRo?.observe(wrap);
 
     let trackLeft = 0;
     let trackW = 76;
     let fineAnchorX = 0;
     let fineAnchorRatio = 0;
     let wasFine = false;
+    let downX = 0;
+    let touchMoved = false;
+    let lastTouchTapMs = 0;
+    let lastTouchTapX = 0;
 
     const ratioFromClientX = (clientX: number, fine: boolean, cur: InlineSliderEntry): number => {
       if (fine !== wasFine) {
@@ -561,6 +620,19 @@ export class InlineSliderManager {
       const rect = wrap.getBoundingClientRect();
       trackLeft = rect.left + 5;
       trackW = Math.max(12, rect.width - 10);
+      if (rect.width > 0) slot.w = Math.max(40, Math.round(rect.width));
+      if (rect.height > 0) slot.h = Math.max(12, Math.round(rect.height));
+      if (
+        e.pointerType === "touch" &&
+        performance.now() - lastTouchTapMs <= 320 &&
+        Math.abs(e.clientX - lastTouchTapX) <= 18
+      ) {
+        lastTouchTapMs = 0;
+        this.applyValue(idx, cur.initial, false, true);
+        return;
+      }
+      downX = e.clientX;
+      touchMoved = false;
       slot.dragging = true;
       wasFine = e.shiftKey || e.altKey;
       fineAnchorX = e.clientX;
@@ -582,6 +654,7 @@ export class InlineSliderManager {
       if (!slot.dragging) return;
       e.preventDefault();
       e.stopPropagation();
+      if (Math.abs(e.clientX - downX) > 6) touchMoved = true;
       const idx = this.entryIndexById(slot.id);
       if (idx < 0) return;
       const cur = this.entries[idx];
@@ -595,6 +668,10 @@ export class InlineSliderManager {
     const endDrag = (e: PointerEvent) => {
       if (!slot.dragging) return;
       slot.dragging = false;
+      if (e.pointerType === "touch" && !touchMoved) {
+        lastTouchTapMs = performance.now();
+        lastTouchTapX = downX;
+      }
       if (wrap.hasPointerCapture(e.pointerId)) wrap.releasePointerCapture(e.pointerId);
       const idx = this.entryIndexById(slot.id);
       if (idx >= 0) this.paintSlot(this.entries[idx]);
@@ -756,8 +833,11 @@ export class InlineSliderManager {
         widthPx: INLINE_SLIDER_WIDTH,
       });
     }
-    for (const id of this.domSlots.keys()) {
-      if (!alive.has(id)) this.domSlots.delete(id);
+    for (const [id, dead] of this.domSlots) {
+      if (!alive.has(id)) {
+        this.slotRo?.unobserve(dead.wrap);
+        this.domSlots.delete(id);
+      }
     }
     return out;
   }

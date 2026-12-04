@@ -812,7 +812,7 @@ export class Workstation {
               node.classList.contains("splitter") ||
               node.classList.contains("mixer-strip-cv") ||
               node.classList.contains("master-canvas") ||
-              node.classList.contains("aud-canvas")
+              node.classList.contains("aud-meter")
             ) {
               skipGuard = true;
               return;

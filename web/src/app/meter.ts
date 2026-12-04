@@ -290,27 +290,31 @@ export class MasterDockMeter {
   }
 
   private bindPointer(): void {
-    const applyClientX = (clientX: number) => {
-      const rect = this.canvas.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const ratio = (clientX - rect.left) / rect.width;
-      const db = travelToDb(ratio);
-      this.setGain(dbToLinear(db), true);
+    let left = 0;
+    let width = 0;
+    const apply = (x: number) => {
+      if (width > 0) this.setGain(dbToLinear(travelToDb((x - left) / width)), true);
     };
-
-    this.canvas.addEventListener("pointerdown", (e) => {
-      this.dragging = true;
-      this.canvas.setPointerCapture(e.pointerId);
-      applyClientX(e.clientX);
-    });
-    this.canvas.addEventListener("pointermove", (e) => {
-      if (this.dragging) applyClientX(e.clientX);
-    });
-    this.canvas.addEventListener("pointerup", (e) => {
+    const end = (e: PointerEvent) => {
       if (!this.dragging) return;
       this.dragging = false;
       this.canvas.releasePointerCapture(e.pointerId);
+    };
+
+    this.canvas.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      const r = this.canvas.getBoundingClientRect();
+      left = r.left;
+      width = r.width;
+      this.dragging = true;
+      this.canvas.setPointerCapture(e.pointerId);
+      apply(e.clientX);
     });
+    this.canvas.addEventListener("pointermove", (e) => {
+      if (this.dragging) apply(e.clientX);
+    });
+    this.canvas.addEventListener("pointerup", end);
+    this.canvas.addEventListener("pointercancel", end);
     this.canvas.addEventListener("dblclick", () => {
       this.setGain(1.0, true);
     });

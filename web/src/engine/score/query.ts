@@ -24,12 +24,7 @@ export function installQuery(binding: Binding, surface: Surface): void {
       throw new TypeError("this.query is not a function");
     }
     const pattern = binding.patternFromQuery(query, steps);
-    Object.defineProperty(pattern, "query", {
-      value: query,
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
+    define(pattern, "query", query);
     return pattern;
   }
   construct.prototype = binding.Pattern.prototype;

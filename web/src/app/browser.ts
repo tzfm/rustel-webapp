@@ -634,10 +634,22 @@ export class StudioBrowser {
     dbEl.className = "aud-db";
     dbEl.textContent = fmtDb(this.auditionGain);
 
-    const setGainFromPointer = (clientX: number) => {
-      const r = meterCv.getBoundingClientRect();
-      if (r.width <= 0) return;
-      const g = normToGain((clientX - r.left) / r.width);
+    let dragLeft = 0;
+    let dragW = 110;
+    let dragMoved = false;
+    let downX = 0;
+    let lastTapMs = 0;
+    let lastTapX = 0;
+    const resetGain = () => {
+      this.auditionGain = 1.0;
+      this.savePrefs();
+      dbEl.textContent = fmtDb(1.0);
+      this.host.onAuditionGain(1.0);
+      this.drawAuditionMeter();
+    };
+    const setGainFromX = (clientX: number) => {
+      if (dragW <= 0) return;
+      const g = normToGain((clientX - dragLeft) / dragW);
       this.auditionGain = g;
       dbEl.textContent = fmtDb(g);
       this.host.onAuditionGain(g);
@@ -645,28 +657,49 @@ export class StudioBrowser {
     };
     let draggingGain = false;
     meterCv.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      const r = meterCv.getBoundingClientRect();
+      if (r.width <= 0) return;
+      dragLeft = r.left;
+      dragW = r.width;
+      const now = performance.now();
+      if (
+        e.pointerType === "touch" &&
+        now - lastTapMs <= 320 &&
+        Math.abs(e.clientX - lastTapX) <= 18
+      ) {
+        lastTapMs = 0;
+        resetGain();
+        return;
+      }
+      downX = e.clientX;
+      dragMoved = false;
       draggingGain = true;
-      meterCv.setPointerCapture(e.pointerId);
-      setGainFromPointer(e.clientX);
+      try {
+        meterCv.setPointerCapture(e.pointerId);
+      } catch {}
+      setGainFromX(e.clientX);
     });
     meterCv.addEventListener("pointermove", (e) => {
-      if (draggingGain) setGainFromPointer(e.clientX);
+      if (!draggingGain) return;
+      e.preventDefault();
+      if (Math.abs(e.clientX - downX) > 6) dragMoved = true;
+      setGainFromX(e.clientX);
     });
     const releaseMeterDrag = (e: PointerEvent) => {
       if (!draggingGain) return;
       draggingGain = false;
+      if (e.pointerType === "touch" && !dragMoved) {
+        lastTapMs = performance.now();
+        lastTapX = downX;
+      }
       if (meterCv.hasPointerCapture?.(e.pointerId)) meterCv.releasePointerCapture(e.pointerId);
       this.savePrefs();
     };
     meterCv.addEventListener("pointerup", releaseMeterDrag);
     meterCv.addEventListener("pointercancel", releaseMeterDrag);
-    meterCv.addEventListener("dblclick", () => {
-      this.auditionGain = 1.0;
-      this.savePrefs();
-      dbEl.textContent = fmtDb(1.0);
-      this.host.onAuditionGain(1.0);
-      this.drawAuditionMeter();
-    });
+    meterCv.addEventListener("dblclick", resetGain);
     meterCv.addEventListener(
       "wheel",
       (e) => {

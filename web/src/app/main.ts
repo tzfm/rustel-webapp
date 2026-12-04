@@ -1068,14 +1068,23 @@ function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
   scheduleLint(0);
 }
 
+function syncActiveText(): void {
+  const ed = activeEditor();
+  if (ed !== undefined) activeScene().text = ed.text();
+}
+
+function syncVimBtn(on: boolean): void {
+  vimToggleBtn.hidden = !on;
+  vimToggleBtn.setAttribute("aria-pressed", String(on));
+}
+
 function switchScene(id: number, fromDock = false): void {
   if (id === set.activeId) return;
   const target = sceneById(id);
   if (!target) return;
   if (id !== playingSceneId) clearAutoEval();
   clearStaleHash();
-  const prevEd = activeEditor();
-  if (prevEd !== undefined) activeScene().text = prevEd.text();
+  syncActiveText();
   set.activeId = target.id;
   setDirty = true;
   if (workstationInstance === null) {
@@ -1091,8 +1100,7 @@ function switchScene(id: number, fromDock = false): void {
 function createScene(name?: string, text = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth")'): void {
   clearAutoEval();
   clearStaleHash();
-  const prevEd = activeEditor();
-  if (prevEd !== undefined) activeScene().text = prevEd.text();
+  syncActiveText();
   const id = set.nextId++;
   const scene: SceneItem = { id, name: name ?? `scene${id}`, text, savedText: text };
   set.scenes.push(scene);
@@ -1670,8 +1678,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.wordWrap !== undefined) workstationInstance?.syncWordWrap(prefs.wordWrap);
   if (patch.autoEvaluate !== undefined) workstationInstance?.syncAutoEval(prefs.autoEvaluate);
   if (patch.vim !== undefined) {
-    vimToggleBtn.hidden = !prefs.vim;
-    vimToggleBtn.setAttribute("aria-pressed", String(prefs.vim));
+    syncVimBtn(prefs.vim);
     eachEditor((ed) => ed.setVimEnabled(prefs.vim));
   }
   if (patch.vizBackdrop !== undefined) {
@@ -2122,8 +2129,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       syncHoverAndDoc(null);
     },
     onVimStatus(st) {
-      vimToggleBtn.hidden = !st.enabled;
-      vimToggleBtn.setAttribute("aria-pressed", String(st.enabled));
+      syncVimBtn(st.enabled);
       vimBadge.hidden = !st.enabled;
       vimBadge.textContent = `VIM ${st.mode.toUpperCase()}`;
       if (prefs.vim !== st.enabled) {
@@ -2160,11 +2166,8 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   created.setCompletionProvider(provideCompletions);
   applyEditorPrefs(created);
   if (prefs.masterMuted && !masterDock.isMuted()) masterDock.toggleMute();
-  vimToggleBtn.hidden = !prefs.vim;
-  if (prefs.vim) {
-    created.setVimEnabled(true);
-    vimToggleBtn.setAttribute("aria-pressed", "true");
-  }
+  syncVimBtn(prefs.vim);
+  if (prefs.vim) created.setVimEnabled(true);
   await initWorkstation().catch(() => {});
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   if (toolsPromise !== null) {

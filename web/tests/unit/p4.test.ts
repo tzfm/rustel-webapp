@@ -2165,4 +2165,235 @@ describe("SampleManager waveform preview", () => {
       g.getComputedStyle = origGcs;
     }
   });
+
+  test("MasterDockMeter caches drag rect on pointerdown and resets drag state on pointercancel", () => {
+    const g = globalThis as unknown as {
+      window?: unknown;
+      document?: unknown;
+      getComputedStyle?: unknown;
+    };
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origGcs = g.getComputedStyle;
+    g.window = { devicePixelRatio: 1 };
+    g.document = { documentElement: {} };
+    g.getComputedStyle = () => ({ getPropertyValue: () => "" });
+    try {
+      let rectReads = 0;
+      let captured = 0;
+      let released = 0;
+      const listeners = new Map<string, ((e: Record<string, unknown>) => void)[]>();
+      const meterCv = {
+        clientWidth: 184,
+        clientHeight: 14,
+        width: 0,
+        height: 0,
+        getContext: () => ({ fillStyle: "", globalAlpha: 1, setTransform() {}, fillRect() {} }),
+        getBoundingClientRect() {
+          rectReads += 1;
+          return { left: 10, width: 184 };
+        },
+        setPointerCapture() {
+          captured += 1;
+        },
+        releasePointerCapture() {
+          released += 1;
+        },
+        addEventListener(type: string, fn: (e: Record<string, unknown>) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+      } as unknown as HTMLCanvasElement;
+      const scopeCv = {
+        clientWidth: 84,
+        clientHeight: 28,
+        width: 0,
+        height: 0,
+        getContext: () => null,
+        addEventListener() {},
+      } as unknown as HTMLCanvasElement;
+      const mkEl = () =>
+        ({ textContent: "", classList: { toggle() {} } }) as unknown as HTMLElement;
+      const gains: number[] = [];
+      new MasterDockMeter(meterCv, scopeCv, mkEl(), mkEl(), mkEl(), 1.0, (gain) =>
+        gains.push(gain),
+      );
+
+      const fire = (type: string, ev: Record<string, unknown>) => {
+        for (const fn of listeners.get(type) ?? []) fn(ev);
+      };
+      fire("pointerdown", { pointerId: 7, clientX: 102, preventDefault() {} });
+      for (let i = 0; i < 20; i += 1) {
+        fire("pointermove", { pointerId: 7, clientX: 60 + i * 5 });
+      }
+      assert.equal(rectReads, 1, "pointermove drag must reuse pointerdown rect without reflows");
+      assert.equal(captured, 1);
+
+      const countBeforeCancel = gains.length;
+      fire("pointercancel", { pointerId: 7 });
+      assert.equal(released, 1, "pointercancel must release pointer capture");
+      fire("pointermove", { pointerId: 7, clientX: 180 });
+      assert.equal(
+        gains.length,
+        countBeforeCancel,
+        "pointermove after pointercancel must be ignored",
+      );
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.getComputedStyle = origGcs;
+    }
+  });
+
+  test("InlineSliderManager avoids layout reads during drag and resets on touch double-tap", () => {
+    const g = globalThis as unknown as {
+      window?: unknown;
+      document?: unknown;
+      ResizeObserver?: typeof ResizeObserver;
+      getComputedStyle?: unknown;
+    };
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origRo = g.ResizeObserver;
+    const origGcs = g.getComputedStyle;
+    g.window = { devicePixelRatio: 1 };
+    g.getComputedStyle = () => ({ getPropertyValue: () => "" });
+    g.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    let wrapClientReads = 0;
+    const listeners = new Map<string, ((e: Record<string, unknown>) => void)[]>();
+    const mkCanvas = () => ({
+      className: "",
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        fillStyle: "",
+        globalAlpha: 1,
+        setTransform() {},
+        clearRect() {},
+        fillRect() {},
+      }),
+    });
+    const mkSpan = () => {
+      const attrs = new Map<string, string>();
+      return {
+        className: "",
+        dataset: {} as Record<string, string>,
+        title: "",
+        tabIndex: 0,
+        classList: { toggle() {} },
+        append() {},
+        setAttribute(k: string, v: string) {
+          attrs.set(k, v);
+        },
+        get clientWidth() {
+          wrapClientReads += 1;
+          return 88;
+        },
+        get clientHeight() {
+          wrapClientReads += 1;
+          return 18;
+        },
+        getBoundingClientRect: () => ({ left: 100, width: 88, height: 18 }),
+        setPointerCapture() {},
+        hasPointerCapture: () => true,
+        releasePointerCapture() {},
+        focus() {},
+        addEventListener(type: string, fn: (e: Record<string, unknown>) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+      };
+    };
+    g.document = {
+      documentElement: {},
+      createElement(tag: string) {
+        return tag === "canvas" ? mkCanvas() : mkSpan();
+      },
+    };
+    try {
+      let src = 'note("c3").lpf(slider(800, 200, 3200, 10))';
+      const liveValues: number[] = [];
+      const mgr = new InlineSliderManager({
+        onLiveValue(_id, val) {
+          liveValues.push(val);
+        },
+        onRewriteLiteral(from, to, formatted) {
+          src = src.slice(0, from) + formatted + src.slice(to);
+        },
+        onRedraw() {},
+      });
+      mgr.setWidgets(
+        [makeWidget("s0", src, "800", "slider(800, 200, 3200, 10)", 200, 3200, 10)],
+        src,
+      );
+      mgr.getEditorWidgets();
+      const readsBeforeDrag = wrapClientReads;
+      const fire = (type: string, ev: Record<string, unknown>) => {
+        for (const fn of listeners.get(type) ?? []) fn(ev);
+      };
+
+      // Drag 20 frames: zero synchronous clientWidth/clientHeight reads!
+      fire("pointerdown", {
+        pointerType: "mouse",
+        button: 0,
+        pointerId: 1,
+        clientX: 120,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      for (let i = 0; i < 20; i += 1) {
+        fire("pointermove", {
+          pointerType: "mouse",
+          pointerId: 1,
+          clientX: 120 + i * 3,
+          shiftKey: false,
+          altKey: false,
+          preventDefault() {},
+          stopPropagation() {},
+        });
+      }
+      fire("pointerup", { pointerType: "mouse", pointerId: 1 });
+      assert.equal(
+        wrapClientReads,
+        readsBeforeDrag,
+        "inline slider pointermove drag must perform 0 clientWidth/clientHeight layout reads",
+      );
+      assert.ok(liveValues.length > 5 && liveValues.at(-1) !== 800, "drag moved value off initial");
+
+      // Quick touch double-tap resets slider back to initial (800) without drag.
+      fire("pointerdown", {
+        pointerType: "touch",
+        pointerId: 2,
+        clientX: 170,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      fire("pointerup", { pointerType: "touch", pointerId: 2 });
+      fire("pointerdown", {
+        pointerType: "touch",
+        pointerId: 3,
+        clientX: 172,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      assert.equal(liveValues.at(-1), 800, "touch double-tap must reset inline slider to initial");
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.ResizeObserver = origRo;
+      g.getComputedStyle = origGcs;
+    }
+  });
 });

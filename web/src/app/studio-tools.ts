@@ -3664,10 +3664,20 @@ export class StudioTools {
       dbEl.textContent = prefs.masterMuted ? "MUTE" : formatGainDb(master).replace("dB", "");
 
       let dragging = false;
+      let dragTop = 0;
+      let dragH = 82;
+      let downY = 0;
+      let touchMoved = false;
+      let lastTapMs = 0;
+      let lastTapY = 0;
+      const resetMaster = () => {
+        master = 1.0;
+        this.host.onUpdatePrefs({ masterMuted: false });
+        emitMaster();
+      };
       const setFromY = (clientY: number) => {
-        const rect = cv.getBoundingClientRect();
-        if (rect.height <= 0) return;
-        const frac = 1 - (clientY - rect.top) / rect.height;
+        if (dragH <= 0) return;
+        const frac = 1 - (clientY - dragTop) / dragH;
         const db = travelDb(frac);
         master = db <= -59.9 ? 0 : 10 ** (db / 20);
         emitMaster();
@@ -3676,24 +3686,46 @@ export class StudioTools {
         if (!dragging) return;
         dragging = false;
         this.mixerDragging = false;
+        if (e.pointerType === "touch" && !touchMoved) {
+          lastTapMs = performance.now();
+          lastTapY = downY;
+        }
         if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
       };
       cv.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        e.preventDefault();
+        const rect = cv.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        dragTop = rect.top;
+        dragH = rect.height;
+        if (
+          e.pointerType === "touch" &&
+          performance.now() - lastTapMs <= 320 &&
+          Math.abs(e.clientY - lastTapY) <= 18
+        ) {
+          lastTapMs = 0;
+          resetMaster();
+          return;
+        }
+        downY = e.clientY;
+        touchMoved = false;
         dragging = true;
         this.mixerDragging = true;
-        cv.setPointerCapture(e.pointerId);
+        try {
+          cv.setPointerCapture(e.pointerId);
+        } catch {}
         setFromY(e.clientY);
       });
       cv.addEventListener("pointermove", (e) => {
-        if (dragging) setFromY(e.clientY);
+        if (!dragging) return;
+        e.preventDefault();
+        if (Math.abs(e.clientY - downY) > 6) touchMoved = true;
+        setFromY(e.clientY);
       });
       cv.addEventListener("pointerup", endDrag);
       cv.addEventListener("pointercancel", endDrag);
-      cv.addEventListener("dblclick", () => {
-        master = 1.0;
-        this.host.onUpdatePrefs({ masterMuted: false });
-        emitMaster();
-      });
+      cv.addEventListener("dblclick", resetMaster);
       cv.addEventListener("keydown", (e) => {
         const curDb = master > 1e-4 ? 20 * Math.log10(master) : -60;
         let nextDb: number | null = null;
@@ -3767,10 +3799,19 @@ export class StudioTools {
       dbEl.textContent = limActive ? prefs.limiterCeilingDb.toFixed(1) : "off";
 
       let dragging = false;
+      let dragTop = 0;
+      let dragH = 82;
+      let downY = 0;
+      let touchMoved = false;
+      let lastTapMs = 0;
+      let lastTapY = 0;
+      const resetLim = () => {
+        this.host.onUpdatePrefs({ limiterCeilingDb: -1.0 });
+        this.drawAllMixerStrips();
+      };
       const setCeilingFromY = (clientY: number) => {
-        const rect = cv.getBoundingClientRect();
-        if (rect.height <= 0) return;
-        const frac = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
+        if (dragH <= 0) return;
+        const frac = Math.max(0, Math.min(1, 1 - (clientY - dragTop) / dragH));
         const db = Math.round((-24 + frac * 24) * 2) / 2;
         this.host.onUpdatePrefs({ limiterCeilingDb: db });
         this.drawAllMixerStrips();
@@ -3779,23 +3820,46 @@ export class StudioTools {
         if (!dragging) return;
         dragging = false;
         this.mixerDragging = false;
+        if (e.pointerType === "touch" && !touchMoved) {
+          lastTapMs = performance.now();
+          lastTapY = downY;
+        }
         if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
       };
       cv.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        e.preventDefault();
+        const rect = cv.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        dragTop = rect.top;
+        dragH = rect.height;
+        if (
+          e.pointerType === "touch" &&
+          performance.now() - lastTapMs <= 320 &&
+          Math.abs(e.clientY - lastTapY) <= 18
+        ) {
+          lastTapMs = 0;
+          resetLim();
+          return;
+        }
+        downY = e.clientY;
+        touchMoved = false;
         dragging = true;
         this.mixerDragging = true;
-        cv.setPointerCapture(e.pointerId);
+        try {
+          cv.setPointerCapture(e.pointerId);
+        } catch {}
         setCeilingFromY(e.clientY);
       });
       cv.addEventListener("pointermove", (e) => {
-        if (dragging) setCeilingFromY(e.clientY);
+        if (!dragging) return;
+        e.preventDefault();
+        if (Math.abs(e.clientY - downY) > 6) touchMoved = true;
+        setCeilingFromY(e.clientY);
       });
       cv.addEventListener("pointerup", endLimDrag);
       cv.addEventListener("pointercancel", endLimDrag);
-      cv.addEventListener("dblclick", () => {
-        this.host.onUpdatePrefs({ limiterCeilingDb: -1.0 });
-        this.drawAllMixerStrips();
-      });
+      cv.addEventListener("dblclick", resetLim);
       cv.addEventListener("keydown", (e) => {
         const cur = this.host.getPrefs().limiterCeilingDb;
         let next: number | null = null;

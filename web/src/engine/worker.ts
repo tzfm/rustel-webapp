@@ -236,9 +236,9 @@ let recBytes = 0;
 let ctrlPtr = 0;
 let posPtr = 0;
 let engMemBuf: ArrayBuffer | null = null;
-let engBytes = new Uint8Array(0);
-let engCtrlView = new Uint32Array(0);
-let engPosView = new Uint32Array(0);
+let engBytes!: Uint8Array;
+let engCtrlView!: Uint32Array;
+let engPosView!: Uint32Array;
 let bridge: Bridge;
 
 function ensureEngineViews(): void {

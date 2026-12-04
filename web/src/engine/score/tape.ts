@@ -110,10 +110,11 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
   const names: string[] = []; // atom to string
   const atoms = new Map<string, number>(); // string to atom
   const shadowed = new Set<number>(); // the atoms of the names `Object.prototype` holds
-  let u8 = new Uint8Array(0);
-  let u32 = new Uint32Array(0);
-  let f64 = new Float64Array(0);
-  let i64 = new BigInt64Array(0);
+  let memBuf: ArrayBuffer | null = null;
+  let u8!: Uint8Array;
+  let u32!: Uint32Array;
+  let f64!: Float64Array;
+  let i64!: BigInt64Array;
   let at = 0; // byte offset of the next cell
   let end = 0; // byte offset one past the tape
   let writing = false;
@@ -121,8 +122,9 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
   const bytes = wasm.bind_tape_cells() * 16;
 
   function view(): void {
-    if (u8.buffer === wasm.memory.buffer) return;
     const buffer = wasm.memory.buffer;
+    if (memBuf === buffer) return;
+    memBuf = buffer;
     u8 = new Uint8Array(buffer);
     u32 = new Uint32Array(buffer);
     f64 = new Float64Array(buffer);
@@ -164,12 +166,19 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     }
   }
 
-  // A string the module knows and this side does not: ask for its text, once.
-  function fetchName(atom: number): string {
-    const length = wasm.bind_atom_name(atom);
+  function scratchBytes(length: number): Uint8Array {
     const pointer = wasm.bind_scratch(0);
     view();
-    const name = decoder.decode(u8.subarray(pointer, pointer + length));
+    return u8.subarray(pointer, pointer + length);
+  }
+
+  function scratchText(length: number): string {
+    return decoder.decode(scratchBytes(length));
+  }
+
+  // A string the module knows and this side does not: ask for its text, once.
+  function fetchName(atom: number): string {
+    const name = scratchText(wasm.bind_atom_name(atom));
     learn(name, atom);
     return name;
   }
@@ -197,15 +206,15 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     if (depth > MAX_DEPTH) throw new RangeError("value nests too deep for the tape");
     const cell = at;
     at = cell + 16;
+    const w2 = u32[(cell >> 2) + 2];
     switch (u8[cell]) {
       case F64:
         return f64[(cell >> 3) + 1];
       case STR:
-        return nameOf(u32[(cell >> 2) + 2]);
+        return nameOf(w2);
       case OBJECT: {
-        const count = u32[(cell >> 2) + 2];
         const object: Record<string, unknown> = {};
-        for (let index = 0; index < count; index += 1) {
+        for (let index = 0; index < w2; index += 1) {
           const atom = u32[(at >> 2) + 1];
           const key = nameOf(atom);
           const member = readCell(depth + 1);
@@ -218,9 +227,8 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
         return object;
       }
       case LIST: {
-        const count = u32[(cell >> 2) + 2];
-        const list = new Array<unknown>(count);
-        for (let index = 0; index < count; index += 1) list[index] = readCell(depth + 1);
+        const list = new Array<unknown>(w2);
+        for (let index = 0; index < w2; index += 1) list[index] = readCell(depth + 1);
         return list;
       }
       case BOOL:
@@ -228,18 +236,17 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
       case NULL:
         return null;
       case PATTERN:
-        return hooks.wrap(u32[(cell >> 2) + 2]);
+        return hooks.wrap(w2);
       case FUNC:
-        return hooks.functionAt(u32[(cell >> 2) + 2]);
+        return hooks.functionAt(w2);
       case REF: {
         // The function stands for the reference: skip the name and the
         // collected arguments.
-        const id = u32[(cell >> 2) + 2];
         for (let child = u32[(cell >> 2) + 3]; child > 0; child -= 1) readCell(depth + 1);
-        return hooks.functionAt(id);
+        return hooks.functionAt(w2);
       }
       case FRAC: {
-        if (u32[(cell >> 2) + 2] === 1) {
+        if (w2 === 1) {
           const [numerator, denominator] = (readCell(depth + 1) as string).split("/");
           return Fraction.fromNormalized(BigInt(numerator), BigInt(denominator));
         }
@@ -470,16 +477,8 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
       if (at - from !== cells << 4) throw new Error("the tape and its length disagree");
       return value;
     },
-    scratchText(length) {
-      const pointer = wasm.bind_scratch(0);
-      view();
-      return decoder.decode(u8.subarray(pointer, pointer + length));
-    },
-    scratchBytes(length) {
-      const pointer = wasm.bind_scratch(0);
-      view();
-      return u8.subarray(pointer, pointer + length);
-    },
+    scratchText,
+    scratchBytes,
     writeMessage(to, message) {
       const text = encoder.encode(message).subarray(0, bytes);
       view();

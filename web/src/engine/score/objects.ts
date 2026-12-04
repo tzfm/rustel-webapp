@@ -158,29 +158,19 @@ function parseNumber(input: number): Parts {
     }
     while (b <= LIMIT && e <= LIMIT) {
       const mediant = (a + c) / (b + e);
+      const step = (r: number, rem: number) =>
+        Math.max(1, Math.min(Math.max(Math.floor(r) - 1, 1), Math.floor(rem) + 1));
       if (value === mediant) {
         if (b + e <= LIMIT) [n, d] = [BigInt(a + c), BigInt(b + e)];
         else if (e > b) [n, d] = [BigInt(c), BigInt(e)];
         else [n, d] = [BigInt(a), BigInt(b)];
         break;
       } else if (value > mediant) {
-        const batch = Math.max(
-          1,
-          Math.min(
-            Math.max(Math.floor((value * b - a) / (c - value * e)) - 1, 1),
-            Math.floor((LIMIT - b) / e) + 1,
-          ),
-        );
+        const batch = step((value * b - a) / (c - value * e), (LIMIT - b) / e);
         a += batch * c;
         b += batch * e;
       } else {
-        const batch = Math.max(
-          1,
-          Math.min(
-            Math.max(Math.floor((c - value * e) / (value * b - a)) - 1, 1),
-            Math.floor((LIMIT - e) / b) + 1,
-          ),
-        );
+        const batch = step((c - value * e) / (value * b - a), (LIMIT - e) / b);
         c += batch * a;
         e += batch * b;
       }
@@ -196,16 +186,13 @@ function parseNumber(input: number): Parts {
 /** The parts of the argument of a fraction method or the constructor. */
 export function parse(first?: unknown, second?: unknown): Parts {
   if (first === undefined || first === null) return { s: ONE, n: ZERO, d: ONE };
+  let n: bigint;
+  let d: bigint;
   if (second !== undefined) {
-    const n = parseInteger(first);
-    const d = parseInteger(second);
-    if (d === ZERO) throw new Error("Division by Zero");
-    return { s: n * d < ZERO ? -ONE : ONE, n: abs(n), d: abs(d) };
-  }
-  if (typeof first === "object") {
+    n = parseInteger(first);
+    d = parseInteger(second);
+  } else if (typeof first === "object") {
     const object = first as Record<string | number, unknown>;
-    let n: bigint;
-    let d: bigint;
     if ("d" in object && "n" in object) {
       n = BigInt(object.n as bigint);
       d = BigInt(object.d as bigint);
@@ -216,13 +203,17 @@ export function parse(first?: unknown, second?: unknown): Parts {
     } else {
       throw new Error("Invalid argument");
     }
-    if (d === ZERO) throw new Error("Division by Zero");
-    return { s: n * d < ZERO ? -ONE : ONE, n: abs(n), d: abs(d) };
+  } else if (typeof first === "number") {
+    return parseNumber(first);
+  } else if (typeof first === "string") {
+    return parseString(first);
+  } else if (typeof first === "bigint") {
+    return { s: first < ZERO ? -ONE : ONE, n: abs(first), d: ONE };
+  } else {
+    throw new Error("Invalid argument");
   }
-  if (typeof first === "number") return parseNumber(first);
-  if (typeof first === "string") return parseString(first);
-  if (typeof first === "bigint") return { s: first < ZERO ? -ONE : ONE, n: abs(first), d: ONE };
-  throw new Error("Invalid argument");
+  if (d === ZERO) throw new Error("Division by Zero");
+  return { s: n * d < ZERO ? -ONE : ONE, n: abs(n), d: abs(d) };
 }
 
 /** An exact rational number. The fields are BigInt, the sign is `s`. */
