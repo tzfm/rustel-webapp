@@ -82,6 +82,7 @@ const footerEl = el("studio-footer");
 const playBtn = el<HTMLButtonElement>("play");
 const stopBtn = el<HTMLButtonElement>("stop");
 const rewindBtn = el<HTMLButtonElement>("rewind");
+const recBtn = el<HTMLButtonElement>("rec-btn");
 const vimToggleBtn = el<HTMLButtonElement>("vim-toggle");
 
 const stateDot = el("state-dot");
@@ -612,6 +613,7 @@ function ensureTools(): Promise<StudioTools> {
       inlineSlidersInstance = new mod.InlineSliderManager({
         onLiveValue(sliderId, value) {
           sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
+          toolsInstance?.onPerfSlider(sliderId, value);
         },
         onRewriteLiteral(from, to, formatted, coalesceKey) {
           editor?.replaceSlice(from, to, formatted, coalesceKey);
@@ -794,6 +796,7 @@ function ensureTools(): Promise<StudioTools> {
             prefs.masterGain = master;
             savePrefs(prefs);
             pushMixerToEngine();
+            toolsInstance?.onPerfMixer(master, orbitGains, orbitMuted, orbitSolo);
           },
           onUploadFiles(files) {
             void ingestFiles(files);
@@ -834,8 +837,26 @@ function ensureTools(): Promise<StudioTools> {
             },
           onToggleLaneMute: (lane) => workstationInstance?.toggleLaneMute(lane),
           onToggleLaneSolo: (lane) => workstationInstance?.toggleLaneSolo(lane),
-          onExportWav(seconds, filename) {
-            void exportWav(seconds, filename);
+          onReplayEval(text, rewind) {
+            const ed = activeEditor();
+            if (!ed) return;
+            ed.setText(text);
+            const cur = activeScene();
+            cur.text = cur.savedText = text;
+            workstationInstance?.syncLanes(text);
+            const task: Promise<unknown> =
+              phase.get() === "playing" && !rewind
+                ? evaluate(text, cur.id, false)
+                : play(text, cur.id);
+            show(task, text, cur.id);
+          },
+          onReplayStop: () => void stopScore(),
+          onReplayLane(action, lane, value) {
+            if (action === "clear") workstationInstance?.clearLaneControls(true);
+            else sendFireAndForget((id) => ({ type: "lane", id, action, lane, value }));
+          },
+          onExportWav(seconds, filename, limiter) {
+            void exportWav(seconds, filename, limiter);
           },
           onRenameScene(name) {
             activeScene().name = name;
@@ -924,6 +945,7 @@ const toolsCssBoot = loadToolsStylesheet();
 
 async function initWorkstation(): Promise<void> {
   if (workstationInstance !== null) return;
+  let restoring = true;
   const [{ createWorkstation }] = await Promise.all([workstationMod, toolsCssBoot]);
   workstationInstance = createWorkstation({
     splitRoot,
@@ -942,7 +964,7 @@ async function initWorkstation(): Promise<void> {
     getActiveSceneId: () => set.activeId,
     getPlayingSceneId: () => playingSceneId,
     onPrimarySceneChanged(sceneId) {
-      if (sceneId === null || sceneId === primarySceneId) {
+      if (restoring || sceneId === null || sceneId === primarySceneId) {
         syncVizVisibility();
         return;
       }
@@ -950,7 +972,9 @@ async function initWorkstation(): Promise<void> {
       if (prev && editor !== undefined) prev.text = editor.text();
       flushSet();
       primarySceneId = sceneId;
-      if (playingSceneId === null || !secondaryEditors.has(set.activeId)) set.activeId = sceneId;
+      if (playingSceneId === null || !secondaryEditors.has(set.activeId)) {
+        set.activeId = sceneId;
+      }
       const next = sceneById(sceneId);
       if (next) loadSceneIntoEditor(next, next.id === playingSceneId);
       syncVizVisibility();
@@ -980,8 +1004,10 @@ async function initWorkstation(): Promise<void> {
     getFormatMode: () => prefs.formatMode,
     onSetFormatMode: (formatMode) => updatePrefs({ formatMode }),
     getLaneControls: () => prefs.laneControls,
-    onLaneControl: (action, lane, value) =>
-      sendFireAndForget((id) => ({ type: "lane", id, action, lane, value })),
+    onLaneControl(action, lane, value) {
+      sendFireAndForget((id) => ({ type: "lane", id, action, lane, value }));
+      toolsInstance?.onPerfLane(action, lane, value);
+    },
     onLaneChanged: () => toolsInstance?.onLanesUpdated(),
     modalHost,
     dropBanner,
@@ -1065,6 +1091,7 @@ async function initWorkstation(): Promise<void> {
     getVisualsTabLabel: (tabId) => toolsInstance?.getVisualsTabLabel(tabId) ?? "visuals",
   });
   await workstationInstance.restored;
+  restoring = false;
   workstationInstance.focusScene(set.activeId);
 }
 
@@ -1523,26 +1550,38 @@ async function runScore(
   const gen = handleDone(reply, text, cur.id);
   playingSceneId = cur.id;
   lastEvalText = text;
-  cur.savedText = text;
-  syncSceneNameFromTitle(cur);
-  if (flash && prefs.formatMode === "always" && editorForScene(cur.id)?.text() === text) {
+  const ed = editorForScene(cur.id);
+  const liveText = ed?.text();
+  const editedDuringEval = liveText !== undefined && liveText !== text;
+  if (!editedDuringEval && flash && prefs.formatMode === "always") {
     if (workstationInstance?.formatActive(true)) {
-      const fmtText = editorForScene(cur.id)?.text() ?? text;
+      const fmtText = ed?.text() ?? text;
       lastEvalText = cur.text = cur.savedText = fmtText;
       clearAutoEval();
     }
   }
+  if (editedDuringEval) {
+    cur.text = liveText;
+    if (prefs.autoSave) cur.savedText = liveText;
+  } else {
+    cur.text = cur.savedText = lastEvalText;
+  }
+  syncSceneNameFromTitle(cur);
   setDirty = !saveStoredSet(set);
   workstationInstance?.syncPrimary();
   if (type === "play") {
     void ensureTools();
     pushMixerToEngine();
   }
+  toolsInstance?.onPerfEval(cur.name, lastEvalText, type === "play");
   renderSceneTabs();
-  if (flash && prefs.evalAnim !== "off") editorForScene(cur.id)?.flashEval(prefs.evalAnim);
-  syncShareHash(text);
+  if (flash && prefs.evalAnim !== "off") ed?.flashEval(prefs.evalAnim);
+  syncShareHash(cur.text);
   scheduleLint(0);
   syncVisualConfig();
+  if (editedDuringEval && prefs.autoEvaluate && phase.get() === "playing") {
+    scheduleAutoEval(cur.id);
+  }
   return gen;
 }
 
@@ -1577,6 +1616,7 @@ async function stop(): Promise<void> {
   toolsInstance?.clearDetachedVisuals();
   editor?.setHighlights([]);
   midiInstance?.panic();
+  toolsInstance?.onPerfStop();
   lastDotClass = "";
   lastTempoText = formatTempoText(currentCps.get(), 0);
   tempoEl.textContent = lastTempoText;
@@ -1645,14 +1685,18 @@ const focusedText = (): string => mustEditor().text();
 const saveFile = (name: string, data: BlobPart, mime: string) =>
   void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
 
-async function exportWav(seconds = 8, filename = "rustel-export.wav"): Promise<void> {
+async function exportWav(
+  seconds = 8,
+  filename = "rustel-export.wav",
+  limiter = true,
+): Promise<void> {
   if (exporting.get()) return;
   exporting.set(true);
   try {
     await (await loadToolsMod()).runExportWav(
       seconds,
       filename,
-      () => ask((id) => ({ type: "exportWav", id, text: focusedText(), seconds })),
+      () => ask((id) => ({ type: "exportWav", id, text: focusedText(), seconds, limiter })),
       (r) => {
         throw failureOf(r as FromFrame);
       },
@@ -1883,6 +1927,7 @@ const ACTIONS: Record<string, () => void> = {
   "transport:play": () => sendScore(false),
   "transport:rewind": () => sendScore(true),
   "transport:stop": stopScore,
+  "transport:rec-perf": () => void ensureTools().then((t) => t.toggleRecPerf()),
   "transport:rec-take": () => void ensureTools().then((t) => t.toggleRecTake()),
   "transport:rec-sample": () => void ensureTools().then((t) => t.toggleRecSample()),
   "opt:devices": () => void ensureTools().then((t) => t.openDeviceDock("audio-out")),
@@ -1935,6 +1980,7 @@ menuBarEl.addEventListener("click", (e) => {
 for (const [node, fn] of [
   [playBtn, () => sendScore(false)],
   [rewindBtn, () => sendScore(true)],
+  [recBtn, () => void ensureTools().then((t) => t.onRecBtnClick())],
   [stopBtn, stopScore],
   [vimToggleBtn, () => handleAction("opt:vim")],
   [problemBadge, jumpToError],
@@ -1977,7 +2023,11 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   const fallbackText = editorHost.textContent ?? "";
   set = loadStoredSet(fallbackText);
   setLoaded = true;
-  if (location.hash.length > 1) {
+  let selfHash = "";
+  try {
+    selfHash = localStorage.getItem("rustel.selfHash") ?? "";
+  } catch {}
+  if (location.hash.length > 1 && location.hash !== selfHash) {
     const ok = await loadToolsMod()
       .then((m) =>
         m.applyScoreHash(
@@ -2116,11 +2166,11 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   return created;
 });
 editorHost.addEventListener("focusin", () => void ensureTools(), { once: true });
-const flushSet = (refreshUi = false): void => {
+const flushSet = (refreshUi = false, force = false): void => {
   clearTimeout(saveTimer);
   saveTimer = undefined;
   saveDirtyAt = 0;
-  if (!setLoaded || !setDirty) return;
+  if (!setLoaded || (!setDirty && !force)) return;
   if (editor !== undefined) {
     const pScene = sceneById(primarySceneId);
     if (pScene) pScene.text = editor.text();
@@ -2145,17 +2195,17 @@ const scheduleAutoSave = (): void => {
   const now = performance.now();
   if (saveDirtyAt === 0) saveDirtyAt = now;
   clearTimeout(saveTimer);
-  const wait = now - saveDirtyAt >= 600 ? 0 : 150;
+  const wait = now - saveDirtyAt >= 400 ? 0 : 80;
   saveTimer = setTimeout(() => flushSet(true), wait);
 };
-window.addEventListener("beforeunload", () => flushSet());
-window.addEventListener("blur", () => flushSet(true));
+window.addEventListener("beforeunload", () => flushSet(false, true));
+window.addEventListener("blur", () => flushSet(true, true));
 window.addEventListener("pagehide", () => {
-  flushSet();
+  flushSet(false, true);
   midiInstance?.panic();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flushSet();
+  if (document.visibilityState === "hidden") flushSet(false, true);
 });
 const bootFallback = setTimeout(() => appRoot.classList.remove("is-booting"), 1500);
 editorReady.catch((error: Error) => {

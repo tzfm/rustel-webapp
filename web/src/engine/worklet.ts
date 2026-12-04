@@ -75,8 +75,8 @@ const MODULE_CONTROL_WORDS = CONTROL_WORDS + 1;
 const REVERB_NEED_WORDS = 10;
 
 export type ToWorklet =
-  | { type: "canonical"; bytes: Uint8Array }
-  | { type: "allocations" }
+  | { type: "c"; bytes: Uint8Array }
+  | { type: "a" }
   | {
       type: "sb";
       id: number;
@@ -91,8 +91,8 @@ export type ToWorklet =
   | { type: "rec"; on: boolean };
 
 export type FromWorklet =
-  | { type: "canonical"; ok: boolean }
-  | { type: "allocations"; count: number }
+  | { type: "c"; ok: boolean }
+  | { type: "a"; count: number }
   | { type: "sm"; id: number; ok: boolean }
   | { type: "rec"; pcm: Float32Array };
 
@@ -227,15 +227,15 @@ function createRenderer(
     const message = event.data;
     ensureViews();
     switch (message.type) {
-      case "canonical":
+      case "c":
         if (sameSize && message.bytes.length === recordBytes) {
           vBytes.set(message.bytes, inboxBase);
           verified = dsp.dsp_canonical_matches() === 1;
         }
-        reply({ type: "canonical", ok: verified });
+        reply({ type: "c", ok: verified });
         break;
-      case "allocations":
-        reply({ type: "allocations", count: dsp.dsp_allocations() });
+      case "a":
+        reply({ type: "a", count: dsp.dsp_allocations() });
         break;
       case "sb": {
         const ptr = dsp.dsp_sample_begin(

@@ -92,7 +92,7 @@ let sStereoTap = false;
 let halted = false;
 let scoreOp = 0;
 let offlineSeq = 0;
-const sReplays = new Map<string, Extract<ToWorker, { type: "setSlider" }>>();
+const sReplays = new Map<string, Extract<ToWorker, { type: "sl" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
 let wakePump: (() => void) | undefined;
@@ -149,10 +149,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   }
   // Load worklet script in parallel with Wasm streaming compilation and active Worker startup.
   const workletAdded = context.audioWorklet.addModule(engineUrl(`worklet.js?${BOOT_NONCE}`));
-  const [engine, transpiler] = await Promise.all([
-    getMod("engine.wasm"),
-    getMod("transpiler.wasm"),
-  ]);
+  const [engine, transpiler] = await Promise.all([getMod(WASMS[0]), getMod(WASMS[2])]);
 
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
@@ -224,7 +221,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
         lReplays.forEach(postToOne);
       },
     }),
-    getMod("dsp.wasm"),
+    getMod(WASMS[1]),
     workletAdded,
   ]);
   pairRef = pair;
@@ -252,9 +249,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     }
   });
   node.port.start();
-  const verdict = next<Extract<FromWorklet, { type: "canonical" }>>(node.port, "canonical");
-  node.port.postMessage({ type: "canonical", bytes: canonical } satisfies ToWorklet);
-  if (!(await verdict).ok) {
+  if (!(await askWorklet(node, { type: "c", bytes: canonical }, "c")).ok) {
     throw new Error("Event layout mismatch.");
   }
   node.connect(context.destination);
@@ -351,11 +346,17 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-async function allocations(node: AudioWorkletNode): Promise<number> {
-  const answer = next<Extract<FromWorklet, { type: "allocations" }>>(node.port, "allocations");
-  node.port.postMessage({ type: "allocations" } satisfies ToWorklet);
-  return (await answer).count;
+function askWorklet<T extends FromWorklet["type"]>(
+  node: AudioWorkletNode,
+  msg: ToWorklet,
+  type: T,
+): Promise<Extract<FromWorklet, { type: T }>> {
+  const p = next<Extract<FromWorklet, { type: T }>>(node.port, type);
+  node.port.postMessage(msg);
+  return p;
 }
+
+const doneMsg = (id: number) => send({ type: "done", id, generation: controlGeneration(sBridge) });
 
 async function ensureScalesInstalled(): Promise<void> {
   if (hasLoadedScales()) return;
@@ -367,7 +368,12 @@ async function ensureScalesInstalled(): Promise<void> {
   }
 }
 
-async function runOfflineExport(id: number, text: string, seconds: number): Promise<void> {
+async function runOfflineExport(
+  id: number,
+  text: string,
+  seconds: number,
+  lim = true,
+): Promise<void> {
   if (startedReady !== undefined && !ready) {
     await startedReady.catch(() => undefined);
   }
@@ -401,7 +407,7 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
       };
       worker.onmessage = (event: MessageEvent<FromWorker>) => {
         const data = event.data;
-        if (data.type === "offNeeds") {
+        if (data.type === "on") {
           void ensureSampleMgr()
             .offline(data.items, data.specs)
             .catch(() => ({ samples: [], fonts: [], variants: [] }))
@@ -411,7 +417,7 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
                 ...res.samples.map((s) => s.pcm.buffer),
                 ...res.fonts.flatMap((f) => f.zones.map((z) => z.pcm.buffer)),
               ];
-              worker.postMessage({ type: "offReady", ...res } satisfies ToWorker, xfer);
+              worker.postMessage({ type: "or", ...res } satisfies ToWorker, xfer);
             });
           return;
         }
@@ -421,6 +427,12 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
       const variants = sampleMgr?.variants();
       const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
       if (variants?.length) replays.push({ type: "vb", entries: variants });
+      const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
+      if (!ready) {
+        mx.fill(floatBits(1), 0, MAX_ORBITS + 1);
+        mx[MX_LIMIT_CEILING] = floatBits(-1);
+      }
+      mx[MX_LIMIT_FLAGS] = lim ? mx[MX_LIMIT_FLAGS] | 1 : mx[MX_LIMIT_FLAGS] & ~1;
       worker.postMessage({
         type: "ow",
         id,
@@ -431,7 +443,7 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
         seconds,
         sampleRate: sr,
         scalesJson,
-        mixer: ready ? sMixer.slice() : undefined,
+        mixer: mx,
         replays,
       } satisfies ToWorker);
     });
@@ -461,8 +473,8 @@ function fastHandle(message: ToFrame): boolean {
       return true;
     case "slider": {
       const value = fin(message.value, 0);
-      const msg: Extract<ToWorker, { type: "setSlider" }> = {
-        type: "setSlider",
+      const msg: Extract<ToWorker, { type: "sl" }> = {
+        type: "sl",
         sliderId: message.sliderId,
         value,
       };
@@ -470,7 +482,7 @@ function fastHandle(message: ToFrame): boolean {
       const binding = sSliders[message.sliderId];
       if (binding !== undefined) liveControlPush(sBridge, binding[0], binding[1], value);
       sPair.broadcast(msg);
-      send({ type: "done", id: message.id, generation: controlGeneration(sBridge) });
+      doneMsg(message.id);
       return true;
     }
     default:
@@ -489,7 +501,7 @@ async function handle(message: ToFrame): Promise<void> {
       return;
     }
     if (message.type === "exportWav") {
-      await runOfflineExport(message.id, message.text, message.seconds);
+      await runOfflineExport(message.id, message.text, message.seconds, message.limiter !== false);
       return;
     }
     const { context, ready: readyP } = start();
@@ -503,8 +515,6 @@ async function handle(message: ToFrame): Promise<void> {
     await readyP;
     if (needsWake && context.state !== "running") wakeAudio(context);
     if (fastHandle(message)) return;
-    const done = () =>
-      send({ type: "done", id: message.id, generation: controlGeneration(sBridge) });
     switch (message.type) {
       case "play":
       case "set":
@@ -518,7 +528,11 @@ async function handle(message: ToFrame): Promise<void> {
         await sPair.post(message);
         break;
       case "allocations":
-        send({ type: "allocations", id: message.id, count: await allocations(sNode) });
+        send({
+          type: "allocations",
+          id: message.id,
+          count: (await askWorklet(sNode, { type: "a" }, "a")).count,
+        });
         return;
       case "mixer": {
         const mx = sMixer;
@@ -573,7 +587,7 @@ async function handle(message: ToFrame): Promise<void> {
       default:
         return;
     }
-    done();
+    doneMsg(message.id);
   } catch (error) {
     send({ type: "failed", id: message.id, error: errText(error) });
   }
@@ -601,10 +615,7 @@ function startPump(context: AudioContext): void {
     isolated: crossOriginIsolated,
     orbitPeaks: orbitOut,
     ahead: 0,
-    outLatencyMs:
-      ((context.baseLatency || 0) +
-        ((context as AudioContext & { outputLatency?: number }).outputLatency || 0)) *
-      1000,
+    outLatencyMs: (context.baseLatency || 0) * 1000,
   } as Telemetry;
 
   let rafId = 0;

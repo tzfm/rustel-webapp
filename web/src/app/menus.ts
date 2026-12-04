@@ -18,7 +18,7 @@ export interface MenuState {
   minimap: boolean;
   wordWrap: boolean;
   laneControls: boolean;
-  recMode: "idle" | "take" | "sample";
+  recMode: "idle" | "perf" | "take" | "sample";
   zen: boolean;
   showMenu: boolean;
   showHeader: boolean;
@@ -140,6 +140,12 @@ const MENUS: MenuGroup[] = [
         disabled: (s) => !s.playing,
       },
       { sep: true },
+      {
+        id: "transport:rec-perf",
+        label: "Record Live Performance",
+        key: "Ctrl+Shift+P",
+        checked: (s) => s.recMode === "perf",
+      },
       {
         id: "transport:rec-take",
         label: "Record Mix Take",

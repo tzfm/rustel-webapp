@@ -196,10 +196,10 @@ export async function openPair(parts: Parts): Promise<Opened> {
       case "generation":
         if (slot === active) send(data);
         break;
-      case "sampleRequests":
+      case "sq":
         if (slot === active) parts.onSampleRequests(data.items);
         break;
-      case "scalesInstalled":
+      case "si":
         send({ type: "scalesStatus", loaded: true, count: data.count });
         break;
       case "failed":

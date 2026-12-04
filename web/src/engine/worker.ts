@@ -78,7 +78,7 @@ export type ToWorker =
   | { type: "fr"; meta: ReadyFontMeta }
   | { type: "ss"; sound: string; variant: number; state: "absent" | "loading" | "failed" }
   | { type: "cs" }
-  | { type: "setSlider"; sliderId: string; value: number }
+  | { type: "sl"; sliderId: string; value: number }
   | {
       type: "lane";
       action: "mute" | "solo" | "transpose" | "clear";
@@ -112,7 +112,7 @@ export type ToWorker =
       replays?: ToWorker[];
     }
   | {
-      type: "offReady";
+      type: "or";
       samples: OfflineSamplePcm[];
       fonts: OfflineFontPcm[];
       variants: [string, number][];
@@ -137,9 +137,9 @@ export type FromWorker =
     }
   | { type: "traces"; events: TraceEvent[] }
   | { type: "generation"; generation: number; frame: number }
-  | { type: "sampleRequests"; items: [string, number][] }
-  | { type: "offNeeds"; specs: SampleSpec[]; items: [string, number][] }
-  | { type: "scalesInstalled"; count: number }
+  | { type: "sq"; items: [string, number][] }
+  | { type: "on"; specs: SampleSpec[]; items: [string, number][] }
+  | { type: "si"; count: number }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
 
@@ -317,7 +317,7 @@ function parseJsonBytes<T>(len: number, ptr = 0): T | null {
   }
 }
 
-let offlineWaiter: ((reply: Extract<ToWorker, { type: "offReady" }>) => void) | null = null;
+let offlineWaiter: ((reply: Extract<ToWorker, { type: "or" }>) => void) | null = null;
 
 function engineError(): string {
   const length = new Uint32Array(engine.memory.buffer, errLenPtr, 1)[0];
@@ -411,7 +411,7 @@ function turn(notifyGen = true): void {
 
 function drainSampleRequests(): void {
   const items = parseJsonBytes<[string, number][]>(engine.engine_take_sample_requests());
-  if (items !== null && items.length > 0) send({ type: "sampleRequests", items });
+  if (items !== null && items.length > 0) send({ type: "sq", items });
 }
 
 type PendingAudition = Extract<ToWorker, { type: "audition" }>;
@@ -586,9 +586,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     return dsp.dsp_sample_commit(id) >= 0 ? id : 0;
   };
   const fetchAndApply = async (specs: SampleSpec[], items: [string, number][]) => {
-    const reply = await new Promise<Extract<ToWorker, { type: "offReady" }>>((resolve) => {
+    const reply = await new Promise<Extract<ToWorker, { type: "or" }>>((resolve) => {
       offlineWaiter = resolve;
-      send({ type: "offNeeds", specs, items });
+      send({ type: "on", specs, items });
     });
     if (reply.variants.length > 0) {
       await handle({ type: "vb", entries: reply.variants });
@@ -717,7 +717,7 @@ function runFast(message: ToWorker): boolean {
       engine.engine_audition_stop(audioFrame(bridge));
       turn();
     }
-  } else if (message.type === "setSlider") {
+  } else if (message.type === "sl") {
     engine.engine_set_slider(
       writeScratchStr(message.sliderId),
       message.value,
@@ -760,7 +760,7 @@ async function handle(message: ToWorker): Promise<void> {
       if (engine.engine_scales_loaded() === 0) {
         const len = writeScratchStr(message.json);
         const count = engine.engine_install_scales(len);
-        if (count >= 0) send({ type: "scalesInstalled", count });
+        if (count >= 0) send({ type: "si", count });
       }
       break;
     }
@@ -841,7 +841,7 @@ let line: Promise<void> = Promise.resolve();
 
 addEventListener("message", (event: MessageEvent<ToWorker>) => {
   const message = event.data;
-  if (message.type === "offReady") {
+  if (message.type === "or") {
     offlineWaiter?.(message);
     offlineWaiter = null;
     return;

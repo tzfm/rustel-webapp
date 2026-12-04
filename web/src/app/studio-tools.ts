@@ -54,6 +54,12 @@ import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
+import {
+  PerformanceRecorder,
+  PerformanceReplayer,
+  type PerformanceTape,
+  parseImportedTape,
+} from "./session-tape.ts";
 import type {
   EvalAnim,
   FormatMode,
@@ -304,7 +310,10 @@ export interface ToolsHost {
   };
   onToggleLaneMute(lane: number): void;
   onToggleLaneSolo(lane: number): void;
-  onExportWav(seconds: number, filename: string): void;
+  onReplayEval(text: string, rewind?: boolean): void;
+  onReplayStop(): void;
+  onReplayLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
+  onExportWav(seconds: number, filename: string, limiter: boolean): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
   onCloseSide(): void;
@@ -2014,10 +2023,13 @@ export class StudioTools {
   private readonly metrics: MetricsHud;
   private ioPrefs: IoPrefs;
   private readonly recorder: StudioRecorder;
+  private readonly perfRecorder: PerformanceRecorder;
+  private readonly replayer: PerformanceReplayer;
   private readonly webcam: WebcamManager;
   private readonly deviceDock: DeviceDockPopover;
-  private recChipEl: HTMLButtonElement | null = null;
+  private recBtnEl: HTMLButtonElement | null = null;
   private camChipEl: HTMLButtonElement | null = null;
+  private tapePickerEl: HTMLInputElement | null = null;
   private recTickTimer: ReturnType<typeof setInterval> | undefined;
   private lastAudioChipText = "";
   private settingsCamStatusEl: HTMLElement | null = null;
@@ -2102,6 +2114,19 @@ export class StudioTools {
       },
     });
 
+    this.perfRecorder = new PerformanceRecorder();
+    this.replayer = new PerformanceReplayer({
+      onApplyEval: (text, rewind) => host.onReplayEval(text, rewind),
+      onApplySlider: (sliderId, value) =>
+        host.sendFrame((id) => ({ type: "slider", id, sliderId, value })),
+      onApplyMixer: (master, orbits, muted, solo) =>
+        host.onMixerChange(master, orbits, muted, solo),
+      onApplyLane: (action, lane, value) => host.onReplayLane(action, lane, value),
+      onApplyStop: () => host.onReplayStop(),
+      onDownloadTape: (tape) => this.downloadTape(tape),
+      onToast: (msg) => host.onToast(msg),
+    });
+
     this.webcam = new WebcamManager((info, video) => {
       host.onSetWebcamVideo(video);
       for (const v of this.detachedVisuals) v.hydra?.setWebcamVideo(video);
@@ -2136,8 +2161,17 @@ export class StudioTools {
       onMidiPanic: () => host.onMidiPanic(),
       onRefreshMidiUi: () => this.onMidiUpdated(),
       getRecorder: () => this.recorder,
+      getPerfRecorder: () => this.perfRecorder,
+      onToggleRecPerf: () => this.toggleRecPerf(),
       onToggleRecTake: () => this.toggleRecTake(),
       onToggleRecSample: () => this.toggleRecSample(),
+      onReplayTape: (tape) => this.replayer.open(tape, true),
+      onDownloadTape: (tape) => this.downloadTape(tape),
+      onDeleteTape: (id) => {
+        this.perfRecorder.deleteTape(id);
+        this.deviceDock.refresh();
+      },
+      onImportTape: () => this.pickImportTape(),
       onInsertTake: (take: RecordedTake) => {
         host.onInsertSnippet(`s("${take.sound}:${take.variant}")`);
         host.onToast(`Inserted s("${take.sound}:${take.variant}")`);
@@ -2177,10 +2211,11 @@ export class StudioTools {
     clearTimeout(this.editorChangeTimer);
     clearInterval(this.recTickTimer);
     this.recorder.dispose();
+    this.replayer.close();
     this.webcam.stop();
     this.deviceDock.close();
-    this.recChipEl?.remove();
     this.camChipEl?.remove();
+    this.tapePickerEl?.remove();
     this.closeSheet();
     this.clearMixerRefs();
     this.metrics.destroy();
@@ -2201,24 +2236,9 @@ export class StudioTools {
 
   private mountHeaderIndicators(): void {
     if (typeof document === "undefined") return;
+    this.recBtnEl = document.getElementById("rec-btn") as HTMLButtonElement | null;
     const anchor = document.getElementById("warn-badge");
-    if (anchor === null) return;
-    if (document.getElementById("rec-chip") === null) {
-      const rec = document.createElement("button");
-      rec.id = "rec-chip";
-      rec.type = "button";
-      rec.className = "rec-chip";
-      rec.hidden = true;
-      rec.title = "Recording active — click to stop and save";
-      rec.addEventListener("click", () => {
-        const mode = this.recorder.getState().mode;
-        if (mode === "take") this.toggleRecTake();
-        else if (mode === "sample") this.toggleRecSample();
-      });
-      anchor.after(rec);
-      this.recChipEl = rec;
-    }
-    if (document.getElementById("cam-chip") === null) {
+    if (anchor !== null && document.getElementById("cam-chip") === null) {
       const cam = document.createElement("button");
       cam.id = "cam-chip";
       cam.type = "button";
@@ -2227,35 +2247,46 @@ export class StudioTools {
       cam.textContent = "● CAM";
       cam.title = "Hydra webcam is live — click for camera controls";
       cam.addEventListener("click", () => this.deviceDock.toggle("camera"));
-      (this.recChipEl ?? anchor).after(cam);
+      anchor.after(cam);
       this.camChipEl = cam;
     }
+    this.syncHeaderIndicators();
   }
 
   private syncHeaderIndicators(): void {
-    const rec = this.recorder.getState();
-    if (this.recChipEl !== null) {
-      if (rec.mode === "idle") {
-        this.recChipEl.hidden = true;
+    const mode = this.getRecMode();
+    if (this.recBtnEl !== null) {
+      if (mode === "idle") {
+        this.recBtnEl.textContent = "● rec";
+        this.recBtnEl.className = "tui-tag";
+        this.recBtnEl.title = "Record live performance, mix take, or sample (Ctrl+Shift+P)";
         clearInterval(this.recTickTimer);
         this.recTickTimer = undefined;
       } else {
-        this.recChipEl.hidden = false;
-        const prefix = rec.mode === "take" ? "● REC" : "● SMP";
-        this.recChipEl.textContent = `${prefix} ${formatRecDuration(Date.now() - rec.startedAt)}`;
-        this.recChipEl.classList.toggle("is-sample", rec.mode === "sample");
+        const startedAt =
+          mode === "perf"
+            ? this.perfRecorder.getStartedAt()
+            : this.recorder.getState().mode !== "idle"
+              ? (this.recorder.getState() as { startedAt: number }).startedAt
+              : Date.now();
+        const label =
+          mode === "perf"
+            ? `■ PERF ${formatRecDuration(Date.now() - startedAt)}`
+            : mode === "take"
+              ? `■ REC ${formatRecDuration(Date.now() - startedAt)}`
+              : `■ SMP ${formatRecDuration(Date.now() - startedAt)}`;
+        this.recBtnEl.textContent = label;
+        this.recBtnEl.className =
+          mode === "sample" ? "tui-tag rec-chip is-sample" : "tui-tag rec-chip";
+        this.recBtnEl.title = "Recording active — click to stop and save";
         if (this.recTickTimer === undefined) {
           this.recTickTimer = setInterval(() => {
-            const st = this.recorder.getState();
-            if (st.mode === "idle") {
+            if (this.getRecMode() === "idle") {
               clearInterval(this.recTickTimer);
               this.recTickTimer = undefined;
               return;
             }
-            if (this.recChipEl !== null) {
-              const p = st.mode === "take" ? "● REC" : "● SMP";
-              this.recChipEl.textContent = `${p} ${formatRecDuration(Date.now() - st.startedAt)}`;
-            }
+            this.syncHeaderIndicators();
             this.deviceDock.tickLive();
           }, 500);
         }
@@ -2348,11 +2379,128 @@ export class StudioTools {
     this.deviceDock.open(tab);
   }
 
-  getRecMode(): "idle" | "take" | "sample" {
+  getRecMode(): "idle" | "perf" | "take" | "sample" {
+    if (this.perfRecorder.isRecording()) return "perf";
     return this.recorder.getState().mode;
   }
 
+  onRecBtnClick(): void {
+    const mode = this.getRecMode();
+    if (mode === "perf") this.toggleRecPerf();
+    else if (mode === "take") this.toggleRecTake();
+    else if (mode === "sample") this.toggleRecSample();
+    else this.deviceDock.toggle("audio-in");
+  }
+
+  toggleRecPerf(): void {
+    if (this.perfRecorder.isRecording()) {
+      void this.finishPerfRecording();
+      return;
+    }
+    const mode = this.recorder.getState().mode;
+    if (mode !== "idle") {
+      this.host.onToast("Finish the active recording first.");
+      return;
+    }
+    this.replayer.close();
+    this.perfRecorder.start(
+      this.host.getActiveSceneName(),
+      this.host.getText(),
+      this.host.isPlaying(),
+    );
+    void this.recorder.startTake().catch(() => {});
+    this.syncHeaderIndicators();
+    this.deviceDock.refresh();
+    this.host.onToast("Recording live performance (tape + stereo audio · Ctrl+Shift+P to stop)");
+  }
+
+  private async finishPerfRecording(): Promise<void> {
+    let audioTake: { sound: string; variant: number } | null = null;
+    if (this.recorder.getState().mode === "take") {
+      const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
+      if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
+    }
+    const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
+    this.syncHeaderIndicators();
+    this.deviceDock.refresh();
+    if (tape !== null) {
+      this.host.onLog(
+        `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
+      );
+      this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues)`);
+      this.replayer.open(tape, false);
+    } else {
+      this.host.onToast("Performance recording ended with no cues.");
+    }
+  }
+
+  private downloadTape(tape: PerformanceTape): void {
+    const payload = JSON.stringify({ version: 1, ...tape }, null, 2);
+    downloadBlob(`${tape.name}.rustel-session.json`, payload, "application/json");
+    this.host.onToast(`Exported ${tape.name}.rustel-session.json`);
+  }
+
+  private pickImportTape(): void {
+    if (typeof document === "undefined") return;
+    if (this.tapePickerEl === null) {
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.accept = ".json";
+      inp.hidden = true;
+      inp.addEventListener("change", () => {
+        const f = inp.files?.[0];
+        inp.value = "";
+        if (!f) return;
+        void f
+          .text()
+          .then((raw) => {
+            const tape = this.perfRecorder.addImported(
+              parseImportedTape(raw, f.name.replace(/\.json$/i, "")),
+            );
+            this.deviceDock.refresh();
+            this.replayer.open(tape, false);
+            this.host.onToast(`Imported performance "${tape.name}" (${tape.cues.length} cues)`);
+          })
+          .catch((e) =>
+            this.host.onToast(`Import failed: ${e instanceof Error ? e.message : String(e)}`),
+          );
+      });
+      document.body.append(inp);
+      this.tapePickerEl = inp;
+    }
+    this.tapePickerEl.click();
+  }
+
+  onPerfEval(scene: string, text: string, rewind?: boolean): void {
+    this.perfRecorder.recordEval(scene, text, rewind);
+  }
+
+  onPerfSlider(sliderId: string, value: number): void {
+    this.perfRecorder.recordSlider(sliderId, value);
+  }
+
+  onPerfMixer(
+    master: number,
+    orbits: readonly number[],
+    muted: readonly boolean[],
+    solo: number,
+  ): void {
+    this.perfRecorder.recordMixer(master, orbits, muted, solo);
+  }
+
+  onPerfLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void {
+    this.perfRecorder.recordLane(action, lane, value);
+  }
+
+  onPerfStop(): void {
+    this.perfRecorder.recordStop();
+  }
+
   toggleRecTake(): void {
+    if (this.perfRecorder.isRecording()) {
+      this.host.onToast("Stop live performance recording first (Ctrl+Shift+P)");
+      return;
+    }
     const mode = this.recorder.getState().mode;
     if (mode === "take") {
       void this.recorder.stopTake(this.ioPrefs.trimRecordings);
@@ -5298,6 +5446,7 @@ export class StudioTools {
         ["Alt+N / Alt+W / F3 / F2", "New / Close / Duplicate / Rename scene"],
         ["Ctrl+[ / Ctrl+] / F6 / F7 / Alt+1-9", "Previous / Next / Jump to scene"],
         ["Ctrl+O / Ctrl+Shift+O", "Import score / Import set"],
+        ["Ctrl+Shift+P", "Record / stop live performance (session tape + stereo audio)"],
         ["Ctrl+Shift+R", "Record / stop live mix take (into recordings bank)"],
         ["Ctrl+H", "Record / stop mic sample (into recordings bank)"],
         ["Ctrl+Shift+X / Shift+F12", "Export WAV"],
@@ -5363,6 +5512,32 @@ export class StudioTools {
       nameInput.className = "sheet-input";
       nameInput.value = `${this.host.getActiveSceneName()}.wav`;
 
+      let includeLimiter = true;
+      const limRow = document.createElement("div");
+      limRow.className = "settings-row";
+      const limInfo = document.createElement("div");
+      limInfo.className = "settings-info";
+      const limLbl = document.createElement("div");
+      limLbl.className = "settings-lbl";
+      limLbl.textContent = "Include master limiter";
+      const limHint = document.createElement("div");
+      limHint.className = "settings-hint";
+      limHint.textContent =
+        "Apply brickwall safety limiter to exported WAV (turn off for raw headroom)";
+      limInfo.append(limLbl, limHint);
+      const limBtn = document.createElement("button");
+      limBtn.type = "button";
+      limBtn.className = "settings-toggle";
+      limBtn.dataset.exportLimiter = "1";
+      limBtn.setAttribute("aria-pressed", "true");
+      limBtn.textContent = "on";
+      limBtn.addEventListener("click", () => {
+        includeLimiter = !includeLimiter;
+        limBtn.setAttribute("aria-pressed", String(includeLimiter));
+        limBtn.textContent = includeLimiter ? "on" : "off";
+      });
+      limRow.append(limInfo, limBtn);
+
       const goBtn = document.createElement("button");
       goBtn.type = "button";
       goBtn.className = "tui-act is-accent";
@@ -5375,10 +5550,10 @@ export class StudioTools {
             : Math.min(120, Math.max(1, Math.round(raw)));
         const fname = `${(nameInput.value.trim() || "rustel-export.wav").replace(/\.wav$/i, "")}.wav`;
         this.closeSheet();
-        this.host.onExportWav(seconds, fname);
+        this.host.onExportWav(seconds, fname, includeLimiter);
       });
 
-      form.append(modeRow, presets, nameInput, goBtn);
+      form.append(modeRow, presets, nameInput, limRow, goBtn);
       body.append(form);
     } else if (sheet === "rename") {
       title.textContent = "rename scene";
@@ -6100,6 +6275,7 @@ export function syncScoreUrl(text: string, getCurrentText: () => string): void {
         if (hash.length <= 16_000 && location.hash !== hash) {
           try {
             history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+            localStorage.setItem("rustel.selfHash", hash);
           } catch {}
         }
       })

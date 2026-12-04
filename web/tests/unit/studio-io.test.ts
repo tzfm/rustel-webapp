@@ -22,6 +22,11 @@ import {
   StudioRecorder,
   trimSilence,
 } from "../../src/app/recorder.ts";
+import {
+  PerformanceRecorder,
+  PerformanceReplayer,
+  parseImportedTape,
+} from "../../src/app/session-tape.ts";
 import { parseScoreLanes } from "../../src/app/workstation.ts";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
 import { createTranspiler } from "../../src/engine/transpiler.ts";
@@ -361,6 +366,70 @@ describe("MIDI port gating, clock sync, Hydra webcam, and audio profiles", () =>
       assert.equal(loaded.midiClockIn, "KeyStep");
       assert.equal(loaded.midiClockOut, "Digitakt");
       assert.deepEqual(loaded.midiInDisabled, ["BrokenPort"]);
+    } finally {
+      if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
+
+  test("PerformanceRecorder captures cues, round-trips JSON, and PerformanceReplayer reconstructs state on seek", () => {
+    const store = new Map<string, string>();
+    const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    });
+    try {
+      const rec = new PerformanceRecorder();
+      rec.start("live", 's("bd")', true);
+      rec.recordSlider("s0", 420);
+      rec.recordLane("mute", 0, 1);
+      rec.recordEval("live", 's("bd sd")', false);
+      rec.recordStop();
+      const tape = rec.stop("live", { sound: "recordings", variant: 0 });
+      assert.ok(tape !== null);
+      assert.equal(tape.cues.length, 5);
+      assert.equal(tape.wavSound, "recordings");
+
+      const reimported = parseImportedTape(JSON.stringify({ version: 1, ...tape }));
+      assert.equal(reimported.cues.length, 5);
+
+      const appliedEvals: string[] = [];
+      const appliedLanes: string[] = [];
+      let stopped = 0;
+      const replayer = new PerformanceReplayer({
+        onApplyEval: (txt) => appliedEvals.push(txt),
+        onApplySlider() {},
+        onApplyMixer() {},
+        onApplyLane: (a, l) => appliedLanes.push(`${a}:${l ?? ""}`),
+        onApplyStop: () => {
+          stopped += 1;
+        },
+        onDownloadTape() {},
+        onToast() {},
+      });
+      // Build deterministic timestamps to test seek mid-tape
+      const timed = {
+        ...reimported,
+        durationMs: 4000,
+        cues: [
+          { tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' },
+          { tMs: 1000, kind: "lane" as const, action: "mute" as const, lane: 0, value: 1 },
+          { tMs: 2000, kind: "eval" as const, scene: "live", text: 's("bd sd")' },
+          { tMs: 3500, kind: "stop" as const },
+        ],
+      };
+      replayer.open(timed, false);
+      replayer.seek(2500);
+      assert.deepEqual(appliedEvals, ['s("bd sd")']);
+      assert.deepEqual(appliedLanes, ["clear:", "mute:0"]);
+      replayer.seek(3600);
+      assert.ok(stopped >= 1);
+      replayer.close();
     } finally {
       if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
       else delete (globalThis as { localStorage?: unknown }).localStorage;

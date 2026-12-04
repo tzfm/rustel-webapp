@@ -46,6 +46,7 @@ interface PwLocator {
 interface PwPage {
   on(event: string, fn: (...args: unknown[]) => void): void;
   goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
+  reload(opts?: Record<string, unknown>): Promise<unknown>;
   waitForTimeout(ms: number): Promise<void>;
   screenshot(opts: { path: string }): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
@@ -1151,6 +1152,7 @@ async function runMobileProfile(
     await tapCenter(page, page.locator('[data-dd-tab="audio-in"]'));
     await page.waitForTimeout(140);
     const dockIn = await page.evaluate(() => ({
+      hasPerfRec: Boolean(document.querySelector('[data-rec-action="perf"]')),
       hasSampleRec: Boolean(document.querySelector('[data-rec-action="sample"]')),
       hasTakeRec: Boolean(document.querySelector('[data-rec-action="take"]')),
       hasMeter: Boolean(document.querySelector(".mic-meter-cv")),
@@ -1161,11 +1163,12 @@ async function runMobileProfile(
       hasCamToggle: Boolean(document.querySelector("[data-cam-toggle]")),
     }));
     check(
-      "bottom-left audio chip opens responsive Audio & Devices Dock (profiles, recording, camera) with zero inline styles",
+      "bottom-left audio chip opens responsive Audio & Devices Dock (profiles, performance/take/sample recording, camera) with zero inline styles",
       dockOut.open &&
         dockOut.fitsX &&
         dockOut.inlineStyles === 0 &&
         dockOut.profs.join(",") === "standard,audiophile,daw,expert" &&
+        dockIn.hasPerfRec &&
         dockIn.hasSampleRec &&
         dockIn.hasTakeRec &&
         dockIn.hasMeter &&
@@ -2036,6 +2039,143 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         hasAudioMidiSettings,
         desktopDock,
       }),
+    );
+
+    // 11. Export WAV dialog includes Master Limiter toggle enabled by default, and #rec-btn opens live performance recording
+    await page.locator('.menu-trigger[data-m="3"]').click();
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const items = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")];
+      items.find((b) => b.textContent?.includes("Export WAV"))?.click();
+    });
+    await page.waitForTimeout(150);
+    const exportLim = await page.evaluate(() => {
+      const btn = document.querySelector<HTMLButtonElement>("[data-export-limiter]");
+      const before = btn?.getAttribute("aria-pressed");
+      btn?.click();
+      const after = btn?.getAttribute("aria-pressed");
+      return { present: btn !== null, before, after };
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    await page.locator("#rec-btn").click();
+    await page.waitForTimeout(180);
+    const recBtnDock = await page.evaluate(() => ({
+      open: !(document.getElementById("device-dock")?.hidden ?? true),
+      hasPerf: Boolean(document.querySelector('[data-rec-action="perf"]')),
+    }));
+    await page.keyboard.press("Escape");
+    check(
+      "Export WAV has Master Limiter toggle ON by default and header rec button opens Live Performance recorder",
+      exportLim.present &&
+        exportLim.before === "true" &&
+        exportLim.after === "false" &&
+        recBtnDock.open &&
+        recBtnDock.hasPerf,
+      JSON.stringify({ exportLim, recBtnDock }),
+    );
+
+    // 12. Desktop auto-save + multi-scene persistence across refresh (even with self-synced #r= hash) + live auto-eval
+    await page.locator("#stop").click();
+    await page.waitForTimeout(150);
+    await page.locator('.menu-trigger[data-m="2"]').click();
+    await page.waitForTimeout(120);
+    await page.evaluate(() => {
+      const items = [...document.querySelectorAll<HTMLButtonElement>(".menu-item")];
+      items.find((b) => b.textContent?.includes("New Scene"))?.click();
+    });
+    await page.waitForTimeout(200);
+    await setEditorText(page, 'setcps(0.85)\nnote("e3 g3 b3").s("triangle").gain(0.0001)');
+    // Wait past the 1500ms URL share-hash sync debounce so location.hash + localStorage.rustel.selfHash are populated
+    await page.waitForTimeout(1750);
+    // Now edit again right before reload (simulating quick edit + immediate refresh before hash sync)
+    await setEditorText(page, 'setcps(0.95)\nnote("a3 c4 e4").s("triangle").gain(0.0001)');
+    await page.waitForTimeout(120);
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+    const afterReload = await page.evaluate(() => {
+      const ta = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input");
+      const crumb = document.getElementById("hud-scene")?.textContent ?? "";
+      const storedRaw = localStorage.getItem("rustel.scenes.v1") ?? "";
+      const stored = storedRaw ? JSON.parse(storedRaw) : null;
+      return {
+        text: ta?.value ?? "",
+        crumb,
+        sceneCount: Array.isArray(stored?.scenes) ? stored.scenes.length : 0,
+        hasSharedDup: Array.isArray(stored?.scenes)
+          ? stored.scenes.some((s: { name?: string }) => s.name === "shared")
+          : false,
+      };
+    });
+    // Start playback and test live auto-evaluate WITHOUT pressing Eval
+    await page.locator("#play").click();
+    await page.waitForTimeout(900);
+    const tempoBefore = await page.evaluate(
+      () => document.getElementById("tempo")?.textContent ?? "",
+    );
+    await setEditorText(page, 'setcps(1.25)\nnote("a3 c4 e4").s("triangle").gain(0.0001)');
+    await page.waitForTimeout(1200);
+    const tempoAfter = await page.evaluate(
+      () => document.getElementById("tempo")?.textContent ?? "",
+    );
+    check(
+      "desktop auto-save preserves active scene & latest edits across reload and auto-evaluates live edits",
+      afterReload.text.includes("setcps(0.95)") &&
+        afterReload.text.includes('note("a3 c4 e4")') &&
+        afterReload.sceneCount === 2 &&
+        !afterReload.hasSharedDup &&
+        tempoBefore.includes("0.95 cps") &&
+        tempoAfter.includes("1.25 cps"),
+      JSON.stringify({ afterReload, tempoBefore, tempoAfter }),
+    );
+
+    // 13. Live Performance session recording + scrubbable replay timeline above editor
+    await page.locator("#rec-btn").click();
+    await page.waitForTimeout(180);
+    await page.locator('[data-rec-action="perf"]').click();
+    await page.waitForTimeout(250);
+    const perfActive = await page.evaluate(() => {
+      const btn = document.getElementById("rec-btn");
+      return {
+        recording: btn?.classList.contains("rec-chip") ?? false,
+        text: btn?.textContent ?? "",
+      };
+    });
+    // Trigger an eval cue during recording, then stop recording via header #rec-btn
+    await page.locator("#play").click();
+    await page.waitForTimeout(200);
+    await page.locator("#rec-btn").click();
+    await page.waitForTimeout(250);
+    // Open device dock -> record / in -> click replay on the saved performance tape
+    await page.locator("#rec-btn").click();
+    await page.waitForTimeout(200);
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>("[data-tape-replay]")?.click();
+    });
+    await page.waitForTimeout(200);
+    const replayCheck = await page.evaluate(() => {
+      const bar = document.getElementById("replay-bar");
+      const cv = bar?.querySelector("canvas.replay-cv");
+      return {
+        visible: Boolean(bar && !bar.hidden && bar.getBoundingClientRect().height >= 24),
+        hasCanvas: cv !== null,
+        inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
+      };
+    });
+    // Close replay bar
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('#replay-bar [data-replay-act="close"]')?.click();
+    });
+    check(
+      "Live Performance recording captures cues and mounts scrubbable replay timeline with zero inline styles",
+      perfActive.recording &&
+        perfActive.text.includes("PERF") &&
+        replayCheck.visible &&
+        replayCheck.hasCanvas &&
+        replayCheck.inlineStyles === 0,
+      JSON.stringify({ perfActive, replayCheck }),
     );
 
     await page.locator("#stop").click();

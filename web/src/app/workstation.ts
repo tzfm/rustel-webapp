@@ -1308,6 +1308,7 @@ export class Workstation {
       "transport:play": "M+Enter A+Enter M+s",
       "transport:rewind": "MS+Enter AS+Enter MS+s S+F5",
       "transport:stop": "M+. A+. M+g",
+      "transport:rec-perf": "MS+p",
       "transport:rec-take": "MS+r",
       "transport:rec-sample": "M+h",
       "transport:export-wav": "MS+x S+F12",

@@ -205,12 +205,8 @@ function extractInterleaved(buffer: AudioBuffer): { pcm: Float32Array; channels:
   return { pcm, channels: ch };
 }
 
-function decodeBase64Bytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
-  return out;
-}
+const decodeBase64Bytes = (b64: string): Uint8Array =>
+  Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 const WAF_END_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\/\/[^\n]*|[[\]]/g;
 const WAF_TOK_RE =

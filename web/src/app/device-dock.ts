@@ -4,6 +4,7 @@
 import type { Telemetry } from "../protocol.ts";
 import type { MidiBridge, MidiDeviceInfo, MidiState } from "./midi.ts";
 import { formatRecDuration, type RecordedTake, type StudioRecorder } from "./recorder.ts";
+import type { PerformanceRecorder, PerformanceTape } from "./session-tape.ts";
 import type { LimiterCharacter, UserPrefs } from "./share.ts";
 
 export type AudioProfileId = "standard" | "audiophile" | "daw" | "expert";
@@ -357,8 +358,14 @@ export interface DeviceDockHost {
   onMidiPanic(): void;
   onRefreshMidiUi(): void;
   getRecorder(): StudioRecorder;
+  getPerfRecorder(): PerformanceRecorder;
+  onToggleRecPerf(): void;
   onToggleRecTake(): void;
   onToggleRecSample(): void;
+  onReplayTape(tape: PerformanceTape): void;
+  onDownloadTape(tape: PerformanceTape): void;
+  onDeleteTape(id: number): void;
+  onImportTape(): void;
   onInsertTake(take: RecordedTake): void;
   onAuditionTake(take: RecordedTake): void;
   onDownloadTake(take: RecordedTake): void;
@@ -371,7 +378,7 @@ export interface DeviceDockHost {
 
 const TABS: readonly [DeviceDockTab, string][] = [
   ["audio-out", "audio out"],
-  ["audio-in", "audio in"],
+  ["audio-in", "record / in"],
   ["midi", "midi"],
   ["camera", "camera"],
 ];
@@ -389,6 +396,7 @@ export class DeviceDockPopover {
     cameras: [],
     sinkSupported: false,
   };
+  private recPerfBtn: HTMLButtonElement | null = null;
   private recTakeBtn: HTMLButtonElement | null = null;
   private recSampleBtn: HTMLButtonElement | null = null;
   private micCanvas: HTMLCanvasElement | null = null;
@@ -443,13 +451,21 @@ export class DeviceDockPopover {
 
   tickLive(): void {
     if (!this.openState) return;
+    const perf = this.host.getPerfRecorder();
     const rec = this.host.getRecorder().getState();
+    if (this.recPerfBtn !== null) {
+      const active = perf.isRecording();
+      this.recPerfBtn.textContent = active
+        ? `■ Stop performance ${formatRecDuration(Date.now() - perf.getStartedAt())} · ${perf.getCueCount()} cues`
+        : "● Record live performance (tape + audio)";
+      this.recPerfBtn.classList.toggle("is-rec", active);
+    }
     if (this.recTakeBtn !== null) {
-      this.recTakeBtn.textContent =
-        rec.mode === "take"
-          ? `■ Stop mix take ${formatRecDuration(Date.now() - rec.startedAt)}`
-          : "● Record mix take";
-      this.recTakeBtn.classList.toggle("is-rec", rec.mode === "take");
+      const takeOnly = rec.mode === "take" && !perf.isRecording();
+      this.recTakeBtn.textContent = takeOnly
+        ? `■ Stop mix take ${formatRecDuration(Date.now() - rec.startedAt)}`
+        : "● Record mix take";
+      this.recTakeBtn.classList.toggle("is-rec", takeOnly);
     }
     if (this.recSampleBtn !== null) {
       this.recSampleBtn.textContent =
@@ -502,7 +518,7 @@ export class DeviceDockPopover {
     const t = e.target as Node | null;
     if (t === null) return;
     if (this.el.contains(t)) return;
-    const trigger = (t as Element).closest?.("#audio-chip, #midi-chip, #cam-chip");
+    const trigger = (t as Element).closest?.("#audio-chip, #midi-chip, #cam-chip, #rec-btn");
     if (trigger) return;
     this.close();
   };
@@ -601,6 +617,7 @@ export class DeviceDockPopover {
   private renderBody(): void {
     const body = this.bodyEl;
     if (body === null) return;
+    this.recPerfBtn = null;
     this.recTakeBtn = null;
     this.recSampleBtn = null;
     this.micCanvas = null;
@@ -739,7 +756,22 @@ export class DeviceDockPopover {
   private renderAudioIn(body: HTMLElement): void {
     const io = this.host.getIoPrefs();
     const recorder = this.host.getRecorder();
+    const perf = this.host.getPerfRecorder();
     const rec = recorder.getState();
+    const perfOn = perf.isRecording();
+
+    const perfBtn = document.createElement("button");
+    perfBtn.type = "button";
+    perfBtn.className = `dd-rec-btn dd-rec-perf${perfOn ? " is-rec" : ""}`;
+    perfBtn.dataset.recAction = "perf";
+    perfBtn.textContent = perfOn
+      ? `■ Stop performance ${formatRecDuration(Date.now() - perf.getStartedAt())} · ${perf.getCueCount()} cues`
+      : "● Record live performance (tape + audio)";
+    perfBtn.title =
+      "Record live performance tape (code, sliders, mixer, lanes) + stereo audio WAV (Ctrl+Shift+P)";
+    perfBtn.addEventListener("click", () => this.host.onToggleRecPerf());
+    this.recPerfBtn = perfBtn;
+    body.append(perfBtn);
 
     const recRow = document.createElement("div");
     recRow.className = "dd-rec-actions";
@@ -756,14 +788,14 @@ export class DeviceDockPopover {
     sampleBtn.addEventListener("click", () => this.host.onToggleRecSample());
     this.recSampleBtn = sampleBtn;
 
+    const takeOnly = rec.mode === "take" && !perfOn;
     const takeBtn = document.createElement("button");
     takeBtn.type = "button";
-    takeBtn.className = `dd-rec-btn${rec.mode === "take" ? " is-rec" : ""}`;
+    takeBtn.className = `dd-rec-btn${takeOnly ? " is-rec" : ""}`;
     takeBtn.dataset.recAction = "take";
-    takeBtn.textContent =
-      rec.mode === "take"
-        ? `■ Stop mix take ${formatRecDuration(Date.now() - rec.startedAt)}`
-        : "● Record mix take";
+    takeBtn.textContent = takeOnly
+      ? `■ Stop mix take ${formatRecDuration(Date.now() - rec.startedAt)}`
+      : "● Record mix take";
     takeBtn.title = "Record live stereo DSP output take (Ctrl+Shift+R)";
     takeBtn.addEventListener("click", () => this.host.onToggleRecTake());
     this.recTakeBtn = takeBtn;
@@ -847,6 +879,58 @@ export class DeviceDockPopover {
     });
     optRow.append(rawBtn, trimBtn);
     body.append(optRow);
+
+    const tapes = perf.getTapes();
+    const perfHdr = document.createElement("div");
+    perfHdr.className = "dd-sec-row";
+    const perfLbl = document.createElement("span");
+    perfLbl.className = "dd-sec-lbl";
+    perfLbl.textContent =
+      tapes.length > 0 ? `live performances (${tapes.length})` : "live performances";
+    const impBtn = document.createElement("button");
+    impBtn.type = "button";
+    impBtn.className = "dd-mini-btn";
+    impBtn.textContent = "import .json";
+    impBtn.addEventListener("click", () => this.host.onImportTape());
+    perfHdr.append(perfLbl, impBtn);
+    body.append(perfHdr);
+
+    if (tapes.length > 0) {
+      const tList = document.createElement("div");
+      tList.className = "dd-list";
+      for (const tape of tapes) {
+        const row = document.createElement("div");
+        row.className = "dd-take-row";
+        const info = document.createElement("span");
+        info.className = "dd-item-name";
+        info.textContent = `${tape.name} · ${formatRecDuration(tape.durationMs)} · ${tape.cues.length}c`;
+        const repBtn = document.createElement("button");
+        repBtn.type = "button";
+        repBtn.className = "dd-mini-btn";
+        repBtn.textContent = "▶ replay";
+        repBtn.addEventListener("click", () => {
+          this.close();
+          this.host.onReplayTape(tape);
+        });
+        const jsonBtn = document.createElement("button");
+        jsonBtn.type = "button";
+        jsonBtn.className = "dd-mini-btn";
+        jsonBtn.textContent = "↓ json";
+        jsonBtn.addEventListener("click", () => this.host.onDownloadTape(tape));
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "dd-mini-btn";
+        delBtn.textContent = "×";
+        delBtn.setAttribute("aria-label", `Delete performance ${tape.name}`);
+        delBtn.addEventListener("click", () => {
+          this.host.onDeleteTape(tape.id);
+          this.renderBody();
+        });
+        row.append(info, repBtn, jsonBtn, delBtn);
+        tList.append(row);
+      }
+      body.append(tList);
+    }
 
     const takes = recorder.getTakes();
     const takeHdr = document.createElement("div");

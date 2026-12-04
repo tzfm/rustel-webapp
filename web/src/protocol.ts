@@ -119,7 +119,7 @@ export type ToFrame =
       bytes: ArrayBuffer;
     }
   | { type: "clearSamples"; id: number }
-  | { type: "exportWav"; id: number; text: string; seconds: number }
+  | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number };
