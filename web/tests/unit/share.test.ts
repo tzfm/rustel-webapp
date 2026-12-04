@@ -115,7 +115,7 @@ test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
   }
 });
 
-test("loadPrefs applies mobile mobV2 defaults and preserves subsequent user toggles", () => {
+test("loadPrefs applies mobile mobV3 defaults and preserves subsequent user toggles", () => {
   const store = new Map<string, string>();
   const origStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const origMatch = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
@@ -131,28 +131,37 @@ test("loadPrefs applies mobile mobV2 defaults and preserves subsequent user togg
     value: (q: string) => ({ matches: q.includes("pointer:coarse") || q.includes("760px") }),
   });
   try {
-    // Fresh mobile visit: autoEvaluate ON, wordWrap/minimap/vizBackdrop OFF.
+    // Fresh mobile visit: autoEvaluate/wordWrap/laneControls ON, minimap/vizBackdrop OFF.
     const fresh = loadPrefs();
     assert.equal(fresh.autoEvaluate, true);
-    assert.equal(fresh.wordWrap, false);
+    assert.equal(fresh.wordWrap, true);
+    assert.equal(fresh.laneControls, true);
     assert.equal(fresh.minimap, false);
     assert.equal(fresh.vizBackdrop, false);
 
-    // Migrates older mobV1 state where autoEvaluate was disabled.
+    // Migrates older mobV2 state where wordWrap and laneControls were disabled.
     store.set(
       "rustel.prefs.v2",
-      JSON.stringify({ mobV1: true, autoEvaluate: false, wordWrap: true, minimap: true }),
+      JSON.stringify({
+        mobV2: true,
+        autoEvaluate: false,
+        wordWrap: false,
+        laneControls: false,
+        minimap: true,
+      }),
     );
     const migrated = loadPrefs();
     assert.equal(migrated.autoEvaluate, true);
-    assert.equal(migrated.wordWrap, false);
+    assert.equal(migrated.wordWrap, true);
+    assert.equal(migrated.laneControls, true);
     assert.equal(migrated.minimap, false);
 
-    // Once saved with mobV2, explicit user toggles stay intact.
-    savePrefs({ ...migrated, autoEvaluate: false, wordWrap: true });
+    // Once saved with mobV3, explicit user toggles stay intact.
+    savePrefs({ ...migrated, autoEvaluate: false, wordWrap: false, laneControls: false });
     const customized = loadPrefs();
     assert.equal(customized.autoEvaluate, false);
-    assert.equal(customized.wordWrap, true);
+    assert.equal(customized.wordWrap, false);
+    assert.equal(customized.laneControls, false);
   } finally {
     if (origStorage) Object.defineProperty(globalThis, "localStorage", origStorage);
     else delete (globalThis as { localStorage?: unknown }).localStorage;

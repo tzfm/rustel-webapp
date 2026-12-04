@@ -14,6 +14,9 @@ export interface MidiDeviceInfo {
 export interface MidiCallbacks {
   onStateChange(state: MidiState, outputs: MidiDeviceInfo[], inputs: MidiDeviceInfo[]): void;
   onCcInput(channel: number, cc: number, value: number): void;
+  onNoteInput?(channel: number, note: number, velocity: number): void;
+  onClockCps?(cps: number): void;
+  onClockTransport?(action: "start" | "stop"): void;
 }
 
 export class MidiBridge {
@@ -25,8 +28,22 @@ export class MidiBridge {
   private outputList: MIDIOutput[] = [];
   private outputNamesLower: string[] = [];
   private readonly selectorCache = new Map<string, MIDIOutput | null>();
+  private readonly inDisabled = new Set<string>();
+  private readonly outDisabled = new Set<string>();
+  private clockInPort = "";
+  private clockOutPort = "";
+  private clockOutPlaying = false;
+  private clockOutCps = 0.5;
+  private clockOutTimer: ReturnType<typeof setInterval> | undefined;
+  private clockOutNextMs = 0;
+  private lastClockInMs = 0;
+  private smoothClockMs = 0;
+  private lastClockEmitMs = 0;
+  private lastClockCps = 0;
+  private readonly msg1 = new Uint8Array(1);
   private readonly msg3 = new Uint8Array(3);
-  private lastActivity = 0;
+  private lastInActivity = 0;
+  private lastOutActivity = 0;
 
   constructor(callbacks: MidiCallbacks) {
     this.cb = callbacks;
@@ -53,14 +70,154 @@ export class MidiBridge {
       this.defaultOutput = null;
       return;
     }
-    this.defaultOutput =
+    const chosen =
       this.selectedOutputId !== null
         ? (this.access.outputs.get(this.selectedOutputId) ?? null)
-        : (this.outputList[0] ?? null);
+        : null;
+    if (chosen !== null && this.isOutputEnabled(chosen.name || chosen.id)) {
+      this.defaultOutput = chosen;
+      return;
+    }
+    this.defaultOutput = this.outputList.find((o) => this.isOutputEnabled(o.name || o.id)) ?? null;
+  }
+
+  setDisabledPorts(inOff: readonly string[], outOff: readonly string[]): void {
+    this.inDisabled.clear();
+    for (const n of inOff) if (n) this.inDisabled.add(n);
+    this.outDisabled.clear();
+    for (const n of outOff) if (n) this.outDisabled.add(n);
+    this.selectorCache.clear();
+    this.syncDefaultOutput();
+  }
+
+  getDisabledPorts(): { inDisabled: string[]; outDisabled: string[] } {
+    return {
+      inDisabled: [...this.inDisabled],
+      outDisabled: [...this.outDisabled],
+    };
+  }
+
+  isInputEnabled(name: string): boolean {
+    return !this.inDisabled.has(name);
+  }
+
+  isOutputEnabled(name: string): boolean {
+    return !this.outDisabled.has(name);
+  }
+
+  toggleInput(name: string): boolean {
+    if (this.inDisabled.has(name)) {
+      this.inDisabled.delete(name);
+      return true;
+    }
+    this.inDisabled.add(name);
+    return false;
+  }
+
+  toggleOutput(name: string): boolean {
+    const enabled = this.outDisabled.has(name);
+    if (enabled) this.outDisabled.delete(name);
+    else this.outDisabled.add(name);
+    this.selectorCache.clear();
+    this.syncDefaultOutput();
+    return enabled;
+  }
+
+  getClockIn(): string {
+    return this.clockInPort;
+  }
+
+  setClockIn(portName: string): void {
+    this.clockInPort = portName;
+    this.lastClockInMs = 0;
+    this.smoothClockMs = 0;
+    this.lastClockCps = 0;
+  }
+
+  getClockOut(): string {
+    return this.clockOutPort;
+  }
+
+  setClockOut(portName: string): void {
+    if (this.clockOutPort === portName) return;
+    if (this.clockOutPlaying) this.stopClockOut(true);
+    this.clockOutPort = portName;
+    if (this.clockOutPlaying && portName !== "") this.startClockOut();
+  }
+
+  setTransportClock(playing: boolean, cps: number): void {
+    if (Number.isFinite(cps) && cps > 0) this.clockOutCps = cps;
+    const wasPlaying = this.clockOutPlaying;
+    this.clockOutPlaying = playing;
+    if (playing && !wasPlaying) this.startClockOut();
+    else if (!playing && wasPlaying) this.stopClockOut(true);
+  }
+
+  private resolveClockOut(): MIDIOutput | null {
+    if (!this.clockOutPort || this.access === null) return null;
+    for (const out of this.outputList) {
+      if ((out.name || out.id) === this.clockOutPort) return out;
+    }
+    return null;
+  }
+
+  private sendRealtime(out: MIDIOutput, byte: number, atMs?: number): void {
+    this.msg1[0] = byte;
+    try {
+      if (atMs !== undefined) out.send(this.msg1, atMs);
+      else out.send(this.msg1);
+      this.lastOutActivity = performance.now();
+    } catch {}
+  }
+
+  private startClockOut(): void {
+    clearInterval(this.clockOutTimer);
+    this.clockOutTimer = undefined;
+    const out = this.resolveClockOut();
+    if (!out) return;
+    const now = performance.now();
+    this.sendRealtime(out, 0xfa, now); // MIDI Start
+    this.clockOutNextMs = now;
+    const pump = () => {
+      const target = this.resolveClockOut();
+      if (!this.clockOutPlaying || !target) {
+        this.stopClockOut(false);
+        return;
+      }
+      const stepMs = 1000 / Math.max(0.05, this.clockOutCps * 96); // 4 beats/cycle * 24 PPQN
+      const horizon = performance.now() + 60;
+      if (this.clockOutNextMs < performance.now() - 200) this.clockOutNextMs = performance.now();
+      let sent = 0;
+      while (this.clockOutNextMs <= horizon && sent < 16) {
+        this.sendRealtime(target, 0xf8, this.clockOutNextMs);
+        this.clockOutNextMs += stepMs;
+        sent += 1;
+      }
+    };
+    pump();
+    this.clockOutTimer = setInterval(pump, 25);
+  }
+
+  private stopClockOut(sendStop: boolean): void {
+    clearInterval(this.clockOutTimer);
+    this.clockOutTimer = undefined;
+    if (sendStop) {
+      const out = this.resolveClockOut();
+      if (out) this.sendRealtime(out, 0xfc); // MIDI Stop
+    }
   }
 
   recentlyActive(): boolean {
-    return performance.now() - this.lastActivity < 250;
+    const now = performance.now();
+    return now - this.lastInActivity < 250 || now - this.lastOutActivity < 250;
+  }
+
+  recentlyActiveIn(): boolean {
+    return performance.now() - this.lastInActivity < 250;
+  }
+
+  recentlyActiveOut(): boolean {
+    return performance.now() - this.lastOutActivity < 250;
   }
 
   async enable(): Promise<boolean> {
@@ -111,21 +268,62 @@ export class MidiBridge {
     }
     const inputs: MidiDeviceInfo[] = [];
     for (const input of this.access.inputs.values()) {
-      inputs.push({ id: input.id, name: input.name || input.id });
-      input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(event);
+      const name = input.name || input.id;
+      inputs.push({ id: input.id, name });
+      input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(name, event);
     }
     this.cb.onStateChange(this.state, outputs, inputs);
   }
 
-  private handleInput(event: MIDIMessageEvent): void {
+  private handleInput(portName: string, event: MIDIMessageEvent): void {
     const data = event.data;
-    if (data === null || data.length < 3) return;
+    if (data === null || data.length < 1) return;
     const status = data[0];
+    // MIDI Realtime Clock Sync In (0xF8 Timing Clock, 0xFA Start, 0xFB Continue, 0xFC Stop)
+    if (status >= 0xf8) {
+      if (this.clockInPort !== "" && this.clockInPort === portName) {
+        const now = event.timeStamp || performance.now();
+        this.lastInActivity = performance.now();
+        if (status === 0xf8) {
+          if (this.lastClockInMs > 0) {
+            const dt = now - this.lastClockInMs;
+            if (dt > 2 && dt < 250) {
+              this.smoothClockMs =
+                this.smoothClockMs > 0 ? this.smoothClockMs * 0.85 + dt * 0.15 : dt;
+              const cps = 1000 / (this.smoothClockMs * 96);
+              if (
+                cps >= 0.05 &&
+                cps <= 8 &&
+                now - this.lastClockEmitMs >= 150 &&
+                (this.lastClockCps === 0 ||
+                  Math.abs(cps - this.lastClockCps) / this.lastClockCps > 0.0025)
+              ) {
+                this.lastClockEmitMs = now;
+                this.lastClockCps = cps;
+                this.cb.onClockCps?.(Math.round(cps * 1000) / 1000);
+              }
+            }
+          }
+          this.lastClockInMs = now;
+        } else if (status === 0xfa || status === 0xfb) {
+          this.lastClockInMs = 0;
+          this.cb.onClockTransport?.("start");
+        } else if (status === 0xfc) {
+          this.lastClockInMs = 0;
+          this.cb.onClockTransport?.("stop");
+        }
+      }
+      return;
+    }
+    if (!this.isInputEnabled(portName) || data.length < 3) return;
     const kind = status & 0xf0;
     const channel = (status & 0x0f) + 1;
     if (kind === 0xb0) {
-      this.lastActivity = performance.now();
+      this.lastInActivity = performance.now();
       this.cb.onCcInput(channel, data[1] & 0x7f, data[2] & 0x7f);
+    } else if (kind === 0x90 && (data[2] & 0x7f) > 0) {
+      this.lastInActivity = performance.now();
+      this.cb.onNoteInput?.(channel, data[1] & 0x7f, data[2] & 0x7f);
     }
   }
 
@@ -140,14 +338,18 @@ export class MidiBridge {
     const low = portSelector.toLowerCase();
     for (let i = 0; i < this.outputNamesLower.length; i += 1) {
       if (this.outputNamesLower[i].includes(low)) {
-        found = this.outputList[i];
-        break;
+        const cand = this.outputList[i];
+        if (this.isOutputEnabled(cand.name || cand.id)) {
+          found = cand;
+          break;
+        }
       }
     }
     if (found === null) {
       const idx = Number(portSelector);
       if (Number.isInteger(idx) && idx >= 0 && idx < this.outputList.length) {
-        found = this.outputList[idx];
+        const cand = this.outputList[idx];
+        if (this.isOutputEnabled(cand.name || cand.id)) found = cand;
       }
     }
     const resolved = found ?? this.defaultOutput;
@@ -183,7 +385,7 @@ export class MidiBridge {
         msg[2] = ccv;
         try {
           out.send(msg, onTime);
-          this.lastActivity = nowMs;
+          this.lastOutActivity = nowMs;
         } catch {
           // Ignore disconnected or invalid-timestamp device errors.
         }
@@ -201,7 +403,7 @@ export class MidiBridge {
           msg[0] = 0x80 | ch;
           msg[2] = 0;
           out.send(msg, onTime + durMs);
-          this.lastActivity = nowMs;
+          this.lastOutActivity = nowMs;
         } catch {
           // Ignore disconnected device errors during live playback.
         }
@@ -238,6 +440,7 @@ export class MidiBridge {
 
   /** Detaches Web MIDI listeners and clears cached port references. */
   dispose(): void {
+    this.stopClockOut(true);
     if (this.access !== null) {
       this.access.onstatechange = null;
       if (this.access.inputs) {

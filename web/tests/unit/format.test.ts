@@ -72,7 +72,7 @@ describe("formatScore", () => {
 });
 
 describe("mobile default prefs", () => {
-  test("defaults wordWrap, minimap, and vizBackdrop off on mobile and respects saved choices", () => {
+  test("defaults wordWrap and laneControls on, minimap and vizBackdrop off on mobile, and respects saved choices", () => {
     const store = new Map<string, string>();
     const origLs = (globalThis as unknown as { localStorage?: unknown }).localStorage;
     const origMm = (globalThis as unknown as { matchMedia?: unknown }).matchMedia;
@@ -84,25 +84,30 @@ describe("mobile default prefs", () => {
     try {
       // Fresh mobile user
       const fresh = loadPrefs();
-      assert.equal(fresh.wordWrap, false);
+      assert.equal(fresh.wordWrap, true);
+      assert.equal(fresh.laneControls, true);
+      assert.equal(fresh.autoEvaluate, true);
+      assert.equal(fresh.formatMode, "manual");
       assert.equal(fresh.minimap, false);
       assert.equal(fresh.vizBackdrop, false);
       assert.equal(fresh.vizMode, "pianoroll");
 
-      // Legacy saved prefs from before mobile defaults migration
+      // Legacy saved prefs from before mobV3 mobile defaults migration
       store.set(
         "rustel.prefs.v2",
-        JSON.stringify({ wordWrap: true, minimap: true, vizBackdrop: true }),
+        JSON.stringify({ wordWrap: false, minimap: true, vizBackdrop: true, laneControls: false }),
       );
       const migrated = loadPrefs();
-      assert.equal(migrated.wordWrap, false);
+      assert.equal(migrated.wordWrap, true);
+      assert.equal(migrated.laneControls, true);
       assert.equal(migrated.minimap, false);
       assert.equal(migrated.vizBackdrop, false);
 
       // Explicit user toggle saved on mobile persists across reloads
-      savePrefs({ ...migrated, wordWrap: true });
+      savePrefs({ ...migrated, wordWrap: false, laneControls: false });
       const reloaded = loadPrefs();
-      assert.equal(reloaded.wordWrap, true);
+      assert.equal(reloaded.wordWrap, false);
+      assert.equal(reloaded.laneControls, false);
     } finally {
       (globalThis as unknown as { localStorage?: unknown }).localStorage = origLs;
       (globalThis as unknown as { matchMedia?: unknown }).matchMedia = origMm;

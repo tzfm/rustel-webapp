@@ -1,0 +1,369 @@
+// Unit tests for Studio I/O parity features:
+// - parseScoreLanes + Wasm bind_with_lane + engine_set_lane_mute / engine_set_lane_solo
+// - StudioRecorder, trimSilence, encodeWav16, formatRecDuration
+// - MidiBridge per-port In/Out gating & 24 PPQN MIDI Clock Sync In/Out
+// - Hydra initCam() detection
+// - IoPrefs persistence & Audio Profiles (Standard / Audiophile / DAW / Expert)
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, test } from "node:test";
+import {
+  AUDIO_PROFILES,
+  loadIoPrefs,
+  profileById,
+  saveIoPrefs,
+} from "../../src/app/device-dock.ts";
+import { parseHydraFromScore } from "../../src/app/hydra.ts";
+import { MidiBridge } from "../../src/app/midi.ts";
+import {
+  encodeWav16,
+  formatRecDuration,
+  StudioRecorder,
+  trimSilence,
+} from "../../src/app/recorder.ts";
+import { parseScoreLanes } from "../../src/app/workstation.ts";
+import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
+import { createTranspiler } from "../../src/engine/transpiler.ts";
+import { open } from "./score-fixture.ts";
+
+const TRANSPILER = new URL(
+  "../../../target/wasm32-unknown-unknown/release/rustel_web_transpiler.wasm",
+  import.meta.url,
+);
+const transpilerMod = new WebAssembly.Module(readFileSync(TRANSPILER));
+
+describe("lane solo / mute parser and Wasm engine lane tagging", () => {
+  test("parseScoreLanes matches 0-based transpiler lane numbering and skips comments/strings/braces", () => {
+    const score = [
+      "// $commented: s('bd')",
+      'const obj = { $inside: 1, d1: "nope" }',
+      '$drums: s("bd sd")',
+      '_$muted: s("hh*8")',
+      '$bass: note("c2 g2").s("sawtooth")',
+      '$: note("c4")',
+      'd1: s("cp")',
+    ].join("\n");
+    const lanes = parseScoreLanes(score);
+    assert.deepEqual(
+      lanes.map((l) => ({ index: l.index, label: l.label, line: l.line, muted: l.codeMuted })),
+      [
+        { index: 0, label: "drums", line: 3, muted: false },
+        { index: 1, label: "muted", line: 4, muted: true },
+        { index: 2, label: "bass", line: 5, muted: false },
+        { index: 3, label: "$1", line: 6, muted: false },
+        { index: 4, label: "d1", line: 7, muted: false },
+      ],
+    );
+  });
+
+  test("transpiled multi-lane score tags haps via bind_with_lane so engine_set_lane_mute/solo filter events", async () => {
+    const transpiler = createTranspiler(transpilerMod);
+    const { host } = await open(() => transpiler);
+    const exports = host.binding.exports as unknown as {
+      engine_init(sr: number): number;
+      engine_set_cps(cps: number, frame: number): void;
+      engine_set_score(handle: number, frame: number): number;
+      engine_play(frame: number): void;
+      engine_set_traces(enabled: number): void;
+      engine_turn(frame: number, freeRecords: number): number;
+      engine_set_lane_mute(lane: number, muted: number): void;
+      engine_set_lane_solo(lane: number): void;
+      engine_clear_lanes(): void;
+      engine_trace_ptr(): number;
+      engine_trace_len(): number;
+      memory: WebAssembly.Memory;
+    };
+    exports.engine_init(48_000);
+    exports.engine_set_traces(1);
+    let scoreHandle = 0;
+    const player: Player = {
+      setCps: (cps, frame) => exports.engine_set_cps(cps, frame),
+      setScore: (handle, frame) => {
+        scoreHandle = handle;
+        exports.engine_set_score(handle, frame);
+        return null;
+      },
+    };
+    const evaluate = createEvaluator({ transpiler, host, player, frame: () => 0 });
+    const score = 'setcps(0.5)\n$drums: s("bd*4")\n$bass: note("c2*4").s("sawtooth")';
+    const out = await evaluate(score);
+    assert.equal(out.ok, true);
+    assert.ok(scoreHandle > 0);
+    exports.engine_play(0);
+
+    let cursor = 0;
+    const readLanes = (): number[] => {
+      const lanes: number[] = [];
+      for (let step = 0; step < 6; step += 1) {
+        exports.engine_turn(cursor, 256);
+        const ptr = exports.engine_trace_ptr();
+        const len = exports.engine_trace_len();
+        if (len > 0) {
+          const json = new TextDecoder().decode(new Uint8Array(exports.memory.buffer, ptr, len));
+          const events = JSON.parse(json) as { ln?: number }[];
+          for (const e of events) if (e.ln !== undefined) lanes.push(e.ln);
+        }
+        cursor += 24_000;
+      }
+      return lanes;
+    };
+
+    const both = readLanes();
+    assert.ok(
+      both.includes(0) && both.includes(1),
+      `expected lanes 0 and 1, got ${JSON.stringify(both)}`,
+    );
+
+    exports.engine_set_lane_mute(0, 1);
+    cursor += 48_000; // step past previously queried horizon
+    const muted0 = readLanes();
+    assert.ok(
+      !muted0.includes(0) && muted0.includes(1),
+      `expected lane 0 muted, got ${JSON.stringify(muted0)}`,
+    );
+
+    exports.engine_set_lane_solo(0);
+    cursor += 48_000;
+    const solo0 = readLanes();
+    assert.ok(
+      solo0.includes(0) && !solo0.includes(1),
+      `expected lane 0 solo, got ${JSON.stringify(solo0)}`,
+    );
+
+    exports.engine_set_lane_mute(0, 0);
+    exports.engine_set_lane_solo(-1);
+    cursor += 48_000;
+    const restored = readLanes();
+    assert.ok(restored.includes(0) && restored.includes(1));
+  });
+});
+
+describe("recorder WAV encoding, silence trimming, and live take capture", () => {
+  test("trimSilence trims leading and trailing silence while preserving pre/post roll", () => {
+    const sr = 1000;
+    const pcm = new Float32Array(2000 * 2); // 2s stereo
+    // Place signal between frame 800 and 1000
+    for (let f = 800; f < 1000; f += 1) {
+      pcm[f * 2] = 0.5;
+      pcm[f * 2 + 1] = -0.5;
+    }
+    const trimmed = trimSilence(pcm, 2, sr);
+    // 5ms pre (5 frames) + 200 active + 25ms post (25 frames) = 230 frames stereo = 460 floats
+    assert.equal(trimmed.length, 230 * 2);
+    assert.equal(trimmed[5 * 2], 0.5);
+  });
+
+  test("encodeWav16 produces a valid RIFF WAVE 16-bit PCM buffer", () => {
+    const pcm = new Float32Array([0, 0.5, -0.5, 1.5, -1.5, 0.25]);
+    const wav = encodeWav16(pcm, 48_000, 2);
+    assert.equal(wav.byteLength, 44 + 6 * 2);
+    const dv = new DataView(wav);
+    assert.equal(new TextDecoder().decode(new Uint8Array(wav, 0, 4)), "RIFF");
+    assert.equal(dv.getUint32(4, true), 36 + 6 * 2);
+    assert.equal(new TextDecoder().decode(new Uint8Array(wav, 8, 4)), "WAVE");
+    const samples = new Int16Array(wav, 44);
+    assert.equal(samples[0], 0);
+    assert.equal(samples[3], 32767);
+    assert.equal(samples[4], -32767);
+    assert.equal(formatRecDuration(65_000), "01:05");
+  });
+
+  test("StudioRecorder captures live mix chunks and uploads WAV into recordings bank", async () => {
+    const engineCalls: boolean[] = [];
+    const uploads: { sound: string; variant: number; bytes: number }[] = [];
+    const saved: string[] = [];
+    const rec = new StudioRecorder({
+      async setEngineRec(on) {
+        engineCalls.push(on);
+      },
+      async uploadTake(sound, variant, _name, wav) {
+        uploads.push({ sound, variant, bytes: wav.byteLength });
+      },
+      onStateChange() {},
+      onTakeSaved(t) {
+        saved.push(`${t.sound}:${t.variant}`);
+      },
+      onError(m) {
+        throw new Error(m);
+      },
+    });
+    assert.equal(await rec.startTake(), true);
+    assert.equal(rec.getState().mode, "take");
+    const chunk = new Float32Array(256);
+    chunk.fill(0.4);
+    rec.pushMixChunk(chunk, 48_000);
+    const take = await rec.stopTake(false);
+    assert.ok(take !== null);
+    assert.equal(take.sound, "recordings");
+    assert.equal(take.variant, 0);
+    assert.deepEqual(engineCalls, [true, false]);
+    assert.deepEqual(uploads, [{ sound: "recordings", variant: 0, bytes: 44 + 256 * 2 }]);
+    assert.deepEqual(saved, ["recordings:0"]);
+    rec.dispose();
+  });
+});
+
+describe("MIDI port gating, clock sync, Hydra webcam, and audio profiles", () => {
+  test("MidiBridge gates per-port input/output and tracks 24 PPQN MIDI clock sync", async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const sentOut: { port: string; data: number[] }[] = [];
+    const ccIn: [number, number, number][] = [];
+    const clockCps: number[] = [];
+    const clockTrans: string[] = [];
+
+    const mockInput = {
+      id: "in-1",
+      name: "KeyStep",
+      onmidimessage: null as ((ev: MIDIMessageEvent) => void) | null,
+    };
+    const mockOutput = {
+      id: "out-1",
+      name: "KeyStep",
+      send(data: Uint8Array) {
+        sentOut.push({ port: "KeyStep", data: [...data] });
+      },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        requestMIDIAccess: async () => ({
+          inputs: new Map([["in-1", mockInput]]),
+          outputs: new Map([["out-1", mockOutput]]),
+          onstatechange: null,
+        }),
+      },
+    });
+    try {
+      const bridge = new MidiBridge({
+        onStateChange() {},
+        onCcInput(ch, cc, v) {
+          ccIn.push([ch, cc, v]);
+        },
+        onClockCps(cps) {
+          clockCps.push(cps);
+        },
+        onClockTransport(a) {
+          clockTrans.push(a);
+        },
+      });
+      assert.equal(await bridge.enable(), true);
+
+      // CC input works when enabled and is gated when toggled off
+      mockInput.onmidimessage?.({
+        data: new Uint8Array([0xb0, 74, 100]),
+        timeStamp: 100,
+      } as unknown as MIDIMessageEvent);
+      assert.equal(ccIn.length, 1);
+
+      assert.equal(bridge.toggleInput("KeyStep"), false);
+      mockInput.onmidimessage?.({
+        data: new Uint8Array([0xb0, 74, 50]),
+        timeStamp: 110,
+      } as unknown as MIDIMessageEvent);
+      assert.equal(ccIn.length, 1, "disabled MIDI input port must ignore CC");
+
+      // MIDI Clock Sync In (24 PPQN -> 120 BPM = 0.5 cps -> ~20.833 ms per clock pulse)
+      bridge.setClockIn("KeyStep");
+      mockInput.onmidimessage?.({
+        data: new Uint8Array([0xfa]),
+        timeStamp: 200,
+      } as unknown as MIDIMessageEvent);
+      let ts = 200;
+      for (let i = 0; i < 20; i += 1) {
+        ts += 1000 / 48; // 120 BPM = 48 pulses/sec = 0.5 cps
+        mockInput.onmidimessage?.({
+          data: new Uint8Array([0xf8]),
+          timeStamp: ts,
+        } as unknown as MIDIMessageEvent);
+      }
+      mockInput.onmidimessage?.({
+        data: new Uint8Array([0xfc]),
+        timeStamp: ts + 20,
+      } as unknown as MIDIMessageEvent);
+      assert.deepEqual(clockTrans, ["start", "stop"]);
+      assert.ok(
+        clockCps.length > 0 && Math.abs(clockCps[clockCps.length - 1] - 0.5) < 0.02,
+        `expected ~0.5 cps from 120 BPM MIDI clock, got ${JSON.stringify(clockCps)}`,
+      );
+
+      // MIDI Clock Sync Out sends 0xFA on start, 0xF8 pulses, and 0xFC on stop
+      bridge.setClockOut("KeyStep");
+      bridge.setTransportClock(true, 0.5);
+      bridge.setTransportClock(false, 0.5);
+      assert.ok(
+        sentOut.some((m) => m.data[0] === 0xfa),
+        "expected MIDI Start (0xFA)",
+      );
+      assert.ok(
+        sentOut.some((m) => m.data[0] === 0xf8),
+        "expected MIDI Timing Clock (0xF8)",
+      );
+      assert.ok(
+        sentOut.some((m) => m.data[0] === 0xfc),
+        "expected MIDI Stop (0xFC)",
+      );
+
+      // Output port gating blocks scheduled traces
+      sentOut.length = 0;
+      assert.equal(bridge.toggleOutput("KeyStep"), false);
+      bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: 60, v: 0.8 } }], 0, 48_000);
+      assert.equal(sentOut.length, 0, "disabled MIDI output port must suppress notes");
+      bridge.dispose();
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
+  test("parseHydraFromScore detects initCam() and src(s0) webcam usage", () => {
+    const camScore = "initCam()\nsrc(s0).kaleid(4).out()";
+    const parsed = parseHydraFromScore(camScore);
+    assert.equal(parsed.hasHydra, true);
+    assert.equal(parsed.usesCam, true);
+    assert.equal(parsed.state.kaleid, 4);
+
+    const noCam = "osc(10).out()";
+    assert.equal(parseHydraFromScore(noCam).usesCam, false);
+  });
+
+  test("IoPrefs persistence and all 4 Audio Profiles validate cleanly", () => {
+    assert.deepEqual(
+      AUDIO_PROFILES.map((p) => p.id),
+      ["standard", "audiophile", "daw", "expert"],
+    );
+    assert.equal(profileById("expert").limiterBypass, true);
+    assert.equal(profileById("daw").limiterChar, "punch");
+
+    const store = new Map<string, string>();
+    const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+      },
+    });
+    try {
+      const def = loadIoPrefs();
+      assert.equal(def.audioProfile, "standard");
+      assert.equal(def.audioInputRaw, true);
+      assert.equal(def.trimRecordings, true);
+      saveIoPrefs({
+        ...def,
+        audioProfile: "audiophile",
+        midiClockIn: "KeyStep",
+        midiClockOut: "Digitakt",
+        midiInDisabled: ["BrokenPort"],
+      });
+      const loaded = loadIoPrefs();
+      assert.equal(loaded.audioProfile, "audiophile");
+      assert.equal(loaded.midiClockIn, "KeyStep");
+      assert.equal(loaded.midiClockOut, "Digitakt");
+      assert.deepEqual(loaded.midiInDisabled, ["BrokenPort"]);
+    } finally {
+      if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
+});

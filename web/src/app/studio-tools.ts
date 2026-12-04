@@ -6,7 +6,7 @@
 //
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
-import type { SampleCatalogEntry, Telemetry, TraceEvent } from "../protocol.ts";
+import type { SampleCatalogEntry, Telemetry, ToFrame, TraceEvent } from "../protocol.ts";
 import {
   type AuditionReq,
   type BrowserTab,
@@ -22,6 +22,18 @@ import {
   resolveDocTarget,
   resolveHoverTarget,
 } from "./complete.ts";
+import {
+  AUDIO_PROFILES,
+  type AudioProfileId,
+  DeviceDockPopover,
+  type DeviceDockTab,
+  enumerateStudioDevices,
+  type IoPrefs,
+  loadIoPrefs,
+  profileById,
+  saveIoPrefs,
+  WebcamManager,
+} from "./device-dock.ts";
 import type { EditorHoverTip } from "./editor.ts";
 import {
   findPlainStringsFromBytes,
@@ -41,8 +53,10 @@ import {
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
+import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import type {
   EvalAnim,
+  FormatMode,
   LimiterCharacter,
   SceneItem,
   SpectrumStyle,
@@ -57,6 +71,7 @@ export type {
   AuditionReq,
   BrowserTab,
   CompletionCatalog,
+  DeviceDockTab,
   HydraEngine,
   HydraPresetId,
   InsertPayload,
@@ -274,6 +289,21 @@ export interface ToolsHost {
   onEnableMidi(): void;
   onSelectMidiOutput(id: string): void;
   onMidiPanic(): void;
+  getMidiBridge(): MidiBridge | null;
+  isPlaying(): boolean;
+  sendFrame(build: (id: number) => ToFrame): void;
+  uploadSample(sound: string, variant: number, name: string, bytes: ArrayBuffer): Promise<void>;
+  setRecChunkSink(fn: ((pcm: Float32Array, sr: number) => void) | null): void;
+  onToast(msg: string): void;
+  onLog(line: string, warn?: boolean): void;
+  onSetWebcamVideo(video: HTMLVideoElement | null): void;
+  getLaneState(): {
+    lanes: readonly { index: number; line: number; codeMuted: boolean }[];
+    muted: ReadonlySet<number>;
+    solo: number;
+  };
+  onToggleLaneMute(lane: number): void;
+  onToggleLaneSolo(lane: number): void;
   onExportWav(seconds: number, filename: string): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
@@ -1468,7 +1498,8 @@ const METRIC_TIPS = {
   fps: "Telemetry Rate: live audio-to-UI animation frames per second while playing.",
   buf: "Lookahead Buffer (buf): milliseconds of audio events pre-scheduled ahead of the AudioWorklet playback head, counted in exact audio sample frames (not wall-clock time).",
   late: "Late Events: scheduled events that reached the AudioWorklet past their target audio frame (0 means glitch-free timing).",
-  audio: "Audio Sample Rate: Web Audio hardware output rate. Click for Memory & DSP breakdown.",
+  audio:
+    "Audio & Devices: click for Audio Profiles (Audiophile/DAW/Expert), Output/Input, Live Recording, MIDI Sync & Camera.",
   pk: "Master Peak (dBFS): instantaneous stereo peak level before clipping at 0.0 dB.",
   lufs: "Loudness (LUFS): momentary integrated loudness (ITU-R BS.1770).",
 } as const;
@@ -1502,7 +1533,6 @@ export class MetricsHud {
   private lastBufText = "";
   private lastLateText = "";
   private lastLateWarn = false;
-  private lastAudioText = "";
 
   constructor() {
     if (typeof document === "undefined") {
@@ -1602,7 +1632,6 @@ export class MetricsHud {
   setEnabled(enabled: boolean, telemetry?: Telemetry | null, isPlaying = false): void {
     this.enabled = enabled;
     if (this.hudStats !== null) this.hudStats.hidden = !enabled;
-    if (this.audioChip !== null) this.audioChip.hidden = !enabled;
     if (!enabled) {
       this.hideTip();
       this.setFooterMetricsVisible(false);
@@ -1673,11 +1702,6 @@ export class MetricsHud {
     if (this.fpsChip !== null && fpsText !== this.lastFpsText) {
       this.lastFpsText = fpsText;
       this.fpsChip.textContent = fpsText;
-    }
-    const audioText = `♪ ${(t.sampleRate / 1000).toFixed(1)}kHz`;
-    if (this.audioChip !== null && audioText !== this.lastAudioText) {
-      this.lastAudioText = audioText;
-      this.audioChip.textContent = audioText;
     }
 
     const showBuf = isPlaying && t.audio === "running";
@@ -1905,10 +1929,15 @@ export class StudioTools {
   private visualModes: Record<string, VisualMode | "slots"> = {};
   private lastMemoryMs = 0;
   private outlineItems: {
-    el: HTMLButtonElement;
+    el: HTMLDivElement;
+    jumpBtn: HTMLButtonElement;
     lnEl: HTMLSpanElement;
     lblEl: HTMLSpanElement;
     detEl: HTMLSpanElement;
+    msWrap: HTMLSpanElement;
+    mBtn: HTMLButtonElement;
+    sBtn: HTMLButtonElement;
+    laneIdx: number;
     depth: number;
     line: number;
     label: string;
@@ -1983,6 +2012,15 @@ export class StudioTools {
   private readonly piano: PianoSynth;
   private readonly browser: StudioBrowser;
   private readonly metrics: MetricsHud;
+  private ioPrefs: IoPrefs;
+  private readonly recorder: StudioRecorder;
+  private readonly webcam: WebcamManager;
+  private readonly deviceDock: DeviceDockPopover;
+  private recChipEl: HTMLButtonElement | null = null;
+  private camChipEl: HTMLButtonElement | null = null;
+  private recTickTimer: ReturnType<typeof setInterval> | undefined;
+  private lastAudioChipText = "";
+  private settingsCamStatusEl: HTMLElement | null = null;
 
   constructor(
     sideEl: HTMLElement,
@@ -2027,6 +2065,106 @@ export class StudioTools {
       onClearSamples: () => host.onClearSamples(),
     });
     this.loadToolPrefs();
+    this.ioPrefs = loadIoPrefs();
+    // Never auto-open camera on cold page boot without explicit toggle in this session.
+    this.ioPrefs.hydraWebcam = false;
+
+    const midi = host.getMidiBridge();
+    if (midi !== null) {
+      midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+      midi.setClockIn(this.ioPrefs.midiClockIn);
+      midi.setClockOut(this.ioPrefs.midiClockOut);
+    }
+    if (this.ioPrefs.audioOutputId !== "") {
+      host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
+    }
+
+    this.recorder = new StudioRecorder({
+      setEngineRec: async (on) => {
+        host.setRecChunkSink(on ? (pcm, sr) => this.recorder.pushMixChunk(pcm, sr) : null);
+        host.sendFrame((id) => ({ type: "rec", id, on }));
+      },
+      uploadTake: (sound, variant, name, wav) => host.uploadSample(sound, variant, name, wav),
+      onStateChange: () => {
+        this.syncHeaderIndicators();
+        this.deviceDock.refresh();
+      },
+      onTakeSaved: (take) => {
+        const msg = `Recorded ${take.sound}:${take.variant} (${take.durationSecs.toFixed(1)}s)`;
+        host.onLog(`${msg}. Play with s("${take.sound}:${take.variant}").`);
+        host.onToast(`${msg} · s("${take.sound}:${take.variant}")`);
+        this.deviceDock.refresh();
+      },
+      onInputLevel: (pk) => this.deviceDock.setInputLevel(pk),
+      onError: (msg) => {
+        host.onLog(msg, true);
+        host.onToast(msg);
+      },
+    });
+
+    this.webcam = new WebcamManager((info, video) => {
+      host.onSetWebcamVideo(video);
+      for (const v of this.detachedVisuals) v.hydra?.setWebcamVideo(video);
+      if (info.status === "off" || info.status === "error") {
+        this.ioPrefs.hydraWebcam = false;
+      }
+      this.syncHeaderIndicators();
+      this.deviceDock.refresh();
+      if (this.settingsCamStatusEl !== null) {
+        this.settingsCamStatusEl.textContent =
+          info.status === "ready"
+            ? `● live · ${info.deviceLabel}`
+            : info.status === "opening"
+              ? "opening camera..."
+              : info.status === "error"
+                ? `error · ${info.error}`
+                : "off";
+        this.settingsCamStatusEl.className = `dd-cam-status is-${info.status}`;
+      }
+    });
+
+    this.deviceDock = new DeviceDockPopover({
+      getIoPrefs: () => this.ioPrefs,
+      onUpdateIoPrefs: (patch) => this.updateIoPrefs(patch),
+      onApplyAudioProfile: (profile) => this.applyAudioProfile(profile),
+      getUserPrefs: () => host.getPrefs(),
+      onUpdateUserPrefs: (patch) => host.onUpdatePrefs(patch),
+      getTelemetry: () => host.getTelemetry(),
+      getMidiBridge: () => host.getMidiBridge(),
+      getMidiInfo: () => host.getMidiInfo(),
+      onEnableMidi: () => host.onEnableMidi(),
+      onMidiPanic: () => host.onMidiPanic(),
+      onRefreshMidiUi: () => this.onMidiUpdated(),
+      getRecorder: () => this.recorder,
+      onToggleRecTake: () => this.toggleRecTake(),
+      onToggleRecSample: () => this.toggleRecSample(),
+      onInsertTake: (take: RecordedTake) => {
+        host.onInsertSnippet(`s("${take.sound}:${take.variant}")`);
+        host.onToast(`Inserted s("${take.sound}:${take.variant}")`);
+      },
+      onAuditionTake: (take: RecordedTake) => {
+        host.onAudition({ sound: take.sound, variant: take.variant });
+      },
+      onDownloadTake: (take: RecordedTake) => {
+        downloadBlob(take.name, take.wav, "audio/wav");
+        host.onToast(`Downloaded ${take.name}`);
+      },
+      getWebcam: () => this.webcam,
+      onInsertCamSnippet: () => {
+        host.onInsertSnippet("initCam()\nsrc(s0).out()\n");
+        host.onToast("Inserted Hydra initCam() snippet");
+      },
+      onOpenMemory: () => this.setBottomPanel("memory"),
+      onOpenMidiPanel: () => this.setBottomPanel("midi"),
+      onOpenSettings: (tab) => {
+        if (tab) this.settingsTab = tab;
+        this.openSheet("settings");
+      },
+    });
+
+    this.mountHeaderIndicators();
+    this.syncAudioChip(host.getTelemetry());
+
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", this.onWinKeyDown);
       window.addEventListener("keyup", this.onWinKeyUp);
@@ -2037,6 +2175,12 @@ export class StudioTools {
   destroy(): void {
     clearTimeout(this.knobsDebounce);
     clearTimeout(this.editorChangeTimer);
+    clearInterval(this.recTickTimer);
+    this.recorder.dispose();
+    this.webcam.stop();
+    this.deviceDock.close();
+    this.recChipEl?.remove();
+    this.camChipEl?.remove();
     this.closeSheet();
     this.clearMixerRefs();
     this.metrics.destroy();
@@ -2052,6 +2196,207 @@ export class StudioTools {
       window.removeEventListener("keydown", this.onWinKeyDown);
       window.removeEventListener("keyup", this.onWinKeyUp);
       window.removeEventListener("blur", this.onWinBlur);
+    }
+  }
+
+  private mountHeaderIndicators(): void {
+    if (typeof document === "undefined") return;
+    const anchor = document.getElementById("warn-badge");
+    if (anchor === null) return;
+    if (document.getElementById("rec-chip") === null) {
+      const rec = document.createElement("button");
+      rec.id = "rec-chip";
+      rec.type = "button";
+      rec.className = "rec-chip";
+      rec.hidden = true;
+      rec.title = "Recording active — click to stop and save";
+      rec.addEventListener("click", () => {
+        const mode = this.recorder.getState().mode;
+        if (mode === "take") this.toggleRecTake();
+        else if (mode === "sample") this.toggleRecSample();
+      });
+      anchor.after(rec);
+      this.recChipEl = rec;
+    }
+    if (document.getElementById("cam-chip") === null) {
+      const cam = document.createElement("button");
+      cam.id = "cam-chip";
+      cam.type = "button";
+      cam.className = "cam-chip";
+      cam.hidden = true;
+      cam.textContent = "● CAM";
+      cam.title = "Hydra webcam is live — click for camera controls";
+      cam.addEventListener("click", () => this.deviceDock.toggle("camera"));
+      (this.recChipEl ?? anchor).after(cam);
+      this.camChipEl = cam;
+    }
+  }
+
+  private syncHeaderIndicators(): void {
+    const rec = this.recorder.getState();
+    if (this.recChipEl !== null) {
+      if (rec.mode === "idle") {
+        this.recChipEl.hidden = true;
+        clearInterval(this.recTickTimer);
+        this.recTickTimer = undefined;
+      } else {
+        this.recChipEl.hidden = false;
+        const prefix = rec.mode === "take" ? "● REC" : "● SMP";
+        this.recChipEl.textContent = `${prefix} ${formatRecDuration(Date.now() - rec.startedAt)}`;
+        this.recChipEl.classList.toggle("is-sample", rec.mode === "sample");
+        if (this.recTickTimer === undefined) {
+          this.recTickTimer = setInterval(() => {
+            const st = this.recorder.getState();
+            if (st.mode === "idle") {
+              clearInterval(this.recTickTimer);
+              this.recTickTimer = undefined;
+              return;
+            }
+            if (this.recChipEl !== null) {
+              const p = st.mode === "take" ? "● REC" : "● SMP";
+              this.recChipEl.textContent = `${p} ${formatRecDuration(Date.now() - st.startedAt)}`;
+            }
+            this.deviceDock.tickLive();
+          }, 500);
+        }
+      }
+    }
+    const cam = this.webcam.getInfo();
+    if (this.camChipEl !== null) {
+      const active = cam.status === "ready" || cam.status === "opening";
+      this.camChipEl.hidden = !active;
+      this.camChipEl.textContent = cam.status === "opening" ? "◌ CAM" : "● CAM";
+    }
+  }
+
+  syncAudioChip(t?: Telemetry | null): void {
+    if (typeof document === "undefined") return;
+    const chip = document.getElementById("audio-chip");
+    if (chip === null) return;
+    const sr = t?.sampleRate ?? 48_000;
+    const prof = profileById(this.ioPrefs.audioProfile);
+    const text =
+      this.ioPrefs.audioOutputId === "__silent__"
+        ? "♪ Silent"
+        : prof.shortLabel
+          ? `♪ ${(sr / 1000).toFixed(1)}kHz · ${prof.shortLabel}`
+          : `♪ ${(sr / 1000).toFixed(1)}kHz`;
+    if (text !== this.lastAudioChipText) {
+      this.lastAudioChipText = text;
+      chip.textContent = text;
+    }
+  }
+
+  private applyAudioProfile(profile: AudioProfileId): void {
+    const spec = profileById(profile);
+    this.ioPrefs.audioProfile = spec.id;
+    this.ioPrefs.audioInputRaw = spec.rawInput;
+    saveIoPrefs(this.ioPrefs);
+    const patch: Partial<UserPrefs> = {
+      limiterOn: spec.limiterOn,
+      limiterBypass: spec.limiterBypass,
+      limiterChar: spec.limiterChar,
+      limiterCeilingDb: spec.limiterCeilingDb,
+      limiterMakeup: spec.limiterMakeup,
+    };
+    if (spec.showMetrics !== undefined) patch.showMetrics = spec.showMetrics;
+    this.host.onUpdatePrefs(patch);
+    this.syncAudioChip(this.host.getTelemetry());
+    this.host.onToast(`Audio profile: ${spec.label}`);
+  }
+
+  private updateIoPrefs(patch: Partial<IoPrefs>): void {
+    const prevSink = this.ioPrefs.audioOutputId;
+    const prevCam = this.ioPrefs.hydraWebcam;
+    const prevCamDev = this.ioPrefs.webcamDeviceId;
+    Object.assign(this.ioPrefs, patch);
+    saveIoPrefs(this.ioPrefs);
+    const midi = this.host.getMidiBridge();
+    if (patch.midiClockIn !== undefined) midi?.setClockIn(this.ioPrefs.midiClockIn);
+    if (patch.midiClockOut !== undefined) {
+      midi?.setClockOut(this.ioPrefs.midiClockOut);
+      midi?.setTransportClock(this.host.isPlaying(), this.host.getCps());
+    }
+    if (patch.midiInDisabled !== undefined || patch.midiOutDisabled !== undefined) {
+      midi?.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+    }
+    if (patch.audioOutputId !== undefined && patch.audioOutputId !== prevSink) {
+      this.host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
+      this.syncAudioChip(this.host.getTelemetry());
+      this.host.onToast(
+        this.ioPrefs.audioOutputId === "__silent__"
+          ? "Audio output muted (Silent)"
+          : "Audio output device updated",
+      );
+    }
+    if (patch.hydraWebcam !== undefined && patch.hydraWebcam !== prevCam) {
+      void this.webcam.setEnabled(this.ioPrefs.hydraWebcam, this.ioPrefs.webcamDeviceId);
+    } else if (
+      patch.webcamDeviceId !== undefined &&
+      patch.webcamDeviceId !== prevCamDev &&
+      this.ioPrefs.hydraWebcam
+    ) {
+      void this.webcam.setEnabled(true, this.ioPrefs.webcamDeviceId);
+    }
+  }
+
+  toggleDeviceDock(tab: DeviceDockTab = "audio-out"): void {
+    this.deviceDock.toggle(tab);
+  }
+
+  openDeviceDock(tab: DeviceDockTab = "audio-out"): void {
+    this.deviceDock.open(tab);
+  }
+
+  getRecMode(): "idle" | "take" | "sample" {
+    return this.recorder.getState().mode;
+  }
+
+  toggleRecTake(): void {
+    const mode = this.recorder.getState().mode;
+    if (mode === "take") {
+      void this.recorder.stopTake(this.ioPrefs.trimRecordings);
+      return;
+    }
+    if (mode === "sample") {
+      this.host.onToast("Stop sample recording first (Ctrl+H)");
+      return;
+    }
+    void this.recorder.startTake().then((ok) => {
+      if (ok) this.host.onToast("Recording live mix take (Ctrl+Shift+R to stop)");
+    });
+  }
+
+  toggleRecSample(): void {
+    const mode = this.recorder.getState().mode;
+    if (mode === "sample") {
+      void this.recorder.stopSample(this.ioPrefs.trimRecordings);
+      return;
+    }
+    if (mode === "take") {
+      this.host.onToast("Stop live mix take first (Ctrl+Shift+R)");
+      return;
+    }
+    if (this.ioPrefs.audioInputId === "__none__") {
+      this.host.onToast("Audio input is set to None — choose a microphone in Audio In");
+      this.deviceDock.open("audio-in");
+      return;
+    }
+    void this.recorder
+      .startSample(this.ioPrefs.audioInputId, this.ioPrefs.audioInputRaw)
+      .then((ok) => {
+        if (ok) this.host.onToast("Recording microphone sample (Ctrl+H to stop)");
+      });
+  }
+
+  onTransportChange(playing: boolean, cps: number): void {
+    this.host.getMidiBridge()?.setTransportClock(playing, cps);
+  }
+
+  onLanesUpdated(): void {
+    if (this.isPanelActive("outline")) {
+      this.lastOutlineText = "";
+      this.renderOutline();
     }
   }
 
@@ -2592,6 +2937,7 @@ export class StudioTools {
           if (entry.disposed) return;
           const eng = new Cls(hCv);
           eng.syncScore(this.host.getText());
+          eng.setWebcamVideo(this.webcam.getVideo());
           entry.hydra = eng;
           const pBtns: HTMLButtonElement[] = [];
           for (const [pid, lbl] of HYDRA_PRESETS) {
@@ -2957,6 +3303,8 @@ export class StudioTools {
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
     this.metrics.update(t, isPlaying);
+    this.syncAudioChip(t);
+    this.deviceDock.tickLive();
     if (this.isPanelActive("reference")) {
       this.browser.onTelemetry(t.auditionPeak ?? 0);
     }
@@ -3038,6 +3386,7 @@ export class StudioTools {
 
   onMidiUpdated(): void {
     if (this.isPanelActive("midi")) this.renderMidi();
+    this.deviceDock.refresh();
   }
 
   onSoundsUpdated(): void {
@@ -3495,6 +3844,11 @@ export class StudioTools {
     this.lastOutlineText = text;
     const caret = this.host.getCaret();
     const rows = extractOutline(text);
+    const laneState = this.host.getLaneState();
+    const laneByLine = new Map<number, number>();
+    for (const lane of laneState.lanes) {
+      if (!lane.codeMuted) laneByLine.set(lane.line, lane.index);
+    }
 
     if (rows.length === 0) {
       body.replaceChildren();
@@ -3526,14 +3880,32 @@ export class StudioTools {
       body.append(list);
     }
 
+    const syncMs = (
+      msWrap: HTMLSpanElement,
+      mBtn: HTMLButtonElement,
+      sBtn: HTMLButtonElement,
+      laneIdx: number,
+    ) => {
+      msWrap.hidden = laneIdx < 0;
+      if (laneIdx < 0) return;
+      const muted = laneState.muted.has(laneIdx);
+      const solo = laneState.solo === laneIdx;
+      mBtn.className = `lane-btn lane-m${muted ? " is-on" : ""}`;
+      mBtn.setAttribute("aria-pressed", String(muted));
+      sBtn.className = `lane-btn lane-s${solo ? " is-on" : ""}`;
+      sBtn.setAttribute("aria-pressed", String(solo));
+    };
+
     const existingLen = this.outlineItems.length;
     const common = Math.min(existingLen, rows.length);
     for (let i = 0; i < common; i += 1) {
       const item = this.outlineItems[i];
       const row = rows[i];
       const lit = caret >= row.offset && caret <= row.endOffset;
+      const laneIdx = row.depth === 0 ? (laneByLine.get(row.line) ?? -1) : -1;
       item.offset = row.offset;
       item.endOffset = row.endOffset;
+      item.laneIdx = laneIdx;
       if (item.depth !== row.depth || item.lit !== lit) {
         item.depth = row.depth;
         item.lit = lit;
@@ -3553,6 +3925,7 @@ export class StudioTools {
         item.detail = row.detail;
         item.detEl.textContent = row.detail;
       }
+      syncMs(item.msWrap, item.mBtn, item.sBtn, laneIdx);
     }
 
     while (this.outlineItems.length > rows.length) {
@@ -3563,11 +3936,15 @@ export class StudioTools {
       const frag = document.createDocumentFragment();
       for (let i = common; i < rows.length; i += 1) {
         const row = rows[i];
-        const btn = document.createElement("button");
-        btn.type = "button";
+        const laneIdx = row.depth === 0 ? (laneByLine.get(row.line) ?? -1) : -1;
+        const wrap = document.createElement("div");
         const lit = caret >= row.offset && caret <= row.endOffset;
-        btn.className =
+        wrap.className =
           (row.depth > 0 ? "outline-row is-child" : "outline-row") + (lit ? " is-lit" : "");
+
+        const jumpBtn = document.createElement("button");
+        jumpBtn.type = "button";
+        jumpBtn.className = "outline-jump";
 
         const ln = document.createElement("span");
         ln.className = "outline-ln";
@@ -3581,12 +3958,32 @@ export class StudioTools {
         det.className = "outline-det";
         det.textContent = row.detail;
 
-        btn.append(ln, lbl, det);
+        jumpBtn.append(ln, lbl, det);
+
+        const msWrap = document.createElement("span");
+        msWrap.className = "outline-ms";
+        const mBtn = document.createElement("button");
+        mBtn.type = "button";
+        mBtn.textContent = "M";
+        mBtn.title = "Mute lane";
+        const sBtn = document.createElement("button");
+        sBtn.type = "button";
+        sBtn.textContent = "S";
+        sBtn.title = "Solo lane";
+        msWrap.append(mBtn, sBtn);
+        syncMs(msWrap, mBtn, sBtn, laneIdx);
+
+        wrap.append(jumpBtn, msWrap);
         const item = {
-          el: btn,
+          el: wrap,
+          jumpBtn,
           lnEl: ln,
           lblEl: lbl,
           detEl: det,
+          msWrap,
+          mBtn,
+          sBtn,
+          laneIdx,
           depth: row.depth,
           line: row.line,
           label: row.label,
@@ -3595,11 +3992,17 @@ export class StudioTools {
           endOffset: row.endOffset,
           lit,
         };
-        btn.addEventListener("click", () => {
+        jumpBtn.addEventListener("click", () => {
           this.host.onJumpOffset(item.offset);
         });
+        mBtn.addEventListener("click", () => {
+          if (item.laneIdx >= 0) this.host.onToggleLaneMute(item.laneIdx);
+        });
+        sBtn.addEventListener("click", () => {
+          if (item.laneIdx >= 0) this.host.onToggleLaneSolo(item.laneIdx);
+        });
         this.outlineItems.push(item);
-        frag.append(btn);
+        frag.append(wrap);
       }
       list.append(frag);
     }
@@ -4384,6 +4787,7 @@ export class StudioTools {
     const body = this.hostForBottom("midi");
     body.replaceChildren();
     const info = this.host.getMidiInfo();
+    const bridge = this.host.getMidiBridge();
     const row = document.createElement("div");
     row.className = "panel-row";
 
@@ -4409,7 +4813,7 @@ export class StudioTools {
     const outLabel = document.createElement("label");
     outLabel.className = "slider-chip";
     const span = document.createElement("span");
-    span.textContent = "output";
+    span.textContent = "default out";
     const sel = document.createElement("select");
     sel.className = "act-sel";
     if (info.outputs.length === 0) {
@@ -4428,21 +4832,110 @@ export class StudioTools {
     }
     outLabel.append(span, sel);
 
+    const mkClockSel = (
+      lbl: string,
+      ports: readonly MidiDeviceInfo[],
+      cur: string,
+      onChange: (v: string) => void,
+    ) => {
+      const wrap = document.createElement("label");
+      wrap.className = "slider-chip";
+      const sp = document.createElement("span");
+      sp.textContent = lbl;
+      const s = document.createElement("select");
+      s.className = "act-sel";
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "none";
+      s.append(noneOpt);
+      const seen = new Set<string>();
+      for (const p of ports) {
+        if (seen.has(p.name)) continue;
+        seen.add(p.name);
+        const o = document.createElement("option");
+        o.value = p.name;
+        o.textContent = p.name;
+        s.append(o);
+      }
+      s.value = cur;
+      s.addEventListener("change", () => onChange(s.value));
+      wrap.append(sp, s);
+      return wrap;
+    };
+
     const panicBtn = document.createElement("button");
     panicBtn.type = "button";
     panicBtn.className = "tui-act";
     panicBtn.textContent = "[all notes off]";
     panicBtn.addEventListener("click", () => this.host.onMidiPanic());
-    row.append(outLabel, panicBtn);
+
+    const dockBtn = document.createElement("button");
+    dockBtn.type = "button";
+    dockBtn.className = "tui-act";
+    dockBtn.textContent = "[devices dock]";
+    dockBtn.addEventListener("click", () => this.deviceDock.open("midi"));
+
+    row.append(
+      outLabel,
+      mkClockSel("sync in", info.inputs, this.ioPrefs.midiClockIn, (v) =>
+        this.updateIoPrefs({ midiClockIn: v }),
+      ),
+      mkClockSel("sync out", info.outputs, this.ioPrefs.midiClockOut, (v) =>
+        this.updateIoPrefs({ midiClockOut: v }),
+      ),
+      panicBtn,
+      dockBtn,
+    );
     body.append(row);
 
-    const p = document.createElement("p");
-    p.className = "panel-muted";
-    p.textContent =
-      info.inputs.length > 0
-        ? `Listening for CC input on: ${info.inputs.map((i) => i.name).join(", ")}`
-        : "No MIDI input controllers detected. Connect one to use midin().";
-    body.append(p);
+    const inSet = new Set(info.inputs.map((i) => i.name));
+    const outSet = new Set(info.outputs.map((o) => o.name));
+    const names = [...new Set([...inSet, ...outSet])].sort((a, b) => a.localeCompare(b));
+    if (names.length === 0) {
+      const p = document.createElement("p");
+      p.className = "panel-muted";
+      p.textContent =
+        "No MIDI controllers or ports detected. Connect one to use midin() or .midi().";
+      body.append(p);
+      return;
+    }
+    const tbl = document.createElement("div");
+    tbl.className = "dd-midi-tbl";
+    for (const name of names) {
+      const r = document.createElement("div");
+      r.className = "dd-midi-row";
+      const nm = document.createElement("span");
+      nm.className = "dd-item-name";
+      nm.textContent = name;
+      const mkBtn = (dir: "in" | "out", has: boolean) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "dd-port-chk";
+        if (!has) {
+          b.disabled = true;
+          b.textContent = `${dir} -`;
+          return b;
+        }
+        const on =
+          dir === "in"
+            ? (bridge?.isInputEnabled(name) ?? true)
+            : (bridge?.isOutputEnabled(name) ?? true);
+        b.setAttribute("aria-pressed", String(on));
+        b.textContent = `${dir} ${on ? "✓" : "○"}`;
+        b.addEventListener("click", () => {
+          if (bridge === null) return;
+          if (dir === "in") bridge.toggleInput(name);
+          else bridge.toggleOutput(name);
+          const dis = bridge.getDisabledPorts();
+          this.updateIoPrefs({ midiInDisabled: dis.inDisabled, midiOutDisabled: dis.outDisabled });
+          this.onMidiUpdated();
+        });
+        return b;
+      };
+      r.append(nm, mkBtn("in", inSet.has(name)), mkBtn("out", outSet.has(name)));
+      tbl.append(r);
+    }
+    body.append(tbl);
   }
 
   private renderProblems(): void {
@@ -4684,6 +5177,8 @@ export class StudioTools {
   // ── Modal Sheets ───────────────────────────────────────────────────────────
 
   closeSheet(): void {
+    this.webcam.attachPreview(null);
+    this.settingsCamStatusEl = null;
     if (this.sheetKeyHandler !== null) {
       window.removeEventListener("keydown", this.sheetKeyHandler, true);
       this.sheetKeyHandler = null;
@@ -4803,6 +5298,8 @@ export class StudioTools {
         ["Alt+N / Alt+W / F3 / F2", "New / Close / Duplicate / Rename scene"],
         ["Ctrl+[ / Ctrl+] / F6 / F7 / Alt+1-9", "Previous / Next / Jump to scene"],
         ["Ctrl+O / Ctrl+Shift+O", "Import score / Import set"],
+        ["Ctrl+Shift+R", "Record / stop live mix take (into recordings bank)"],
+        ["Ctrl+H", "Record / stop mic sample (into recordings bank)"],
         ["Ctrl+Shift+X / Shift+F12", "Export WAV"],
         ["Alt+P", "Toggle Piano Mode (A..L notes · Z/X octave · C tone)"],
         ["Shift+F3 / F8", "Jump to first error"],
@@ -5136,6 +5633,35 @@ export class StudioTools {
         ),
       );
       addRow(
+        "Lane solo / mute bar",
+        "Show 1-tap [M] / [S] buttons above editor for each score lane (on by default on mobile)",
+        makeToggle(
+          () => this.host.getPrefs().laneControls,
+          (v) => this.host.onUpdatePrefs({ laneControls: v }),
+        ),
+      );
+      addRow(
+        "Format mode",
+        "Off disables fmt button; Manual formats on click; Always auto-formats cleanly once evaluated",
+        makeSeg<FormatMode>(
+          [
+            ["off", "off"],
+            ["manual", "manual"],
+            ["always", "always"],
+          ],
+          () => this.host.getPrefs().formatMode,
+          (v) => this.host.onUpdatePrefs({ formatMode: v }),
+        ),
+      );
+      addRow(
+        "Trim silence on recordings",
+        "Automatically trim leading and trailing silence from recorded takes and samples",
+        makeToggle(
+          () => this.ioPrefs.trimRecordings,
+          (v) => this.updateIoPrefs({ trimRecordings: v }),
+        ),
+      );
+      addRow(
         "Auto-suggest (Autocomplete)",
         "Only suggests at end of tokens (Tab accepts) · Manual trigger: Ctrl+Space, Alt+Space, or Ctrl+I",
         makeToggle(
@@ -5262,7 +5788,237 @@ export class StudioTools {
         ),
       );
 
+      const camDeviceSel = document.createElement("select");
+      camDeviceSel.className = "act-sel";
+      camDeviceSel.setAttribute("aria-label", "Hydra webcam device");
+      const defCamOpt = document.createElement("option");
+      defCamOpt.value = "";
+      defCamOpt.textContent = "Default Camera";
+      camDeviceSel.append(defCamOpt);
+      camDeviceSel.value = this.ioPrefs.webcamDeviceId;
+      camDeviceSel.addEventListener("change", () => {
+        this.updateIoPrefs({ webcamDeviceId: camDeviceSel.value });
+      });
+
+      const camPreviewHost = document.createElement("div");
+      camPreviewHost.className = "webcam-preview-wrap";
+      let camPreviewOn = false;
+      const camPreviewBtn = document.createElement("button");
+      camPreviewBtn.type = "button";
+      camPreviewBtn.className = "settings-toggle";
+      camPreviewBtn.textContent = "preview";
+      camPreviewBtn.setAttribute("aria-pressed", "false");
+      camPreviewBtn.addEventListener("click", () => {
+        camPreviewOn = !camPreviewOn;
+        camPreviewBtn.setAttribute("aria-pressed", String(camPreviewOn));
+        camPreviewBtn.textContent = camPreviewOn ? "hide" : "preview";
+        if (camPreviewOn && !this.ioPrefs.hydraWebcam) {
+          this.updateIoPrefs({ hydraWebcam: true });
+        }
+        this.webcam.attachPreview(camPreviewOn ? camPreviewHost : null);
+      });
+
+      const camStatusRow = document.createElement("div");
+      camStatusRow.className = "dd-inline-row";
+      const camInfo = this.webcam.getInfo();
+      const camStatusBadge = document.createElement("span");
+      camStatusBadge.className = `dd-cam-status is-${camInfo.status}`;
+      camStatusBadge.textContent =
+        camInfo.status === "ready"
+          ? `● live · ${camInfo.deviceLabel}`
+          : camInfo.status === "opening"
+            ? "opening camera..."
+            : camInfo.status === "error"
+              ? `error · ${camInfo.error}`
+              : "off";
+      this.settingsCamStatusEl = camStatusBadge;
+      camStatusRow.append(camStatusBadge, camPreviewBtn);
+
+      addRow(
+        "Hydra Webcam (s0.initCam)",
+        "Enable live camera feed for Hydra visuals; red CAM indicator stays visible while live",
+        makeToggle(
+          () => this.ioPrefs.hydraWebcam,
+          (v) => this.updateIoPrefs({ hydraWebcam: v }),
+        ),
+      );
+      addRow("Camera device", "Select camera for Hydra s0.initCam()", camDeviceSel);
+      addRow("Camera status", "Check live camera state or preview feed locally", camStatusRow);
+      curPanel.append(camPreviewHost);
+
       startTab("audio", "Audio");
+      addRow(
+        "Audio profile",
+        "Standard safety, Audiophile headroom, DAW punch, or Expert direct float32 bus",
+        makeSeg<AudioProfileId>(
+          AUDIO_PROFILES.map((p) => [p.id, p.label]),
+          () => this.ioPrefs.audioProfile,
+          (v) => this.applyAudioProfile(v),
+        ),
+      );
+
+      const audioOutSel = document.createElement("select");
+      audioOutSel.className = "act-sel";
+      audioOutSel.setAttribute("aria-label", "Audio output device");
+      const outDefOpt = document.createElement("option");
+      outDefOpt.value = "";
+      outDefOpt.textContent = "Default Output";
+      const outSilOpt = document.createElement("option");
+      outSilOpt.value = "__silent__";
+      outSilOpt.textContent = "Silent (Muted)";
+      audioOutSel.append(outDefOpt, outSilOpt);
+      audioOutSel.value = this.ioPrefs.audioOutputId;
+      audioOutSel.addEventListener("change", () => {
+        this.updateIoPrefs({ audioOutputId: audioOutSel.value });
+      });
+      addRow(
+        "Audio output",
+        "Route engine audio to a specific output device or Silent",
+        audioOutSel,
+      );
+
+      const audioInSel = document.createElement("select");
+      audioInSel.className = "act-sel";
+      audioInSel.setAttribute("aria-label", "Audio input device");
+      const inDefOpt = document.createElement("option");
+      inDefOpt.value = "";
+      inDefOpt.textContent = "Default Microphone";
+      const inNoneOpt = document.createElement("option");
+      inNoneOpt.value = "__none__";
+      inNoneOpt.textContent = "None (Disabled)";
+      audioInSel.append(inDefOpt, inNoneOpt);
+      audioInSel.value = this.ioPrefs.audioInputId;
+      audioInSel.addEventListener("change", () => {
+        this.updateIoPrefs({ audioInputId: audioInSel.value });
+      });
+      addRow(
+        "Audio input (Mic / Sample)",
+        "Microphone or line-in used by Record a Sample (Ctrl+H)",
+        audioInSel,
+      );
+      addRow(
+        "Raw DAW / Audiophile input",
+        "Disable browser echo cancellation, noise suppression, and auto gain when recording samples",
+        makeToggle(
+          () => this.ioPrefs.audioInputRaw,
+          (v) => this.updateIoPrefs({ audioInputRaw: v }),
+        ),
+      );
+
+      const midiInfo = this.host.getMidiInfo();
+      const midiCtrl = document.createElement("div");
+      midiCtrl.className = "dd-inline-row";
+      if (midiInfo.state === "unsupported") {
+        const unsup = document.createElement("span");
+        unsup.className = "settings-hint";
+        unsup.textContent = "unsupported";
+        midiCtrl.append(unsup);
+      } else if (midiInfo.state !== "ready") {
+        const enBtn = document.createElement("button");
+        enBtn.type = "button";
+        enBtn.className = "settings-toggle";
+        enBtn.textContent = midiInfo.state === "denied" ? "retry midi" : "enable midi";
+        enBtn.addEventListener("click", () => this.host.onEnableMidi());
+        midiCtrl.append(enBtn);
+      } else {
+        const summary = document.createElement("span");
+        summary.className = "settings-hint";
+        summary.textContent = `${midiInfo.inputs.length} in · ${midiInfo.outputs.length} out`;
+        const openDockBtn = document.createElement("button");
+        openDockBtn.type = "button";
+        openDockBtn.className = "settings-toggle";
+        openDockBtn.textContent = "configure";
+        openDockBtn.addEventListener("click", () => {
+          this.closeSheet();
+          this.deviceDock.open("midi");
+        });
+        midiCtrl.append(summary, openDockBtn);
+      }
+      addRow(
+        "MIDI Input & Output",
+        "Enable Web MIDI controllers, per-device In/Out routing, and midin()",
+        midiCtrl,
+      );
+
+      const mkMidiSyncSel = (
+        ports: readonly MidiDeviceInfo[],
+        cur: string,
+        aria: string,
+        onChange: (v: string) => void,
+      ) => {
+        const s = document.createElement("select");
+        s.className = "act-sel";
+        s.setAttribute("aria-label", aria);
+        const noneOpt = document.createElement("option");
+        noneOpt.value = "";
+        noneOpt.textContent = "none";
+        s.append(noneOpt);
+        const seen = new Set<string>();
+        for (const p of ports) {
+          if (seen.has(p.name)) continue;
+          seen.add(p.name);
+          const o = document.createElement("option");
+          o.value = p.name;
+          o.textContent = p.name;
+          s.append(o);
+        }
+        if (cur && !seen.has(cur)) {
+          const st = document.createElement("option");
+          st.value = cur;
+          st.textContent = `${cur} (offline)`;
+          s.append(st);
+        }
+        s.value = cur;
+        s.addEventListener("change", () => onChange(s.value));
+        return s;
+      };
+      addRow(
+        "MIDI Clock Sync In",
+        "Follow external 24 PPQN MIDI Clock + Start/Stop transport",
+        mkMidiSyncSel(midiInfo.inputs, this.ioPrefs.midiClockIn, "MIDI Clock Sync In", (v) =>
+          this.updateIoPrefs({ midiClockIn: v }),
+        ),
+      );
+      addRow(
+        "MIDI Clock Sync Out",
+        "Broadcast 24 PPQN MIDI Clock + Start/Stop to external hardware or DAW",
+        mkMidiSyncSel(midiInfo.outputs, this.ioPrefs.midiClockOut, "MIDI Clock Sync Out", (v) =>
+          this.updateIoPrefs({ midiClockOut: v }),
+        ),
+      );
+
+      void enumerateStudioDevices().then((devs) => {
+        if (this.modalHost.hidden) return;
+        for (let i = 0; i < devs.cameras.length; i += 1) {
+          const d = devs.cameras[i];
+          const opt = document.createElement("option");
+          opt.value = d.deviceId;
+          opt.textContent = d.label || `Camera ${i + 1}`;
+          camDeviceSel.append(opt);
+        }
+        camDeviceSel.value = this.ioPrefs.webcamDeviceId;
+
+        for (let i = 0; i < devs.outputs.length; i += 1) {
+          const d = devs.outputs[i];
+          if (d.deviceId === "default") continue;
+          const opt = document.createElement("option");
+          opt.value = d.deviceId;
+          opt.textContent = d.label || `Audio Output ${i + 1}`;
+          audioOutSel.insertBefore(opt, outSilOpt);
+        }
+        audioOutSel.value = this.ioPrefs.audioOutputId;
+
+        for (let i = 0; i < devs.inputs.length; i += 1) {
+          const d = devs.inputs[i];
+          if (d.deviceId === "default") continue;
+          const opt = document.createElement("option");
+          opt.value = d.deviceId;
+          opt.textContent = d.label || `Audio Input ${i + 1}`;
+          audioInSel.insertBefore(opt, inNoneOpt);
+        }
+        audioInSel.value = this.ioPrefs.audioInputId;
+      });
+
       addRow(
         "Master limiter",
         "Brickwall lookahead safety limiter on master output",

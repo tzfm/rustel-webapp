@@ -542,6 +542,7 @@ addEventListener("message", (event: MessageEvent) => {
       case "sampleWaveform":
       case "scalesStatus":
       case "recovered":
+      case "recChunk":
         break;
       default:
         waiting.get(data.id)?.(data);

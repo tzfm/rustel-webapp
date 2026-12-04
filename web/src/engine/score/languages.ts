@@ -55,9 +55,7 @@ function extractSource(args: unknown[], label: string): [string, number | undefi
       const part = first[i];
       if (part != null) source += String(part);
       if (i + 1 < args.length) source += String(args[i + 1]);
-      if (source.length > MAX_SOURCE_BYTES) {
-        throw new RangeError(`${label}: source exceeds ${MAX_SOURCE_BYTES} bytes`);
-      }
+      if (source.length > MAX_SOURCE_BYTES) throw new RangeError(`${label}: too large`);
     }
     return [source, undefined];
   }
@@ -101,9 +99,7 @@ export function installLanguages(
   // ── Tidal evaluator ────────────────────────────────────────────────────────
 
   function tidalApp(callee: unknown, arg: unknown): unknown {
-    if (typeof callee !== "function") {
-      throw new TypeError("tidal: attempted to call a non-function value");
-    }
+    if (typeof callee !== "function") throw new TypeError("tidal: not callable");
     return (callee as Fn)(arg);
   }
 
@@ -159,7 +155,7 @@ export function installLanguages(
       const target = lhs[method] as Record<string, Fn> & Fn;
       return align ? target[align](rhs) : target.call(lhs, rhs);
     }
-    throw new Error(`tidal: unsupported operator ${sym}`);
+    throw new Error(`tidal: bad op ${sym}`);
   }
 
   function tidalOpFn(op: string, left?: unknown, right?: unknown, hasL = false, hasR = false): Fn {
@@ -184,7 +180,7 @@ export function installLanguages(
       };
     }
     const val = scope[name];
-    if (val === undefined) throw new ReferenceError(`tidal: unknown identifier ${name}`);
+    if (val === undefined) throw new ReferenceError(`tidal: unknown ${name}`);
     if (TIDAL_LIST_FNS.has(name) && typeof val === "function") {
       const target = val as Fn;
       return (arg: unknown) => (Array.isArray(arg) ? target(...arg) : target(arg));
@@ -230,7 +226,7 @@ export function installLanguages(
     baseOffset: number | undefined,
     depth: number,
   ): unknown {
-    if (depth >= MAX_DEPTH) throw new RangeError("tidal: evaluation depth exceeded");
+    if (depth >= MAX_DEPTH) throw new RangeError("tidal: depth");
     const next = depth + 1;
     const ev = (n: TidalExprNode, e = env) => evalTidal(n, e, baseOffset, next);
     switch (node[0]) {
@@ -262,10 +258,10 @@ export function installLanguages(
         const a = ev(node[1]);
         const b = ev(node[2]);
         if (typeof a !== "number" || typeof b !== "number" || !Number.isFinite(a + b)) {
-          throw new TypeError("tidal: list range endpoints must be finite numbers");
+          throw new TypeError("tidal: bad range");
         }
         const count = Math.floor(Math.abs(b - a)) + 1;
-        if (count > MAX_RANGE) throw new RangeError("tidal: list range exceeds 1024 items");
+        if (count > MAX_RANGE) throw new RangeError("tidal: range limit");
         const step = a <= b ? 1 : -1;
         return Array.from({ length: count }, (_, i) => a + i * step);
       }
@@ -283,7 +279,7 @@ export function installLanguages(
 
   scope.tidal = (...args: unknown[]) => {
     const parser = getParser?.();
-    if (!parser) throw new Error("tidal: parser unavailable");
+    if (!parser) throw new Error("tidal: no parser");
     const [source, offset] = extractSource(args, "tidal");
     const parsed = parser.parseTidal(source);
     if ("err" in parsed) throw new SyntaxError(parsed.err);
@@ -339,12 +335,12 @@ export function installLanguages(
         return (...args: unknown[]) => (((scope.stepcat as Fn)(...args) as PatLike).pace as Fn)(1);
       case ":":
         return (friend: unknown, pat: unknown) => {
-          if (!exports.bind_mondo_tail) throw new Error("mondo: tail operator unavailable");
+          if (!exports.bind_mondo_tail) throw new Error("mondo: no :");
           return wrapHandle(exports.bind_mondo_tail(reify(friend).handle, reify(pat).handle));
         };
       case "..":
         return (maxVal: unknown, minVal: unknown) => {
-          if (!exports.bind_mondo_range) throw new Error("mondo: range operator unavailable");
+          if (!exports.bind_mondo_range) throw new Error("mondo: no ..");
           return wrapHandle(exports.bind_mondo_range(reify(maxVal).handle, reify(minVal).handle));
         };
       case "def":
@@ -361,19 +357,15 @@ export function installLanguages(
       if (typeof obj.queryArc === "function") {
         const haps = (obj.queryArc as Fn)(0, 1) as { value?: unknown }[];
         const firstVal = haps[0]?.value;
-        if (typeof firstVal !== "function") {
-          throw new TypeError(`mondo: expected function, got ${String(firstVal ?? "")}`);
-        }
+        if (typeof firstVal !== "function") throw new TypeError("mondo: not fn");
         const mapped = (obj.fmap as Fn)((fn: unknown) => {
-          if (typeof fn !== "function") {
-            throw new TypeError(`mondo: expected function, got ${String(fn ?? "")}`);
-          }
+          if (typeof fn !== "function") throw new TypeError("mondo: not fn");
           return (fn as Fn)(...args);
         }) as PatLike;
         return (mapped.innerJoin as Fn)();
       }
     }
-    throw new TypeError("mondo: expected function or pattern of functions");
+    throw new TypeError("mondo: not fn");
   }
 
   function evalMondoBody(body: MondoExprNode[], env: Env, depth: number): unknown {
@@ -383,7 +375,7 @@ export function installLanguages(
   }
 
   function evalMondo(node: MondoExprNode, env: Env, depth: number): unknown {
-    if (depth >= MAX_DEPTH) throw new RangeError("mondo: evaluation depth exceeded");
+    if (depth >= MAX_DEPTH) throw new RangeError("mondo: depth");
     const next = depth + 1;
     const ev = (n: MondoExprNode, e = env) => evalMondo(n, e, next);
     switch (node[0]) {
@@ -439,7 +431,7 @@ export function installLanguages(
   function makeMondo(wrapSquare: boolean): Fn {
     return (...args: unknown[]) => {
       const parser = getParser?.();
-      if (!parser) throw new Error("mondo: parser unavailable");
+      if (!parser) throw new Error("mondo: no parser");
       const [source, offset] = extractSource(args, "mondo");
       const parsed = parser.parseMondo(source, offset, wrapSquare);
       if ("err" in parsed) throw new SyntaxError(parsed.err);

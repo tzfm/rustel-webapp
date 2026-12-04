@@ -30,8 +30,9 @@ export interface ScoreNames {
 
 const TEMPO_VALUE_POLICY = "setCps and setCpm need a finite tempo above zero";
 
-interface MidiCcExports {
+interface HostExports {
   bind_midi_cc?: (cc: number, channel: number) => number;
+  bind_with_lane?: (handle: number, lane: number) => number;
 }
 
 /**
@@ -72,7 +73,12 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       if (id.startsWith("_") || id.endsWith("_")) return silence;
       if (id.includes("$")) id = `${id}${anonymous++}`;
     }
-    lanes[id as string] = this;
+    const ln = args[1];
+    const ex = binding?.exports as unknown as HostExports | undefined;
+    lanes[id as string] =
+      binding && typeof ln === "number" && ln >= 0 && Number.isInteger(ln) && ex?.bind_with_lane
+        ? new binding.Pattern(ex.bind_with_lane(this.handle, ln))
+        : this;
     return this;
   });
 
@@ -137,7 +143,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
 
   // `midin`: resolves to a CC accessor function returning a native Rust pattern.
   scope.midin = (_selector?: unknown) => {
-    const exports = binding?.exports as unknown as MidiCcExports | undefined;
+    const exports = binding?.exports as unknown as HostExports | undefined;
     const ccAccessor = (cc: unknown, chan = 0) => {
       const c = Math.trunc(Number(cc) || 0);
       const ch = Math.trunc(Number(chan) || 0);

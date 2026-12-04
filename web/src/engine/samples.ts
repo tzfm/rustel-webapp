@@ -212,99 +212,40 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return out;
 }
 
-const WAF_KEY_RE = /\s*([A-Za-z0-9_]+):/y;
-const WAF_EXPR_RE = /\d+(?:\.\d+)?((?:\s*[+-]\s*\d+(?:\.\d+)?)*)/y;
+const WAF_END_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\/\/[^\n]*|[[\]]/g;
+const WAF_TOK_RE =
+  /'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|\/\/[^\n]*|([,{]\s*)([A-Za-z0-9_]+)(?=:)|(\d+(?:\.\d+)?(?:\s*[+-]\s*\d+(?:\.\d+)?)+)/g;
 
-/** Single-pass webaudiofontdata `zones:[...]` parser -> JSON without eval.
- * Uses native `indexOf` jumps over large base64 strings and folds `a+b`/`a-b` inline. */
+/** Single-pass webaudiofontdata `zones:[...]` parser -> JSON without eval. */
 function parseWebAudioFontZones(text: string): RawFontZone[] {
   const start = text.indexOf("zones:[");
-  const from = start + 6;
   if (start < 0) throw new Error("bad soundfont zones");
-  const limit = text.length;
-
-  const chunks: string[] = [];
-  let segStart = from;
-  let i = from;
+  const from = start + 6;
+  WAF_END_RE.lastIndex = from;
   let depth = 0;
   let end = -1;
-  const flush = (to: number) => {
-    if (to > segStart) chunks.push(text.slice(segStart, to));
-  };
-
-  while (i < limit) {
-    const c = text.charCodeAt(i);
-    if (c === 39 || c === 34) {
-      const q = c === 39 ? "'" : '"';
-      let close = i + 1;
-      for (;;) {
-        close = text.indexOf(q, close);
-        if (close < 0) {
-          close = limit;
-          break;
-        }
-        let bs = close;
-        while (text.charCodeAt(bs - 1) === 92) bs -= 1;
-        if (((close - bs) & 1) === 0) break;
-        close += 1;
-      }
-      if (c === 39) {
-        flush(i);
-        chunks.push(
-          '"',
-          text
-            .slice(i + 1, close)
-            .replace(/\\\\|\\'|"/g, (m) => (m === "\\'" ? "'" : m === '"' ? '\\"' : m)),
-          '"',
-        );
-        segStart = close + 1;
-      }
-      i = close + 1;
-      continue;
-    }
-    if (c === 47 && text.charCodeAt(i + 1) === 47) {
-      flush(i);
-      const nl = text.indexOf("\n", i + 2);
-      i = nl < 0 ? limit : nl;
-      segStart = i;
-      continue;
-    }
-    if (c === 91) depth += 1;
-    else if (c === 93 && --depth === 0) {
-      end = i;
+  for (let m = WAF_END_RE.exec(text); m !== null; m = WAF_END_RE.exec(text)) {
+    if (m[0] === "[") depth += 1;
+    else if (m[0] === "]" && --depth === 0) {
+      end = m.index;
       break;
     }
-    if (c === 123 || c === 44) {
-      WAF_KEY_RE.lastIndex = i + 1;
-      const km = WAF_KEY_RE.exec(text);
-      if (km !== null) {
-        flush(WAF_KEY_RE.lastIndex - 1 - km[1].length);
-        chunks.push('"', km[1], '"');
-        segStart = WAF_KEY_RE.lastIndex - 1;
-        i = WAF_KEY_RE.lastIndex;
-        continue;
-      }
-    } else if (c >= 48 && c <= 57) {
-      WAF_EXPR_RE.lastIndex = i;
-      const em = WAF_EXPR_RE.exec(text);
-      if (em !== null) {
-        if (em[1] !== "") {
-          let total = 0;
-          for (const t of em[0].replace(/\s+/g, "").split(/(?=[+-])/)) total += Number(t);
-          flush(i);
-          chunks.push(String(total));
-          segStart = WAF_EXPR_RE.lastIndex;
-        }
-        i = WAF_EXPR_RE.lastIndex;
-        continue;
-      }
-    }
-    i += 1;
   }
   if (end < from) throw new Error("bad soundfont zones");
-  flush(end + 1);
-
-  const parsed = JSON.parse(chunks.join("")) as unknown;
+  const json = text.slice(from, end + 1).replace(WAF_TOK_RE, (m, sq, dq, lead, key, expr) => {
+    if (sq !== undefined) {
+      return `"${sq.replace(/\\\\|\\'|"/g, (x: string) => (x === "\\'" ? "'" : x === '"' ? '\\"' : x))}"`;
+    }
+    if (dq !== undefined) return m;
+    if (key !== undefined) return `${lead}"${key}"`;
+    if (expr !== undefined) {
+      let total = 0;
+      for (const t of expr.replace(/\s+/g, "").split(/(?=[+-])/)) total += Number(t);
+      return String(total);
+    }
+    return "";
+  });
+  const parsed = JSON.parse(json) as unknown;
   if (!Array.isArray(parsed)) throw new Error("bad soundfont zones");
   return parsed as RawFontZone[];
 }

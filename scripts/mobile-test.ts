@@ -182,8 +182,8 @@ async function runMobileProfile(
       const playMobRect = playMobBtn?.getBoundingClientRect();
       const stopMobRect = stopMobBtn?.getBoundingClientRect();
       const autoRect = autoBtn?.getBoundingClientRect();
-      const wrapRect = wrapBtn?.getBoundingClientRect();
       const fmtRect = fmtBtn?.getBoundingClientRect();
+      const audioChipEl = document.getElementById("audio-chip");
       const htmlCs = getComputedStyle(document.documentElement);
       const bodyCs = getComputedStyle(document.body);
       const masterH = Math.round(
@@ -230,13 +230,15 @@ async function runMobileProfile(
             autoRect.right <= vw + 1 &&
             autoBtn?.getAttribute("aria-pressed") === "true",
         ),
-        wrapBtnVis: Boolean(
-          wrapRect &&
-            wrapRect.width >= 30 &&
-            wrapRect.right <= vw + 1 &&
-            wrapBtn?.getAttribute("aria-pressed") === "false",
+        wrapBtnAbsent: wrapBtn === null,
+        fmtBtnVis: Boolean(
+          fmtRect &&
+            fmtRect.width >= 30 &&
+            fmtRect.right <= vw + 1 &&
+            fmtBtn?.dataset.fmt === "manual" &&
+            fmtBtn.classList.contains("is-manual"),
         ),
-        fmtBtnVis: Boolean(fmtRect && fmtRect.width >= 30 && fmtRect.right <= vw + 1),
+        audioChipVis: Boolean(audioChipEl && !audioChipEl.hidden),
         noPullRefresh:
           htmlCs.overscrollBehaviorY === "none" &&
           bodyCs.overscrollBehaviorY === "none" &&
@@ -250,14 +252,15 @@ async function runMobileProfile(
     check("zero inline [style] attributes", boot.inlineStyles === 0, `count=${boot.inlineStyles}`);
     check("touch editor mode active (>=16px font)", boot.touchMode && boot.fontSize >= 16);
     check(
-      "mobile defaults hide minimap & wrap, lock pull-to-refresh, and expose pinned play/stop + auto/wrap/fmt",
+      "mobile defaults enable wrap, hide minimap & wrap btn, show audio chip, lock pull-to-refresh, and expose pinned play/stop + auto/3-state fmt",
       !boot.minimapOn &&
-        !boot.wordWrapOn &&
+        boot.wordWrapOn &&
         boot.playMobVis &&
         boot.stopMobVis &&
         boot.autoBtnVis &&
-        boot.wrapBtnVis &&
+        boot.wrapBtnAbsent &&
         boot.fmtBtnVis &&
+        boot.audioChipVis &&
         boot.noPullRefresh,
       JSON.stringify({
         minimapOn: boot.minimapOn,
@@ -265,8 +268,9 @@ async function runMobileProfile(
         playMobVis: boot.playMobVis,
         stopMobVis: boot.stopMobVis,
         autoBtnVis: boot.autoBtnVis,
-        wrapBtnVis: boot.wrapBtnVis,
+        wrapBtnAbsent: boot.wrapBtnAbsent,
         fmtBtnVis: boot.fmtBtnVis,
+        audioChipVis: boot.audioChipVis,
         noPullRefresh: boot.noPullRefresh,
       }),
     );
@@ -597,57 +601,109 @@ async function runMobileProfile(
       JSON.stringify({ fmtAfter, fmtUndone }),
     );
 
-    // Test long score alignment both unwrapped (default) and wrapped (after tapping wrap toggle)
+    // Verify 3-state fmt button transitions: manual (already formatted) -> always -> off -> manual
+    await tapCenter(page, page.locator('[data-mb="fmt"]')); // formats chainScore (stays manual)
+    await page.waitForTimeout(100);
+    await tapCenter(page, page.locator('[data-mb="fmt"]')); // clean -> always (green)
+    await page.waitForTimeout(100);
+    const fmtAlways = await page.evaluate(() => {
+      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      return { mode: b?.dataset.fmt, isAlways: b?.classList.contains("is-always") ?? false };
+    });
+    await tapCenter(page, page.locator('[data-mb="fmt"]')); // always -> off (muted)
+    await page.waitForTimeout(100);
+    const fmtOff = await page.evaluate(() => {
+      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      return { mode: b?.dataset.fmt, isOff: b?.classList.contains("is-off") ?? false };
+    });
+    await tapCenter(page, page.locator('[data-mb="fmt"]')); // off -> manual (cyan)
+    await page.waitForTimeout(100);
+    const fmtManual = await page.evaluate(() => {
+      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      return { mode: b?.dataset.fmt, isManual: b?.classList.contains("is-manual") ?? false };
+    });
+    check(
+      "mobile fmt button cycles through 3 color states (manual -> always -> off -> manual)",
+      fmtAlways.mode === "always" &&
+        fmtAlways.isAlways &&
+        fmtOff.mode === "off" &&
+        fmtOff.isOff &&
+        fmtManual.mode === "manual" &&
+        fmtManual.isManual,
+      JSON.stringify({ fmtAlways, fmtOff, fmtManual }),
+    );
+
+    // Verify per-lane solo/mute bar appears automatically on mobile for multi-lane scores
+    await setEditorText(
+      page,
+      'setcps(0.5)\n$drums: s("bd sd").gain(0.0001)\n$bass: note("c2 g2").s("sawtooth").gain(0.0001)',
+    );
+    await page.waitForTimeout(200);
+    await tapCenter(
+      page,
+      page.locator('#lane-bar .lane-pill[data-lane="0"] [data-lane-act="mute"]'),
+    );
+    await page.waitForTimeout(120);
+    const laneState = await page.evaluate(() => {
+      const bar = document.getElementById("lane-bar");
+      const pills = [...document.querySelectorAll<HTMLElement>("#lane-bar .lane-pill")];
+      const m0 = document.querySelector<HTMLButtonElement>(
+        '#lane-bar .lane-pill[data-lane="0"] [data-lane-act="mute"]',
+      );
+      const clr = document.querySelector<HTMLButtonElement>("#lane-bar .lane-clr");
+      return {
+        visible: Boolean(bar && !bar.hidden),
+        count: pills.length,
+        m0Pressed: m0?.getAttribute("aria-pressed"),
+        hasClear: Boolean(clr),
+      };
+    });
+    check(
+      "mobile lane solo/mute bar renders multi-lane pills and toggles mute + clear",
+      laneState.visible &&
+        laneState.count === 2 &&
+        laneState.m0Pressed === "true" &&
+        laneState.hasClear,
+      JSON.stringify(laneState),
+    );
+    await tapCenter(page, page.locator("#lane-bar .lane-clr"));
+    await page.waitForTimeout(100);
+
+    // Test long score alignment with default mobile soft wrap ON
     const longScore = Array.from({ length: 36 }, (_, i) =>
       i % 4 === 0
         ? `// line ${i + 1}: long mobile comment checking textarea and syntax highlight vertical alignment`
         : `// line ${i + 1}: note("c3 e3 g3 c4").s("sawtooth").gain(0.0001)`,
     ).join("\n");
     await setEditorText(page, longScore);
-    await page.waitForTimeout(200);
-    const unwrapCheck = await page.evaluate(() => {
-      const root = document.getElementById("editor")?.shadowRoot;
-      const scroller = root?.querySelector<HTMLElement>(".ed-scroller");
-      const doc = document.documentElement;
-      return {
-        pageOverflowX: doc.scrollWidth > doc.clientWidth + 1,
-        scrollerCanScrollX: Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 20),
-        wrapped: root?.querySelector(".ed-root")?.classList.contains("ed-wrap") ?? false,
-      };
-    });
-    check(
-      "unwrapped long score scrolls inside editor without overflowing viewport",
-      !unwrapCheck.wrapped &&
-        !unwrapCheck.pageOverflowX &&
-        (boot.vw > 900 || unwrapCheck.scrollerCanScrollX),
-      JSON.stringify(unwrapCheck),
-    );
-
-    await tapCenter(page, page.locator('[data-mb="wrap"]'));
     await page.waitForTimeout(250);
     const align = await page.evaluate(() => {
       const root = document.getElementById("editor")?.shadowRoot;
       const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
       const code = root?.querySelector<HTMLElement>(".ed-code");
       const lastLine = code?.querySelector<HTMLElement>(".ed-line:last-child");
+      const doc = document.documentElement;
       const codeH =
         lastLine && code
           ? Math.round(lastLine.getBoundingClientRect().bottom - code.getBoundingClientRect().top)
           : 0;
       const taContentH = ta ? ta.scrollHeight - 32 : 0;
       const dirtyTabs = document.querySelectorAll(".is-dirty").length;
-      const wrapPressed = document.querySelector('[data-mb="wrap"]')?.getAttribute("aria-pressed");
-      return { diff: Math.abs(taContentH - codeH), taContentH, codeH, dirtyTabs, wrapPressed };
+      return {
+        wrapped: root?.querySelector(".ed-root")?.classList.contains("ed-wrap") ?? false,
+        pageOverflowX: doc.scrollWidth > doc.clientWidth + 1,
+        diff: Math.abs(taContentH - codeH),
+        taContentH,
+        codeH,
+        dirtyTabs,
+      };
     });
     check(
-      "tapping wrap enables soft wrap with textarea/highlight vertically aligned",
-      align.wrapPressed === "true" && align.diff <= 8,
+      "mobile default soft wrap keeps long score aligned with zero horizontal overflow",
+      align.wrapped && !align.pageOverflowX && align.diff <= 8,
       JSON.stringify(align),
     );
     check("auto-save does not highlight dirty tabs while typing", align.dirtyTabs === 0);
-    // Toggle wrap back OFF to keep default state for remaining checks
-    await tapCenter(page, page.locator('[data-mb="wrap"]'));
-    await page.waitForTimeout(150);
 
     // 6. Autocomplete popup stays inside viewport and tapping inserts completion
     await setEditorText(page, 'note("c3").pia');
@@ -1067,13 +1123,57 @@ async function runMobileProfile(
       JSON.stringify(playingState),
     );
     check(
-      "performance metrics are hidden by default while playing",
+      "performance metrics are hidden by default while playing (audio chip stays visible)",
       playingState.hudHidden &&
-        playingState.audioChipHidden &&
+        !playingState.audioChipHidden &&
         playingState.metricsStatusHidden &&
         !playingState.statusText.includes("late"),
       JSON.stringify(playingState),
     );
+
+    // Tap bottom-left audio chip to open Rustel Studio Audio & Devices Dock (Profiles, Recording, MIDI Sync, Camera)
+    await tapCenter(page, page.locator("#audio-chip"));
+    await page.waitForTimeout(220);
+    const dockOut = await page.evaluate(() => {
+      const dock = document.getElementById("device-dock");
+      const r = dock?.getBoundingClientRect();
+      const doc = document.documentElement;
+      const profs = [...document.querySelectorAll<HTMLButtonElement>(".dd-prof-btn")].map(
+        (b) => b.dataset.profile,
+      );
+      return {
+        open: Boolean(dock && !dock.hidden && r && r.height > 120),
+        fitsX: doc.scrollWidth <= doc.clientWidth + 1,
+        profs,
+        inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
+      };
+    });
+    await tapCenter(page, page.locator('[data-dd-tab="audio-in"]'));
+    await page.waitForTimeout(140);
+    const dockIn = await page.evaluate(() => ({
+      hasSampleRec: Boolean(document.querySelector('[data-rec-action="sample"]')),
+      hasTakeRec: Boolean(document.querySelector('[data-rec-action="take"]')),
+      hasMeter: Boolean(document.querySelector(".mic-meter-cv")),
+    }));
+    await tapCenter(page, page.locator('[data-dd-tab="camera"]'));
+    await page.waitForTimeout(120);
+    const dockCam = await page.evaluate(() => ({
+      hasCamToggle: Boolean(document.querySelector("[data-cam-toggle]")),
+    }));
+    check(
+      "bottom-left audio chip opens responsive Audio & Devices Dock (profiles, recording, camera) with zero inline styles",
+      dockOut.open &&
+        dockOut.fitsX &&
+        dockOut.inlineStyles === 0 &&
+        dockOut.profs.join(",") === "standard,audiophile,daw,expert" &&
+        dockIn.hasSampleRec &&
+        dockIn.hasTakeRec &&
+        dockIn.hasMeter &&
+        dockCam.hasCamToggle,
+      JSON.stringify({ dockOut, dockIn, dockCam }),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(120);
 
     // Enable Show Metrics via Settings and verify compact `buf` chip + touch tooltip
     await tapCenter(page, page.locator('[data-rail="settings"]'));
@@ -1637,9 +1737,9 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       statusText: document.getElementById("status")?.textContent?.trim() ?? "",
     }));
     check(
-      "desktop hides metrics by default during playback",
+      "desktop hides metrics by default during playback (audio chip stays visible)",
       defaultMetrics.hudHidden &&
-        defaultMetrics.audioHidden &&
+        !defaultMetrics.audioHidden &&
         defaultMetrics.statusMetricsHidden &&
         defaultMetrics.statusText === "playing",
       JSON.stringify(defaultMetrics),
@@ -1863,6 +1963,79 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       "desktop has zero HTTP >=400 responses",
       badResponses.length === 0,
       badResponses.join("; "),
+    );
+
+    // 10. Desktop Studio I/O parity: lane controls OFF by default -> enable in Settings, plus Webcam, MIDI Sync, and bottom-left Audio Dock
+    await setEditorText(
+      page,
+      'setcps(0.5)\n$drums: s("bd sd").gain(0.0001)\n$bass: note("c2 g2").s("sawtooth").gain(0.0001)',
+    );
+    await page.waitForTimeout(150);
+    const laneHiddenDesktop = await page.evaluate(
+      () => document.getElementById("lane-bar")?.hidden ?? true,
+    );
+    await page.locator('[data-rail="settings"]').click();
+    await page.waitForTimeout(200);
+    await page.locator('[data-settings-tab="editor"]').click();
+    await page.waitForTimeout(100);
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll(".settings-row")];
+      const row = rows.find((r) => r.textContent?.includes("Lane solo / mute bar"));
+      row?.querySelector<HTMLButtonElement>("button")?.click();
+    });
+    await page.locator('[data-settings-tab="visuals"]').click();
+    await page.waitForTimeout(100);
+    const hasWebcamSetting = await page.evaluate(
+      () => document.body.textContent?.includes("Hydra Webcam (s0.initCam)") ?? false,
+    );
+    await page.locator('[data-settings-tab="audio"]').click();
+    await page.waitForTimeout(100);
+    const hasAudioMidiSettings = await page.evaluate(() => {
+      const txt = document.body.textContent ?? "";
+      return (
+        txt.includes("Audio profile") &&
+        txt.includes("MIDI Input & Output") &&
+        txt.includes("MIDI Clock Sync In") &&
+        txt.includes("MIDI Clock Sync Out")
+      );
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    const laneShownAfterSetting = await page.evaluate(() => ({
+      visible: !(document.getElementById("lane-bar")?.hidden ?? true),
+      pills: document.querySelectorAll("#lane-bar .lane-pill").length,
+    }));
+    await page.locator("#audio-chip").click();
+    await page.waitForTimeout(180);
+    const desktopDock = await page.evaluate(() => {
+      const dock = document.getElementById("device-dock");
+      const profs = [...document.querySelectorAll<HTMLButtonElement>(".dd-prof-btn")].map(
+        (b) => b.dataset.profile,
+      );
+      return {
+        open: Boolean(dock && !dock.hidden),
+        profs,
+        inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
+      };
+    });
+    await page.keyboard.press("Escape");
+    check(
+      "desktop lane controls are OFF by default and enable via Settings; Settings exposes Webcam/MIDI Sync; bottom-left Audio Dock works",
+      laneHiddenDesktop &&
+        laneShownAfterSetting.visible &&
+        laneShownAfterSetting.pills === 2 &&
+        hasWebcamSetting &&
+        hasAudioMidiSettings &&
+        desktopDock.open &&
+        desktopDock.inlineStyles === 0 &&
+        desktopDock.profs.join(",") === "standard,audiophile,daw,expert",
+      JSON.stringify({
+        laneHiddenDesktop,
+        laneShownAfterSetting,
+        hasWebcamSetting,
+        hasAudioMidiSettings,
+        desktopDock,
+      }),
     );
 
     await page.locator("#stop").click();

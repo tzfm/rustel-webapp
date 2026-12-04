@@ -17,6 +17,8 @@ export interface MenuState {
   lineNumbers: boolean;
   minimap: boolean;
   wordWrap: boolean;
+  laneControls: boolean;
+  recMode: "idle" | "take" | "sample";
   zen: boolean;
   showMenu: boolean;
   showHeader: boolean;
@@ -138,6 +140,18 @@ const MENUS: MenuGroup[] = [
         disabled: (s) => !s.playing,
       },
       { sep: true },
+      {
+        id: "transport:rec-take",
+        label: "Record Mix Take",
+        key: "Ctrl+Shift+R",
+        checked: (s) => s.recMode === "take",
+      },
+      {
+        id: "transport:rec-sample",
+        label: "Record a Sample (Mic)",
+        key: "Ctrl+H",
+        checked: (s) => s.recMode === "sample",
+      },
       { id: "transport:export-wav", label: "Export WAV...", key: "Ctrl+Shift+X" },
       { sep: true },
       { id: "master:up", label: "Master Volume +1 dB", key: "Ctrl+Shift+Up" },
@@ -214,6 +228,7 @@ const MENUS: MenuGroup[] = [
       { id: "view:linenumbers", label: "Line Numbers", checked: (s) => s.lineNumbers },
       { id: "view:minimap", label: "Minimap", checked: (s) => s.minimap },
       { id: "view:wordwrap", label: "Word Wrap", checked: (s) => s.wordWrap },
+      { id: "view:lanes", label: "Lane Solo / Mute", checked: (s) => s.laneControls },
       { id: "view:zen", label: "Zen Mode", key: "Ctrl+K / F11", checked: (s) => s.zen },
     ],
   },
@@ -223,6 +238,7 @@ const MENUS: MenuGroup[] = [
     rest: "ptions",
     items: [
       { id: "opt:settings", label: "Settings...", key: "Ctrl+," },
+      { id: "opt:devices", label: "Audio, MIDI & Camera Devices..." },
       { sep: true },
       {
         id: "opt:autoeval",

@@ -72,12 +72,12 @@ export type ToWorker =
   | { type: "attach"; buffer: SharedArrayBuffer; standby: boolean; owner: number }
   | { type: "hold"; id: number; text: string; transpiled?: Transpiled }
   | { type: "promote"; id: number; silent: boolean }
-  | { type: "installScales"; json: string }
-  | { type: "sampleVariantsBatch"; entries: [string, number][] }
-  | { type: "sampleReady"; meta: ReadySampleMeta }
-  | { type: "fontReady"; meta: ReadyFontMeta }
-  | { type: "sampleState"; sound: string; variant: number; state: "absent" | "loading" | "failed" }
-  | { type: "clearSamples" }
+  | { type: "is"; json: string }
+  | { type: "vb"; entries: [string, number][] }
+  | { type: "sr"; meta: ReadySampleMeta }
+  | { type: "fr"; meta: ReadyFontMeta }
+  | { type: "ss"; sound: string; variant: number; state: "absent" | "loading" | "failed" }
+  | { type: "cs" }
   | { type: "setSlider"; sliderId: string; value: number }
   | {
       type: "lane";
@@ -86,6 +86,7 @@ export type ToWorker =
       value?: number;
     }
   | { type: "midiCc"; channel: number; cc: number; value: number }
+  | { type: "cps"; cps: number }
   | {
       type: "audition";
       sound: string;
@@ -98,7 +99,7 @@ export type ToWorker =
     }
   | { type: "auditionStop" }
   | {
-      type: "offlineWav";
+      type: "ow";
       id: number;
       engine: WebAssembly.Module;
       dsp: WebAssembly.Module;
@@ -527,7 +528,7 @@ function promote(message: Extract<ToWorker, { type: "promote" }>): void {
 }
 
 /** Sandboxed faster-than-real-time offline WAV renderer using fresh engine + dsp instances. */
-async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" }>): Promise<void> {
+async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Promise<void> {
   await secured;
   const reason = refusal();
   if (reason !== null) {
@@ -569,12 +570,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
   const dspAddr = dsp.dsp_init(sr, 128);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
-  const dspInbox = df[1];
-  const dspControl = df[2];
-  const dspOutput = df[3];
-  const dspOrbitGains = df[6];
-  const dspMasterGain = df[7];
-  const dspReverbNeed = df[9];
+  const [, dspInbox, dspControl, dspOutput, , , dspOrbitGains, dspMasterGain, , dspReverbNeed] = df;
 
   const totalFrames = Math.ceil(duration * sr);
   const totalSamples = totalFrames * 2;
@@ -595,17 +591,17 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
       send({ type: "offNeeds", specs, items });
     });
     if (reply.variants.length > 0) {
-      await handle({ type: "sampleVariantsBatch", entries: reply.variants });
+      await handle({ type: "vb", entries: reply.variants });
     }
     for (const s of reply.samples) {
       const id = installPcm(s.sampleRate, s.channels, s.pcm);
-      if (id > 0) await handle({ type: "sampleReady", meta: { ...s, id, bytes: 0 } });
+      if (id > 0) await handle({ type: "sr", meta: { ...s, id, bytes: 0 } });
     }
     for (const f of reply.fonts) {
       const zones = f.zones
         .map((z) => ({ ...z, id: installPcm(z.sampleRate, z.channels, z.pcm) }))
         .filter((z) => z.id > 0);
-      if (zones.length > 0) await handle({ type: "fontReady", meta: { ...f, zones } });
+      if (zones.length > 0) await handle({ type: "fr", meta: { ...f, zones } });
     }
     return reply;
   };
@@ -690,8 +686,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "offlineWav" 
     const base = q * 256;
     const end = Math.min(256, totalSamples - base);
     for (let i = 0; i < end; i += 1) {
-      const s = Math.max(-1, Math.min(1, mixView[i]));
-      pcm16[base + i] = s < 0 ? (s * 32768 - 0.5) | 0 : (s * 32767 + 0.5) | 0;
+      const s = mixView[i];
+      pcm16[base + i] = (s < -1 ? -1 : s > 1 ? 1 : s) * 32767;
     }
   }
 
@@ -760,7 +756,7 @@ async function handle(message: ToWorker): Promise<void> {
     case "play":
       await evaluate(message);
       break;
-    case "installScales": {
+    case "is": {
       if (engine.engine_scales_loaded() === 0) {
         const len = writeScratchStr(message.json);
         const count = engine.engine_install_scales(len);
@@ -768,12 +764,12 @@ async function handle(message: ToWorker): Promise<void> {
       }
       break;
     }
-    case "sampleVariantsBatch":
+    case "vb":
       for (const [name, count] of message.entries) {
         engine.engine_set_sample_variants(writeScratchStr(name), count);
       }
       break;
-    case "sampleReady": {
+    case "sr": {
       const m = message.meta;
       engine.engine_register_sample(
         writeScratchStr(m.sound),
@@ -789,7 +785,7 @@ async function handle(message: ToWorker): Promise<void> {
       retryAudition(m.sound);
       break;
     }
-    case "fontReady": {
+    case "fr": {
       const f = message.meta;
       engine.engine_begin_font();
       for (const z of f.zones) {
@@ -808,12 +804,12 @@ async function handle(message: ToWorker): Promise<void> {
       retryAudition(f.sound);
       break;
     }
-    case "sampleState": {
+    case "ss": {
       const code = message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0;
       engine.engine_set_sample_state(writeScratchStr(message.sound), message.variant, code);
       break;
     }
-    case "clearSamples":
+    case "cs":
       engine.engine_clear_samples();
       break;
     case "lane": {
@@ -829,7 +825,13 @@ async function handle(message: ToWorker): Promise<void> {
     case "midiCc":
       engine.engine_set_midi_cc(message.channel, message.cc, message.value);
       break;
-    case "offlineWav":
+    case "cps":
+      if (message.cps > 0) {
+        engine.engine_set_cps(message.cps, audioFrame(bridge));
+        if (phase === "active") turn();
+      }
+      break;
+    case "ow":
       await renderOfflineWav(message);
       break;
   }

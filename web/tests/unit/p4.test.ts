@@ -2757,6 +2757,8 @@ describe("SampleManager waveform preview", () => {
         lineNumbers: true,
         minimap: false,
         wordWrap: false,
+        laneControls: false,
+        recMode: "idle",
         zen: false,
         showMenu: true,
         showHeader: true,

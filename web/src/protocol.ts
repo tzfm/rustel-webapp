@@ -58,6 +58,8 @@ export interface TraceEvent {
   vh?: number;
   /** Flat source UTF-8 byte ranges `[from0, to0, from1, to1, ...]`. */
   x?: number[];
+  /** 0-based score lane index if tagged. */
+  ln?: number;
   /** `.log()` text if present. */
   log?: string;
   /** `.midi()` payload if present. */
@@ -117,7 +119,10 @@ export type ToFrame =
       bytes: ArrayBuffer;
     }
   | { type: "clearSamples"; id: number }
-  | { type: "exportWav"; id: number; text: string; seconds: number };
+  | { type: "exportWav"; id: number; text: string; seconds: number }
+  | { type: "rec"; id: number; on: boolean }
+  | { type: "sink"; id: number; sinkId: string }
+  | { type: "cps"; id: number; cps: number };
 
 /** One snapshot of the engine, sent once per animation frame. */
 export interface Telemetry {
@@ -154,6 +159,7 @@ export interface Telemetry {
   dspLoad?: number;
   dspPeakLoad?: number;
   dspMemBytes?: number;
+  outLatencyMs?: number;
 }
 
 export type Reason = "hang" | "trap" | "death";
@@ -207,6 +213,7 @@ export type FromFrame =
     }
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean }
   | { type: "frameReady" }
   | { type: "generation"; generation: number; frame: number }

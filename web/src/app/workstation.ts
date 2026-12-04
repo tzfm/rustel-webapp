@@ -41,6 +41,7 @@ import {
   removeTab,
   sceneTab,
 } from "./layout/tree.ts";
+import type { FormatMode } from "./share.ts";
 
 export type { LayoutPresetId, PanelTabId };
 
@@ -108,11 +109,86 @@ export interface WorkstationHost {
   onOpenVizMode(): void;
   onOpenSettings(): void;
   onAction?(id: string): void;
-  getWordWrap?(): boolean;
   getAutoEval?(): boolean;
+  getFormatMode?(): FormatMode;
+  onSetFormatMode?(mode: FormatMode): void;
+  getLaneControls?(): boolean;
+  onLaneControl?(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
+  onLaneChanged?(): void;
+  modalHost?: HTMLElement;
+  dropBanner?: HTMLElement;
+  onCloseModal?(): void;
+  onCloseMenu?(): void;
+  onEscapeZen?(): boolean;
+  onDropFiles?(files: FileList): void;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
   mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
   getVisualsTabLabel?(tabId: string): string;
+}
+
+export interface ScoreLaneInfo {
+  index: number;
+  label: string;
+  line: number;
+  codeMuted: boolean;
+}
+
+const LANE_LABEL_RE = /^[ \t]*([_$][\w$]*|d[1-9])[ \t]*:(?!:)/;
+
+/** Parses top-level labeled score lanes (`$:`, `$name:`, `_$name:`, `d1:`) matching rustel-transpiler numbering. */
+export function parseScoreLanes(src: string): ScoreLaneInfo[] {
+  const out: ScoreLaneInfo[] = [];
+  const lines = src.split("\n");
+  let inBlock = false;
+  let inTpl = false;
+  let depth = 0;
+  let idx = 0;
+  let anon = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!inBlock && !inTpl && depth === 0) {
+      const m = LANE_LABEL_RE.exec(line);
+      if (m !== null) {
+        const raw = m[1];
+        const codeMuted = raw.startsWith("_") || raw.endsWith("_");
+        let label = raw;
+        if (raw === "$") label = `$${++anon}`;
+        else if (raw.startsWith("_$")) label = raw.slice(2) || `$${++anon}`;
+        else if (raw.startsWith("$")) label = raw.slice(1) || `$${++anon}`;
+        out.push({ index: idx++, label, line: i + 1, codeMuted });
+      }
+    }
+    let inStr = 0;
+    for (let j = 0; j < line.length; j += 1) {
+      const c = line.charCodeAt(j);
+      if (inBlock) {
+        if (c === 42 && line.charCodeAt(j + 1) === 47) {
+          inBlock = false;
+          j += 1;
+        }
+        continue;
+      }
+      if (inTpl) {
+        if (c === 92) j += 1;
+        else if (c === 96) inTpl = false;
+        continue;
+      }
+      if (inStr !== 0) {
+        if (c === 92) j += 1;
+        else if (c === inStr) inStr = 0;
+        continue;
+      }
+      if (c === 47 && line.charCodeAt(j + 1) === 47) break;
+      if (c === 47 && line.charCodeAt(j + 1) === 42) {
+        inBlock = true;
+        j += 1;
+      } else if (c === 34 || c === 39) inStr = c;
+      else if (c === 96) inTpl = true;
+      else if (c === 123 || c === 40 || c === 91) depth += 1;
+      else if ((c === 125 || c === 41 || c === 93) && depth > 0) depth -= 1;
+    }
+  }
+  return out;
 }
 
 export class Workstation {
@@ -130,7 +206,16 @@ export class Workstation {
   private mobilePlayBtn: HTMLButtonElement | null = null;
   private mobileStopBtn: HTMLButtonElement | null = null;
   private mobileAutoBtn: HTMLButtonElement | null = null;
-  private mobileWrapBtn: HTMLButtonElement | null = null;
+  private mobileFmtBtn: HTMLButtonElement | null = null;
+  private formatMode: FormatMode = "manual";
+  private laneBarEl: HTMLDivElement | null = null;
+  private laneControlsOn = false;
+  private laneSig = "";
+  private laneList: ScoreLaneInfo[] = [];
+  private readonly mutedLanes = new Set<number>();
+  private soloLane = -1;
+  private readonly laneDots = new Map<number, HTMLSpanElement>();
+  private readonly laneTimers = new Map<number, ReturnType<typeof setTimeout>>();
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
@@ -165,6 +250,9 @@ export class Workstation {
     this.wireActivityRail();
     this.wirePresetBar();
     this.mountMobileBar();
+    this.mountLaneBar();
+    this.wireGlobalKeys();
+    this.wireFileDrop();
 
     // Restore persisted side & bottom docks on boot (before first paint).
     const tasks: Promise<void>[] = [];
@@ -698,23 +786,186 @@ export class Workstation {
     this.mobileAutoBtn.setAttribute("aria-pressed", String(on));
   }
 
-  syncWordWrap(on: boolean): void {
-    if (this.mobileWrapBtn === null) return;
-    this.mobileWrapBtn.classList.toggle("is-on", on);
-    this.mobileWrapBtn.setAttribute("aria-pressed", String(on));
+  syncFormatMode(mode: FormatMode): void {
+    this.formatMode = mode;
+    const btn = this.mobileFmtBtn;
+    if (btn === null) return;
+    btn.dataset.fmt = mode;
+    btn.classList.toggle("is-off", mode === "off");
+    btn.classList.toggle("is-manual", mode === "manual");
+    btn.classList.toggle("is-always", mode === "always");
+    btn.setAttribute(
+      "aria-pressed",
+      mode === "always" ? "true" : mode === "manual" ? "mixed" : "false",
+    );
+    btn.title =
+      mode === "always"
+        ? "Auto-format on eval (tap to turn off · hold to cycle)"
+        : mode === "off"
+          ? "Format off (tap to enable manual format · hold to cycle)"
+          : "Manual format (tap to format · tap when clean for always · hold to cycle)";
   }
 
-  formatActive(): void {
+  formatActive(silent = false): boolean {
     const ed = this.host.getEditor?.();
-    if (!ed) return;
+    if (!ed) return false;
     const prev = ed.text();
     const next = formatScore(prev);
     if (next === prev) {
-      this.host.onToast?.("Already formatted");
-      return;
+      if (!silent) this.host.onToast?.("Already formatted");
+      return false;
     }
     ed.replaceSlice(0, prev.length, next);
-    this.host.onToast?.("Formatted score");
+    if (!silent) this.host.onToast?.("Formatted score");
+    return true;
+  }
+
+  syncLaneControls(on: boolean): void {
+    this.laneControlsOn = on;
+    this.renderLaneBar(true);
+  }
+
+  syncLanes(text: string): void {
+    const next = parseScoreLanes(text);
+    const sig = next.map((l) => `${l.index}:${l.label}:${l.line}:${l.codeMuted ? 1 : 0}`).join("|");
+    if (sig === this.laneSig) return;
+    this.laneSig = sig;
+    this.laneList = next;
+    this.renderLaneBar(true);
+  }
+
+  getLaneState(): {
+    lanes: readonly ScoreLaneInfo[];
+    muted: ReadonlySet<number>;
+    solo: number;
+  } {
+    return { lanes: this.laneList, muted: this.mutedLanes, solo: this.soloLane };
+  }
+
+  toggleLaneMute(lane: number): void {
+    const muted = !this.mutedLanes.has(lane);
+    if (muted) this.mutedLanes.add(lane);
+    else this.mutedLanes.delete(lane);
+    this.host.onLaneControl?.("mute", lane, muted ? 1 : 0);
+    this.renderLaneBar(true);
+    this.host.onLaneChanged?.();
+  }
+
+  toggleLaneSolo(lane: number): void {
+    this.soloLane = this.soloLane === lane ? -1 : lane;
+    this.host.onLaneControl?.("solo", this.soloLane);
+    this.renderLaneBar(true);
+    this.host.onLaneChanged?.();
+  }
+
+  clearLaneControls(notify = true): void {
+    const had = this.mutedLanes.size > 0 || this.soloLane >= 0;
+    this.mutedLanes.clear();
+    this.soloLane = -1;
+    if (notify && had) this.host.onLaneControl?.("clear");
+    if (had) {
+      this.renderLaneBar(true);
+      this.host.onLaneChanged?.();
+    }
+  }
+
+  pulseLane(lane: number): void {
+    const dot = this.laneDots.get(lane);
+    if (!dot) return;
+    dot.classList.add("is-hit");
+    clearTimeout(this.laneTimers.get(lane));
+    this.laneTimers.set(
+      lane,
+      setTimeout(() => {
+        dot.classList.remove("is-hit");
+        this.laneTimers.delete(lane);
+      }, 110),
+    );
+  }
+
+  private mountLaneBar(): void {
+    if (typeof document === "undefined") return;
+    const host = this.host.stageWrap;
+    if (document.getElementById("lane-bar") !== null) return;
+    const bar = document.createElement("div");
+    bar.id = "lane-bar";
+    bar.className = "lane-bar";
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", "Lane solo and mute controls");
+    bar.hidden = true;
+    const editorEl = document.getElementById("editor");
+    if (editorEl && editorEl.parentNode === host) host.insertBefore(bar, editorEl);
+    else host.append(bar);
+    this.laneBarEl = bar;
+    this.laneControlsOn = this.host.getLaneControls?.() ?? false;
+    const ed = this.host.getEditor?.();
+    if (ed) this.syncLanes(ed.text());
+  }
+
+  private renderLaneBar(force = false): void {
+    const bar = this.laneBarEl;
+    if (bar === null) return;
+    const activeLanes = this.laneList.filter((l) => !l.codeMuted);
+    const show = this.laneControlsOn && activeLanes.length > 0;
+    bar.hidden = !show;
+    if (!show || !force) return;
+    for (const t of this.laneTimers.values()) clearTimeout(t);
+    this.laneTimers.clear();
+    this.laneDots.clear();
+    const frag = document.createDocumentFragment();
+    for (const lane of activeLanes) {
+      const muted = this.mutedLanes.has(lane.index);
+      const solo = this.soloLane === lane.index;
+      const dimmed = this.soloLane >= 0 && !solo;
+      const pill = document.createElement("div");
+      pill.className = `lane-pill${muted ? " is-muted" : ""}${solo ? " is-solo" : ""}${dimmed ? " is-dim" : ""}`;
+      pill.dataset.lane = String(lane.index);
+
+      const dot = document.createElement("span");
+      dot.className = "lane-dot";
+      dot.setAttribute("aria-hidden", "true");
+      this.laneDots.set(lane.index, dot);
+
+      const nameBtn = document.createElement("button");
+      nameBtn.type = "button";
+      nameBtn.className = "lane-name";
+      nameBtn.textContent = lane.label;
+      nameBtn.title = `Jump to line ${lane.line}`;
+      nameBtn.addEventListener("click", () => {
+        this.host.getEditor?.()?.jumpToLine(lane.line, 1);
+      });
+
+      const mBtn = document.createElement("button");
+      mBtn.type = "button";
+      mBtn.className = `lane-btn lane-m${muted ? " is-on" : ""}`;
+      mBtn.textContent = "M";
+      mBtn.dataset.laneAct = "mute";
+      mBtn.setAttribute("aria-pressed", String(muted));
+      mBtn.setAttribute("aria-label", `Mute lane ${lane.label}`);
+      mBtn.addEventListener("click", () => this.toggleLaneMute(lane.index));
+
+      const sBtn = document.createElement("button");
+      sBtn.type = "button";
+      sBtn.className = `lane-btn lane-s${solo ? " is-on" : ""}`;
+      sBtn.textContent = "S";
+      sBtn.dataset.laneAct = "solo";
+      sBtn.setAttribute("aria-pressed", String(solo));
+      sBtn.setAttribute("aria-label", `Solo lane ${lane.label}`);
+      sBtn.addEventListener("click", () => this.toggleLaneSolo(lane.index));
+
+      pill.append(dot, nameBtn, mBtn, sBtn);
+      frag.append(pill);
+    }
+    if (this.mutedLanes.size > 0 || this.soloLane >= 0) {
+      const clr = document.createElement("button");
+      clr.type = "button";
+      clr.className = "lane-clr";
+      clr.textContent = "clear";
+      clr.setAttribute("aria-label", "Clear all lane mute and solo");
+      clr.addEventListener("click", () => this.clearLaneControls(true));
+      frag.append(clr);
+    }
+    bar.replaceChildren(frag);
   }
 
   private mountMobileBar(): void {
@@ -802,20 +1053,60 @@ export class Workstation {
     this.mobileAutoBtn = autoBtn;
     this.syncAutoEval(this.host.getAutoEval?.() ?? true);
 
-    const wrapBtn = mkBtn("wrap", "wrap", "mb-btn", "Toggle word wrap", () => {
-      this.host.onAction?.("view:wordwrap");
+    const cycleFmt = (next: FormatMode, msg: string) => {
+      this.syncFormatMode(next);
+      this.host.onSetFormatMode?.(next);
+      this.host.onToast?.(msg);
+    };
+    let fmtHoldTimer: ReturnType<typeof setTimeout> | undefined;
+    let fmtHeld = false;
+    const fmtBtn = mkBtn("fmt", "fmt", "mb-btn mb-fmt", "Format score mode", () => {
+      if (fmtHeld) {
+        fmtHeld = false;
+        return;
+      }
+      if (this.formatMode === "off") {
+        cycleFmt("manual", "Format: manual (tap to format)");
+      } else if (this.formatMode === "manual") {
+        if (!this.formatActive(false)) {
+          cycleFmt("always", "Format: always on eval");
+        }
+      } else {
+        cycleFmt("off", "Format: off");
+      }
       keepKbdFocus();
     });
-    this.mobileWrapBtn = wrapBtn;
-    this.syncWordWrap(this.host.getWordWrap?.() ?? false);
+    fmtBtn.addEventListener(
+      "pointerdown",
+      () => {
+        fmtHeld = false;
+        clearTimeout(fmtHoldTimer);
+        fmtHoldTimer = setTimeout(() => {
+          fmtHeld = true;
+          const next: FormatMode =
+            this.formatMode === "off" ? "manual" : this.formatMode === "manual" ? "always" : "off";
+          cycleFmt(
+            next,
+            next === "always"
+              ? "Format: always on eval"
+              : next === "manual"
+                ? "Format: manual"
+                : "Format: off",
+          );
+        }, 420);
+      },
+      { passive: true },
+    );
+    const cancelFmtHold = () => clearTimeout(fmtHoldTimer);
+    fmtBtn.addEventListener("pointerup", cancelFmtHold, { passive: true });
+    fmtBtn.addEventListener("pointercancel", cancelFmtHold, { passive: true });
+    fmtBtn.addEventListener("pointerleave", cancelFmtHold, { passive: true });
+    this.mobileFmtBtn = fmtBtn;
+    this.syncFormatMode(this.host.getFormatMode?.() ?? "manual");
 
     strip.append(
       autoBtn,
-      wrapBtn,
-      mkBtn("fmt", "fmt", "mb-btn", "Autoformat score chains", () => {
-        this.formatActive();
-        keepKbdFocus();
-      }),
+      fmtBtn,
       mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
         const ed = this.host.getEditor?.();
         if (!ed) return;
@@ -995,6 +1286,153 @@ export class Workstation {
       document.addEventListener("focusout", () => setTimeout(syncVp, 0));
       syncVp();
     }
+  }
+
+  private wireGlobalKeys(): void {
+    const chords = new Map<string, string>();
+    for (const [act, keys] of Object.entries({
+      "help:keys": "F1",
+      "viz:toggle": "S+F1",
+      "viz:tab": "S+F2",
+      "scene:rename": "F2",
+      "scene:duplicate": "F3",
+      "scene:new": "M+n A+n",
+      "scene:close": "M+w A+w",
+      "scene:prev": "F6 M+[ A+[",
+      "scene:next": "F7 M+] A+]",
+      "scene:rewind": "MS+u S+F7",
+      "edit:jump-error": "S+F3 F8",
+      "edit:comment": "M+/ M+7",
+      "edit:format": "AS+f",
+      "edit:find": "M+f MS+f MS+y",
+      "transport:play": "M+Enter A+Enter M+s",
+      "transport:rewind": "MS+Enter AS+Enter MS+s S+F5",
+      "transport:stop": "M+. A+. M+g",
+      "transport:rec-take": "MS+r",
+      "transport:rec-sample": "M+h",
+      "transport:export-wav": "MS+x S+F12",
+      "master:up": "MS+ArrowUp M+F12",
+      "master:down": "MS+ArrowDown M+F11",
+      "panel:mixer": "F4 A+m",
+      "panel:log": "F9 A+l",
+      "panel:midi": "M+p",
+      "panel:problems": "A+e",
+      "panel:toggle": "M+j",
+      "side:docs": "M+d A+d",
+      "side:knobs": "MS+k A+k",
+      "side:outline": "A+o",
+      "side:reference": "A+r",
+      "side:toggle": "M+b",
+      "pane:split": "M+e M+\\",
+      "pane:hop": "F10",
+      "view:zen": "F11 M+k",
+      "view:piano": "A+p",
+      "file:import-score": "M+o",
+      "file:import-set": "MS+o",
+      "file:share": "A+s",
+      "file:share-md": "AS+s",
+      "opt:settings": "M+,",
+    })) {
+      for (const ch of keys.split(" ")) chords.set(ch, act);
+    }
+    const codeKeys: Record<string, string> = {
+      BracketLeft: "[",
+      BracketRight: "]",
+      Period: ".",
+      Comma: ",",
+      Slash: "/",
+      Backslash: "\\",
+    };
+    const normKey = (e: KeyboardEvent): string => {
+      if (e.key.length > 1 && e.key !== "Dead") return e.key;
+      const low = e.key.toLowerCase();
+      if (/^[a-z0-9[\].,/\\]$/.test(low)) return low;
+      const c = e.code;
+      if (c.startsWith("Key")) return c[3].toLowerCase();
+      if (c.startsWith("Digit")) return c[5];
+      return codeKeys[c] ?? low;
+    };
+    window.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented || !this.host.getEditor?.()) return;
+      const { key, shiftKey, altKey } = event;
+      const mod = event.ctrlKey || event.metaKey;
+      if (this.host.modalHost && !this.host.modalHost.hidden) {
+        if (key === "Escape") {
+          event.preventDefault();
+          this.host.onCloseModal?.();
+        }
+        return;
+      }
+      if (key === "Escape" && this.host.onEscapeZen?.()) {
+        event.preventDefault();
+        return;
+      }
+      const k = normKey(event);
+      if (mod && !altKey && (k === "z" || (k === "y" && !shiftKey))) {
+        const t = event.composedPath()[0];
+        const inText =
+          t instanceof HTMLTextAreaElement ||
+          (t instanceof HTMLInputElement && !/^(range|button|checkbox)$/.test(t.type)) ||
+          (t instanceof HTMLElement && t.isContentEditable);
+        if (!inText) {
+          event.preventDefault();
+          const ed = this.host.getEditor?.();
+          if (k === "y" || shiftKey) ed?.redo();
+          else ed?.undo();
+          return;
+        }
+      }
+      const scenes = this.host.getScenes();
+      if (altKey && !mod && !shiftKey && k >= "1" && k <= "9" && scenes[Number(k) - 1]) {
+        event.preventDefault();
+        this.host.onCloseMenu?.();
+        this.host.onActivateScene(scenes[Number(k) - 1].id);
+        return;
+      }
+      const mods = `${mod ? "M" : ""}${altKey ? "A" : ""}${shiftKey ? "S" : ""}`;
+      const action = chords.get(mods ? `${mods}+${k}` : k);
+      if (action !== undefined) {
+        event.preventDefault();
+        if (altKey) this.host.onCloseMenu?.();
+        this.host.onAction?.(action);
+      }
+    });
+  }
+
+  private wireFileDrop(): void {
+    const banner = this.host.dropBanner;
+    if (!banner) return;
+    const isExt = (e: DragEvent): boolean => {
+      const t = e.dataTransfer?.types;
+      return Boolean(
+        t?.includes("Files") &&
+          !t.includes("application/x-rustel-tab") &&
+          !t.includes("application/x-rustel-insert"),
+      );
+    };
+    let depth = 0;
+    const reset = () => {
+      depth = 0;
+      banner.hidden = true;
+    };
+    for (const ev of ["dragenter", "dragover", "dragleave", "drop"] as const) {
+      window.addEventListener(ev, (e) => {
+        if (!isExt(e)) return;
+        if (ev !== "dragleave") e.preventDefault();
+        if (ev === "dragenter") {
+          depth += 1;
+          banner.hidden = false;
+        } else if (ev === "dragleave") {
+          depth = Math.max(0, depth - 1);
+          if (depth === 0) banner.hidden = true;
+        } else if (ev === "drop") {
+          reset();
+          if (e.dataTransfer?.files?.length) this.host.onDropFiles?.(e.dataTransfer.files);
+        }
+      });
+    }
+    window.addEventListener("dragend", reset);
+    window.addEventListener("blur", reset);
   }
 }
 

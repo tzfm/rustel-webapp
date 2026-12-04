@@ -78,21 +78,23 @@ export type ToWorklet =
   | { type: "canonical"; bytes: Uint8Array }
   | { type: "allocations" }
   | {
-      type: "sample-begin";
+      type: "sb";
       id: number;
       sampleRate: number;
       channels: number;
       totalSamples: number;
     }
-  | { type: "sample-chunk"; id: number; offset: number; data: Float32Array }
-  | { type: "sample-commit"; id: number }
-  | { type: "sample-clear"; id: number }
-  | { type: "samples-clear-all" };
+  | { type: "sc"; id: number; offset: number; data: Float32Array }
+  | { type: "sk"; id: number }
+  | { type: "sx"; id: number }
+  | { type: "sa" }
+  | { type: "rec"; on: boolean };
 
 export type FromWorklet =
   | { type: "canonical"; ok: boolean }
   | { type: "allocations"; count: number }
-  | { type: "sample-committed"; id: number; ok: boolean };
+  | { type: "sm"; id: number; ok: boolean }
+  | { type: "rec"; pcm: Float32Array };
 
 export interface WorkletOptions {
   module: WebAssembly.Module;
@@ -214,6 +216,8 @@ function createRenderer(
   let stagingPtr = 0;
   let stagingId = 0;
   let stagingLen = 0;
+  let recBuf: Float32Array | null = null;
+  let recAt = 0;
 
   const reply = (message: FromWorklet): void => {
     port.postMessage(message);
@@ -233,7 +237,7 @@ function createRenderer(
       case "allocations":
         reply({ type: "allocations", count: dsp.dsp_allocations() });
         break;
-      case "sample-begin": {
+      case "sb": {
         const ptr = dsp.dsp_sample_begin(
           message.id,
           message.sampleRate,
@@ -246,7 +250,7 @@ function createRenderer(
         stagingLen = ptr !== 0 ? message.totalSamples : 0;
         break;
       }
-      case "sample-chunk": {
+      case "sc": {
         if (stagingPtr === 0 || stagingId !== message.id) break;
         const end = message.offset + message.data.length;
         if (message.offset >= 0 && end <= stagingLen) {
@@ -254,7 +258,7 @@ function createRenderer(
         }
         break;
       }
-      case "sample-commit": {
+      case "sk": {
         let ok = false;
         if (stagingId === message.id) {
           ok = dsp.dsp_sample_commit(message.id) >= 0;
@@ -262,18 +266,30 @@ function createRenderer(
           cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
           stagingPtr = stagingId = stagingLen = 0;
         }
-        reply({ type: "sample-committed", id: message.id, ok });
+        reply({ type: "sm", id: message.id, ok });
         break;
       }
-      case "sample-clear":
+      case "sx":
         dsp.dsp_sample_clear(message.id);
         ensureViews();
         cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
         break;
-      case "samples-clear-all":
+      case "sa":
         for (let id = 1; id < 2048; id += 1) dsp.dsp_sample_clear(id);
         ensureViews();
         cachedSampleBytes = 0;
+        break;
+      case "rec":
+        if (message.on) {
+          recBuf = new Float32Array(8192);
+          recAt = 0;
+        } else if (recBuf !== null) {
+          if (recAt > 0) {
+            const tail = recBuf.slice(0, recAt);
+            port.postMessage({ type: "rec", pcm: tail } satisfies FromWorklet, [tail.buffer]);
+          }
+          recBuf = null;
+        }
         break;
     }
   };
@@ -457,6 +473,15 @@ function createRenderer(
       // Native bulk memcpy of planar output computed inside dsp_render (zero JS sample loop!).
       outputs[0][0].set(vOutL);
       outputs[0][1].set(vOutR);
+    }
+    if (recBuf !== null) {
+      if (!idleStopped) recBuf.set(vMix, recAt);
+      recAt += 256;
+      if (recAt >= 8192) {
+        port.postMessage({ type: "rec", pcm: recBuf } satisfies FromWorklet, [recBuf.buffer]);
+        recBuf = new Float32Array(8192);
+        recAt = 0;
+      }
     }
 
     const peakL = vMeters[0];

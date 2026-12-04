@@ -27,6 +27,7 @@ export type ThemeId =
 export type SpectrumStyle = "spectrogram" | "bars";
 export type LimiterCharacter = "clean" | "punch" | "warm" | "hard";
 export type EvalAnim = "flash" | "sweep" | "pulse" | "bar" | "off";
+export type FormatMode = "off" | "manual" | "always";
 
 export interface UserPrefs {
   theme: ThemeId;
@@ -58,6 +59,8 @@ export interface UserPrefs {
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
   evalAnim: EvalAnim;
+  formatMode: FormatMode;
+  laneControls: boolean;
 }
 
 export interface SceneItem {
@@ -105,6 +108,8 @@ const DEFAULT_PREFS: UserPrefs = {
   highlights: true,
   highlightFadeMs: 90,
   evalAnim: "flash",
+  formatMode: "manual",
+  laneControls: false,
 };
 
 // ── Score Metadata & Scene Name Sync (matches rustel-studio/src/metadata.rs + scenes.rs) ──
@@ -292,20 +297,28 @@ export function loadPrefs(): UserPrefs {
   try {
     const raw = localStorage.getItem(STORAGE_PREFS);
     const parsed = raw
-      ? (JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean; mobV2?: boolean })
+      ? (JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean; mobV3?: boolean })
       : null;
     const prefs = { ...DEFAULT_PREFS, ...parsed };
-    if (mob && !parsed?.mobV2) {
-      prefs.wordWrap = prefs.minimap = prefs.vizBackdrop = false;
-      prefs.autoEvaluate = true;
+    if (mob && !parsed?.mobV3) {
+      prefs.minimap = prefs.vizBackdrop = false;
+      prefs.wordWrap = prefs.autoEvaluate = prefs.laneControls = true;
     }
     if (!parsed) return prefs;
     if (parsed.evalAnim === undefined && parsed.evalFlash === false) prefs.evalAnim = "off";
     if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
       prefs.evalAnim = "flash";
     }
-    for (const k of ["autoSave", "autoEvaluate", "syncNameFromTitle", "showMetrics"] as const) {
-      if (typeof prefs[k] !== "boolean") prefs[k] = DEFAULT_PREFS[k];
+    if (!["off", "manual", "always"].includes(prefs.formatMode)) prefs.formatMode = "manual";
+    for (const k of [
+      "autoSave",
+      "autoEvaluate",
+      "syncNameFromTitle",
+      "showMetrics",
+      "laneControls",
+    ] as const) {
+      if (typeof prefs[k] !== "boolean")
+        prefs[k] = mob && k === "laneControls" ? true : DEFAULT_PREFS[k];
     }
     if (![250, 500, 1000, 2000].includes(prefs.typingPauseMs)) {
       prefs.typingPauseMs = DEFAULT_PREFS.typingPauseMs;
@@ -316,13 +329,13 @@ export function loadPrefs(): UserPrefs {
     prefs.limiterCeilingDb = clampNum(prefs.limiterCeilingDb, -24, 0, -1);
     return prefs;
   } catch {
-    return mob ? { ...DEFAULT_PREFS, wordWrap: false } : { ...DEFAULT_PREFS };
+    return mob ? { ...DEFAULT_PREFS, laneControls: true } : { ...DEFAULT_PREFS };
   }
 }
 
 export function savePrefs(prefs: UserPrefs): void {
   try {
-    localStorage.setItem(STORAGE_PREFS, JSON.stringify({ ...prefs, mobV2: true }));
+    localStorage.setItem(STORAGE_PREFS, JSON.stringify({ ...prefs, mobV3: true }));
   } catch {
     // Ignore storage errors.
   }

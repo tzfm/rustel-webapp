@@ -172,6 +172,7 @@ let evalSeq = 0;
 let statusSeq = 0;
 let lastEvalText = "";
 let cancelHashSyncFn: (() => void) | null = null;
+const recChunkSink: { fn: ((pcm: Float32Array, sr: number) => void) | null } = { fn: null };
 const secondaryEditors = new Map<number, Editor>();
 let pianoChordSnippet: string | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -292,7 +293,6 @@ function syncChromeVisibility(): void {
   footerEl.hidden = !prefs.showFooter;
   scopeCanvas.hidden = !prefs.showScope;
   hudStats.hidden = !prefs.showMetrics;
-  audioChip.hidden = !prefs.showMetrics;
   appRoot.classList.toggle("is-zen", zenMode.get());
 }
 
@@ -425,6 +425,7 @@ let visualsInstance: VisualEngine | null = null;
 let inlineVizInstance: InlineVizManager | null = null;
 let stageHydra: HydraEngine | null = null;
 let stageHydraCanvas: HTMLCanvasElement | null = null;
+let activeWebcamVideo: HTMLVideoElement | null = null;
 let pendingWidgets: { widgets: WidgetInfo[]; text: string } | null = null;
 let midiInstance: MidiBridge | null = null;
 let menuBarInstance: StudioMenuBar | null = null;
@@ -442,6 +443,7 @@ function ensureStageHydra(): void {
   void import("./hydra.ts").then(({ HydraEngine: Cls }) => {
     stageHydra = new Cls(cv);
     stageHydra.syncScore(editor?.text() ?? "");
+    stageHydra.setWebcamVideo(activeWebcamVideo);
   });
 }
 
@@ -557,6 +559,7 @@ function buildMenuState(): MenuState {
     bottomPanel: toolsInstance?.getBottomPanel() ?? "closed",
     visualsOpen: workstationInstance?.hasVisualsPane() ?? false,
     pianoMode: toolsInstance?.isPianoMode() ?? false,
+    recMode: toolsInstance?.getRecMode() ?? "idle",
     zen: zenMode.get(),
     masterMuted: masterDock.isMuted(),
     sceneCount: set.scenes.length,
@@ -663,6 +666,14 @@ function ensureTools(): Promise<StudioTools> {
         },
         onCcInput(channel, cc, value) {
           sendFireAndForget((id) => ({ type: "midiCc", id, channel, cc, value }));
+        },
+        onClockCps(cps) {
+          currentCps.set(cps);
+          sendFireAndForget((id) => ({ type: "cps", id, cps }));
+        },
+        onClockTransport(action) {
+          if (action === "start" && phase.get() !== "playing") sendScore(true);
+          else if (action === "stop" && phase.get() === "playing") void stopScore();
         },
       });
 
@@ -802,6 +813,27 @@ function ensureTools(): Promise<StudioTools> {
             midiInstance?.panic();
             appendLog("Sent MIDI All Notes Off.");
           },
+          getMidiBridge: () => midiInstance,
+          isPlaying: () => phase.get() === "playing",
+          sendFrame: sendFireAndForget,
+          uploadSample: uploadSampleToEngine,
+          setRecChunkSink(fn) {
+            recChunkSink.fn = fn;
+          },
+          onToast: showToast,
+          onLog: appendLog,
+          onSetWebcamVideo(video) {
+            activeWebcamVideo = video;
+            stageHydra?.setWebcamVideo(video);
+          },
+          getLaneState: () =>
+            workstationInstance?.getLaneState() ?? {
+              lanes: [],
+              muted: new Set<number>(),
+              solo: -1,
+            },
+          onToggleLaneMute: (lane) => workstationInstance?.toggleLaneMute(lane),
+          onToggleLaneSolo: (lane) => workstationInstance?.toggleLaneSolo(lane),
           onExportWav(seconds, filename) {
             void exportWav(seconds, filename);
           },
@@ -944,8 +976,24 @@ async function initWorkstation(): Promise<void> {
     },
     onOpenSettings: () => void openSheet("settings"),
     onAction: handleAction,
-    getWordWrap: () => prefs.wordWrap,
     getAutoEval: () => prefs.autoEvaluate,
+    getFormatMode: () => prefs.formatMode,
+    onSetFormatMode: (formatMode) => updatePrefs({ formatMode }),
+    getLaneControls: () => prefs.laneControls,
+    onLaneControl: (action, lane, value) =>
+      sendFireAndForget((id) => ({ type: "lane", id, action, lane, value })),
+    onLaneChanged: () => toolsInstance?.onLanesUpdated(),
+    modalHost,
+    dropBanner,
+    onCloseModal: () => toolsInstance?.closeSheet(),
+    onCloseMenu: () => menuBarInstance?.close(),
+    onEscapeZen() {
+      if (!zenMode.get()) return false;
+      if (toolsInstance?.closeZenOverlay()) workstationInstance?.syncDockSplitters();
+      else setZen(false);
+      return true;
+    },
+    onDropFiles: (files) => void ingestFiles(files),
     mountSecondaryScene(sceneId, container) {
       const scene = set.scenes.find((s) => s.id === sceneId);
       const wrap = document.createElement("div");
@@ -1066,6 +1114,7 @@ function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
   editor?.setMiniLocations(sceneMiniLocations.get(scene.id) ?? null);
   if (!keepHighlights) editor?.setHighlights([]);
   syncEditorWidgets(keepHighlights);
+  workstationInstance?.syncLanes(scene.text);
   scheduleLint(0);
 }
 
@@ -1292,6 +1341,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       if (t !== null) midiInstance?.scheduleTraces(data.events, t.frame, t.sampleRate);
       for (const ev of data.events) {
         if (ev.log !== undefined) appendLog(ev.log, ev.log.includes("[query error]"));
+        if (ev.ln !== undefined && prefs.laneControls && !document.hidden) {
+          workstationInstance?.pulseLane(ev.ln);
+        }
       }
       break;
     }
@@ -1310,6 +1362,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
     case "scalesStatus":
       if (data.loaded) appendLog(`Loaded ${data.count ?? 0} Tune.js microtonal scales.`);
       else if (data.error) appendLog(`Scale table error: ${data.error}`, true);
+      break;
+    case "recChunk":
+      recChunkSink.fn?.(data.pcm, data.sampleRate);
       break;
     case "recovered":
       if (!data.kept) {
@@ -1470,6 +1525,13 @@ async function runScore(
   lastEvalText = text;
   cur.savedText = text;
   syncSceneNameFromTitle(cur);
+  if (flash && prefs.formatMode === "always" && editorForScene(cur.id)?.text() === text) {
+    if (workstationInstance?.formatActive(true)) {
+      const fmtText = editorForScene(cur.id)?.text() ?? text;
+      lastEvalText = cur.text = cur.savedText = fmtText;
+      clearAutoEval();
+    }
+  }
   setDirty = !saveStoredSet(set);
   workstationInstance?.syncPrimary();
   if (type === "play") {
@@ -1612,6 +1674,21 @@ async function copyShareLink(asMarkdown = false): Promise<void> {
   showToast(msg);
 }
 
+async function uploadSampleToEngine(
+  sound: string,
+  variant: number,
+  name: string,
+  bytes: ArrayBuffer,
+): Promise<void> {
+  try {
+    await ask((id) => ({ type: "uploadSample", id, sound, variant, name, bytes }), [bytes]);
+  } catch (error) {
+    throw new Error(`Sample upload failed: ${describe(error as Refusal)}`);
+  }
+  if (!localSounds.includes(sound)) localSounds.push(sound);
+  toolsInstance?.onSoundsUpdated();
+}
+
 async function ingestFiles(files: FileList): Promise<void> {
   const { ingestFilesIntoStudio } = await loadToolsMod();
   await ingestFilesIntoStudio(files, {
@@ -1632,15 +1709,7 @@ async function ingestFiles(files: FileList): Promise<void> {
       renderSceneTabs(true);
       showToast(`Loaded set "${set.setName}"`);
     },
-    async onUploadSample(sound, variant, name, bytes) {
-      try {
-        await ask((id) => ({ type: "uploadSample", id, sound, variant, name, bytes }), [bytes]);
-      } catch (error) {
-        throw new Error(`Sample upload failed: ${describe(error as Refusal)}`);
-      }
-      if (!localSounds.includes(sound)) localSounds.push(sound);
-      toolsInstance?.onSoundsUpdated();
-    },
+    onUploadSample: uploadSampleToEngine,
     onLog: appendLog,
     onToast: showToast,
     onError: (msg) => errorText.set(msg),
@@ -1676,8 +1745,9 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   }
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
   if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) eachEditor(applyEditorPrefs);
-  if (patch.wordWrap !== undefined) workstationInstance?.syncWordWrap(prefs.wordWrap);
   if (patch.autoEvaluate !== undefined) workstationInstance?.syncAutoEval(prefs.autoEvaluate);
+  if (patch.formatMode !== undefined) workstationInstance?.syncFormatMode(prefs.formatMode);
+  if (patch.laneControls !== undefined) workstationInstance?.syncLaneControls(prefs.laneControls);
   if (patch.vim !== undefined) {
     syncVimBtn(prefs.vim);
     eachEditor((ed) => ed.setVimEnabled(prefs.vim));
@@ -1748,6 +1818,7 @@ const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
   "view:linenumbers": "lineNumbers",
   "view:minimap": "minimap",
   "view:wordwrap": "wordWrap",
+  "view:lanes": "laneControls",
   "opt:autoeval": "autoEvaluate",
   "opt:intellisense": "intellisense",
   "opt:limiter": "limiterOn",
@@ -1812,6 +1883,9 @@ const ACTIONS: Record<string, () => void> = {
   "transport:play": () => sendScore(false),
   "transport:rewind": () => sendScore(true),
   "transport:stop": stopScore,
+  "transport:rec-take": () => void ensureTools().then((t) => t.toggleRecTake()),
+  "transport:rec-sample": () => void ensureTools().then((t) => t.toggleRecSample()),
+  "opt:devices": () => void ensureTools().then((t) => t.openDeviceDock("audio-out")),
   "master:up": () => masterDock.nudgeDb(1),
   "master:down": () => masterDock.nudgeDb(-1),
   "master:reset": () => masterDock.setGain(1.0, true),
@@ -1867,9 +1941,9 @@ for (const [node, fn] of [
   [errorBtn, jumpToError],
   [warnBadge, () => void setBottom("log")],
   [hudStats, () => void setBottom("memory")],
-  [audioChip, () => void setBottom("memory")],
+  [audioChip, () => void ensureTools().then((t) => t.toggleDeviceDock("audio-out"))],
   [hudScene, () => void openSheet("rename")],
-  [midiChip, () => void setBottom("midi")],
+  [midiChip, () => void ensureTools().then((t) => t.toggleDeviceDock("midi"))],
   [problemsChip, () => void setBottom("problems")],
   [orbitStrip, () => void setBottom("mixer")],
   [sideClose, () => void setSide("closed")],
@@ -1895,150 +1969,6 @@ async function toggleDocs(): Promise<void> {
   await t.toggleDocsAt(ed?.text() ?? "", ed?.caret() ?? 0);
   workstationInstance?.syncDockSplitters();
 }
-
-// Best-effort Rustel Studio chord table (M=Ctrl/Cmd, A=Alt/Option, S=Shift)
-const CHORDS = new Map<string, string>();
-for (const [act, keys] of Object.entries({
-  "help:keys": "F1",
-  "viz:toggle": "S+F1",
-  "viz:tab": "S+F2",
-  "scene:rename": "F2",
-  "scene:duplicate": "F3",
-  "scene:new": "M+n A+n",
-  "scene:close": "M+w A+w",
-  "scene:prev": "F6 M+[ A+[",
-  "scene:next": "F7 M+] A+]",
-  "scene:rewind": "MS+u S+F7",
-  "edit:jump-error": "S+F3 F8",
-  "edit:comment": "M+/ M+7",
-  "edit:format": "AS+f",
-  "edit:find": "M+f MS+f MS+y",
-  "transport:play": "M+Enter A+Enter M+s",
-  "transport:rewind": "MS+Enter AS+Enter MS+s S+F5",
-  "transport:stop": "M+. A+. M+g",
-  "transport:export-wav": "MS+x S+F12",
-  "master:up": "MS+ArrowUp M+F12",
-  "master:down": "MS+ArrowDown M+F11",
-  "panel:mixer": "F4 A+m",
-  "panel:log": "F9 A+l",
-  "panel:midi": "M+p",
-  "panel:problems": "A+e",
-  "panel:toggle": "M+j",
-  "side:docs": "M+d A+d",
-  "side:knobs": "MS+k A+k",
-  "side:outline": "A+o",
-  "side:reference": "A+r",
-  "side:toggle": "M+b",
-  "pane:split": "M+e M+\\",
-  "pane:hop": "F10",
-  "view:zen": "F11 M+k",
-  "view:piano": "A+p",
-  "file:import-score": "M+o",
-  "file:import-set": "MS+o",
-  "file:share": "A+s",
-  "file:share-md": "AS+s",
-  "opt:settings": "M+,",
-})) {
-  for (const ch of keys.split(" ")) CHORDS.set(ch, act);
-}
-
-const CODE_KEYS: Record<string, string> = {
-  BracketLeft: "[",
-  BracketRight: "]",
-  Period: ".",
-  Comma: ",",
-  Slash: "/",
-  Backslash: "\\",
-};
-
-function normKey(e: KeyboardEvent): string {
-  if (e.key.length > 1 && e.key !== "Dead") return e.key;
-  const low = e.key.toLowerCase();
-  if (/^[a-z0-9[\].,/\\]$/.test(low)) return low;
-  const c = e.code;
-  if (c.startsWith("Key")) return c[3].toLowerCase();
-  if (c.startsWith("Digit")) return c[5];
-  return CODE_KEYS[c] ?? low;
-}
-
-window.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || editor === undefined) return;
-  const { key, shiftKey, altKey } = event;
-  const mod = event.ctrlKey || event.metaKey;
-  if (!modalHost.hidden) {
-    if (key === "Escape") {
-      event.preventDefault();
-      toolsInstance?.closeSheet();
-    }
-    return;
-  }
-  if (zenMode.get() && key === "Escape") {
-    event.preventDefault();
-    if (toolsInstance?.closeZenOverlay()) workstationInstance?.syncDockSplitters();
-    else setZen(false);
-    return;
-  }
-  const k = normKey(event);
-  if (mod && !altKey && (k === "z" || (k === "y" && !shiftKey))) {
-    const t = event.composedPath()[0];
-    const inText =
-      t instanceof HTMLTextAreaElement ||
-      (t instanceof HTMLInputElement && !/^(range|button|checkbox)$/.test(t.type)) ||
-      (t instanceof HTMLElement && t.isContentEditable);
-    if (!inText) {
-      event.preventDefault();
-      if (k === "y" || shiftKey) activeEditor()?.redo();
-      else activeEditor()?.undo();
-      return;
-    }
-  }
-  if (altKey && !mod && !shiftKey && k >= "1" && k <= "9" && set.scenes[Number(k) - 1]) {
-    event.preventDefault();
-    menuBarInstance?.close();
-    switchScene(set.scenes[Number(k) - 1].id);
-    return;
-  }
-  const mods = `${mod ? "M" : ""}${altKey ? "A" : ""}${shiftKey ? "S" : ""}`;
-  const action = CHORDS.get(mods ? `${mods}+${k}` : k);
-  if (action !== undefined) {
-    event.preventDefault();
-    if (altKey) menuBarInstance?.close();
-    handleAction(action);
-  }
-});
-
-const isExternalFileDrag = (e: DragEvent): boolean => {
-  const t = e.dataTransfer?.types;
-  return Boolean(
-    t?.includes("Files") &&
-      !t.includes("application/x-rustel-tab") &&
-      !t.includes("application/x-rustel-insert"),
-  );
-};
-
-let dragDepth = 0;
-const resetDrag = () => {
-  dragDepth = 0;
-  dropBanner.hidden = true;
-};
-for (const ev of ["dragenter", "dragover", "dragleave", "drop"] as const) {
-  window.addEventListener(ev, (e) => {
-    if (!isExternalFileDrag(e)) return;
-    if (ev !== "dragleave") e.preventDefault();
-    if (ev === "dragenter") {
-      dragDepth += 1;
-      dropBanner.hidden = false;
-    } else if (ev === "dragleave") {
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) dropBanner.hidden = true;
-    } else if (ev === "drop") {
-      resetDrag();
-      if (e.dataTransfer?.files?.length) void ingestFiles(e.dataTransfer.files);
-    }
-  });
-}
-window.addEventListener("dragend", resetDrag);
-window.addEventListener("blur", resetDrag);
 
 // ── Boot Editor ──────────────────────────────────────────────────────────────
 
@@ -2081,6 +2011,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       const owner = sceneById(primarySceneId) ?? activeScene();
       if (!inlineSlidersInstance?.isRewriting()) set.activeId = owner.id;
       if (setSceneText(owner, text)) renderSceneTabs();
+      workstationInstance?.syncLanes(text);
       toolsInstance?.onEditorChanged();
       scheduleLint();
       scheduleAutoSave();
@@ -2267,8 +2198,10 @@ effect(() => {
 });
 
 effect(() => {
-  lastTempoText = formatTempoText(currentCps.get(), 0);
+  const cps = currentCps.get();
+  lastTempoText = formatTempoText(cps, 0);
   tempoEl.textContent = lastTempoText;
+  toolsInstance?.onTransportChange(phase.get() === "playing", cps);
 });
 
 effect(() => {

@@ -135,15 +135,19 @@ function extractCallArgs(code: string, headRe: RegExp): string | null {
 /** Parses Strudel/Hydra source chains safely without eval into uniform parameters. */
 export function parseHydraFromScore(source: string): {
   hasHydra: boolean;
+  usesCam: boolean;
   state: HydraUniformState;
 } {
   const s = defaultUniforms();
-  if (!source.includes(".out")) return { hasHydra: false, state: s };
+  if (!source.includes(".out") && !source.includes("initCam")) {
+    return { hasHydra: false, usesCam: false, state: s };
+  }
   const code = stripCommentsAndStrings(source);
+  const usesCam = /\binitCam\s*\(/.test(code) || /\bsrc\s*\(\s*s0\s*\)/.test(code);
   const hasHydra =
-    /\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code) &&
+    (usesCam || /\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code)) &&
     /\.out\s*\(/.test(code);
-  if (!hasHydra) return { hasHydra: false, state: s };
+  if (!hasHydra) return { hasHydra: false, usesCam, state: s };
 
   s.preset = 5;
   const nums = (headRe: RegExp): number[] | null => {
@@ -217,7 +221,7 @@ export function parseHydraFromScore(source: string): {
   const sat = nums(/\.saturate\s*\(/);
   if (sat?.[0] !== undefined) s.saturate = Math.max(0, Math.min(4, sat[0]));
 
-  return { hasHydra: true, state: s };
+  return { hasHydra: true, usesCam, state: s };
 }
 
 const VERT_SRC = `#version 300 es
@@ -242,6 +246,8 @@ uniform vec4 u_osc;     // freq, sync, offset, kaleid
 uniform vec4 u_xform;   // rotate, scale, modulate, pixelate
 uniform vec4 u_color;   // r, g, b, invert
 uniform vec4 u_extra;   // noiseScale, voronoiScale, contrast, saturate
+uniform sampler2D u_cam;
+uniform float u_hasCam;
 
 vec2 hash2(vec2 p) {
   p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
@@ -355,13 +361,24 @@ void main() {
     float v = voronoi(q * u_extra.y, t * 0.9);
     q += (n - 0.5) * u_xform.z * (1.0 + lowMid * 1.4);
     float ph = q.x * (u_osc.x + bass * 6.0) - t * u_osc.y * 8.0 + v * u_xform.z * 2.0;
-    col = vec3(
+    vec3 oscCol = vec3(
       0.5 + 0.5 * sin(ph),
       0.5 + 0.5 * sin(ph + u_osc.z * 2.09),
       0.5 + 0.5 * sin(ph + u_osc.z * 4.18)
     );
+    if (u_hasCam > 0.5) {
+      vec2 cuv = clamp(vec2(1.0 - (q.x + 0.5), 1.0 - (q.y + 0.5)), 0.0, 1.0);
+      vec3 camCol = texture(u_cam, cuv).rgb;
+      col = mix(camCol, camCol * oscCol * 1.4, clamp(u_xform.z * 0.5, 0.0, 0.6));
+    } else {
+      col = oscCol;
+    }
     col *= u_color.rgb * (0.72 + u_peak * 0.45);
     if (u_color.a > 0.5) col = 1.0 - col;
+  }
+  if (u_hasCam > 0.5 && u_preset != 5) {
+    vec2 cuv = vec2(1.0 - uv.x, 1.0 - uv.y);
+    col = mix(col, texture(u_cam, cuv).rgb, 0.55);
   }
 
   // Contrast & saturation
@@ -390,6 +407,8 @@ export class HydraEngine {
   private program: WebGLProgram | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private vbo: WebGLBuffer | null = null;
+  private camTex: WebGLTexture | null = null;
+  private camVideo: HTMLVideoElement | null = null;
   private locs: Record<string, WebGLUniformLocation | null> = {};
   private preset: HydraPresetId = "kaleid";
   private state: HydraUniformState = defaultUniforms();
@@ -409,6 +428,7 @@ export class HydraEngine {
     this.program = null;
     this.vao = null;
     this.vbo = null;
+    this.camTex = null;
   };
   private readonly onContextRestored = (): void => {
     this.contextLost = false;
@@ -485,9 +505,32 @@ export class HydraEngine {
                 "u_xform",
                 "u_color",
                 "u_extra",
+                "u_cam",
+                "u_hasCam",
               ]) {
                 this.locs[name] = gl.getUniformLocation(prog, name);
               }
+              const tex = gl.createTexture();
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.RGBA,
+                1,
+                1,
+                0,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                new Uint8Array([0, 0, 0, 255]),
+              );
+              gl.uniform1i(this.locs.u_cam, 0);
+              gl.uniform1f(this.locs.u_hasCam, 0);
+              this.camTex = tex;
               return;
             }
             gl.deleteProgram(prog);
@@ -500,6 +543,10 @@ export class HydraEngine {
       // Fall back to Canvas 2D renderer.
     }
     this.ctx2d = this.canvas.getContext("2d");
+  }
+
+  setWebcamVideo(video: HTMLVideoElement | null): void {
+    this.camVideo = video;
   }
 
   getPreset(): HydraPresetId {
@@ -608,6 +655,19 @@ export class HydraEngine {
         gl.uniform4f(this.locs.u_extra, st.noiseScale, st.voronoiScale, st.contrast, st.saturate);
         this.uniformsDirty = false;
       }
+      const camReady =
+        this.camVideo !== null &&
+        this.camVideo.readyState >= 2 &&
+        this.camVideo.videoWidth > 0 &&
+        this.camTex !== null;
+      if (camReady && this.camVideo && this.camTex) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.camTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.camVideo);
+        gl.uniform1f(this.locs.u_hasCam, 1);
+      } else {
+        gl.uniform1f(this.locs.u_hasCam, 0);
+      }
       gl.uniform1f(this.locs.u_time, t);
       gl.uniform4f(this.locs.u_fft, this.fft[0], this.fft[1], this.fft[2], this.fft[3]);
       gl.uniform1f(this.locs.u_peak, peak);
@@ -619,6 +679,13 @@ export class HydraEngine {
     const ctx = this.ctx2d;
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.camVideo !== null && this.camVideo.readyState >= 2 && this.camVideo.videoWidth > 0) {
+      ctx.save();
+      ctx.scale(-1, 1);
+      ctx.drawImage(this.camVideo, -w, 0, w, h);
+      ctx.restore();
+      return;
+    }
     const cx = w * 0.5;
     const cy = h * 0.5;
     const grd = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(w, h) * 0.65);
@@ -655,6 +722,10 @@ export class HydraEngine {
       if (this.vao) {
         this.gl.deleteVertexArray(this.vao);
         this.vao = null;
+      }
+      if (this.camTex) {
+        this.gl.deleteTexture(this.camTex);
+        this.camTex = null;
       }
       if (this.program) {
         this.gl.deleteProgram(this.program);

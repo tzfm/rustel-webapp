@@ -452,6 +452,15 @@ pub extern "C" fn bind_with_span(handle: u32, start: u32, end: u32) -> u32 {
     keep(pat.with_added_context(vec![(start as usize, end as usize)]))
 }
 
+/// Tags a pattern with its 0-based score lane index for real-time mute/solo/transpose.
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_with_lane(handle: u32, lane: u32) -> u32 {
+    let Some(pat) = pattern(handle) else {
+        return fail("pattern handle is not live".into());
+    };
+    keep(pat.with_lane(lane))
+}
+
 /// Mondo `:` tail-collection operator (`pat.app_left_collect(friend)`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_mondo_tail(friend: u32, pat: u32) -> u32 {
