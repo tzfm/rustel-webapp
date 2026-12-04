@@ -174,15 +174,16 @@ async function runMobileProfile(
       const splitBtnsVisible = [
         ...document.querySelectorAll<HTMLElement>('.pane-act-split, [data-rail="split"]'),
       ].filter((el) => el.getBoundingClientRect().width > 0).length;
+      const playMobBtn = document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="play"]');
+      const stopMobBtn = document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="stop"]');
       const autoBtn = document.querySelector<HTMLButtonElement>('[data-mb="auto"]');
       const wrapBtn = document.querySelector<HTMLButtonElement>('[data-mb="wrap"]');
       const fmtBtn = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      const playMobRect = playMobBtn?.getBoundingClientRect();
+      const stopMobRect = stopMobBtn?.getBoundingClientRect();
       const autoRect = autoBtn?.getBoundingClientRect();
       const wrapRect = wrapBtn?.getBoundingClientRect();
       const fmtRect = fmtBtn?.getBoundingClientRect();
-      const mobTransportCount = document.querySelectorAll(
-        '#mobile-bar [data-mb="play"], #mobile-bar [data-mb="stop"], #mobile-bar [data-mb="rewind"]',
-      ).length;
       const htmlCs = getComputedStyle(document.documentElement);
       const bodyCs = getComputedStyle(document.body);
       const masterH = Math.round(
@@ -209,6 +210,20 @@ async function runMobileProfile(
         splitBtnsVisible,
         minimapOn: edRoot?.classList.contains("ed-has-minimap") ?? false,
         wordWrapOn: edRoot?.classList.contains("ed-wrap") ?? false,
+        playMobVis: Boolean(
+          playMobRect &&
+            playMobRect.width >= 48 &&
+            playMobRect.height >= 28 &&
+            playMobRect.right <= vw + 1 &&
+            playMobBtn?.textContent?.trim() === "▶ play",
+        ),
+        stopMobVis: Boolean(
+          stopMobRect &&
+            stopMobRect.width >= 28 &&
+            stopMobRect.height >= 28 &&
+            stopMobRect.right <= vw + 1 &&
+            stopMobBtn?.disabled === true,
+        ),
         autoBtnVis: Boolean(
           autoRect &&
             autoRect.width >= 30 &&
@@ -222,7 +237,6 @@ async function runMobileProfile(
             wrapBtn?.getAttribute("aria-pressed") === "false",
         ),
         fmtBtnVis: Boolean(fmtRect && fmtRect.width >= 30 && fmtRect.right <= vw + 1),
-        mobTransportCount,
         noPullRefresh:
           htmlCs.overscrollBehaviorY === "none" &&
           bodyCs.overscrollBehaviorY === "none" &&
@@ -236,21 +250,23 @@ async function runMobileProfile(
     check("zero inline [style] attributes", boot.inlineStyles === 0, `count=${boot.inlineStyles}`);
     check("touch editor mode active (>=16px font)", boot.touchMode && boot.fontSize >= 16);
     check(
-      "mobile defaults hide minimap & wrap, lock pull-to-refresh, and expose auto/wrap/fmt without duplicate transport",
+      "mobile defaults hide minimap & wrap, lock pull-to-refresh, and expose pinned play/stop + auto/wrap/fmt",
       !boot.minimapOn &&
         !boot.wordWrapOn &&
+        boot.playMobVis &&
+        boot.stopMobVis &&
         boot.autoBtnVis &&
         boot.wrapBtnVis &&
         boot.fmtBtnVis &&
-        boot.mobTransportCount === 0 &&
         boot.noPullRefresh,
       JSON.stringify({
         minimapOn: boot.minimapOn,
         wordWrapOn: boot.wordWrapOn,
+        playMobVis: boot.playMobVis,
+        stopMobVis: boot.stopMobVis,
         autoBtnVis: boot.autoBtnVis,
         wrapBtnVis: boot.wrapBtnVis,
         fmtBtnVis: boot.fmtBtnVis,
-        mobTransportCount: boot.mobTransportCount,
         noPullRefresh: boot.noPullRefresh,
       }),
     );
@@ -671,6 +687,81 @@ async function runMobileProfile(
       check("tapping autocomplete inserts item", afterAc !== 'note("c3").pian', afterAc);
     }
 
+    // 6a2. Tapping autocomplete item over multi-line code never ghost-clicks the underlying textarea line
+    const multiAc = [
+      "setcps(0.5)",
+      '$: note("c3 e3 g3 c4").s("sawtooth")',
+      '$: s("bd sd hh sd").gain(0.7)',
+      '$: note("c2 g2").s("triangle").lpf(400)',
+      '$: note("c4 e4").s("piano").room(0.4)',
+      '$: s("hh*8").gain(0.2)',
+    ].join("\n");
+    await page.evaluate((s) => {
+      const ta = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (!ta) return;
+      ta.focus();
+      ta.value = s;
+      const line2End = s.indexOf("\n", s.indexOf("\n") + 1);
+      ta.setSelectionRange(line2End, line2End);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    }, multiAc);
+    await page.waitForTimeout(150);
+    await page.keyboard.type(".de");
+    await page.waitForTimeout(250);
+    const delayPick = await page.evaluate(() => {
+      const ac = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLElement>(".ed-ac.ed-ac-open");
+      if (!ac) return null;
+      const items = [...ac.querySelectorAll<HTMLElement>(".ed-ac-item")];
+      const hit =
+        items.find((el) => {
+          const t = el.firstElementChild?.textContent?.trim() ?? "";
+          return t === "delay";
+        }) ?? items[0];
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return {
+        x: r.x + r.width / 2,
+        y: r.y + r.height / 2,
+        label: hit.firstElementChild?.textContent,
+      };
+    });
+    if (delayPick) {
+      await page.touchscreen.tap(delayPick.x, delayPick.y);
+      await page.waitForTimeout(250);
+    }
+    const caretAfterAc = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      if (!ta) return null;
+      const pos = ta.selectionStart;
+      const val = ta.value;
+      const line = val.slice(0, pos).split("\n").length;
+      return {
+        line,
+        charBefore: val[pos - 1] ?? "",
+        charAfter: val[pos] ?? "",
+        line2: val.split("\n")[1] ?? "",
+        focused: root?.activeElement === ta,
+      };
+    });
+    check(
+      "tapping delay in autocomplete on line 2 keeps caret inside delay() on line 2 without jumping lines",
+      Boolean(
+        delayPick?.label === "delay" &&
+          caretAfterAc &&
+          caretAfterAc.line === 2 &&
+          caretAfterAc.charBefore === "(" &&
+          caretAfterAc.charAfter === ")" &&
+          caretAfterAc.line2.includes(".delay()") &&
+          caretAfterAc.focused,
+      ),
+      JSON.stringify({ delayPick, caretAfterAc }),
+    );
+
     // 6b. Mobile bar `ac` triggers autocomplete on blank lines and Edit -> Find opens search bar cleanly
     await setEditorText(page, "\n");
     await page.waitForTimeout(100);
@@ -960,14 +1051,19 @@ async function runMobileProfile(
       playText: document.getElementById("play-tag")?.textContent?.trim(),
       err: document.getElementById("error")?.textContent?.trim() ?? "",
       mobPlay: document.querySelector('#mobile-bar [data-mb="play"]')?.textContent?.trim(),
+      mobStopDisabled:
+        document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="stop"]')?.disabled ?? true,
       hudHidden: document.getElementById("hud-stats")?.hidden ?? false,
       audioChipHidden: document.getElementById("audio-chip")?.hidden ?? false,
       metricsStatusHidden: document.getElementById("status-metrics")?.hidden ?? true,
       statusText: document.getElementById("status")?.textContent?.trim() ?? "",
     }));
     check(
-      "silent score with fscope()/_fscope() plays with zero error",
-      playingState.playText === "▶ eval" && playingState.err === "",
+      "silent score with fscope()/_fscope() plays with zero error and syncs mobile bar eval/stop",
+      playingState.playText === "▶ eval" &&
+        playingState.mobPlay === "▶ eval" &&
+        !playingState.mobStopDisabled &&
+        playingState.err === "",
       JSON.stringify(playingState),
     );
     check(
@@ -1071,7 +1167,7 @@ async function runMobileProfile(
       'setcps(0.5)\nnote("c3 eb3 g3 bb3")\n  .s("sawtooth")\n  .lpf(slider(900, 120, 6000, 10))\n  .lpq(slider(4, 0.5, 18, 0.1))\n  .fm(slider(1.5, 0, 10, 0.1))\n  .gain(slider(0.0001, 0, 0.5, 0.01))',
     );
     await page.waitForTimeout(120);
-    await tapCenter(page, page.locator("#play"));
+    await tapCenter(page, page.locator('#mobile-bar [data-mb="play"]'));
     await page.waitForTimeout(550);
     const slidersCheck = await page.evaluate(() => {
       const bar = document.getElementById("sliders");
@@ -1135,9 +1231,23 @@ async function runMobileProfile(
       JSON.stringify(slidersCheck),
     );
 
-    // Stop playback
-    await tapCenter(page, page.locator("#stop"));
-    await page.waitForTimeout(250);
+    // Stop playback via mobile bar stop button and verify transport sync
+    await tapCenter(page, page.locator('#mobile-bar [data-mb="stop"]'));
+    await page.waitForTimeout(300);
+    const afterMobStop = await page.evaluate(() => ({
+      playText: document.getElementById("play-tag")?.textContent?.trim(),
+      mobPlay: document.querySelector('#mobile-bar [data-mb="play"]')?.textContent?.trim(),
+      mobStopDisabled:
+        document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="stop"]')?.disabled ??
+        false,
+    }));
+    check(
+      "mobile bar stop button halts playback and resets eval/stop state",
+      afterMobStop.playText === "▶ play" &&
+        afterMobStop.mobPlay === "▶ play" &&
+        afterMobStop.mobStopDisabled,
+      JSON.stringify(afterMobStop),
+    );
 
     // 9. Virtual keyboard open state (html.is-kbd + reduced height, portrait phones)
     if (boot.vw <= 760 && boot.vh >= 500) {

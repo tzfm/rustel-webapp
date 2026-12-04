@@ -127,6 +127,8 @@ export class Workstation {
   private lastSideAria = -1;
   private lastBottomAria = -1;
   private lastVizAria = -1;
+  private mobilePlayBtn: HTMLButtonElement | null = null;
+  private mobileStopBtn: HTMLButtonElement | null = null;
   private mobileAutoBtn: HTMLButtonElement | null = null;
   private mobileWrapBtn: HTMLButtonElement | null = null;
   readonly restored: Promise<void>;
@@ -682,6 +684,14 @@ export class Workstation {
     }
   }
 
+  syncTransport(playing: boolean, unavailable = false): void {
+    if (this.mobilePlayBtn === null || this.mobileStopBtn === null) return;
+    this.mobilePlayBtn.textContent = playing ? "▶ eval" : "▶ play";
+    this.mobilePlayBtn.classList.toggle("is-live", playing);
+    this.mobilePlayBtn.disabled = unavailable;
+    this.mobileStopBtn.disabled = unavailable || !playing;
+  }
+
   syncAutoEval(on: boolean): void {
     if (this.mobileAutoBtn === null) return;
     this.mobileAutoBtn.classList.toggle("is-on", on);
@@ -765,6 +775,26 @@ export class Workstation {
       }
     };
 
+    const transport = document.createElement("div");
+    transport.className = "mb-transport";
+    const playBtn = mkBtn("▶ play", "play", "mb-btn mb-play", "Play or evaluate score", () => {
+      if (this.host.onPlay) this.host.onPlay(false);
+      else document.getElementById("play")?.click();
+      keepKbdFocus();
+    });
+    const stopBtn = mkBtn("■", "stop", "mb-btn mb-stop", "Stop playback", () => {
+      if (this.host.onStop) this.host.onStop();
+      else document.getElementById("stop")?.click();
+      keepKbdFocus();
+    });
+    this.mobilePlayBtn = playBtn;
+    this.mobileStopBtn = stopBtn;
+    this.syncTransport(
+      this.host.isPlaying(),
+      document.getElementById("play")?.hasAttribute("disabled") ?? false,
+    );
+    transport.append(playBtn, stopBtn);
+
     const autoBtn = mkBtn("auto", "auto", "mb-btn", "Toggle auto-evaluate while typing", () => {
       this.host.onAction?.("opt:autoeval");
       keepKbdFocus();
@@ -826,7 +856,7 @@ export class Workstation {
       this.host.getEditor?.()?.blur?.();
     });
 
-    bar.append(strip, doneBtn);
+    bar.append(transport, strip, doneBtn);
     const footer = document.getElementById("studio-footer");
     if (footer !== null && footer.parentNode === app) footer.before(bar);
     else app.append(bar);

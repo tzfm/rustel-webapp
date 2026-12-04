@@ -2931,6 +2931,15 @@
     display: none;
   }
 
+  .mb-transport {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 5px;
+    border-right: 1px solid var(--rule);
+    flex: 0 0 auto;
+  }
+
   .mb-strip {
     display: flex;
     align-items: center;
@@ -2970,6 +2979,33 @@
   .mb-btn:active {
     background: var(--overlay);
     border-color: var(--accent);
+  }
+
+  .mb-btn.mb-play {
+    padding: 0 7px;
+    color: var(--ok);
+    border-color: var(--ok);
+    font-weight: 700;
+  }
+
+  .mb-btn.mb-play.is-live {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: var(--accent);
+  }
+
+  .mb-btn.mb-play:disabled,
+  .mb-btn.mb-stop:disabled {
+    color: var(--muted);
+    border-color: var(--rule);
+    opacity: 0.45;
+  }
+
+  .mb-btn.mb-stop {
+    padding: 0 7px;
+    color: var(--error);
+    border-color: var(--error);
+    font-weight: 700;
   }
 
   .mb-btn.mb-sym {

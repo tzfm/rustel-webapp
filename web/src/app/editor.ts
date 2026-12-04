@@ -2149,37 +2149,38 @@ export function createEditor(options: EditorOptions): Editor {
     setHoverTip(null);
   };
 
-  let acY = -1;
-  on(acEl, "pointerdown", (e) => {
+  let acY = 0;
+  let acSeq = 0;
+  const pickAc = (e: Event) => {
     const item = (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item");
-    if (e.pointerType === "touch") {
-      acY = e.clientY;
-    } else if (item) {
-      e.preventDefault();
-      acceptAutocomplete(Number(item.dataset.i));
-    }
+    if (!item) return;
+    e.preventDefault();
+    e.stopPropagation();
+    acceptAutocomplete(Number(item.dataset.i));
+    focusInput();
+  };
+  on(acEl, "pointerdown", (e) => {
+    if (e.pointerType === "touch") acY = ++acSeq;
+    else pickAc(e);
   });
-  on(acEl, "pointermove", (e) => {
-    if (acY >= 0 && Math.abs(e.clientY - acY) > 8) acY = -2;
-  });
-  on(acEl, "pointerup", (e) => {
-    const y = acY;
-    acY = -1;
-    const item =
-      y >= 0 && Math.abs(e.clientY - y) <= 8
-        ? (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item")
-        : null;
-    if (item) {
-      acceptAutocomplete(Number(item.dataset.i));
-      focusInput();
+  on(acEl, "pointerup", () => {
+    const id = acY;
+    if (id !== 0) {
+      setTimeout(() => {
+        if (acY === id) acY = 0;
+      }, 350);
     }
   });
   on(acEl, "pointercancel", () => {
-    acY = -1;
+    acY = 0;
+  });
+  on(acEl, "click", (e) => {
+    acY = 0;
+    pickAc(e);
   });
 
   function closeAutocomplete(): void {
-    acY = -1;
+    acY = 0;
     if (acMatches.length === 0) return;
     acMatches = [];
     acScrolled = false;
@@ -2748,7 +2749,7 @@ export function createEditor(options: EditorOptions): Editor {
     clearTimeout(caretBlinkTimer);
     caretBlinkTimer = undefined;
     caretEl.classList.remove("ed-caret-solid");
-    if (acY === -1) closeAutocomplete();
+    if (acY === 0) closeAutocomplete();
     clearHover();
     updateCursorVisuals();
   });

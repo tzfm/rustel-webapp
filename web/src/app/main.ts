@@ -2278,6 +2278,7 @@ effect(() => {
   playBtn.disabled = unavailable;
   rewindBtn.disabled = unavailable;
   stopBtn.disabled = unavailable || p !== "playing";
+  workstationInstance?.syncTransport(p === "playing", unavailable);
   playTag.textContent = p === "playing" ? "▶ eval" : "▶ play";
   stateWord.className = p === "playing" ? "state-word playing" : "state-word";
   stateWord.textContent =
