@@ -12,6 +12,7 @@ export interface SplitterOptions {
   max: () => number;
   defaultSize: number | (() => number);
   snapCollapsePx?: number | (() => number);
+  onDragStart?: () => void;
   onCollapse?: () => void;
   onDragEnd?: () => void;
 }
@@ -21,6 +22,10 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
   let active = false;
   let activeAxis: "col" | "row" = "col";
   let activeBodyClass = "is-resizing-col";
+  let activeMin = 0;
+  let activeMax = 0;
+  let activeSnap: number | undefined;
+  let lastApplied = Number.NaN;
   let startPos = 0;
   let startCross = 0;
   let startSize = 0;
@@ -70,6 +75,7 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
   const onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     e.preventDefault();
+    opts.onDragStart?.();
     active = true;
     moved = false;
     activeAxis = getAxis();
@@ -77,6 +83,10 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
     startPos = activeAxis === "col" ? e.clientX : e.clientY;
     startCross = activeAxis === "col" ? e.clientY : e.clientX;
     startSize = opts.getSize();
+    activeMin = getMin();
+    activeMax = Math.max(activeMin, opts.max());
+    activeSnap = getSnapCollapse();
+    lastApplied = Math.round(startSize);
     try {
       handle.setPointerCapture?.(e.pointerId);
     } catch {}
@@ -90,8 +100,7 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
     const cross = activeAxis === "col" ? e.clientY : e.clientX;
     if (Math.abs(pos - startPos) > 4 || Math.abs(cross - startCross) > 12) moved = true;
     const raw = startSize + (pos - startPos) * sign;
-    const snapCollapse = getSnapCollapse();
-    if (snapCollapse !== undefined && raw < snapCollapse && opts.onCollapse) {
+    if (activeSnap !== undefined && raw < activeSnap && opts.onCollapse) {
       active = false;
       try {
         if (handle.hasPointerCapture?.(e.pointerId)) handle.releasePointerCapture(e.pointerId);
@@ -102,10 +111,11 @@ export function attachSplitter(handle: HTMLElement, opts: SplitterOptions): () =
       opts.onDragEnd?.();
       return;
     }
-    const minPx = getMin();
-    const maxPx = Math.max(minPx, opts.max());
-    const clamped = Math.max(minPx, Math.min(maxPx, raw));
-    opts.setSize(clamped);
+    const rounded = Math.round(Math.max(activeMin, Math.min(activeMax, raw)));
+    if (rounded !== lastApplied) {
+      lastApplied = rounded;
+      opts.setSize(rounded);
+    }
   };
 
   const endDrag = (e: PointerEvent): void => finishDrag(e);

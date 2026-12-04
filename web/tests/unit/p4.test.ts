@@ -19,13 +19,16 @@ import {
   snapSliderValue,
 } from "../../src/app/inline-sliders.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
+import { attachSplitter } from "../../src/app/layout/resize.ts";
 import {
   type LintCatalog,
   lintScore,
   paintDiagnosticSquiggles,
   suggestClosest,
 } from "../../src/app/lint.ts";
+import { type MenuState, StudioMenuBar } from "../../src/app/menus.ts";
 import { MasterDockMeter } from "../../src/app/meter.ts";
+import { createEditorMinimap } from "../../src/app/minimap.ts";
 import { computeLogSpectrum, LOG_SPEC_BINS, VisualEngine } from "../../src/app/visuals.ts";
 import { SampleManager } from "../../src/engine/samples.ts";
 import type { WidgetInfo } from "../../src/protocol.ts";
@@ -2394,6 +2397,396 @@ describe("SampleManager waveform preview", () => {
       g.document = origDoc;
       g.ResizeObserver = origRo;
       g.getComputedStyle = origGcs;
+    }
+  });
+
+  test("attachSplitter caches bounds once on pointerdown and deduplicates sub-pixel moves", () => {
+    const g = globalThis as Record<string, unknown>;
+    const origWin = g.window;
+    const origDoc = g.document;
+    const listeners = new Map<string, ((e: Record<string, unknown>) => void)[]>();
+    const classes = new Set<string>();
+    const docClasses = new Set<string>();
+    g.window = {
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    g.document = {
+      documentElement: {
+        classList: {
+          add: (c: string) => docClasses.add(c),
+          remove: (...cs: string[]) => {
+            for (const c of cs) docClasses.delete(c);
+          },
+        },
+      },
+    };
+    try {
+      const handle = {
+        classList: {
+          add: (c: string) => classes.add(c),
+          remove: (c: string) => classes.delete(c),
+        },
+        setPointerCapture() {},
+        hasPointerCapture: () => true,
+        releasePointerCapture() {},
+        addEventListener(type: string, fn: (e: Record<string, unknown>) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        removeEventListener() {},
+      };
+      let dragStarts = 0;
+      let axisCalls = 0;
+      let minCalls = 0;
+      let maxCalls = 0;
+      let snapCalls = 0;
+      let size = 300;
+      const applied: number[] = [];
+      const detach = attachSplitter(handle as unknown as HTMLElement, {
+        axis: () => {
+          axisCalls += 1;
+          return "col";
+        },
+        sign: -1,
+        onDragStart: () => {
+          dragStarts += 1;
+        },
+        getSize: () => size,
+        setSize: (px) => {
+          size = px;
+          applied.push(px);
+        },
+        min: () => {
+          minCalls += 1;
+          return 180;
+        },
+        max: () => {
+          maxCalls += 1;
+          return 600;
+        },
+        defaultSize: 300,
+        snapCollapsePx: () => {
+          snapCalls += 1;
+          return 100;
+        },
+      });
+      const fire = (type: string, ev: Record<string, unknown>) => {
+        for (const fn of listeners.get(type) ?? []) fn(ev);
+      };
+      fire("pointerdown", {
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 1,
+        clientX: 400,
+        clientY: 100,
+        preventDefault() {},
+      });
+      assert.equal(dragStarts, 1);
+      assert.equal(axisCalls, 1);
+      assert.equal(minCalls, 1);
+      assert.equal(maxCalls, 1);
+      assert.equal(snapCalls, 1);
+
+      // Sub-pixel moves that round to the same px do not re-invoke setSize, and callbacks stay cached.
+      fire("pointermove", { pointerId: 1, clientX: 399.8, clientY: 100 });
+      fire("pointermove", { pointerId: 1, clientX: 399.6, clientY: 100 });
+      assert.equal(applied.length, 0);
+      for (let i = 1; i <= 20; i += 1) {
+        fire("pointermove", { pointerId: 1, clientX: 400 - i * 2, clientY: 100 });
+      }
+      fire("pointerup", { pointerId: 1, type: "pointerup", pointerType: "mouse" });
+      assert.equal(axisCalls, 1, "axis callback must not re-run during pointermove");
+      assert.equal(minCalls, 1, "min callback must not re-run during pointermove");
+      assert.equal(maxCalls, 1, "max callback must not re-run during pointermove");
+      assert.equal(snapCalls, 1, "snapCollapsePx callback must not re-run during pointermove");
+      assert.equal(size, 340);
+      assert.equal(applied.length, 20);
+      detach();
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+    }
+  });
+
+  test("createEditorMinimap caches layout during drag with zero pointermove layout reads", () => {
+    const g = globalThis as Record<string, unknown>;
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origRo = g.ResizeObserver;
+    const origGcs = g.getComputedStyle;
+    const noop = () => {};
+    const mkCtx = () => ({
+      fillStyle: "",
+      globalAlpha: 1,
+      setTransform: noop,
+      clearRect: noop,
+      beginPath: noop,
+      rect: noop,
+      fill: noop,
+      fillRect: noop,
+      drawImage: noop,
+    });
+    g.window = { devicePixelRatio: 1 };
+    g.ResizeObserver = undefined;
+    g.getComputedStyle = () => ({ color: "#e2e7ef", getPropertyValue: () => "" });
+    g.document = {
+      createElement: () => ({ width: 0, height: 0, getContext: () => mkCtx() }),
+    };
+    try {
+      const listeners = new Map<string, ((e: Record<string, unknown>) => void)[]>();
+      let rectReads = 0;
+      let clientReads = 0;
+      let scrollHReads = 0;
+      let scrollTop = 0;
+      const canvas = {
+        width: 68,
+        height: 300,
+        get clientWidth() {
+          clientReads += 1;
+          return 68;
+        },
+        get clientHeight() {
+          clientReads += 1;
+          return 300;
+        },
+        getBoundingClientRect() {
+          rectReads += 1;
+          return { top: 20, height: 300, width: 68 };
+        },
+        getContext: () => mkCtx(),
+        setPointerCapture: noop,
+        hasPointerCapture: () => true,
+        releasePointerCapture: noop,
+        addEventListener(type: string, fn: (e: Record<string, unknown>) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        removeEventListener: noop,
+      };
+      const scroller = {
+        get scrollHeight() {
+          scrollHReads += 1;
+          return 2400;
+        },
+        get clientHeight() {
+          clientReads += 1;
+          return 300;
+        },
+        get scrollTop() {
+          return scrollTop;
+        },
+      };
+      const lines = Array.from({ length: 120 }, () => ({ text: 'note("c3")', tokens: [] }));
+      const ctrl = createEditorMinimap({
+        canvas: canvas as unknown as HTMLCanvasElement,
+        scroller: scroller as unknown as HTMLElement,
+        getLines: () => lines,
+        getActiveLine: () => 0,
+        getErrorLine: () => -1,
+        getScrollTop: () => scrollTop,
+        setScrollTop: (top) => {
+          scrollTop = top;
+        },
+      });
+      const fire = (type: string, ev: Record<string, unknown>) => {
+        for (const fn of listeners.get(type) ?? []) fn(ev);
+      };
+      fire("pointerdown", { button: 0, pointerId: 1, clientY: 40, preventDefault: noop });
+      const rectBefore = rectReads;
+      const clientBefore = clientReads;
+      const scrollHBefore = scrollHReads;
+      for (let i = 1; i <= 20; i += 1) {
+        fire("pointermove", { pointerId: 1, clientY: 40 + i * 8 });
+      }
+      fire("pointerup", { pointerId: 1 });
+      assert.equal(rectReads, rectBefore, "0 getBoundingClientRect calls during minimap drag");
+      assert.equal(
+        clientReads,
+        clientBefore,
+        "0 clientWidth/clientHeight reads during minimap drag",
+      );
+      assert.equal(scrollHReads, scrollHBefore, "0 scrollHeight reads during minimap drag");
+      assert.ok(scrollTop > 0, "minimap drag updated scroller scrollTop");
+      ctrl.destroy();
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.ResizeObserver = origRo;
+      g.getComputedStyle = origGcs;
+    }
+  });
+
+  test("StudioMenuBar leaves touch pointerdown uncanceled, opens on click, and clamps to visualViewport", () => {
+    const g = globalThis as Record<string, unknown>;
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origSheet = g.CSSStyleSheet;
+    let lastCss = "";
+    class FakeSheet {
+      replaceSync(css: string) {
+        lastCss = css;
+      }
+    }
+    interface FakeNode {
+      tagName: string;
+      type: string;
+      className: string;
+      textContent: string;
+      disabled: boolean;
+      dataset: Record<string, string>;
+      children: FakeNode[];
+      classList: {
+        add(c: string): void;
+        remove(c: string): void;
+        toggle(c: string, f?: boolean): void;
+        contains(c: string): boolean;
+      };
+      setAttribute(k: string, v: string): void;
+      getAttribute(k: string): string | null;
+      append(...items: (FakeNode | string)[]): void;
+      remove(): void;
+      contains(): boolean;
+      focus(): void;
+      getBoundingClientRect(): {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+        bottom: number;
+      };
+      querySelectorAll(): FakeNode[];
+      addEventListener(type: string, fn: (e: Record<string, unknown>) => void): void;
+      fire(type: string, ev: Record<string, unknown>): void;
+    }
+    const mkNode = (tag: string): FakeNode => {
+      const listeners = new Map<string, ((e: Record<string, unknown>) => void)[]>();
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const children: FakeNode[] = [];
+      const node: FakeNode = {
+        tagName: tag.toUpperCase(),
+        type: "",
+        className: "",
+        textContent: "",
+        disabled: false,
+        dataset: {} as Record<string, string>,
+        children,
+        classList: {
+          add: (c: string) => {
+            classes.add(c);
+          },
+          remove: (c: string) => {
+            classes.delete(c);
+          },
+          toggle: (c: string, f?: boolean) => {
+            if (f) classes.add(c);
+            else classes.delete(c);
+          },
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: (k: string, v: string) => {
+          attrs.set(k, v);
+        },
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        append(...items: (FakeNode | string)[]) {
+          for (const it of items) {
+            if (typeof it !== "string") children.push(it);
+          }
+        },
+        remove() {},
+        contains: () => false,
+        focus() {},
+        getBoundingClientRect: () =>
+          tag === "div"
+            ? { left: 0, top: 28, width: 220, height: 320, bottom: 348 }
+            : { left: 10, top: 0, width: 42, height: 28, bottom: 28 },
+        querySelectorAll: () => [],
+        addEventListener(type: string, fn: (e: Record<string, unknown>) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        fire(type: string, ev: Record<string, unknown>) {
+          for (const fn of listeners.get(type) ?? []) fn(ev);
+        },
+      };
+      return node;
+    };
+    const body = mkNode("body");
+    const nav = mkNode("nav");
+    g.CSSStyleSheet = FakeSheet;
+    g.window = {
+      innerWidth: 393,
+      innerHeight: 852,
+      visualViewport: { width: 393, height: 260, offsetLeft: 0, offsetTop: 0, scale: 1 },
+      addEventListener() {},
+    };
+    g.document = {
+      adoptedStyleSheets: [],
+      body,
+      createElement: (tag: string) => mkNode(tag),
+      addEventListener() {},
+    };
+    try {
+      const state: MenuState = {
+        playing: false,
+        vim: false,
+        vizMode: "pianoroll",
+        vizBackdrop: false,
+        theme: "dark",
+        sidePanel: "closed",
+        bottomPanel: "closed",
+        visualsOpen: false,
+        pianoMode: false,
+        lineNumbers: true,
+        minimap: false,
+        wordWrap: false,
+        zen: false,
+        showMenu: true,
+        showHeader: true,
+        showFooter: true,
+        showScope: false,
+        showMetrics: false,
+        masterMuted: false,
+        autoEvaluate: true,
+        intellisense: true,
+        limiterOn: true,
+        sceneCount: 1,
+        sceneRewinds: false,
+        hasError: false,
+      };
+      const bar = new StudioMenuBar(
+        nav as unknown as HTMLElement,
+        () => state,
+        () => {},
+        () => {},
+      );
+      const firstBtn = nav.children[0].children[0];
+      let prevented = false;
+      firstBtn.fire("pointerdown", {
+        pointerType: "touch",
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      assert.equal(prevented, false, "touch pointerdown must not prevent horizontal menu scroll");
+      assert.equal(bar.isOpen(), false, "touch pointerdown must not open popup prematurely");
+
+      firstBtn.fire("click", { preventDefault() {} });
+      assert.equal(bar.isOpen(), true, "click/tap opens menu popup");
+      assert.ok(
+        lastCss.includes("max-height:224px"),
+        `menu popup must clamp max-height to visualViewport (260 - 28 - 8 = 224px), got: ${lastCss}`,
+      );
+      firstBtn.fire("click", { preventDefault() {} });
+      assert.equal(bar.isOpen(), false, "second click/tap toggles menu popup closed");
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.CSSStyleSheet = origSheet;
     }
   });
 });

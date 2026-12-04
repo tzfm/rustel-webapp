@@ -48,9 +48,35 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   let hover = false;
   let dragging = false;
   let grabOffset = 0;
+  let cachedW = canvas.clientWidth;
+  let cachedH = canvas.clientHeight;
+  let cachedVh = scroller.clientHeight;
+  let cachedSh = scroller.scrollHeight;
+  let shDirty = true;
+  let dragTop = 0;
+  let dragThumbRange = 0;
+  let dragMaxScroll = 0;
   let cachedColors: MinimapColors | null = null;
   const colorBuckets = new Map<string, number[]>();
   const layoutOut = new Float64Array(6);
+
+  let ro: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== "undefined") {
+    ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cr = entry.contentRect;
+        if (entry.target === canvas) {
+          cachedW = Math.round(cr.width);
+          cachedH = Math.round(cr.height);
+        } else if (entry.target === scroller) {
+          cachedVh = Math.round(cr.height);
+          shDirty = true;
+        }
+      }
+    });
+    ro.observe(canvas);
+    ro.observe(scroller);
+  }
 
   const readColors = (): MinimapColors => {
     if (host.getColors !== undefined) return host.getColors();
@@ -195,11 +221,18 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     return codeCanvas;
   };
 
-  const computeLayout = (h: number): Float64Array => {
+  const computeLayout = (h: number, useCached = false): Float64Array => {
     const totalCodeH = Math.min(Math.max(1, host.getLines().length), MAX_LINES) * LINE_H;
     const mapH = Math.min(h, totalCodeH);
-    const sh = Math.max(1, scroller.scrollHeight);
-    const vh = Math.max(1, scroller.clientHeight);
+    if (!useCached && (shDirty || cachedSh <= 0)) {
+      cachedSh = Math.max(1, scroller.scrollHeight);
+      shDirty = false;
+    }
+    if (!useCached && cachedVh <= 0) {
+      cachedVh = Math.max(1, scroller.clientHeight);
+    }
+    const sh = Math.max(1, cachedSh);
+    const vh = Math.max(1, cachedVh);
     const maxScroll = Math.max(0, sh - vh);
     const frac = maxScroll > 0 ? Math.max(0, Math.min(1, host.getScrollTop() / maxScroll)) : 0;
     const srcY = totalCodeH > h ? frac * (totalCodeH - h) : 0;
@@ -215,8 +248,12 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   };
 
   const draw = (): void => {
-    const w = canvas.clientWidth || 68;
-    const h = canvas.clientHeight;
+    if (!dragging && (cachedW <= 0 || cachedH <= 0)) {
+      cachedW = canvas.clientWidth;
+      cachedH = canvas.clientHeight;
+    }
+    const w = cachedW || 68;
+    const h = cachedH;
     if (w <= 0 || h <= 0 || ctx === null) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const pw = Math.round(w * dpr);
@@ -229,7 +266,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     ctx.clearRect(0, 0, w, h);
 
     const { fg, vp, err, accent, toks } = readColors();
-    const lay = computeLayout(h);
+    const lay = computeLayout(h, dragging);
     const mapH = lay[0];
     const srcY = lay[1];
     const thumbY = lay[2];
@@ -271,14 +308,9 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   };
 
   const scrollTo = (clientY: number) => {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.height <= 0) return;
-    const lay = computeLayout(rect.height);
-    const thumbRange = lay[4];
-    const maxScroll = lay[5];
-    if (maxScroll <= 0 || thumbRange <= 0) return;
-    const clamped = Math.max(0, Math.min(thumbRange, clientY - rect.top - grabOffset));
-    host.setScrollTop((clamped / thumbRange) * maxScroll);
+    if (dragMaxScroll <= 0 || dragThumbRange <= 0) return;
+    const clamped = Math.max(0, Math.min(dragThumbRange, clientY - dragTop - grabOffset));
+    host.setScrollTop((clamped / dragThumbRange) * dragMaxScroll);
     draw();
   };
 
@@ -294,17 +326,25 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     if (e.button !== 0) return;
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
+    cachedW = Math.round(rect.width) || 68;
+    cachedH = Math.round(rect.height);
+    cachedVh = Math.max(1, scroller.clientHeight);
+    cachedSh = Math.max(1, scroller.scrollHeight);
+    shDirty = false;
     const localY = e.clientY - rect.top;
-    const lay = computeLayout(rect.height);
+    const lay = computeLayout(cachedH, true);
     const thumbY = lay[2];
     const thumbH = lay[3];
+    dragTop = rect.top;
+    dragThumbRange = lay[4];
+    dragMaxScroll = lay[5];
+    dragging = true;
     if (localY >= thumbY && localY <= thumbY + thumbH) {
       grabOffset = localY - thumbY;
     } else {
       grabOffset = thumbH * 0.5;
       scrollTo(e.clientY);
     }
-    dragging = true;
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {}
@@ -339,15 +379,19 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   return {
     markAllDirty() {
       codeDirty = true;
+      shDirty = true;
       cachedColors = null;
       dirtyLines.clear();
       colorBuckets.clear();
     },
     markLineDirty(ln: number) {
+      shDirty = true;
       dirtyLines.add(ln);
     },
     draw,
     destroy() {
+      ro?.disconnect();
+      ro = null;
       canvas.removeEventListener("pointerenter", onEnter);
       canvas.removeEventListener("pointerleave", onLeave);
       canvas.removeEventListener("pointerdown", onDown);

@@ -2768,10 +2768,7 @@ export function createEditor(options: EditorOptions): Editor {
       cachedGutterW = gw;
       syncScrollCache();
       tileLayoutDirty = true;
-      if (widthChanged || blocks.size > 0) {
-        if (widthChanged) cachedMetrics = null;
-        refreshLineTops();
-      }
+      if (widthChanged || blocks.size > 0) refreshLineTops();
       if (heightShrank) ensureCaretVisible();
       updateCaretLayer();
       drawOverlay(true);

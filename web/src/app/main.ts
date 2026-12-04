@@ -1846,12 +1846,11 @@ function handleAction(action: string): void {
   else if (action.startsWith("panel:")) void setBottom(action.slice(6) as BottomPanelId);
 }
 
-// Lazy menu-bar hydration on first click/tap (0 first-load bytes for dropdown menus!)
-menuBarEl.addEventListener("pointerdown", (e) => {
+// Lazy menu-bar hydration on first click/tap (0 first-load bytes; leaves touch swipe scrolling unblocked)
+menuBarEl.addEventListener("click", (e) => {
   if (menuBarInstance !== null) return;
   const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".menu-trigger");
   if (!btn) return;
-  e.preventDefault();
   const idx = Number(btn.dataset.m ?? "0");
   void ensureTools().then(() => menuBarInstance?.open(idx));
 });

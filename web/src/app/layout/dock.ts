@@ -409,11 +409,18 @@ export class SplitDock {
     applyRatio(node.ratio);
 
     const isStacked = (): boolean => getComputedStyle(box).flexDirection === "column";
-    const boxSpan = (): number => (isStacked() ? box.clientHeight : box.clientWidth);
+    let dragStacked: boolean | null = null;
+    let dragSpan: number | null = null;
+    const curStacked = (): boolean => dragStacked ?? isStacked();
+    const boxSpan = (): number => dragSpan ?? (curStacked() ? box.clientHeight : box.clientWidth);
 
     const cleanup = attachSplitter(handle, {
-      axis: () => (isStacked() ? "row" : "col"),
+      axis: () => (curStacked() ? "row" : "col"),
       sign: 1,
+      onDragStart: () => {
+        dragStacked = isStacked();
+        dragSpan = dragStacked ? box.clientHeight : box.clientWidth;
+      },
       getSize: () => boxSpan() * node.ratio,
       setSize: (px) => {
         const total = boxSpan();
@@ -426,6 +433,8 @@ export class SplitDock {
       max: () => Math.max(90, boxSpan() - 90),
       defaultSize: () => Math.round(boxSpan() * 0.5),
       onDragEnd: () => {
+        dragStacked = null;
+        dragSpan = null;
         this.tree = setSplitRatio(this.tree, node.id, node.ratio);
         this.host.onTreeChanged(this.tree, this.focusedLeafId);
       },

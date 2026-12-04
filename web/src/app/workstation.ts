@@ -124,6 +124,9 @@ export class Workstation {
   private restoreSeq = 0;
   private restoring = false;
   private mobileDockHeight: number | null = null;
+  private lastSideAria = -1;
+  private lastBottomAria = -1;
+  private lastVizAria = -1;
   private mobileAutoBtn: HTMLButtonElement | null = null;
   private mobileWrapBtn: HTMLButtonElement | null = null;
   readonly restored: Promise<void>;
@@ -223,9 +226,18 @@ export class Workstation {
       this.sheet.setVar("--mobile-dock-h", `${this.mobileDockHeight}px`);
     }
     this.sheet.flush();
-    this.host.sideSplitter.setAttribute("aria-valuenow", String(this.layout.sideWidth));
-    this.host.bottomSplitter.setAttribute("aria-valuenow", String(this.layout.bottomHeight));
-    this.host.vizSplitter.setAttribute("aria-valuenow", String(this.layout.vizHeight));
+    if (this.layout.sideWidth !== this.lastSideAria) {
+      this.lastSideAria = this.layout.sideWidth;
+      this.host.sideSplitter.setAttribute("aria-valuenow", String(this.lastSideAria));
+    }
+    if (this.layout.bottomHeight !== this.lastBottomAria) {
+      this.lastBottomAria = this.layout.bottomHeight;
+      this.host.bottomSplitter.setAttribute("aria-valuenow", String(this.lastBottomAria));
+    }
+    if (this.layout.vizHeight !== this.lastVizAria) {
+      this.lastVizAria = this.layout.vizHeight;
+      this.host.vizSplitter.setAttribute("aria-valuenow", String(this.lastVizAria));
+    }
   }
 
   private saveNow(): void {
@@ -259,33 +271,43 @@ export class Workstation {
       const parent = this.host.sideDock.parentElement;
       return parent !== null && getComputedStyle(parent).flexDirection === "column";
     };
+    let dragSideStacked: boolean | null = null;
+    const curSideStacked = (): boolean => dragSideStacked ?? isSideStacked();
     attachSplitter(this.host.sideSplitter, {
-      axis: () => (isSideStacked() ? "row" : "col"),
+      axis: () => (curSideStacked() ? "row" : "col"),
       sign: -1,
+      onDragStart: () => {
+        dragSideStacked = isSideStacked();
+      },
       getSize: () =>
-        isSideStacked()
+        curSideStacked()
           ? this.host.sideDock.getBoundingClientRect().height ||
             this.mobileDockHeight ||
             Math.min(260, Math.round(window.innerHeight * 0.38))
           : this.host.sideDock.getBoundingClientRect().width || this.layout.sideWidth,
       setSize: (px) => {
-        if (isSideStacked()) {
+        if (curSideStacked()) {
           this.mobileDockHeight = Math.round(px);
         } else {
           this.layout.sideWidth = Math.round(px);
         }
         this.applyDimensions();
       },
-      min: () => (isSideStacked() ? 110 : 180),
+      min: () => (curSideStacked() ? 110 : 180),
       max: () =>
-        isSideStacked()
+        curSideStacked()
           ? Math.max(160, Math.round(window.innerHeight * 0.65))
           : Math.max(240, Math.round(window.innerWidth * 0.65)),
       defaultSize: () =>
-        isSideStacked() ? Math.min(260, Math.round(window.innerHeight * 0.38)) : DEFAULT_SIDE_WIDTH,
-      snapCollapsePx: () => (isSideStacked() ? 70 : 110),
+        curSideStacked()
+          ? Math.min(260, Math.round(window.innerHeight * 0.38))
+          : DEFAULT_SIDE_WIDTH,
+      snapCollapsePx: () => (curSideStacked() ? 70 : 110),
       onCollapse: () => this.host.onToggleSide("closed"),
-      onDragEnd: () => this.scheduleSave(),
+      onDragEnd: () => {
+        dragSideStacked = null;
+        this.scheduleSave();
+      },
     });
 
     // 3. Bottom dock height splitter (dragging up grows bottom dock -> sign = -1)
@@ -296,28 +318,36 @@ export class Workstation {
         matchMedia("(pointer: coarse)").matches);
     const defaultCompactBottomH = (): number =>
       window.innerWidth <= 640 ? Math.min(260, Math.round(window.innerHeight * 0.38)) : 118;
+    let dragCompactBottom: boolean | null = null;
+    const curCompactBottom = (): boolean => dragCompactBottom ?? isCompactBottom();
     attachSplitter(this.host.bottomSplitter, {
       axis: "row",
       sign: -1,
+      onDragStart: () => {
+        dragCompactBottom = isCompactBottom();
+      },
       getSize: () =>
         this.host.bottomDock.getBoundingClientRect().height ||
-        (isCompactBottom()
+        (curCompactBottom()
           ? (this.mobileDockHeight ?? defaultCompactBottomH())
           : this.layout.bottomHeight),
       setSize: (px) => {
-        if (isCompactBottom()) {
+        if (curCompactBottom()) {
           this.mobileDockHeight = Math.round(px);
         } else {
           this.layout.bottomHeight = Math.round(px);
         }
         this.applyDimensions();
       },
-      min: () => (isCompactBottom() ? 76 : 100),
+      min: () => (curCompactBottom() ? 76 : 100),
       max: () => Math.max(160, Math.round(window.innerHeight * 0.65)),
-      defaultSize: () => (isCompactBottom() ? defaultCompactBottomH() : DEFAULT_BOTTOM_HEIGHT),
+      defaultSize: () => (curCompactBottom() ? defaultCompactBottomH() : DEFAULT_BOTTOM_HEIGHT),
       snapCollapsePx: 54,
       onCollapse: () => this.host.onToggleBottom("closed"),
-      onDragEnd: () => this.scheduleSave(),
+      onDragEnd: () => {
+        dragCompactBottom = null;
+        this.scheduleSave();
+      },
     });
   }
 
@@ -790,7 +820,10 @@ export class Workstation {
     ) {
       let startX = 0;
       let startY = 0;
+      let lastY = 0;
+      let axis: 0 | 1 | 2 = 0;
       let vScroller: HTMLElement | null = null;
+      let vMaxScroll = 0;
       let skipGuard = false;
       document.addEventListener(
         "touchstart",
@@ -800,8 +833,10 @@ export class Workstation {
             return;
           }
           startX = e.touches[0].clientX;
-          startY = e.touches[0].clientY;
+          startY = lastY = e.touches[0].clientY;
+          axis = 0;
           vScroller = null;
+          vMaxScroll = 0;
           skipGuard = false;
           for (const node of e.composedPath()) {
             if (!(node instanceof HTMLElement)) continue;
@@ -818,10 +853,13 @@ export class Workstation {
               return;
             }
             if (node === document.body || node === document.documentElement) break;
-            if (node.scrollHeight > node.clientHeight + 1) {
+            const sh = node.scrollHeight;
+            const ch = node.clientHeight;
+            if (sh > ch + 1) {
               const oy = getComputedStyle(node).overflowY;
               if (oy === "auto" || oy === "scroll") {
                 vScroller = node;
+                vMaxScroll = Math.max(0, sh - ch - 1);
                 return;
               }
             }
@@ -833,19 +871,24 @@ export class Workstation {
         "touchmove",
         (e) => {
           if (skipGuard || e.touches.length !== 1 || !e.cancelable) return;
-          const dx = e.touches[0].clientX - startX;
-          const dy = e.touches[0].clientY - startY;
-          if (Math.abs(dy) < Math.abs(dx) || Math.abs(dy) < 2) return;
+          const curX = e.touches[0].clientX;
+          const curY = e.touches[0].clientY;
+          const stepY = curY - lastY;
+          lastY = curY;
+          if (axis === 0) {
+            const adx = Math.abs(curX - startX);
+            const ady = Math.abs(curY - startY);
+            if (adx < 2 && ady < 2) return;
+            axis = ady >= adx ? 2 : 1;
+          }
+          if (axis !== 2 || stepY === 0) return;
           if (vScroller === null) {
             e.preventDefault();
             return;
           }
-          if (dy > 0 && vScroller.scrollTop <= 0) {
+          if (stepY > 0 && vScroller.scrollTop <= 0) {
             e.preventDefault();
-          } else if (
-            dy < 0 &&
-            vScroller.scrollTop + vScroller.clientHeight >= vScroller.scrollHeight - 1
-          ) {
+          } else if (stepY < 0 && vScroller.scrollTop >= vMaxScroll) {
             e.preventDefault();
           }
         },

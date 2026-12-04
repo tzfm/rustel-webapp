@@ -95,6 +95,7 @@ let offlineSeq = 0;
 const sReplays = new Map<string, Extract<ToWorker, { type: "setSlider" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
+let wakePump: (() => void) | undefined;
 
 const WASMS = ["engine.wasm", "dsp.wasm", "transpiler.wasm"] as const;
 const modCache: Record<string, Promise<WebAssembly.Module> | undefined> = {};
@@ -319,6 +320,7 @@ function wakeAudio(context: AudioContext): void {
     () => undefined,
   );
   kickSilentBuffer(context);
+  wakePump?.();
 }
 
 // Direct synchronous user-gesture unlock inside the cross-origin engine frame (required by iOS Safari).
@@ -445,6 +447,7 @@ async function runOfflineExport(id: number, text: string, seconds: number): Prom
 function fastHandle(message: ToFrame): boolean {
   switch (message.type) {
     case "audition":
+      wakePump?.();
       sSamples?.emitCachedWaveform(message.sound, message.variant ?? 0);
       sPair.postActive(message);
       return true;
@@ -491,6 +494,7 @@ async function handle(message: ToFrame): Promise<void> {
     const needsWake =
       message.type === "play" || message.type === "set" || message.type === "audition";
     if (needsWake) {
+      wakePump?.();
       setPlaybackSession();
       void context.resume().catch(() => undefined);
     }
@@ -582,6 +586,7 @@ function startPump(context: AudioContext): void {
   const audioTapR = new Float32Array(TAP_SEND_SAMPLES);
   const slotTapBufs = Array.from({ length: SLOT_TAP_MAX }, () => new Float32Array(SLOT_TAP_FRAMES));
   let idleFrames = 0;
+  let pumpIdle = false;
   let lastPost = 0;
   const p = {
     type: "telemetry",
@@ -598,8 +603,15 @@ function startPump(context: AudioContext): void {
     clearTimeout(timerId);
     tick();
     if (alive()) {
-      if (!document.hidden) rafId = requestAnimationFrame(step);
-      timerId = setTimeout(step, document.hidden ? 250 : 50);
+      if (!document.hidden && !pumpIdle) rafId = requestAnimationFrame(step);
+      timerId = setTimeout(step, document.hidden ? 250 : pumpIdle ? 120 : 50);
+    }
+  };
+  wakePump = () => {
+    if (pumpIdle && alive()) {
+      pumpIdle = false;
+      idleFrames = 0;
+      step();
     }
   };
   document.addEventListener("visibilitychange", () => {
@@ -648,8 +660,10 @@ function startPump(context: AudioContext): void {
     const peak = bitsFloat(words[T_PEAK]);
     const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
     idleFrames = isIdle ? idleFrames + 1 : 0;
-    // When idle/silent, throttle telemetry posts from 60 Hz down to ~7.5 Hz to save CPU.
-    if (isIdle && idleFrames > 4 && (idleFrames & 7) !== 0) return;
+    // Sleep rAF when idle/silent (timer-only ~8.3 Hz) to eliminate 60-120 Hz idle wakeups.
+    const wasIdle = pumpIdle;
+    pumpIdle = isIdle && idleFrames > 4;
+    if (pumpIdle && !wasIdle) return;
     const now = performance.now();
     if (!isIdle && now - lastPost < 14) return;
     lastPost = now;

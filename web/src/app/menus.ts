@@ -300,6 +300,7 @@ export class StudioMenuBar {
   private openIndex = -1;
   private focusIdx = -1;
   private pressOpenedAt = 0;
+  private suppressClickIdx = -1;
   private readonly triggers: HTMLButtonElement[] = [];
   private popup: HTMLDivElement | null = null;
   private readonly popupSheet: CSSStyleSheet | null = null;
@@ -340,12 +341,26 @@ export class StudioMenuBar {
       }
 
       btn.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "touch") {
+          this.suppressClickIdx = -1;
+          return;
+        }
         e.preventDefault();
+        this.suppressClickIdx = i;
         if (this.openIndex === i) this.close();
         else {
           this.pressOpenedAt = performance.now();
           this.open(i);
         }
+      });
+      btn.addEventListener("click", (e) => {
+        if (this.suppressClickIdx === i) {
+          this.suppressClickIdx = -1;
+          return;
+        }
+        e.preventDefault();
+        if (this.openIndex === i) this.close();
+        else this.open(i);
       });
       btn.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") {
@@ -495,12 +510,18 @@ export class StudioMenuBar {
     menu.addEventListener("mouseleave", () => this.onPreviewTheme(null));
     // Mount on document.body as a fixed popup so horizontally-scrollable mobile `.menu-row` never clips it.
     document.body.append(menu);
+    const vv = window.visualViewport;
+    const vvLeft = vv ? vv.offsetLeft : 0;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const vvW = vv ? vv.width : window.innerWidth;
+    const vvH = vv ? vv.height : window.innerHeight;
     const trigRect = trigger.getBoundingClientRect();
-    const top = Math.max(0, Math.round(trigRect.bottom));
-    const maxH = Math.max(120, Math.floor(window.innerHeight - top - 8));
+    const top = Math.max(Math.round(vvTop), Math.round(trigRect.bottom));
+    const maxH = Math.max(80, Math.floor(vvTop + vvH - top - 8));
     const rect = menu.getBoundingClientRect();
-    const maxLeft = Math.max(4, Math.floor(window.innerWidth - rect.width - 4));
-    const left = Math.max(4, Math.min(Math.round(trigRect.left), maxLeft));
+    const minLeft = Math.round(vvLeft) + 4;
+    const maxLeft = Math.max(minLeft, Math.floor(vvLeft + vvW - rect.width - 4));
+    const left = Math.max(minLeft, Math.min(Math.round(trigRect.left), maxLeft));
     this.popupSheet?.replaceSync(`.menu-popup{left:${left}px;top:${top}px;max-height:${maxH}px}`);
     this.popup = menu;
   }

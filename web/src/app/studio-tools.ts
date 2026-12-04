@@ -1747,19 +1747,26 @@ export class MetricsHud {
     target.setAttribute("aria-describedby", "metric-tip");
 
     const rect = target.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vv = window.visualViewport;
+    const vvLeft = vv ? vv.offsetLeft : 0;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const vw = vv ? vv.width : window.innerWidth;
+    const vh = vv ? vv.height : window.innerHeight;
     const tw = this.tipEl.offsetWidth;
     const th = this.tipEl.offsetHeight;
     const pad = 8;
+    const minLeft = vvLeft + pad;
+    const maxLeft = Math.max(minLeft, vvLeft + vw - tw - pad);
     const left = Math.round(
-      Math.max(pad, Math.min(rect.left + rect.width / 2 - tw / 2, vw - tw - pad)),
+      Math.max(minLeft, Math.min(rect.left + rect.width / 2 - tw / 2, maxLeft)),
     );
-    const preferAbove = rect.top > vh * 0.5;
+    const preferAbove = rect.top - vvTop > vh * 0.5;
+    const minTop = vvTop + pad;
+    const maxTop = Math.max(minTop, vvTop + vh - th - pad);
     let top = preferAbove ? rect.top - th - 6 : rect.bottom + 6;
-    if (preferAbove && top < pad) top = rect.bottom + 6;
-    if (!preferAbove && top + th > vh - pad) top = rect.top - th - 6;
-    top = Math.round(Math.max(pad, Math.min(top, vh - th - pad)));
+    if (preferAbove && top < minTop) top = rect.bottom + 6;
+    if (!preferAbove && top + th > vvTop + vh - pad) top = rect.top - th - 6;
+    top = Math.round(Math.max(minTop, Math.min(top, maxTop)));
     this.tipSheet?.replaceSync(`.metric-tip{left:${left}px;top:${top}px}`);
   }
 
