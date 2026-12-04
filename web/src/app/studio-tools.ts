@@ -3250,6 +3250,7 @@ export class StudioTools {
         this.knobEditing = true;
         const input = document.createElement("input");
         input.type = "text";
+        input.inputMode = "decimal";
         input.className = "knob-val-input";
         input.value = valEl.textContent ?? "";
         valEl.replaceWith(input);
@@ -3282,6 +3283,10 @@ export class StudioTools {
       let dragStartPos = 0;
       let dragStartRatio = 0;
       let dragFineMode = false;
+      let downX = 0;
+      let touchMoved = false;
+      let lastTapMs = 0;
+      let lastTapX = 0;
 
       range.addEventListener("pointerdown", (e) => {
         this.knobEditing = true;
@@ -3289,9 +3294,12 @@ export class StudioTools {
         dragFineMode = this.knobsFineLock || dragShift;
         dragStartPos = Number(range.value);
         dragStartRatio = toRatio(st.value);
+        downX = e.clientX;
+        touchMoved = false;
       });
       range.addEventListener("pointermove", (e) => {
         if (!this.knobEditing) return;
+        if (Math.abs(e.clientX - downX) > 10) touchMoved = true;
         const nextFine = this.knobsFineLock || e.shiftKey || e.altKey;
         if (nextFine !== dragFineMode) {
           dragFineMode = nextFine;
@@ -3299,9 +3307,27 @@ export class StudioTools {
           dragStartRatio = toRatio(st.value);
         }
       });
-      const finishDrag = () => {
+      const finishDrag = (e?: Event) => {
         if (!this.knobEditing) return;
         this.knobEditing = false;
+        if (
+          e &&
+          e.type === "pointerup" &&
+          (e as PointerEvent).pointerType !== "mouse" &&
+          !touchMoved
+        ) {
+          const pe = e as PointerEvent;
+          const now = pe.timeStamp || Date.now();
+          if (lastTapMs > 0 && now - lastTapMs <= 340 && Math.abs(pe.clientX - lastTapX) < 28) {
+            lastTapMs = 0;
+            applyVal(st.initial, false, true);
+            return;
+          }
+          lastTapMs = now;
+          lastTapX = pe.clientX;
+        } else if (touchMoved) {
+          lastTapMs = 0;
+        }
       };
       range.addEventListener("pointerup", finishDrag);
       range.addEventListener("pointercancel", finishDrag);
@@ -4428,7 +4454,7 @@ export class StudioTools {
 
     const backdrop = document.createElement("div");
     backdrop.className = "sheet-backdrop";
-    backdrop.addEventListener("mousedown", (e) => {
+    backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === backdrop) this.closeSheet();
     });
 

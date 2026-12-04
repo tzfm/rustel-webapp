@@ -1240,23 +1240,62 @@ export class InlineVizManager {
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
+    if (peak < 1e-6) {
+      ctx.moveTo(x, mid);
+      ctx.lineTo(x + w, mid);
+      ctx.stroke();
+      return;
+    }
     const scaleY = h * (fullStage ? 0.42 : 0.44);
-    const scaleX = w / (len - 1);
-    for (let i = 0; i < len; i += 1) {
-      let s = tap[trigger + i] * gain;
-      if (entry.log) {
-        const mag = Math.min(1, Math.abs(s));
-        if (mag > 0) {
-          const frac = 1 - Math.max(0, Math.min(1, (20 * Math.log10(mag)) / SCOPE_LOG_FLOOR_DB));
-          s = s < 0 ? -frac : frac;
-        } else {
-          s = 0;
-        }
+    const mapSample = (raw: number): number => {
+      const s = raw * gain;
+      if (!entry.log) return s;
+      const mag = Math.min(1, Math.abs(s));
+      if (mag <= 0) return 0;
+      const frac = 1 - Math.max(0, Math.min(1, (20 * Math.log10(mag)) / SCOPE_LOG_FLOOR_DB));
+      return s < 0 ? -frac : frac;
+    };
+    const maxCols = Math.max(48, Math.ceil(w * 0.75));
+    if (len <= maxCols * 2) {
+      const scaleX = w / (len - 1);
+      for (let i = 0; i < len; i += 1) {
+        const px = x + i * scaleX;
+        const py = mid - mapSample(tap[trigger + i]) * scaleY;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
       }
-      const px = x + i * scaleX;
-      const py = mid - s * scaleY;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+    } else {
+      const step = len / maxCols;
+      const scaleX = w / (maxCols - 1);
+      let started = false;
+      for (let c = 0; c < maxCols; c += 1) {
+        const i0 = Math.floor(c * step);
+        const i1 = Math.min(len, Math.max(i0 + 1, Math.floor((c + 1) * step)));
+        let lo = tap[trigger + i0];
+        let hi = lo;
+        let loAt = i0;
+        let hiAt = i0;
+        for (let i = i0 + 1; i < i1; i += 1) {
+          const v = tap[trigger + i];
+          if (v < lo) {
+            lo = v;
+            loAt = i;
+          } else if (v > hi) {
+            hi = v;
+            hiAt = i;
+          }
+        }
+        const px = x + c * scaleX;
+        const yA = mid - mapSample(loAt <= hiAt ? lo : hi) * scaleY;
+        const yB = mid - mapSample(loAt <= hiAt ? hi : lo) * scaleY;
+        if (!started) {
+          ctx.moveTo(px, yA);
+          started = true;
+        } else {
+          ctx.lineTo(px, yA);
+        }
+        if (hi - lo > 1e-4) ctx.lineTo(px, yB);
+      }
     }
     ctx.stroke();
   }

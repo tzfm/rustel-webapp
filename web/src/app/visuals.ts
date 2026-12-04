@@ -1068,18 +1068,59 @@ export class VisualEngine {
     if (this.scopeEnv < 0.001) this.scopeEnv = 0;
     const gain = peak > 0.002 ? Math.min(12.0, 0.78 / Math.max(this.scopeEnv, 0.002)) : 1.0;
     const scaleY = h * 0.44 * gain;
-    const scaleX = w / (drawLen - 1);
     ctx.save();
     ctx.strokeStyle = this.theme.accent;
     ctx.lineWidth = 2;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
-    for (let i = 0; i < drawLen; i += 1) {
-      const x = i * scaleX;
-      const y = mid - audioTap[trigger + i] * scaleY;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    if (peak < 1e-6) {
+      ctx.moveTo(0, mid);
+      ctx.lineTo(w, mid);
+    } else {
+      const maxCols = Math.max(48, Math.ceil(w * 0.75));
+      if (drawLen <= maxCols * 2) {
+        const scaleX = w / (drawLen - 1);
+        for (let i = 0; i < drawLen; i += 1) {
+          const x = i * scaleX;
+          const y = mid - audioTap[trigger + i] * scaleY;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+      } else {
+        // Chronological min/max envelope decimation preserves every transient peak with <= 1.5x pixel vertices.
+        const step = drawLen / maxCols;
+        const scaleX = w / (maxCols - 1);
+        let started = false;
+        for (let c = 0; c < maxCols; c += 1) {
+          const i0 = Math.floor(c * step);
+          const i1 = Math.min(drawLen, Math.max(i0 + 1, Math.floor((c + 1) * step)));
+          let lo = audioTap[trigger + i0];
+          let hi = lo;
+          let loAt = i0;
+          let hiAt = i0;
+          for (let i = i0 + 1; i < i1; i += 1) {
+            const v = audioTap[trigger + i];
+            if (v < lo) {
+              lo = v;
+              loAt = i;
+            } else if (v > hi) {
+              hi = v;
+              hiAt = i;
+            }
+          }
+          const x = c * scaleX;
+          const yA = mid - (loAt <= hiAt ? lo : hi) * scaleY;
+          const yB = mid - (loAt <= hiAt ? hi : lo) * scaleY;
+          if (!started) {
+            ctx.moveTo(x, yA);
+            started = true;
+          } else {
+            ctx.lineTo(x, yA);
+          }
+          if (hi - lo > 1e-4) ctx.lineTo(x, yB);
+        }
+      }
     }
     ctx.stroke();
     ctx.restore();

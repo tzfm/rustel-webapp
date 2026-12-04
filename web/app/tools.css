@@ -2101,6 +2101,7 @@
   background: var(--surface);
   overflow: hidden;
   user-select: none;
+  touch-action: none;
 }
 
 .mini-piano .pk {
@@ -2148,6 +2149,14 @@
 :root[data-theme="catppuccin-latte"] .mini-piano .pk.is-root,
 :root[data-theme="solarized-light"] .mini-piano .pk.is-root {
   background: var(--warn);
+}
+
+.mini-piano .pk.is-pressed,
+:root[data-theme="light"] .mini-piano .pk.is-pressed,
+:root[data-theme="catppuccin-latte"] .mini-piano .pk.is-pressed,
+:root[data-theme="solarized-light"] .mini-piano .pk.is-pressed {
+  background: var(--focus);
+  filter: brightness(1.16);
 }
 
 .browser-search {
@@ -3245,6 +3254,7 @@ button.metric-chip {
   .panel-search,
   .log-search,
   .sheet-input,
+  .knob-val-input,
   .browser-search,
   .act-sel,
   .mixer-sel {
@@ -3288,7 +3298,7 @@ button.metric-chip {
   }
   .mini-piano {
     height: 46px;
-    touch-action: manipulation;
+    touch-action: none;
   }
   .b-row {
     min-height: 32px;

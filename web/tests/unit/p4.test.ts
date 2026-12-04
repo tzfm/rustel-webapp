@@ -2789,4 +2789,134 @@ describe("SampleManager waveform preview", () => {
       g.CSSStyleSheet = origSheet;
     }
   });
+
+  test("VisualEngine and InlineVizManager decimate wide scope buffers and fast-path silent scopes", () => {
+    const g = globalThis as Record<string, unknown>;
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origRo = g.ResizeObserver;
+    g.window = { devicePixelRatio: 1 };
+    g.document = undefined;
+    g.ResizeObserver = undefined;
+    try {
+      let lineTos = 0;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      const noop = () => {};
+      const mkCtx = () => ({
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineJoin: "miter",
+        lineCap: "butt",
+        globalAlpha: 1,
+        font: "",
+        textAlign: "left",
+        textBaseline: "alphabetic",
+        save: noop,
+        restore: noop,
+        setTransform: noop,
+        clearRect: noop,
+        fillRect: noop,
+        beginPath: noop,
+        moveTo(_x: number, y: number) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        },
+        lineTo(_x: number, y: number) {
+          lineTos += 1;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        },
+        stroke: noop,
+        fill: noop,
+        rect: noop,
+        closePath: noop,
+        fillText: noop,
+      });
+      const activeTap = new Float32Array(2048);
+      for (let i = 0; i < activeTap.length; i += 1) activeTap[i] = Math.sin(i * 0.08) * 0.5;
+      // Inject a single-sample sharp transient spike to prove min/max decimation preserves peaks.
+      activeTap[600] = 0.95;
+      const silentTap = new Float32Array(2048);
+
+      const veCanvas = {
+        width: 390,
+        height: 100,
+        clientWidth: 390,
+        clientHeight: 100,
+        getContext: () => mkCtx(),
+      };
+      const ve = new VisualEngine(veCanvas as unknown as HTMLCanvasElement);
+      ve.setMode("scope");
+      ve.setScopeSamples(2048);
+      lineTos = 0;
+      minY = Number.POSITIVE_INFINITY;
+      maxY = Number.NEGATIVE_INFINITY;
+      ve.render(48_000, 48_000, activeTap);
+      assert.ok(
+        lineTos > 100 && lineTos <= 620,
+        `expected decimated VisualEngine scope vertices <= 620, got ${lineTos}`,
+      );
+      assert.ok(maxY - minY > 50, "decimated VisualEngine scope must preserve full peak amplitude");
+
+      lineTos = 0;
+      ve.render(48_800, 48_000, silentTap);
+      assert.ok(lineTos <= 2, `silent VisualEngine scope must draw <= 2 lineTos, got ${lineTos}`);
+
+      const iv = new InlineVizManager();
+      iv.setScopeSamples(1024);
+      const src = 'note("c3")._scope()';
+      iv.setWidgets(
+        [
+          {
+            id: "w0",
+            widget_type: "_scope",
+            label: null,
+            value: "",
+            min: null,
+            max: null,
+            step: null,
+            from: 0,
+            to: 0,
+            call_from: 10,
+            call_to: 19,
+            index: 0,
+            visual_slot: null,
+            options: null,
+          },
+        ],
+        src,
+      );
+      const blkCanvas = {
+        width: 240,
+        height: 60,
+        clientWidth: 240,
+        clientHeight: 60,
+        getContext: () => mkCtx(),
+      };
+      iv.updateFrame(48_000, 48_000, activeTap);
+      lineTos = 0;
+      minY = Number.POSITIVE_INFINITY;
+      maxY = Number.NEGATIVE_INFINITY;
+      iv.paintBlockWidgets(() => blkCanvas as unknown as HTMLCanvasElement);
+      assert.ok(
+        lineTos > 60 && lineTos <= 380,
+        `expected decimated InlineVizManager scope vertices <= 380, got ${lineTos}`,
+      );
+      assert.ok(
+        maxY - minY > 25,
+        "decimated InlineVizManager scope must preserve full peak amplitude",
+      );
+
+      iv.updateFrame(48_800, 48_000, silentTap);
+      lineTos = 0;
+      iv.paintBlockWidgets(() => blkCanvas as unknown as HTMLCanvasElement);
+      assert.equal(lineTos, 1, "silent InlineVizManager scope must emit exactly 1 lineTo");
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.ResizeObserver = origRo;
+    }
+  });
 });

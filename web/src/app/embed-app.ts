@@ -36,6 +36,14 @@ const vizCanvas = el<HTMLCanvasElement>("embed-viz");
 const editorHost = el("embed-editor");
 const touchVizEl = el("embed-touch-viz");
 
+function primeAudioSession(): void {
+  try {
+    const s = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+    if (s) s.type = "playback";
+  } catch {}
+}
+window.addEventListener("pointerdown", primeAudioSession, { passive: true });
+
 // ── Init params (query + hash) ───────────────────────────────────────────────
 
 const params = new URLSearchParams(location.search);
@@ -339,6 +347,7 @@ function updateOpenLink(code: string, immediate = false): void {
 
 let lastReportedHeight = 0;
 let resizeRaf = 0;
+let cachedStagePadY: number | null = null;
 
 function measureDesiredHeight(): number {
   const barH = document.querySelector<HTMLElement>(".embed-bar")?.offsetHeight || 34;
@@ -350,11 +359,13 @@ function measureDesiredHeight(): number {
   const codeEl = root.querySelector<HTMLElement>(".ed-code");
   if (stage === null || codeEl === null) return 120;
   // Measure actual code + block widget slots cleanly without nested scrollbars.
-  const cs = getComputedStyle(stage);
-  const padTop = Number.parseFloat(cs.paddingTop) || 6;
-  const padBot = Number.parseFloat(cs.paddingBottom) || 10;
+  if (cachedStagePadY === null) {
+    const cs = getComputedStyle(stage);
+    cachedStagePadY =
+      (Number.parseFloat(cs.paddingTop) || 6) + (Number.parseFloat(cs.paddingBottom) || 10);
+  }
   const contentH = Math.max(codeEl.scrollHeight, codeEl.offsetHeight);
-  return Math.max(88, Math.ceil(barH + slidersH + touchVizH + padTop + padBot + contentH + 2));
+  return Math.max(88, Math.ceil(barH + slidersH + touchVizH + cachedStagePadY + contentH + 2));
 }
 
 function scheduleResize(): void {
@@ -394,6 +405,7 @@ function formatError(err: Refusal): string {
 
 async function runEval(isAuto = false): Promise<void> {
   if (editor === null) return;
+  if (!isAuto) primeAudioSession();
   clearAutoEval();
   const code = editor.text();
   if (isAuto && code === lastGoodCode) return;
@@ -505,8 +517,10 @@ addEventListener("message", (event: MessageEvent) => {
         inlineViz?.pruneFuture(data.generation, data.frame);
         break;
       case "telemetry":
-        audioState = data.audio;
-        syncEngineFramePlacement();
+        if (data.audio !== audioState) {
+          audioState = data.audio;
+          syncEngineFramePlacement();
+        }
         if (playing && !document.hidden) {
           const { frame: f, sampleRate: sr, audioTap, slotTaps } = data;
           inlineViz?.updateFrame(f, sr, audioTap, slotTaps);

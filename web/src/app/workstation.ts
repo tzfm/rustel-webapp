@@ -847,7 +847,8 @@ export class Workstation {
               node.classList.contains("splitter") ||
               node.classList.contains("mixer-strip-cv") ||
               node.classList.contains("master-canvas") ||
-              node.classList.contains("aud-meter")
+              node.classList.contains("aud-meter") ||
+              node.classList.contains("mini-piano")
             ) {
               skipGuard = true;
               return;
@@ -896,7 +897,7 @@ export class Workstation {
       );
     }
 
-    // Keep the code editor + mobile action bar pinned above iOS/Android virtual keyboards.
+    // Keep the code editor, mobile bar, and modals pinned above iOS/Android virtual keyboards.
     if (typeof window !== "undefined" && window.visualViewport) {
       const vv = window.visualViewport;
       const vpSheet = new CSSStyleSheet();
@@ -905,14 +906,15 @@ export class Workstation {
       let baseH = Math.max(window.innerHeight, vv.height);
       let lastRule = "";
       const syncVp = () => {
+        const curVv = window.visualViewport ?? vv;
         if (Math.abs(window.innerWidth - baseW) > 40) {
           baseW = window.innerWidth;
-          baseH = Math.max(window.innerHeight, vv.height);
-        } else if (vv.height > baseH) {
-          baseH = vv.height;
+          baseH = Math.max(window.innerHeight, curVv.height);
+        } else if (curVv.height > baseH) {
+          baseH = curVv.height;
         }
-        const zoomed = vv.scale > 1.05;
-        const kbdOpen = !zoomed && baseH - vv.height > 120;
+        const zoomed = curVv.scale > 1.05;
+        const kbdOpen = !zoomed && baseH - curVv.height > 120;
         const ae = document.activeElement;
         const kbdInDock = Boolean(ae?.closest?.("#side-dock, #bottom-dock"));
         const kbdInEditor =
@@ -922,9 +924,11 @@ export class Workstation {
           Boolean(ae.closest?.("#split-root, #find-bar"));
         document.documentElement.classList.toggle("is-kbd", kbdOpen && kbdInEditor);
         document.documentElement.classList.toggle("is-dock-kbd", kbdOpen && kbdInDock);
-        const pin = !zoomed && (window.innerHeight - vv.height > 40 || vv.offsetTop > 1);
+        const pin = !zoomed && (window.innerHeight - curVv.height > 40 || curVv.offsetTop > 1);
+        const topPx = Math.round(curVv.offsetTop);
+        const hPx = Math.round(curVv.height);
         const rule = pin
-          ? `.app{position:fixed;left:0;right:0;top:${Math.round(vv.offsetTop)}px;height:${Math.round(vv.height)}px}`
+          ? `.app,.sheet-backdrop{position:fixed;left:0;right:0;top:${topPx}px;height:${hPx}px;bottom:auto}.sheet-box,.sheet-box.is-settings{max-height:calc(${hPx}px - 16px)}`
           : "";
         if (rule !== lastRule) {
           lastRule = rule;

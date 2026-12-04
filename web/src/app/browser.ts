@@ -249,6 +249,7 @@ export class StudioBrowser {
   private docScrolled = false;
   private lastPreviewDoc: RefItem | null | undefined = undefined;
   private lastWavePreviewKey = "";
+  private lastAudMeterKey = "";
   private emptyEl: HTMLParagraphElement | null = null;
 
   constructor(host: BrowserHost) {
@@ -357,6 +358,7 @@ export class StudioBrowser {
   refreshTheme(): void {
     this.palette = null;
     this.meterRested = false;
+    this.lastAudMeterKey = "";
     this.drawAuditionMeter();
     this.drawWaveform();
   }
@@ -717,6 +719,7 @@ export class StudioBrowser {
 
     audBar.append(playBtn, stopBtn, autoBtn, meterCv, dbEl);
     this.meterRested = false;
+    this.lastAudMeterKey = "";
     this.drawAuditionMeter();
 
     // 3. Context Strip: Sounds (Waveform + :variant + Upload) OR Scales/Chords (Root + Synth + 2-Octave Piano)
@@ -846,7 +849,7 @@ export class StudioBrowser {
 
       const piano = document.createElement("div");
       piano.className = "mini-piano";
-      piano.title = "Click any key to audition note";
+      piano.title = "Click or glide across keys to audition notes";
       const keys: HTMLButtonElement[] = [];
       for (let i = 0; i < PIANO_KEYS; i += 1) {
         const midi = PIANO_START_MIDI + i;
@@ -857,8 +860,20 @@ export class StudioBrowser {
         key.dataset.midi = String(midi);
         key.dataset.pc = String(pc);
         key.title = `${ROOTS[pc]}${Math.floor(midi / 12) - 1}`;
-        key.addEventListener("pointerdown", (e) => {
-          e.preventDefault();
+        piano.append(key);
+        keys.push(key);
+      }
+      // Single delegated touch/mouse slide-glissando controller (1 listener set instead of 24)
+      let activePtr = -1;
+      let activeKey: HTMLButtonElement | null = null;
+      const playKey = (key: HTMLButtonElement | null) => {
+        if (key === activeKey) return;
+        activeKey?.classList.remove("is-pressed");
+        activeKey = key;
+        if (key === null) return;
+        key.classList.add("is-pressed");
+        const midi = Number(key.dataset.midi);
+        if (Number.isFinite(midi)) {
           this.host.onAudition({
             sound: this.previewSynth,
             notes: [midi],
@@ -866,10 +881,54 @@ export class StudioBrowser {
             gain: this.auditionGain,
             choke: false,
           });
-        });
-        piano.append(key);
-        keys.push(key);
-      }
+        }
+      };
+      const keyAtPoint = (e: PointerEvent): HTMLButtonElement | null => {
+        const hit =
+          typeof document.elementFromPoint === "function"
+            ? document.elementFromPoint(e.clientX, e.clientY)
+            : (e.target as Element | null);
+        const btn =
+          hit?.closest<HTMLButtonElement>(".pk") ??
+          (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".pk") ??
+          null;
+        return btn !== null && piano.contains(btn) ? btn : null;
+      };
+      piano.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 && e.pointerType === "mouse") return;
+        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".pk");
+        if (!btn) return;
+        e.preventDefault();
+        activePtr = e.pointerId;
+        try {
+          piano.setPointerCapture?.(e.pointerId);
+        } catch {}
+        playKey(btn);
+      });
+      piano.addEventListener("pointermove", (e) => {
+        if (activePtr !== e.pointerId) return;
+        playKey(keyAtPoint(e));
+      });
+      const releasePiano = (e: PointerEvent) => {
+        if (activePtr !== e.pointerId) return;
+        activePtr = -1;
+        playKey(null);
+        try {
+          if (piano.hasPointerCapture?.(e.pointerId)) piano.releasePointerCapture(e.pointerId);
+        } catch {}
+      };
+      piano.addEventListener("pointerup", releasePiano);
+      piano.addEventListener("pointercancel", releasePiano);
+      piano.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".pk");
+        if (!btn) return;
+        e.preventDefault();
+        playKey(btn);
+        setTimeout(() => {
+          if (activeKey === btn && activePtr < 0) playKey(null);
+        }, 160);
+      });
       this.pianoKeys = keys;
       previewBox.append(rootRow, synthRow, piano);
     } else if (this.tab === "docs") {
@@ -1608,49 +1667,49 @@ export class StudioBrowser {
     if (!cv || !ctx) return;
     const w = cv.width;
     const h = cv.height;
-    const { track, low, mid, pk, fader } = this.readPalette();
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = track;
-    ctx.fillRect(0, 2, w, h - 4);
-
-    // Segmented live audition level bar batched by color band (<=3 fills instead of 22 fillRects)
-    const norm = gainToNorm(this.smoothedPeak);
     const segs = 22;
-    const segW = (w - 2) / segs;
-    const drawW = Math.max(1, segW - 1);
-    const segH = h - 6;
-    const lit = Math.round(norm * segs);
-    if (lit > 0) {
-      const midStart = Math.floor(0.65 * segs) + 1;
-      const pkStart = Math.floor(0.85 * segs) + 1;
-      const bands: readonly [number, number, string][] = [
-        [0, Math.min(lit, midStart), low],
-        [midStart, Math.min(lit, pkStart), mid],
-        [pkStart, lit, pk],
-      ];
-      for (let b = 0; b < 3; b += 1) {
-        const [from, to, col] = bands[b];
-        if (to <= from) continue;
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        for (let i = from; i < to; i += 1) ctx.rect(1 + i * segW, 3, drawW, segH);
-        ctx.fill();
-      }
-    }
-
-    // Peak hold tick
+    const lit = Math.round(gainToNorm(this.smoothedPeak) * segs);
     const holdX = Math.round(gainToNorm(this.heldPeak) * (w - 2));
-    if (holdX > 1) {
-      ctx.fillStyle = this.heldPeak > 0.98 ? pk : fader;
-      ctx.fillRect(holdX, 2, 1.5, h - 4);
-    }
-
-    // Audition gain fader thumb
+    const holdClip = this.heldPeak > 0.98 ? 1 : 0;
     const thumbX = Math.max(
       1,
       Math.min(w - 3, Math.round(gainToNorm(this.auditionGain) * (w - 3))),
     );
+    const key = `${w}:${h}:${lit}:${holdX}:${holdClip}:${thumbX}`;
+    if (key === this.lastAudMeterKey) return;
+    this.lastAudMeterKey = key;
+
+    const { track, low, mid, pk, fader } = this.readPalette();
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = track;
+    ctx.fillRect(0, 2, w, h - 4);
+
+    // Segmented live audition level bar batched by color band (<=3 fills, zero allocations)
+    if (lit > 0) {
+      const segW = (w - 2) / segs;
+      const drawW = Math.max(1, segW - 1);
+      const segH = h - 6;
+      const midStart = Math.floor(0.65 * segs) + 1;
+      const pkStart = Math.floor(0.85 * segs) + 1;
+      const drawBand = (from: number, to: number, col: string) => {
+        if (to <= from) return;
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        for (let i = from; i < to; i += 1) ctx.rect(1 + i * segW, 3, drawW, segH);
+        ctx.fill();
+      };
+      drawBand(0, Math.min(lit, midStart), low);
+      drawBand(midStart, Math.min(lit, pkStart), mid);
+      drawBand(pkStart, lit, pk);
+    }
+
+    // Peak hold tick
+    if (holdX > 1) {
+      ctx.fillStyle = holdClip !== 0 ? pk : fader;
+      ctx.fillRect(holdX, 2, 1.5, h - 4);
+    }
+
+    // Audition gain fader thumb
     ctx.fillStyle = fader;
     ctx.fillRect(thumbX, 0, 2.5, h);
   }
