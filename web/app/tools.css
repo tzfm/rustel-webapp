@@ -1860,6 +1860,33 @@
     width: auto;
     max-width: none;
   }
+  .mem-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 8px;
+  }
+  .mem-gauge {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    font-size: 11px;
+  }
+  .mem-val {
+    white-space: normal;
+    word-break: break-word;
+  }
+  .mem-span {
+    grid-column: 2;
+  }
+  .help-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .help-key {
+    white-space: normal;
+    word-break: break-word;
+  }
+  .help-desc {
+    margin-bottom: 6px;
+  }
 }
 
 @media (min-width: 641px) and (max-height: 480px) and (pointer: coarse) {
@@ -3367,9 +3394,12 @@ button.metric-chip {
     padding: 4px 6px;
     touch-action: manipulation;
   }
+  .menu-popup {
+    touch-action: pan-y;
+  }
   .knob-range {
     height: 26px;
-    touch-action: none;
+    touch-action: pan-y;
   }
   .knob-range::-webkit-slider-thumb {
     width: 8px;

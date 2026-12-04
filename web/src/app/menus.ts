@@ -301,6 +301,7 @@ export class StudioMenuBar {
   private focusIdx = -1;
   private pressOpenedAt = 0;
   private suppressClickIdx = -1;
+  private openedScrollLeft = 0;
   private readonly triggers: HTMLButtonElement[] = [];
   private popup: HTMLDivElement | null = null;
   private readonly popupSheet: CSSStyleSheet | null = null;
@@ -388,7 +389,15 @@ export class StudioMenuBar {
       if (!this.nav.contains(t) && !this.popup?.contains(t)) this.close();
     });
     window.addEventListener("resize", () => this.close());
-    this.nav.parentElement?.addEventListener("scroll", () => this.close(), { passive: true });
+    this.nav.parentElement?.addEventListener(
+      "scroll",
+      () => {
+        if (this.openIndex < 0) return;
+        const sl = this.nav.parentElement?.scrollLeft ?? 0;
+        if (Math.abs(sl - this.openedScrollLeft) > 6) this.close();
+      },
+      { passive: true },
+    );
     window.addEventListener("keydown", (e) => {
       if (this.openIndex < 0) return;
       if (e.key === "Escape") {
@@ -445,6 +454,7 @@ export class StudioMenuBar {
   open(index: number): void {
     this.close();
     this.openIndex = index;
+    this.openedScrollLeft = this.nav.parentElement?.scrollLeft ?? 0;
     const trigger = this.triggers[index];
     const group = MENUS[index];
     if (!trigger || !group) return;

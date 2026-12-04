@@ -174,6 +174,7 @@ export class StudioBrowser {
   private catalogLoading = false;
   private scales: readonly TheoryScale[] = [];
   private scaleSearch: string[] = [];
+  private scaleNormNames: string[] = [];
   private chords: readonly TheoryChord[] = [];
   private chordSymLower: string[] = [];
   private chordUniquePcs: number[][] = [];
@@ -223,6 +224,7 @@ export class StudioBrowser {
   private waveDuration = 0;
   private wavePlayStart = 0;
   private waveLoading = false;
+  private lastWavePlayPx = -2;
 
   private docSigEl: HTMLElement | null = null;
   private docBodyEl: HTMLElement | null = null;
@@ -351,6 +353,7 @@ export class StudioBrowser {
       this.wavePeaks = peaks;
       this.waveDuration = durationSecs;
       this.wavePlayStart = performance.now();
+      this.lastWavePlayPx = -2;
       this.drawWaveform();
     }
   }
@@ -359,6 +362,7 @@ export class StudioBrowser {
     this.palette = null;
     this.meterRested = false;
     this.lastAudMeterKey = "";
+    this.lastWavePlayPx = -2;
     this.drawAuditionMeter();
     this.drawWaveform();
   }
@@ -382,25 +386,33 @@ export class StudioBrowser {
       this.drawAuditionMeter();
       this.meterRested = silent;
     }
-    if (
-      this.tab === "sounds" &&
-      this.wavePeaks !== null &&
-      this.waveDuration > 0 &&
-      now - this.wavePlayStart < this.waveDuration * 1000 + 80
-    ) {
-      this.drawWaveform();
+    if (this.tab === "sounds" && this.wavePeaks !== null && this.waveDuration > 0) {
+      const elapsed = (now - this.wavePlayStart) / 1000;
+      const w = this.waveCanvas?.width ?? 240;
+      const px =
+        elapsed >= 0 && elapsed <= this.waveDuration
+          ? Math.round((elapsed / this.waveDuration) * w)
+          : -1;
+      if (px !== this.lastWavePlayPx) {
+        this.lastWavePlayPx = px;
+        this.drawWaveform();
+      }
     }
   }
 
   private indexTheory(scales: readonly TheoryScale[], chords: readonly TheoryChord[]): void {
     this.scales = scales;
-    this.scaleSearch = scales.map((s) => {
+    this.scaleNormNames = new Array<string>(scales.length);
+    this.scaleSearch = new Array<string>(scales.length);
+    for (let i = 0; i < scales.length; i += 1) {
+      const s = scales[i];
       const colon = s.name.trim().replace(/\s+/g, ":");
+      this.scaleNormNames[i] = colon;
       const base = colon !== s.name ? `${s.name}\0${colon}` : s.name;
-      return (
+      this.scaleSearch[i] = (
         s.aliases && s.aliases.length > 0 ? `${base}\0${s.aliases.join("\0")}` : base
       ).toLowerCase();
-    });
+    }
     this.chords = chords;
     this.chordSymLower = chords.map((c) => c.symbol.toLowerCase());
     this.chordUniquePcs = chords.map((c) => {
@@ -1093,6 +1105,17 @@ export class StudioBrowser {
 
     // Keyboard shortcuts on browser wrap (works even while search input is focused!)
     wrap.addEventListener("keydown", (e) => {
+      if (this.tab === "docs" && this.focusedDoc !== null) {
+        if (e.key === "Backspace" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          this.focusedDoc = null;
+          this.render();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          this.insertDocItem(this.focusedDoc, e.shiftKey);
+        }
+        return;
+      }
       if (e.key === "ArrowDown") {
         e.preventDefault();
         this.moveSelection(1);
@@ -1127,16 +1150,6 @@ export class StudioBrowser {
       detailHint.className = "knob-hint";
       detailHint.textContent = "Backspace all docs · Enter insert · Ctrl+D close";
       wrap.append(detailHint);
-      wrap.addEventListener("keydown", (e) => {
-        if (e.key === "Backspace" || e.key === "ArrowLeft") {
-          e.preventDefault();
-          this.focusedDoc = null;
-          this.render();
-        } else if (e.key === "Enter" && this.focusedDoc !== null) {
-          e.preventDefault();
-          this.insertDocItem(this.focusedDoc, e.shiftKey);
-        }
-      });
       root.append(wrap);
       return;
     }
@@ -1529,12 +1542,13 @@ export class StudioBrowser {
     } else if (this.tab === "scales") {
       const scales = this.scales;
       const search = this.scaleSearch;
+      const normNames = this.scaleNormNames;
       const rootIdx = this.rootIdx;
       let idx = 0;
       for (let i = 0; i < scales.length && idx < 140; i += 1) {
         if (q && !search[i].includes(q)) continue;
         const s = scales[i];
-        const normName = s.name.trim().replace(/\s+/g, ":");
+        const normName = normNames[i];
         const key = `${rootName}:${normName}`;
         this.currentRows.push({
           key,

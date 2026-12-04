@@ -765,3 +765,123 @@ test("MasterDockMeter paints batched L/R zones and renderOrbitChips updates acti
     (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = origGcs;
   }
 });
+
+test("SIMD-jump scanners handle escaped quotes, comments, and outline line offsets accurately", () => {
+  const src = [
+    "// .o(5) .lpf(900)",
+    "/* multi-line",
+    '   .o(4) "nested" .gain(0.9) */',
+    '$: s("bd\\\\").o(2).lpf(1200)',
+    '$: s("sd\\".o(3)").orbit( 15 )',
+    "$: note(`c3 .o(6)`).o(0).o(16).gain(0.5)",
+    "",
+    's("hh").room(0.4)',
+  ].join("\n");
+
+  // Orbit 5, 4, 3, 6 are inside comments/strings; orbit 16 is out of range; 0, 2, 15 are live.
+  assert.equal(scanTextOrbitMask(src), (1 << 0) | (1 << 2) | (1 << 15));
+  assert.equal(scanTextOrbitMask('s("bd sd").gain(0.8)'), 0);
+
+  // Knobs skip comment/string calls while preserving exact UTF-16 slices for live numeric literals.
+  const knobs = extractAllKnobs(src);
+  assert.deepEqual(
+    knobs.map((k) => [k.label, k.value, src.slice(k.from, k.to)]),
+    [
+      ["o", 2, "2"],
+      ["lpf", 1200, "1200"],
+      ["orbit", 15, "15"],
+      ["o", 0, "0"],
+      ["o", 16, "16"],
+      ["gain", 0.5, "0.5"],
+      ["room", 0.4, "0.4"],
+    ],
+  );
+
+  // Single-pass outline preserves exact 1-based line numbers and skips comments/blank lines.
+  const outline = extractOutline(src);
+  assert.deepEqual(
+    outline.map((e) => [e.line, e.depth, e.label]),
+    [
+      [4, 0, "$:"],
+      [4, 1, ".lpf"],
+      [5, 0, "$:"],
+      [5, 1, ".orbit"],
+      [6, 0, "$:"],
+      [6, 1, ".gain"],
+      [8, 0, "s"],
+      [8, 1, ".room"],
+    ],
+  );
+});
+
+test("createEditorMinimap lazily creates and cleans up owned canvas and shadow sheet", () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origSheet = globalThis.CSSStyleSheet;
+  const origRo = globalThis.ResizeObserver;
+  let removed = false;
+  let appended: unknown = null;
+  class FakeSheet {
+    css = "";
+    replaceSync(t: string) {
+      this.css = t;
+    }
+  }
+  const fakeCanvas = {
+    className: "",
+    width: 136,
+    height: 400,
+    clientWidth: 68,
+    clientHeight: 200,
+    attrs: new Map<string, string>(),
+    setAttribute(k: string, v: string) {
+      this.attrs.set(k, v);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    getContext: () => null,
+    remove() {
+      removed = true;
+    },
+  };
+  const root = { adoptedStyleSheets: [] as unknown[] };
+  const viewport = {
+    append(el: unknown) {
+      appended = el;
+    },
+  };
+  (globalThis as unknown as Record<string, unknown>).CSSStyleSheet = FakeSheet;
+  (globalThis as unknown as Record<string, unknown>).ResizeObserver = undefined;
+  (globalThis as unknown as Record<string, unknown>).window = { devicePixelRatio: 1 };
+  (globalThis as unknown as Record<string, unknown>).document = {
+    createElement(tag: string) {
+      assert.equal(tag, "canvas");
+      return fakeCanvas;
+    },
+  };
+  try {
+    const mm = createEditorMinimap({
+      viewport: viewport as unknown as HTMLElement,
+      root: root as unknown as ShadowRoot,
+      scroller: { scrollHeight: 400, clientHeight: 200 } as unknown as HTMLElement,
+      getLines: () => [],
+      getActiveLine: () => 0,
+      getErrorLine: () => -1,
+      getScrollTop: () => 0,
+      setScrollTop() {},
+    });
+    assert.equal(appended, fakeCanvas);
+    assert.equal(fakeCanvas.className, "ed-minimap");
+    assert.equal(fakeCanvas.attrs.get("aria-hidden"), "true");
+    assert.equal(root.adoptedStyleSheets.length, 1);
+    mm.destroy();
+    assert.equal(removed, true, "destroy() must remove lazily created minimap canvas");
+    assert.equal(fakeCanvas.width, 0, "destroy() must release canvas backing bitmap");
+    assert.equal(fakeCanvas.height, 0);
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = origDoc;
+    (globalThis as unknown as { window: unknown }).window = origWin;
+    (globalThis as unknown as { CSSStyleSheet: unknown }).CSSStyleSheet = origSheet;
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = origRo;
+  }
+});

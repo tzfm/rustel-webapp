@@ -190,7 +190,7 @@ const SHEET_CSS =
   ".ed-root,.ed-gutters,.ed-stage,.ed-viz-slot,.ed-gutter-pad,.ed-inline-slot,.ed-touch .ed-input{box-sizing:border-box}" +
   ".ed-hl,.ed-caret,.ed-code,.ed-viz-canvas,.ed-slider-cv,.ed-input,.ed-bar,.ed-viewport::after{pointer-events:none}" +
   ".ed-hl,.ed-caret,.ed-input{position:absolute;top:0;left:0}" +
-  ".ed-minimap,.ed-gutters,.ed-stage,.ed-inline-slot{user-select:none}" +
+  ".ed-gutters,.ed-stage,.ed-inline-slot{user-select:none}" +
   "@keyframes ed-f{0%{opacity:.34}to{opacity:0}}" +
   "@keyframes ed-fc{0%{filter:invert(10%) brightness(1.18)}to{filter:none}}" +
   "@keyframes ed-sw{0%{opacity:.36;transform:translateX(-100%)}to{opacity:0;transform:translateX(100%)}}" +
@@ -202,8 +202,6 @@ const SHEET_CSS =
   ".ef-pulse .ed-viewport::after{background:var(--accent);box-shadow:inset 0 0 0 3px var(--accent),inset 0 0 34px var(--accent);animation:ed-f .3s ease-out}" +
   ".ef-bar .ed-viewport::after{bottom:auto;height:3px;background:var(--accent);box-shadow:0 0 12px var(--accent);animation:ed-br .3s ease-out}" +
   ".ed-no-gutter .ed-gutters{display:none}" +
-  ".ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none}" +
-  ".ed-has-minimap .ed-minimap{display:block}" +
   ".ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}" +
   ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;overscroll-behavior:contain;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
   ".ed-scroller::-webkit-scrollbar{width:8px;height:8px}" +
@@ -257,7 +255,7 @@ const SHEET_CSS =
   ".ed-bar-open{display:flex}" +
   ".ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}" +
   ".ed-vim-badge{font-weight:700;color:var(--editor-fg)}" +
-  ".ed-ac{display:none;position:absolute;left:10px;top:24px;background:var(--surface);z-index:10;max-height:13rem;min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}" +
+  ".ed-ac{display:none;position:absolute;left:10px;top:24px;background:var(--surface);z-index:10;max-height:min(13rem,calc(100% - 12px));min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}" +
   ".ed-ac-open{display:block}" +
   ".ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}" +
   ".ed-touch .ed-ac-item{padding:7px 10px}" +
@@ -536,10 +534,8 @@ export function createEditor(options: EditorOptions): Editor {
   const stage = mk("div", "ed-stage");
   const hlCanvas = mk("canvas", "ed-hl");
   const caretEl = mk("div", "ed-caret");
-  const minimapCanvas = mk("canvas", "ed-minimap");
   const codeEl = mk("div", "ed-code");
-  for (const e of [gutters, hlCanvas, caretEl, minimapCanvas])
-    e.setAttribute("aria-hidden", "true");
+  for (const e of [gutters, hlCanvas, caretEl]) e.setAttribute("aria-hidden", "true");
   const input = mk("textarea", "ed-input ed-content");
   input.setAttribute("aria-label", options.label);
   input.spellcheck = false;
@@ -562,9 +558,9 @@ export function createEditor(options: EditorOptions): Editor {
   scroller.append(inner);
   if (touchNative) {
     stage.append(input);
-    viewport.append(scroller, minimapCanvas);
+    viewport.append(scroller);
   } else {
-    viewport.append(scroller, input, minimapCanvas);
+    viewport.append(scroller, input);
   }
   frame.append(viewport, acEl, bar);
   root.append(frame);
@@ -929,22 +925,10 @@ export function createEditor(options: EditorOptions): Editor {
     lineY: (ln) => lineTopOf(ln) - tileY,
     colX: (ln, col, afterWidget = false) => colToStageX(ln, col, afterWidget) - tileX,
     spanRects: (ln, c0, c1) => {
-      if ((lineRows[ln] ?? 1) <= 1) {
-        const { lineH } = measureMetrics();
-        const x0 = colToStageX(ln, c0, true);
-        const x1 = colToStageX(ln, c1, false);
-        return [x0 - tileX, lineTopOf(ln) - tileY, x1 - x0, lineH];
-      }
       const raw = spanStageRects(ln, c0, c1);
-      if (tileX === 0 && tileY === 0) return raw;
-      const shifted = new Array<number>(raw.length);
-      for (let k = 0; k < raw.length; k += 4) {
-        shifted[k] = raw[k] - tileX;
-        shifted[k + 1] = raw[k + 1] - tileY;
-        shifted[k + 2] = raw[k + 2];
-        shifted[k + 3] = raw[k + 3];
-      }
-      return shifted;
+      return tileX === 0 && tileY === 0
+        ? raw
+        : raw.map((v, k) => (k & 2 ? v : v - (k & 1 ? tileY : tileX)));
     },
   };
 
@@ -1925,29 +1909,46 @@ export function createEditor(options: EditorOptions): Editor {
           }
         };
 
-        // Selection highlight rectangles (desktop custom layer; touch uses native ::selection)
-        if (hasSel) {
-          if (cachedSelColor === "") readThemeColors();
-          hlCtx.fillStyle = cachedSelColor;
-          const sLn = findLineIndex(lineStarts, selStart);
-          const eLn = findLineIndex(lineStarts, Math.min(selEnd, docText.length));
-          if (!touchNative) {
-            const nlTail = Math.max(charW * 0.6, 5);
+        const paintRange = (
+          from: number,
+          to: number,
+          minW: number,
+          insetY: number,
+          nlTail: number,
+          nonEmpty: boolean,
+          draw = true,
+        ) => {
+          const sLn = findLineIndex(lineStarts, from);
+          const eLn = findLineIndex(lineStarts, Math.min(to, docText.length));
+          if (draw) {
             for (let ln = sLn; ln <= eLn; ln += 1) {
               const topY = lineTopOf(ln) + oy;
               if (topY + (lineRows[ln] ?? 1) * lineH < 0 || topY > h) continue;
               const ls = lineStarts[ln];
               const lineLen = cached[ln]?.text.length ?? 0;
-              paintSpan(
-                ln,
-                ln === sLn ? selStart - ls : 0,
-                ln === eLn ? Math.min(lineLen, selEnd - ls) : lineLen,
-                2,
-                0,
-                ln < eLn ? nlTail : 0,
-              );
+              const c0 = ln === sLn ? from - ls : 0;
+              const c1 = ln === eLn ? Math.min(lineLen, to - ls) : lineLen;
+              if (!nonEmpty || c1 > c0) {
+                paintSpan(ln, c0, c1, minW, insetY, ln < eLn ? nlTail : 0);
+              }
             }
           }
+          return [sLn, eLn] as const;
+        };
+
+        // Selection highlight rectangles (desktop custom layer; touch uses native ::selection)
+        if (hasSel) {
+          if (cachedSelColor === "") readThemeColors();
+          hlCtx.fillStyle = cachedSelColor;
+          const [sLn, eLn] = paintRange(
+            selStart,
+            selEnd,
+            2,
+            0,
+            Math.max(charW * 0.6, 5),
+            false,
+            !touchNative,
+          );
           // Subtle whole-word occurrence highlights across visible lines (like CodeMirror highlightSelectionMatches)
           const selLen = selEnd - selStart;
           if (sLn === eLn && selLen >= 2 && selLen <= 40) {
@@ -1986,22 +1987,12 @@ export function createEditor(options: EditorOptions): Editor {
         for (let i = 0; i < highlights.length; i += 1) {
           const span = highlights[i];
           if (span.to <= span.from || span.from >= docText.length) continue;
-          const startLine = findLineIndex(lineStarts, span.from);
-          const endLine = findLineIndex(lineStarts, Math.min(span.to, docText.length));
           const fill = span.color ?? "rgba(86, 212, 221, 0.32)";
           if (fill !== lastFill) {
             lastFill = fill;
             hlCtx.fillStyle = fill;
           }
-          for (let ln = startLine; ln <= endLine; ln += 1) {
-            const topY = lineTopOf(ln) + oy;
-            if (topY + (lineRows[ln] ?? 1) * lineH < 0 || topY > h) continue;
-            const ls = lineStarts[ln];
-            const lineLen = cached[ln]?.text.length ?? 0;
-            const c0 = ln === startLine ? span.from - ls : 0;
-            const c1 = ln === endLine ? Math.min(lineLen, span.to - ls) : lineLen;
-            if (c1 > c0) paintSpan(ln, c0, c1, charW * 0.6, 1);
-          }
+          paintRange(span.from, span.to, charW * 0.6, 1, 0, true);
         }
 
         // Live Browser drag-and-drop insertion caret
@@ -2057,7 +2048,8 @@ export function createEditor(options: EditorOptions): Editor {
         minimapLoading = null;
         if (destroyed || !minimapEnabled) return;
         minimapCtrl = createEditorMinimap({
-          canvas: minimapCanvas,
+          viewport,
+          root,
           scroller,
           getLines: () => cached,
           getActiveLine: () => findLineIndex(lineStarts, activeCaret()),
@@ -2065,6 +2057,7 @@ export function createEditor(options: EditorOptions): Editor {
           getScrollTop: () => cachedScrollTop,
           setScrollTop,
         });
+        relayout(true);
         minimapCtrl.draw();
       })
       .catch(() => {
@@ -2156,14 +2149,37 @@ export function createEditor(options: EditorOptions): Editor {
     setHoverTip(null);
   };
 
+  let acY = -1;
   on(acEl, "pointerdown", (e) => {
     const item = (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item");
-    if (!item) return;
-    e.preventDefault();
-    acceptAutocomplete(Number(item.dataset.i));
+    if (e.pointerType === "touch") {
+      acY = e.clientY;
+    } else if (item) {
+      e.preventDefault();
+      acceptAutocomplete(Number(item.dataset.i));
+    }
+  });
+  on(acEl, "pointermove", (e) => {
+    if (acY >= 0 && Math.abs(e.clientY - acY) > 8) acY = -2;
+  });
+  on(acEl, "pointerup", (e) => {
+    const y = acY;
+    acY = -1;
+    const item =
+      y >= 0 && Math.abs(e.clientY - y) <= 8
+        ? (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item")
+        : null;
+    if (item) {
+      acceptAutocomplete(Number(item.dataset.i));
+      focusInput();
+    }
+  });
+  on(acEl, "pointercancel", () => {
+    acY = -1;
   });
 
   function closeAutocomplete(): void {
+    acY = -1;
     if (acMatches.length === 0) return;
     acMatches = [];
     acScrolled = false;
@@ -2189,7 +2205,11 @@ export function createEditor(options: EditorOptions): Editor {
     acPicked = !auto;
     renderAutocomplete();
     const acW = acEl.offsetWidth || 240;
-    const acH = Math.min(acEl.offsetHeight || acMatches.length * 24 + 8, 208);
+    const acH = Math.min(
+      acEl.offsetHeight || acMatches.length * 24 + 8,
+      208,
+      Math.max(48, (cachedVpH || viewport.clientHeight || 260) - 12),
+    );
     const [x, y] = placeFloat(acPrefixStart, acW, acH, false);
     acStyle.cssText = `left:${x}px;top:${y}px`;
   }
@@ -2728,7 +2748,7 @@ export function createEditor(options: EditorOptions): Editor {
     clearTimeout(caretBlinkTimer);
     caretBlinkTimer = undefined;
     caretEl.classList.remove("ed-caret-solid");
-    closeAutocomplete();
+    if (acY === -1) closeAutocomplete();
     clearHover();
     updateCursorVisuals();
   });

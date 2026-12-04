@@ -842,6 +842,7 @@ export class Workstation {
             if (!(node instanceof HTMLElement)) continue;
             if (
               node instanceof HTMLInputElement ||
+              node instanceof HTMLSelectElement ||
               node.classList.contains("ed-inline-slot") ||
               node.classList.contains("ed-minimap") ||
               node.classList.contains("splitter") ||
@@ -879,7 +880,7 @@ export class Workstation {
           if (axis === 0) {
             const adx = Math.abs(curX - startX);
             const ady = Math.abs(curY - startY);
-            if (adx < 2 && ady < 2) return;
+            if (adx < 4 && ady < 4) return;
             axis = ady >= adx ? 2 : 1;
           }
           if (axis !== 2 || stepY === 0) return;

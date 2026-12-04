@@ -12,7 +12,9 @@ export interface MinimapColors {
 }
 
 export interface MinimapHost {
-  canvas: HTMLCanvasElement;
+  canvas?: HTMLCanvasElement;
+  viewport?: HTMLElement;
+  root?: ShadowRoot;
   scroller: HTMLElement;
   getLines(): readonly { text: string; tokens: LineToken[] }[];
   getActiveLine(): number;
@@ -34,9 +36,36 @@ const BAR_H = 2;
 const CHAR_W = 1.25;
 const PAD_X = 4;
 const MAX_LINES = 4000;
+const MINIMAP_CSS =
+  ".ed-minimap{display:none;flex:0 0 68px;width:68px;height:100%;background:var(--minimap-bg,var(--editor-gutter-bg));border-left:1px solid var(--border);cursor:default;touch-action:none;user-select:none}" +
+  ".ed-has-minimap .ed-minimap{display:block}";
+let minimapSheet: CSSStyleSheet | undefined;
 
 export function createEditorMinimap(host: MinimapHost): MinimapController {
-  const { canvas, scroller } = host;
+  if (
+    host.root !== undefined &&
+    typeof CSSStyleSheet === "function" &&
+    "adoptedStyleSheets" in host.root
+  ) {
+    if (minimapSheet === undefined) {
+      minimapSheet = new CSSStyleSheet();
+      minimapSheet.replaceSync(MINIMAP_CSS);
+    }
+    if (!host.root.adoptedStyleSheets.includes(minimapSheet)) {
+      host.root.adoptedStyleSheets = [...host.root.adoptedStyleSheets, minimapSheet];
+    }
+  }
+  const ownedCanvas = host.canvas === undefined;
+  const canvas =
+    host.canvas ??
+    (() => {
+      const c = document.createElement("canvas");
+      c.className = "ed-minimap";
+      c.setAttribute("aria-hidden", "true");
+      host.viewport?.append(c);
+      return c;
+    })();
+  const { scroller } = host;
   const ctx = canvas.getContext("2d");
   let codeCanvas: HTMLCanvasElement | null = null;
   let codeCtx: CanvasRenderingContext2D | null = null;
@@ -404,6 +433,11 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
         codeCanvas.height = 0;
         codeCanvas = null;
         codeCtx = null;
+      }
+      if (ownedCanvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+        canvas.remove();
       }
       codeDirty = true;
       dirtyLines.clear();

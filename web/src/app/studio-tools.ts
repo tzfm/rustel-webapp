@@ -527,140 +527,86 @@ function maskSpan(src: string, from: number, to: number): string {
   return out;
 }
 
+const MASK_SCAN_RE = /\/\/|\/\*|["'`]/g;
+const ORBIT_SCAN_RE = /\/\/|\/\*|["'`]|\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
+
+function skipQuotedEnd(src: string, open: number, quote: string): number {
+  const len = src.length;
+  let p = open + 1;
+  while (p < len) {
+    const close = src.indexOf(quote, p);
+    if (close < 0) return len;
+    let bs = close - 1;
+    while (bs > open && src.charCodeAt(bs) === 92) bs -= 1;
+    if (((close - 1 - bs) & 1) === 0) return close + 1;
+    p = close + 1;
+  }
+  return len;
+}
+
 /** Replaces comments and string literals with spaces (keeping newlines) to preserve exact UTF-16 indices. */
 function maskCommentsAndStrings(src: string): string {
   const len = src.length;
-  let chunks: string[] | null = null;
+  MASK_SCAN_RE.lastIndex = 0;
+  let m = MASK_SCAN_RE.exec(src);
+  if (m === null) return src;
+  const chunks: string[] = [];
   let segStart = 0;
-  let i = 0;
-  while (i < len) {
-    const ch = src.charCodeAt(i);
-    if (ch === 47) {
-      const next = src.charCodeAt(i + 1);
-      if (next === 47) {
-        const nl = src.indexOf("\n", i + 2);
-        const end = nl < 0 ? len : nl;
-        chunks ??= [];
-        if (i > segStart) chunks.push(src.slice(segStart, i));
-        chunks.push(" ".repeat(end - i));
-        i = end;
-        segStart = end;
-        continue;
-      }
-      if (next === 42) {
-        const close = src.indexOf("*/", i + 2);
-        const end = close < 0 ? len : close + 2;
-        chunks ??= [];
-        if (i > segStart) chunks.push(src.slice(segStart, i));
-        chunks.push(maskSpan(src, i, end));
-        i = end;
-        segStart = end;
-        continue;
-      }
-    } else if (ch === 34 || ch === 39 || ch === 96) {
-      const start = i;
-      i += 1;
-      while (i < len) {
-        const c = src.charCodeAt(i);
-        if (c === 92 && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === ch) break;
-      }
-      chunks ??= [];
-      if (start > segStart) chunks.push(src.slice(segStart, start));
-      chunks.push(maskSpan(src, start, i));
-      segStart = i;
-      continue;
+  while (m !== null) {
+    const at = m.index;
+    const tok = m[0];
+    let end: number;
+    if (tok === "//") {
+      const nl = src.indexOf("\n", at + 2);
+      end = nl < 0 ? len : nl;
+      if (at > segStart) chunks.push(src.slice(segStart, at));
+      chunks.push(" ".repeat(end - at));
+    } else if (tok === "/*") {
+      const close = src.indexOf("*/", at + 2);
+      end = close < 0 ? len : close + 2;
+      if (at > segStart) chunks.push(src.slice(segStart, at));
+      chunks.push(maskSpan(src, at, end));
+    } else {
+      end = skipQuotedEnd(src, at, tok);
+      if (at > segStart) chunks.push(src.slice(segStart, at));
+      chunks.push(maskSpan(src, at, end));
     }
-    i += 1;
+    segStart = end;
+    MASK_SCAN_RE.lastIndex = end;
+    m = MASK_SCAN_RE.exec(src);
   }
-  if (chunks === null) return src;
   if (segStart < len) chunks.push(src.slice(segStart));
   return chunks.join("");
 }
 
 /** Scans `.orbit(n)` / `.o(n)` literals (0..15) outside comments and strings into a 16-bit mask with zero allocations. */
 export function scanTextOrbitMask(src: string): number {
-  const len = src.length;
+  if (!src.includes(".o")) return 0;
   let mask = 0;
-  let i = 0;
-  while (i < len) {
-    const ch = src.charCodeAt(i);
-    if (ch === 47) {
-      const next = src.charCodeAt(i + 1);
-      if (next === 47) {
-        const nl = src.indexOf("\n", i + 2);
+  ORBIT_SCAN_RE.lastIndex = 0;
+  let m = ORBIT_SCAN_RE.exec(src);
+  while (m !== null) {
+    if (m[1] !== undefined) {
+      const val = Number(m[1]);
+      if (val >= 0 && val < 16) mask |= 1 << val;
+    } else {
+      const at = m.index;
+      const tok = m[0];
+      let end: number;
+      if (tok === "//") {
+        const nl = src.indexOf("\n", at + 2);
         if (nl < 0) break;
-        i = nl + 1;
-        continue;
-      }
-      if (next === 42) {
-        const close = src.indexOf("*/", i + 2);
+        end = nl + 1;
+      } else if (tok === "/*") {
+        const close = src.indexOf("*/", at + 2);
         if (close < 0) break;
-        i = close + 2;
-        continue;
+        end = close + 2;
+      } else {
+        end = skipQuotedEnd(src, at, tok);
       }
-    } else if (ch === 34 || ch === 39 || ch === 96) {
-      i += 1;
-      while (i < len) {
-        const c = src.charCodeAt(i);
-        if (c === 92 && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === ch) break;
-      }
-      continue;
-    } else if (ch === 46 && i + 2 < len && src.charCodeAt(i + 1) === 111) {
-      let p = i + 2;
-      if (
-        p + 4 <= len &&
-        src.charCodeAt(p) === 114 &&
-        src.charCodeAt(p + 1) === 98 &&
-        src.charCodeAt(p + 2) === 105 &&
-        src.charCodeAt(p + 3) === 116
-      ) {
-        p += 4;
-      }
-      while (p < len) {
-        const ws = src.charCodeAt(p);
-        if (ws === 32 || ws === 9 || ws === 10 || ws === 13) p += 1;
-        else break;
-      }
-      if (p < len && src.charCodeAt(p) === 40) {
-        p += 1;
-        while (p < len) {
-          const ws = src.charCodeAt(p);
-          if (ws === 32 || ws === 9 || ws === 10 || ws === 13) p += 1;
-          else break;
-        }
-        const d0 = src.charCodeAt(p);
-        if (d0 >= 48 && d0 <= 57) {
-          let val = d0 - 48;
-          p += 1;
-          const d1 = src.charCodeAt(p);
-          if (d1 >= 48 && d1 <= 57) {
-            val = val * 10 + (d1 - 48);
-            p += 1;
-          }
-          while (p < len) {
-            const ws = src.charCodeAt(p);
-            if (ws === 32 || ws === 9 || ws === 10 || ws === 13) p += 1;
-            else break;
-          }
-          if (p < len && src.charCodeAt(p) === 41) {
-            if (val >= 0 && val < 16) mask |= 1 << val;
-            i = p + 1;
-            continue;
-          }
-        }
-      }
+      ORBIT_SCAN_RE.lastIndex = end;
     }
-    i += 1;
+    m = ORBIT_SCAN_RE.exec(src);
   }
   return mask;
 }
@@ -823,61 +769,87 @@ const OUTLINE_CALL_RE = /^(setcps|setcpm|samples|register|all|stack|note|s|sound
 
 export function extractOutline(text: string): OutlineRow[] {
   const rows: OutlineRow[] = [];
-  const rawLines = text.split("\n");
-  const maskedLines = maskCommentsAndStrings(text).split("\n");
+  const len = text.length;
+  const maskedAll = maskCommentsAndStrings(text);
   let offset = 0;
+  let lineNum = 1;
   let currentTop: OutlineRow | null = null;
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const raw = rawLines[i];
-    const masked = maskedLines[i] ?? "";
-    const trimmed = raw.trim();
-    const maskedTrim = masked.trim();
+  while (offset <= len) {
+    const nl = text.indexOf("\n", offset);
     const lineStart = offset;
-    const lineEnd = offset + raw.length;
+    const lineEnd = nl < 0 ? len : nl;
     offset = lineEnd + 1;
+    const curLine = lineNum++;
 
-    if (trimmed === "" || maskedTrim === "") {
-      if (trimmed === "" && currentTop !== null) {
+    let rawLead = lineStart;
+    while (rawLead < lineEnd) {
+      const c = text.charCodeAt(rawLead);
+      if (c === 32 || c === 9 || c === 13) rawLead += 1;
+      else break;
+    }
+    if (rawLead >= lineEnd) {
+      if (currentTop !== null) {
         currentTop.endOffset = lineStart;
         currentTop = null;
       }
       continue;
     }
+    let maskLead = lineStart;
+    while (maskLead < lineEnd) {
+      const c = maskedAll.charCodeAt(maskLead);
+      if (c === 32 || c === 9 || c === 13) maskLead += 1;
+      else break;
+    }
+    if (maskLead >= lineEnd) continue;
+
+    let rawTrail = lineEnd;
+    while (rawTrail > rawLead) {
+      const c = text.charCodeAt(rawTrail - 1);
+      if (c === 32 || c === 9 || c === 13) rawTrail -= 1;
+      else break;
+    }
+    let maskTrail = lineEnd;
+    while (maskTrail > maskLead) {
+      const c = maskedAll.charCodeAt(maskTrail - 1);
+      if (c === 32 || c === 9 || c === 13) maskTrail -= 1;
+      else break;
+    }
+    const trimmed = text.slice(rawLead, rawTrail);
+    const maskedTrim = maskedAll.slice(maskLead, maskTrail);
+    const firstCh = text.charCodeAt(lineStart);
 
     const labelMatch = OUTLINE_LABEL_RE.exec(maskedTrim);
-    const declMatch = OUTLINE_DECL_RE.exec(maskedTrim);
-    const topCallMatch = OUTLINE_CALL_RE.exec(maskedTrim);
+    const declMatch = labelMatch === null ? OUTLINE_DECL_RE.exec(maskedTrim) : null;
+    const topCallMatch =
+      labelMatch === null && declMatch === null && firstCh !== 32 && firstCh !== 46 && firstCh !== 9
+        ? OUTLINE_CALL_RE.exec(maskedTrim)
+        : null;
 
-    if (labelMatch) {
+    if (labelMatch !== null) {
       const colonAt = trimmed.indexOf(":");
       const detail = colonAt >= 0 ? trimmed.slice(colonAt + 1).trimStart() : "";
       const top: OutlineRow = {
         label: `${labelMatch[1]}:`,
         detail: detail.slice(0, 34),
         depth: 0,
-        line: i + 1,
+        line: curLine,
         offset: lineStart,
         endOffset: lineEnd,
       };
       rows.push(top);
       currentTop = top;
-    } else if (declMatch) {
+    } else if (declMatch !== null) {
       const top: OutlineRow = {
         label: declMatch[1],
         detail: trimmed.slice(0, 34),
         depth: 0,
-        line: i + 1,
+        line: curLine,
         offset: lineStart,
         endOffset: lineEnd,
       };
       rows.push(top);
       currentTop = top;
-    } else if (
-      topCallMatch &&
-      !raw.startsWith(" ") &&
-      !raw.startsWith(".") &&
-      !raw.startsWith("\t")
-    ) {
+    } else if (topCallMatch !== null) {
       const openIdx = trimmed.indexOf("(");
       const closeIdx = openIdx >= 0 ? trimmed.indexOf(")", openIdx + 1) : -1;
       const detail =
@@ -888,7 +860,7 @@ export function extractOutline(text: string): OutlineRow[] {
         label: topCallMatch[1],
         detail: detail.slice(0, 30),
         depth: 0,
-        line: i + 1,
+        line: curLine,
         offset: lineStart,
         endOffset: lineEnd,
       };
@@ -899,8 +871,10 @@ export function extractOutline(text: string): OutlineRow[] {
     }
 
     // Extract key chained methods on this line using masked code (ignoring comments & strings)
-    if (masked.indexOf(".") >= 0) {
-      OUTLINE_CHAIN_RE.lastIndex = 0;
+    const dotAt = maskedAll.indexOf(".", maskLead);
+    if (dotAt >= 0 && dotAt < maskTrail) {
+      const masked = maskedAll.slice(lineStart, lineEnd);
+      OUTLINE_CHAIN_RE.lastIndex = dotAt - lineStart;
       for (
         let cm = OUTLINE_CHAIN_RE.exec(masked);
         cm !== null;
@@ -912,19 +886,20 @@ export function extractOutline(text: string): OutlineRow[] {
         if (closeAt < 0 || closeAt - openAt - 1 > 28) continue;
         rows.push({
           label: `.${cm[1]}`,
-          detail: raw
-            .slice(openAt + 1, closeAt)
+          detail: text
+            .slice(lineStart + openAt + 1, lineStart + closeAt)
             .trim()
             .slice(0, 20),
           depth: 1,
-          line: i + 1,
+          line: curLine,
           offset: lineStart + matchAt,
           endOffset: lineEnd,
         });
       }
     }
+    if (nl < 0) break;
   }
-  if (currentTop !== null) currentTop.endOffset = text.length;
+  if (currentTop !== null) currentTop.endOffset = len;
   return rows;
 }
 
@@ -1888,6 +1863,7 @@ export class StudioTools {
   }[] = [];
   private inlineVizRef: InlineVizManager | null = null;
   private logQuery = "";
+  private logQueryLower = "";
   private examples: ExampleItem[] | null = null;
 
   private mixerStrips: {
@@ -1952,6 +1928,20 @@ export class StudioTools {
   private editorChangeTimer: ReturnType<typeof setTimeout> | undefined;
   private lastEditorChangeMs = 0;
   private lastKnobSig = "";
+  private lastProblemsSig = "";
+  private knobPool: {
+    body: HTMLElement;
+    layoutSig: string;
+    states: (ParsedKnob & { initial: number; formatted: string })[];
+    rows: {
+      nameBtn: HTMLButtonElement;
+      valEl: HTMLButtonElement;
+      range: HTMLInputElement;
+      displayBase: string;
+      showLine: boolean;
+      toRatio: (v: number) => number;
+    }[];
+  } | null = null;
   private lastOutlineText = "";
   private knobsFineLock = false;
   private knobsFineHeld = false;
@@ -2665,7 +2655,9 @@ export class StudioTools {
     container.replaceChildren(scroll);
     this.detachedHosts.set(panelId, scroll);
     this.lastKnobSig = "";
+    this.knobPool = null;
     this.lastOutlineText = "";
+    this.lastProblemsSig = "";
 
     switch (panelId) {
       case "knobs":
@@ -2705,6 +2697,8 @@ export class StudioTools {
       if (panelId === "memory" && this.bottomPanel !== "memory") this.memoryEls = null;
       if (panelId === "log" && this.bottomPanel !== "log") this.logListEl = null;
       if (panelId === "outline" && this.sidePanel !== "outline") this.outlineItems = [];
+      if (panelId === "knobs" && this.sidePanel !== "knobs") this.knobPool = null;
+      if (panelId === "problems" && this.bottomPanel !== "problems") this.lastProblemsSig = "";
       scroll.remove();
     };
   }
@@ -2838,6 +2832,7 @@ export class StudioTools {
     this.sidePanel = id;
     this.sideEl.hidden = id === "closed";
     if (!this.detachedHosts.has("outline")) this.outlineItems = [];
+    if (!this.detachedHosts.has("knobs")) this.knobPool = null;
     if (id === "closed") return;
     this.renderSide();
   }
@@ -2883,6 +2878,7 @@ export class StudioTools {
       this.lastMemoryMs = 0;
     }
     if (!this.detachedHosts.has("log")) this.logListEl = null;
+    if (!this.detachedHosts.has("problems")) this.lastProblemsSig = "";
     if (id === "closed") return;
     this.renderBottom();
   }
@@ -3020,7 +3016,7 @@ export class StudioTools {
 
   onLogAppended(line: string): void {
     if (!this.isPanelActive("log") || this.logListEl === null) return;
-    if (this.logQuery && !line.toLowerCase().includes(this.logQuery.toLowerCase())) return;
+    if (this.logQueryLower !== "" && !line.toLowerCase().includes(this.logQueryLower)) return;
     const row = document.createElement("div");
     row.className = "log-entry";
     row.textContent = line;
@@ -3090,6 +3086,55 @@ export class StudioTools {
     const sig = computeSig(knobs);
     if (!force && sig === this.lastKnobSig) return;
     this.lastKnobSig = sig;
+
+    const RANGE_STEPS = 1000;
+    const liveFlags = new Array<boolean>(knobs.length);
+    let layoutSig = `${this.knobsScope}:${fellBackToAll ? "1" : "0"}:${knobs.length}`;
+    for (let i = 0; i < knobs.length; i += 1) {
+      const k = knobs[i];
+      const live = this.host.hasLiveSlider?.(k.from, k.to) ?? false;
+      liveFlags[i] = live;
+      layoutSig += `|${k.context ?? ""}:${k.label}:${k.min}:${k.max}:${k.step}:${k.log ? 1 : 0}:${live ? 1 : 0}`;
+    }
+
+    // Fast path: reconcile existing knob rows in-place when only values/offsets/lines changed
+    // (preserves scroll position, focus, and avoids rebuilding DOM during live slider drags).
+    if (
+      !force &&
+      this.knobPool !== null &&
+      this.knobPool.body === body &&
+      body.childElementCount > 0 &&
+      this.knobPool.layoutSig === layoutSig &&
+      this.knobPool.states.length === knobs.length
+    ) {
+      const pool = this.knobPool;
+      for (let i = 0; i < knobs.length; i += 1) {
+        const k = knobs[i];
+        const st = pool.states[i];
+        const row = pool.rows[i];
+        st.from = k.from;
+        st.to = k.to;
+        if (st.line !== k.line) {
+          st.line = k.line;
+          row.nameBtn.title = `Jump to line ${k.line}`;
+          if (row.showLine) row.nameBtn.textContent = `${row.displayBase} L${k.line}`;
+        }
+        if (st.value !== k.value) {
+          st.value = k.value;
+          const formatted = formatKnobNumber(k.value, k.step);
+          if (formatted !== st.formatted) {
+            st.formatted = formatted;
+            row.valEl.textContent = formatted;
+            row.range.setAttribute("aria-valuenow", formatted);
+          }
+          const nextPos = String(Math.round(row.toRatio(k.value) * RANGE_STEPS));
+          if (row.range.value !== nextPos) row.range.value = nextPos;
+        }
+      }
+      return;
+    }
+
+    this.knobPool = null;
     body.replaceChildren();
 
     const frag = document.createDocumentFragment();
@@ -3148,12 +3193,12 @@ export class StudioTools {
       return;
     }
 
-    const RANGE_STEPS = 1000;
     const states = knobs.map((k) => ({
       ...k,
       initial: k.value,
       formatted: formatKnobNumber(k.value, k.step),
     }));
+    const poolRows: NonNullable<StudioTools["knobPool"]>["rows"] = [];
     const labelCounts = new Map<string, number>();
     for (const s of states) {
       const base = s.context ? `${s.context} · ${s.label}` : s.label;
@@ -3165,7 +3210,7 @@ export class StudioTools {
       const card = document.createElement("div");
       card.className = "knob-row";
 
-      const isLive = this.host.hasLiveSlider?.(st.from, st.to) ?? false;
+      const isLive = liveFlags[idx];
       const head = document.createElement("div");
       head.className = "knob-head";
       const nameWrap = document.createElement("span");
@@ -3416,6 +3461,7 @@ export class StudioTools {
 
       card.append(head, range);
       frag.append(card);
+      poolRows.push({ nameBtn, valEl, range, displayBase, showLine, toRatio });
     }
 
     const hint = document.createElement("div");
@@ -3423,6 +3469,7 @@ export class StudioTools {
     hint.textContent = "drag · Shift/f fine · wheel · dbl-click reset · click value";
     frag.append(hint);
     body.append(frag);
+    this.knobPool = { body, layoutSig, states, rows: poolRows };
   }
 
   private renderOutline(): void {
@@ -4317,6 +4364,13 @@ export class StudioTools {
 
   private renderProblems(): void {
     const body = this.hostForBottom("problems");
+    let sig = String(this.diagnostics.length);
+    for (let i = 0; i < this.diagnostics.length; i += 1) {
+      const d = this.diagnostics[i];
+      sig += `|${d.severity}:${d.line}:${d.column}:${d.from}:${d.to}:${d.source}:${d.message}`;
+    }
+    if (sig === this.lastProblemsSig && body.childElementCount > 0) return;
+    this.lastProblemsSig = sig;
     body.replaceChildren();
     if (this.diagnostics.length === 0) {
       const ok = document.createElement("p");
@@ -4327,6 +4381,7 @@ export class StudioTools {
     }
     const list = document.createElement("div");
     list.className = "prob-list";
+    const frag = document.createDocumentFragment();
     for (const d of this.diagnostics) {
       const row = document.createElement("button");
       row.type = "button";
@@ -4348,8 +4403,9 @@ export class StudioTools {
         this.host.onJumpOffset(d.from, d.to > d.from ? d.to : undefined);
         this.host.onFocusEditor();
       });
-      list.append(row);
+      frag.append(row);
     }
+    list.append(frag);
     body.append(list);
   }
 
@@ -4379,20 +4435,22 @@ export class StudioTools {
     this.logListEl = list;
 
     const draw = () => {
-      list.replaceChildren();
-      const q = this.logQuery.trim().toLowerCase();
+      const q = this.logQueryLower;
+      const frag = document.createDocumentFragment();
       for (const line of this.host.getLogs()) {
-        if (q && !line.toLowerCase().includes(q)) continue;
+        if (q !== "" && !line.toLowerCase().includes(q)) continue;
         const div = document.createElement("div");
         div.className = "log-entry";
         div.textContent = line;
-        list.append(div);
+        frag.append(div);
       }
+      list.replaceChildren(frag);
       list.scrollTop = list.scrollHeight;
     };
 
     search.addEventListener("input", () => {
       this.logQuery = search.value;
+      this.logQueryLower = search.value.trim().toLowerCase();
       draw();
     });
     body.append(row, list);

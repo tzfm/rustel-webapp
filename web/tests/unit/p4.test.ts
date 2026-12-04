@@ -2643,6 +2643,8 @@ describe("SampleManager waveform preview", () => {
       className: string;
       textContent: string;
       disabled: boolean;
+      scrollLeft: number;
+      parentElement: FakeNode | null;
       dataset: Record<string, string>;
       children: FakeNode[];
       classList: {
@@ -2679,6 +2681,8 @@ describe("SampleManager waveform preview", () => {
         className: "",
         textContent: "",
         disabled: false,
+        scrollLeft: 0,
+        parentElement: null,
         dataset: {} as Record<string, string>,
         children,
         classList: {
@@ -2723,7 +2727,9 @@ describe("SampleManager waveform preview", () => {
       return node;
     };
     const body = mkNode("body");
+    const menuRow = mkNode("div");
     const nav = mkNode("nav");
+    nav.parentElement = menuRow;
     g.CSSStyleSheet = FakeSheet;
     g.window = {
       innerWidth: 393,
@@ -2788,6 +2794,17 @@ describe("SampleManager waveform preview", () => {
         lastCss.includes("max-height:224px"),
         `menu popup must clamp max-height to visualViewport (260 - 28 - 8 = 224px), got: ${lastCss}`,
       );
+      // Residual horizontal touch-scroll jitter (<= 6px) must NOT snap the popup shut.
+      menuRow.scrollLeft = 4;
+      menuRow.fire("scroll", {});
+      assert.equal(bar.isOpen(), true, "small <= 6px horizontal scroll jitter keeps menu open");
+      // Intentional horizontal scroll (> 6px) closes the popup cleanly.
+      menuRow.scrollLeft = 18;
+      menuRow.fire("scroll", {});
+      assert.equal(bar.isOpen(), false, "intentional > 6px horizontal scroll closes menu");
+
+      firstBtn.fire("click", { preventDefault() {} });
+      assert.equal(bar.isOpen(), true);
       firstBtn.fire("click", { preventDefault() {} });
       assert.equal(bar.isOpen(), false, "second click/tap toggles menu popup closed");
     } finally {
