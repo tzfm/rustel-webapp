@@ -527,7 +527,7 @@ export class HydraEngine {
   }
 
   render(audioTap?: Float32Array): void {
-    if (this.cachedW <= 0 || this.cachedH <= 0) {
+    if (this.ro === null && (this.cachedW <= 0 || this.cachedH <= 0)) {
       this.cachedW = this.canvas.clientWidth;
       this.cachedH = this.canvas.clientHeight;
     }

@@ -73,6 +73,26 @@ function readPalette(): MeterPalette {
   };
 }
 
+function prepCanvas(
+  cv: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  unchanged: boolean,
+): boolean {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(h * dpr);
+  if (cv.width !== pw || cv.height !== ph) {
+    cv.width = pw;
+    cv.height = ph;
+  } else if (unchanged) {
+    return false;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return true;
+}
+
 export class MasterDockMeter {
   private readonly canvas: HTMLCanvasElement;
   private readonly scopeCanvas: HTMLCanvasElement;
@@ -99,8 +119,9 @@ export class MasterDockMeter {
   private clipUntilMs = 0;
   private lastDrawMs = 0;
   private dragging = false;
-  private rested = false;
   private scopeRested = false;
+  private lastM0 = -1;
+  private lastM1 = -1;
   private lastPkText = "";
   private lastClip = false;
   private lastLufsText = "";
@@ -134,7 +155,7 @@ export class MasterDockMeter {
             if (w <= 0 || h <= 0) continue;
             this.meterW = w;
             this.meterH = h;
-            this.rested = false;
+            this.lastM0 = -1;
           } else if (entry.target === scopeCanvas) {
             this.scopeW = w;
             this.scopeH = h;
@@ -160,7 +181,7 @@ export class MasterDockMeter {
 
   refreshTheme(): void {
     this.palette = readPalette();
-    this.rested = false;
+    this.lastM0 = -1;
     this.scopeRested = false;
     this.drawMeter(performance.now());
     this.drawScope(undefined);
@@ -174,6 +195,11 @@ export class MasterDockMeter {
     return this.muted;
   }
 
+  private syncGainUi(): void {
+    this.dbEl.textContent = this.muted ? "MUTE" : formatGainDb(this.gain);
+    this.drawMeter(performance.now());
+  }
+
   setGain(gain: number, notify = false): void {
     const clamped = Math.max(0, Math.min(2.0, gain));
     this.gain = clamped;
@@ -181,9 +207,7 @@ export class MasterDockMeter {
       this.muted = false;
       this.savedGain = clamped;
     }
-    this.dbEl.textContent = this.muted ? "MUTE" : formatGainDb(this.gain);
-    this.rested = false;
-    this.drawMeter(performance.now());
+    this.syncGainUi();
     if (notify) this.onGainChange(this.getGain());
   }
 
@@ -201,9 +225,7 @@ export class MasterDockMeter {
       if (this.gain > 1e-4) this.savedGain = this.gain;
       this.muted = true;
     }
-    this.dbEl.textContent = this.muted ? "MUTE" : formatGainDb(this.gain);
-    this.rested = false;
-    this.drawMeter(performance.now());
+    this.syncGainUi();
     this.onGainChange(this.getGain());
   }
 
@@ -238,26 +260,10 @@ export class MasterDockMeter {
       this.clipUntilMs = now + CLIP_HOLD_MS;
     }
 
-    const silent =
-      !playing &&
-      this.dispL <= FLOOR_DB + 0.1 &&
-      this.dispR <= FLOOR_DB + 0.1 &&
-      this.holdDb <= FLOOR_DB + 0.1 &&
-      now > this.clipUntilMs;
-
-    if (!silent || !this.rested) {
-      this.drawMeter(now);
-      this.rested = silent;
-    }
+    this.drawMeter(now);
 
     if (this.scopeW > 0 && this.scopeH > 0) {
-      if (playing && audioTap !== undefined) {
-        this.scopeRested = false;
-        this.drawScope(audioTap);
-      } else if (!this.scopeRested) {
-        this.drawScope(undefined);
-        this.scopeRested = true;
-      }
+      this.drawScope(playing ? audioTap : undefined);
     }
 
     const isClip = now <= this.clipUntilMs;
@@ -323,14 +329,21 @@ export class MasterDockMeter {
     const h = this.meterH;
     const ctx = this.meterCtx;
     if (ctx === null) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pw = Math.round(w * dpr);
-    const ph = Math.round(h * dpr);
-    if (this.canvas.width !== pw || this.canvas.height !== ph) {
-      this.canvas.width = pw;
-      this.canvas.height = ph;
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const endL = Math.round(w * dbToTravel(this.dispL));
+    const endR = Math.round(w * dbToTravel(this.dispR));
+    const hx =
+      this.holdDb > FLOOR_DB + 0.5
+        ? Math.min(w - 2, Math.max(0, Math.round(w * dbToTravel(this.holdDb))))
+        : -1;
+    const hc = this.holdDb >= -0.05 ? 2 : this.holdDb >= -6 ? 1 : 0;
+    const clip = now <= this.clipUntilMs ? 1 : 0;
+    const faderDb = this.muted ? FLOOR_DB : linearToDb(this.gain);
+    const fx = Math.min(w - 3, Math.max(0, Math.round(w * dbToTravel(faderDb)) - 1));
+    const k0 = (endL << 20) | (endR << 10) | (hx + 1);
+    const k1 = (fx << 4) | (hc << 2) | (clip << 1) | (this.muted ? 1 : 0);
+    if (!prepCanvas(this.canvas, ctx, w, h, k0 === this.lastM0 && k1 === this.lastM1)) return;
+    this.lastM0 = k0;
+    this.lastM1 = k1;
 
     const p = this.palette;
     const xMid = Math.round(w * dbToTravel(-12));
@@ -353,8 +366,6 @@ export class MasterDockMeter {
 
     // Stereo L (top) and R (bottom) active level bars batched per zone color (zero closures)
     const half = Math.max(1, Math.floor((h - 1) / 2));
-    const endL = Math.round(w * dbToTravel(this.dispL));
-    const endR = Math.round(w * dbToTravel(this.dispR));
     if (endL > 0 || endR > 0) {
       const yR = half + 1;
       const hR = h - yR;
@@ -384,21 +395,18 @@ export class MasterDockMeter {
     }
 
     // 1.2 s Peak hold tick
-    if (this.holdDb > FLOOR_DB + 0.5) {
-      const hx = Math.min(w - 2, Math.max(0, Math.round(w * dbToTravel(this.holdDb))));
-      ctx.fillStyle = this.holdDb >= -0.05 ? p.peak : this.holdDb >= -6 ? p.high : p.fader;
+    if (hx >= 0) {
+      ctx.fillStyle = hc === 2 ? p.peak : hc === 1 ? p.high : p.fader;
       ctx.fillRect(hx, 0, 2, h);
     }
 
     // Clip LED bar at right edge
-    if (now <= this.clipUntilMs) {
+    if (clip !== 0) {
       ctx.fillStyle = p.peak;
       ctx.fillRect(w - 3, 0, 3, h);
     }
 
     // Crisp vertical fader thumb notch at current master gain dB (like studio's white tick!)
-    const faderDb = this.muted ? FLOOR_DB : linearToDb(this.gain);
-    const fx = Math.min(w - 3, Math.max(0, Math.round(w * dbToTravel(faderDb)) - 1));
     ctx.fillStyle = this.muted ? p.peak : p.fader;
     ctx.fillRect(fx, 0, 3, h);
   }
@@ -408,14 +416,27 @@ export class MasterDockMeter {
     const h = this.scopeH;
     const ctx = this.scopeCtx;
     if (ctx === null || w <= 0 || h <= 0) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pw = Math.round(w * dpr);
-    const ph = Math.round(h * dpr);
-    if (this.scopeCanvas.width !== pw || this.scopeCanvas.height !== ph) {
-      this.scopeCanvas.width = pw;
-      this.scopeCanvas.height = ph;
+    let start = 0;
+    let span = 0;
+    let peak = 0;
+    if (audioTap !== undefined && audioTap.length >= 4) {
+      // Trigger on first rising zero crossing for rock-steady scope trace
+      const half = audioTap.length >> 1;
+      for (let i = 1; i < half; i += 1) {
+        if (audioTap[i - 1] <= 0 && audioTap[i] > 0) {
+          start = i;
+          break;
+        }
+      }
+      span = Math.min(512, audioTap.length - start);
+      for (let i = 0; i < span; i += 1) {
+        const a = Math.abs(audioTap[start + i]);
+        if (a > peak) peak = a;
+      }
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const quiet = peak <= 1e-4;
+    if (!prepCanvas(this.scopeCanvas, ctx, w, h, quiet && this.scopeRested)) return;
+    this.scopeRested = quiet;
     ctx.clearRect(0, 0, w, h);
 
     const p = this.palette;
@@ -428,23 +449,9 @@ export class MasterDockMeter {
     ctx.lineTo(w, mid);
     ctx.stroke();
 
-    if (audioTap === undefined || audioTap.length < 4) return;
-    // Trigger on first rising zero crossing for rock-steady scope trace
-    let start = 0;
-    const half = audioTap.length >> 1;
-    for (let i = 1; i < half; i += 1) {
-      if (audioTap[i - 1] <= 0 && audioTap[i] > 0) {
-        start = i;
-        break;
-      }
-    }
-    const span = Math.min(512, audioTap.length - start);
-    let peak = 0;
-    for (let i = 0; i < span; i += 1) {
-      const a = Math.abs(audioTap[start + i]);
-      if (a > peak) peak = a;
-    }
+    if (quiet || audioTap === undefined) return;
     const gain = peak > 0.002 ? Math.min(10.0, 0.78 / peak) : 1.0;
+    const step = Math.max(1, (span / Math.max(32, w * 2)) | 0);
     const scaleX = w / (span - 1);
     const scaleY = h * 0.44;
     ctx.strokeStyle = p.accent;
@@ -452,7 +459,7 @@ export class MasterDockMeter {
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
-    for (let i = 0; i < span; i += 1) {
+    for (let i = 0; i < span; i += step) {
       const y = mid - audioTap[start + i] * gain * scaleY;
       if (i === 0) ctx.moveTo(0, y);
       else ctx.lineTo(i * scaleX, y);
@@ -463,8 +470,6 @@ export class MasterDockMeter {
 
 const orbitIdxScratch = new Int32Array(4);
 const orbitPeakScratch = new Float32Array(4);
-// Calibrated Studio dB thresholds for the 4-LED orbit micro-meter (-48/-24/-12/-3 dB).
-const ORBIT_DB_THRESHOLDS = [-48, -24, -12, -3] as const;
 const LIT_KEYS = ["0", "1", "2", "3", "4"] as const;
 const ORBIT_LABELS = Array.from({ length: 16 }, (_, i) => String(i));
 
@@ -516,11 +521,7 @@ export function renderOrbitChips(
     const orbit = orbitIdxScratch[idx];
     const peak = orbitPeakScratch[idx];
     const db = linearToDb(peak);
-    let lit = 1;
-    if (db >= ORBIT_DB_THRESHOLDS[3]) lit = 4;
-    else if (db >= ORBIT_DB_THRESHOLDS[2]) lit = 3;
-    else if (db >= ORBIT_DB_THRESHOLDS[1]) lit = 2;
-    else if (db >= ORBIT_DB_THRESHOLDS[0]) lit = 1;
+    const lit = db >= -3 ? 4 : db >= -12 ? 3 : db >= -24 ? 2 : 1;
     const el = container.children[idx] as HTMLElement;
     const idxEl = el.firstElementChild as HTMLElement;
     const segsEl = idxEl.nextElementSibling as HTMLElement;

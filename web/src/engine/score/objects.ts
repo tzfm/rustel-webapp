@@ -30,13 +30,16 @@ function gcd(a: bigint, b: bigint): bigint {
   return a;
 }
 
-/** The fraction of a numerator and a denominator, lowest terms, sign on top. */
-function normalise(numerator: bigint, denominator: bigint): Parts {
+/** Populate a Fraction from a numerator and denominator in lowest terms, sign on top. */
+function setParts(f: Fraction, numerator: bigint, denominator: bigint): Fraction {
   if (denominator === ZERO) throw new Error("Division by Zero");
   const n = abs(numerator);
-  const divisor = gcd(n, abs(denominator));
-  const sign = (numerator < ZERO ? -ONE : ONE) * (denominator < ZERO ? -ONE : ONE);
-  return { s: sign, n: n / divisor, d: abs(denominator) / divisor };
+  const d = abs(denominator);
+  const divisor = gcd(n, d);
+  f.s = numerator < ZERO === denominator < ZERO ? ONE : -ONE;
+  f.n = n / divisor;
+  f.d = d / divisor;
+  return f;
 }
 
 function parseInteger(value: unknown): bigint {
@@ -161,18 +164,22 @@ function parseNumber(input: number): Parts {
         else [n, d] = [BigInt(a), BigInt(b)];
         break;
       } else if (value > mediant) {
-        const ratio = (value * b - a) / (c - value * e);
         const batch = Math.max(
-          Math.min(Math.max(Math.floor(ratio) - 1, 1), Math.floor((LIMIT - b) / e) + 1),
           1,
+          Math.min(
+            Math.max(Math.floor((value * b - a) / (c - value * e)) - 1, 1),
+            Math.floor((LIMIT - b) / e) + 1,
+          ),
         );
         a += batch * c;
         b += batch * e;
       } else {
-        const ratio = (c - value * e) / (value * b - a);
         const batch = Math.max(
-          Math.min(Math.max(Math.floor(ratio) - 1, 1), Math.floor((LIMIT - e) / b) + 1),
           1,
+          Math.min(
+            Math.max(Math.floor((c - value * e) / (value * b - a)) - 1, 1),
+            Math.floor((LIMIT - e) / b) + 1,
+          ),
         );
         c += batch * a;
         e += batch * b;
@@ -180,8 +187,7 @@ function parseNumber(input: number): Parts {
       if (b > LIMIT) [n, d] = [BigInt(c), BigInt(e)];
       else [n, d] = [BigInt(a), BigInt(b)];
     }
-    n = BigInt(Number(n)) * BigInt(z);
-    d = BigInt(Number(d));
+    n *= BigInt(z);
   }
   if (d === ZERO) throw new Error("Division by Zero");
   return { s: negative ? -ONE : ONE, n, d };
@@ -227,23 +233,15 @@ export class Fraction {
 
   constructor(first?: unknown, second?: unknown) {
     const parts = parse(first, second);
-    const fraction = normalise(parts.s * parts.n, parts.d);
-    this.s = fraction.s;
-    this.n = fraction.n;
-    this.d = fraction.d;
+    this.s = ONE;
+    this.n = ZERO;
+    this.d = ONE;
+    setParts(this, parts.s * parts.n, parts.d);
   }
 
   /** A fraction of two BigInt, for a result. */
   static of(numerator: bigint, denominator: bigint): Fraction {
-    if (denominator === ZERO) throw new Error("Division by Zero");
-    const n = numerator < ZERO ? -numerator : numerator;
-    const d = denominator < ZERO ? -denominator : denominator;
-    const divisor = gcd(n, d);
-    const f = Object.create(Fraction.prototype) as Fraction;
-    f.s = numerator < ZERO === denominator < ZERO ? ONE : -ONE;
-    f.n = n / divisor;
-    f.d = d / divisor;
-    return f;
+    return setParts(Object.create(Fraction.prototype) as Fraction, numerator, denominator);
   }
 
   /** Fast path for fractions already normalized in Rust (`denominator > 0`, lowest terms). */

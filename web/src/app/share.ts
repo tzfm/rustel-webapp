@@ -228,6 +228,13 @@ export function loadSavedScore(): string | null {
   }
 }
 
+export const defaultSet = (text: string): StoredSet => ({
+  setName: "web",
+  activeId: 1,
+  nextId: 2,
+  scenes: [{ id: 1, name: "demo", text, savedText: text }],
+});
+
 export function loadStoredSet(fallbackText: string): StoredSet {
   try {
     const raw = localStorage.getItem(STORAGE_SCENES);
@@ -265,13 +272,7 @@ export function loadStoredSet(fallbackText: string): StoredSet {
   } catch {
     // Fall through to single-scene default.
   }
-  const legacy = loadSavedScore() ?? fallbackText;
-  return {
-    setName: "web",
-    activeId: 1,
-    nextId: 2,
-    scenes: [{ id: 1, name: "demo", text: legacy, savedText: legacy }],
-  };
+  return defaultSet(loadSavedScore() ?? fallbackText);
 }
 
 export function saveStoredSet(set: StoredSet): boolean {
@@ -288,8 +289,6 @@ export function saveStoredSet(set: StoredSet): boolean {
 export function loadPrefs(): UserPrefs {
   const mob =
     typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
-  const fallback = (): UserPrefs =>
-    mob ? { ...DEFAULT_PREFS, wordWrap: false } : { ...DEFAULT_PREFS };
   try {
     const raw = localStorage.getItem(STORAGE_PREFS);
     const parsed = raw
@@ -317,7 +316,7 @@ export function loadPrefs(): UserPrefs {
     prefs.limiterCeilingDb = clampNum(prefs.limiterCeilingDb, -24, 0, -1);
     return prefs;
   } catch {
-    return fallback();
+    return mob ? { ...DEFAULT_PREFS, wordWrap: false } : { ...DEFAULT_PREFS };
   }
 }
 

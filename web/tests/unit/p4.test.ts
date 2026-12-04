@@ -25,6 +25,7 @@ import {
   paintDiagnosticSquiggles,
   suggestClosest,
 } from "../../src/app/lint.ts";
+import { MasterDockMeter } from "../../src/app/meter.ts";
 import { computeLogSpectrum, LOG_SPEC_BINS, VisualEngine } from "../../src/app/visuals.ts";
 import { SampleManager } from "../../src/engine/samples.ts";
 import type { WidgetInfo } from "../../src/protocol.ts";
@@ -1900,6 +1901,268 @@ describe("SampleManager waveform preview", () => {
       mgr.destroy();
     } finally {
       g.IntersectionObserver = origIo;
+    }
+  });
+
+  test("VisualEngine and InlineVizManager avoid 60Hz layout reads on hidden canvases when ResizeObserver is active", () => {
+    const g = globalThis as unknown as {
+      ResizeObserver?: typeof ResizeObserver;
+      window?: unknown;
+    };
+    const origRo = g.ResizeObserver;
+    const origWin = g.window;
+    const roCbs: ((
+      entries: { target: object; contentRect: { width: number; height: number } }[],
+    ) => void)[] = [];
+    g.ResizeObserver = class {
+      constructor(
+        cb: (entries: { target: object; contentRect: { width: number; height: number } }[]) => void,
+      ) {
+        roCbs.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    g.window = { devicePixelRatio: 1 };
+    try {
+      let vizReads = 0;
+      let vizPaints = 0;
+      const vizCtx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: "",
+        textAlign: "left",
+        textBaseline: "alphabetic",
+        setTransform() {},
+        clearRect() {
+          vizPaints += 1;
+        },
+        fillRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fillText() {},
+      };
+      const vizCv = {
+        get clientWidth() {
+          vizReads += 1;
+          return 0;
+        },
+        get clientHeight() {
+          vizReads += 1;
+          return 0;
+        },
+        width: 0,
+        height: 0,
+        getContext: () => vizCtx,
+      } as unknown as HTMLCanvasElement;
+
+      const ve = new VisualEngine(vizCv);
+      ve.setMode("pianoroll");
+      const readsAfterInit = vizReads;
+      for (let i = 0; i < 60; i += 1) ve.render(48_000 + i * 800, 48_000);
+      assert.equal(
+        vizReads,
+        readsAfterInit,
+        "hidden VisualEngine canvas must not force synchronous layout reads at 60Hz",
+      );
+      assert.equal(vizPaints, 0);
+
+      for (const cb of roCbs) cb([{ target: vizCv, contentRect: { width: 320, height: 120 } }]);
+      ve.render(96_000, 48_000);
+      assert.equal(
+        vizPaints,
+        1,
+        "VisualEngine paints immediately once ResizeObserver reports size",
+      );
+      ve.destroy();
+
+      let inlineReads = 0;
+      let inlinePaints = 0;
+      const inlineCtx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineJoin: "miter",
+        lineCap: "butt",
+        globalAlpha: 1,
+        setTransform() {},
+        clearRect() {
+          inlinePaints += 1;
+        },
+        save() {},
+        restore() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+      };
+      const inlineCv = {
+        get clientWidth() {
+          inlineReads += 1;
+          return 0;
+        },
+        get clientHeight() {
+          inlineReads += 1;
+          return 0;
+        },
+        width: 0,
+        height: 0,
+        getContext: () => inlineCtx,
+      } as unknown as HTMLCanvasElement;
+
+      const src = 'note("c3")._scope()';
+      const mgr = new InlineVizManager();
+      const call = src.indexOf("._scope()");
+      mgr.setWidgets(
+        [
+          {
+            id: "w-ro",
+            widget_type: "_scope",
+            from: call,
+            to: call + 9,
+            call_from: call,
+            call_to: call + 9,
+            index: 0,
+            visual_slot: 0,
+            value: null,
+            min: null,
+            max: null,
+            step: null,
+            label: null,
+            options: null,
+          },
+        ],
+        src,
+      );
+      mgr.updateFrame(48_000, 48_000, new Float32Array(256).fill(0.25));
+      mgr.paintBlockWidgets((id) => (id === "w-ro" ? inlineCv : null));
+      const inlineAfterFirst = inlineReads;
+      for (let i = 0; i < 60; i += 1) {
+        mgr.paintBlockWidgets((id) => (id === "w-ro" ? inlineCv : null));
+      }
+      assert.equal(
+        inlineReads,
+        inlineAfterFirst,
+        "hidden InlineVizManager block canvas must not force synchronous layout reads at 60Hz",
+      );
+      assert.equal(inlinePaints, 0);
+      for (const cb of roCbs) cb([{ target: inlineCv, contentRect: { width: 240, height: 60 } }]);
+      mgr.paintBlockWidgets((id) => (id === "w-ro" ? inlineCv : null));
+      assert.equal(inlinePaints, 1, "InlineVizManager paints once ResizeObserver reports size");
+      mgr.destroy();
+    } finally {
+      g.ResizeObserver = origRo;
+      g.window = origWin;
+    }
+  });
+
+  test("MasterDockMeter skips redundant pixel-identical meter/scope repaints and decimates scope path", () => {
+    const g = globalThis as unknown as {
+      window?: unknown;
+      document?: unknown;
+      getComputedStyle?: unknown;
+    };
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origGcs = g.getComputedStyle;
+    g.window = { devicePixelRatio: 1 };
+    g.document = { documentElement: {} };
+    g.getComputedStyle = () => ({ getPropertyValue: () => "" });
+    try {
+      let meterRects = 0;
+      let scopeClears = 0;
+      let scopeLines = 0;
+      const meterCtx = {
+        fillStyle: "",
+        globalAlpha: 1,
+        setTransform() {},
+        fillRect() {
+          meterRects += 1;
+        },
+      };
+      const scopeCtx = {
+        strokeStyle: "",
+        lineWidth: 1,
+        lineJoin: "miter",
+        lineCap: "butt",
+        setTransform() {},
+        clearRect() {
+          scopeClears += 1;
+        },
+        beginPath() {},
+        moveTo() {},
+        lineTo() {
+          scopeLines += 1;
+        },
+        stroke() {},
+      };
+      const mkCanvas = (w: number, h: number, ctx: object) =>
+        ({
+          clientWidth: w,
+          clientHeight: h,
+          width: 0,
+          height: 0,
+          getContext: () => ctx,
+          addEventListener() {},
+        }) as unknown as HTMLCanvasElement;
+      const mkEl = () =>
+        ({
+          textContent: "",
+          classList: { toggle() {} },
+        }) as unknown as HTMLElement;
+
+      const dock = new MasterDockMeter(
+        mkCanvas(184, 14, meterCtx),
+        mkCanvas(84, 28, scopeCtx),
+        mkEl(),
+        mkEl(),
+        mkEl(),
+        1.0,
+        () => {},
+      );
+      const afterInitMeter = meterRects;
+      const afterInitScope = scopeClears;
+
+      // Silent audio tap while playing should not repaint resting scope or unchanged meter.
+      const silentTap = new Float32Array(1024);
+      for (let i = 0; i < 20; i += 1) {
+        dock.update(0, 0, 0, -120, silentTap, true, false);
+      }
+      assert.equal(meterRects, afterInitMeter, "unchanged quiet meter must skip fillRects");
+      assert.equal(scopeClears, afterInitScope, "silent scope tap must skip clearRects");
+
+      // Steady active level: first frame draws, subsequent identical frames skip meter fillRects.
+      const tone = new Float32Array(1024);
+      for (let i = 0; i < tone.length; i += 1) tone[i] = Math.sin((i / 32) * Math.PI * 2) * 0.5;
+      scopeLines = 0;
+      dock.update(0.5, 0.5, 0.5, -14, tone, true, false);
+      const afterFirstToneMeter = meterRects;
+      assert.ok(afterFirstToneMeter > afterInitMeter, "level rise must paint meter");
+      assert.ok(
+        scopeLines <= 84 * 2 + 4,
+        `84px scope should decimate 512-sample trace (got ${scopeLines} lineTo calls)`,
+      );
+
+      for (let i = 0; i < 10; i += 1) {
+        dock.update(0.5, 0.5, 0.5, -14, tone, true, false);
+      }
+      assert.equal(
+        meterRects,
+        afterFirstToneMeter,
+        "identical steady-level frames must skip redundant meter fillRects",
+      );
+
+      // Theme refresh must force repaint even with unchanged levels.
+      dock.refreshTheme();
+      assert.ok(meterRects > afterFirstToneMeter, "refreshTheme must invalidate meter cache");
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.getComputedStyle = origGcs;
     }
   });
 });

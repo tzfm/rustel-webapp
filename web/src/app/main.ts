@@ -19,6 +19,7 @@ import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from 
 import type { HighlightTracker } from "./highlights.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
 import {
+  defaultSet,
   extractScoreTitle,
   loadPrefs,
   loadStoredSet,
@@ -66,7 +67,7 @@ type AppPhase = "booting" | "ready" | "playing" | "broken";
 
 function el<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
-  if (found === null) throw new Error(`The page has no element ${id}.`);
+  if (found === null) throw new Error(`Missing #${id}`);
   return found as T;
 }
 
@@ -162,19 +163,7 @@ const orbitGains = new Array<number>(16).fill(1.0);
 const orbitMuted = new Array<boolean>(16).fill(false);
 let orbitSolo = -1;
 
-let set: StoredSet = {
-  setName: "web",
-  activeId: 1,
-  nextId: 2,
-  scenes: [
-    {
-      id: 1,
-      name: "demo",
-      text: editorHost.textContent ?? "",
-      savedText: editorHost.textContent ?? "",
-    },
-  ],
-};
+let set: StoredSet = defaultSet(editorHost.textContent ?? "");
 let playingSceneId: number | null = null;
 let primarySceneId = 1;
 let setLoaded = false;
@@ -224,14 +213,10 @@ function appendLog(line: string, warn = false): void {
 
 // Enable iOS 17+ WebAudio playback even when hardware silent switch is toggled on.
 function primeAudioSession(): void {
-  const nav = navigator as unknown as { audioSession?: { type: string } };
-  if (nav.audioSession !== undefined) {
-    try {
-      nav.audioSession.type = "playback";
-    } catch {
-      // Ignore unsupported environments.
-    }
-  }
+  try {
+    const s = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+    if (s) s.type = "playback";
+  } catch {}
 }
 window.addEventListener("pointerdown", primeAudioSession, { passive: true });
 
@@ -509,14 +494,9 @@ function syncVisualConfig(): void {
 window.matchMedia("(max-width: 920px)").addEventListener("change", syncVisualConfig);
 
 function renderSliders(widgets: readonly WidgetInfo[]): void {
-  if (inlineSlidersInstance !== null) {
-    inlineSlidersInstance.renderFallbackBar(slidersBar, widgets, (sliderId, value) =>
-      sendFireAndForget((id) => ({ type: "slider", id, sliderId, value })),
-    );
-  } else {
-    slidersBar.replaceChildren();
-    slidersBar.hidden = true;
-  }
+  inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, (sliderId, value) =>
+    sendFireAndForget((id) => ({ type: "slider", id, sliderId, value })),
+  );
 }
 
 // ── Lazy Studio Tools Loader (0 first-load bytes!) ───────────────────────────
@@ -1227,13 +1207,7 @@ function updateHud(t: Telemetry): void {
   lastHudPlaying = isPlaying;
   if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks);
 
-  if (t.audio !== "running") {
-    setStatusText(`audio ${t.audio}`);
-  } else if (isPlaying) {
-    setStatusText("playing");
-  } else {
-    setStatusText("ready");
-  }
+  setStatusText(t.audio !== "running" ? `audio ${t.audio}` : isPlaying ? "playing" : "ready");
 
   const tempoText = formatTempoText(cps, cycle);
   if (tempoText !== lastTempoText) {
@@ -1448,11 +1422,15 @@ function scheduleAutoEval(ownerId: number): void {
   }, prefs.typingPauseMs);
 }
 
+function titleSceneName(text: string): string | null {
+  const raw = extractScoreTitle(text);
+  return raw !== null ? sanitizeSceneName(raw) : null;
+}
+
 /** Syncs a scene's tab name from its leading `@title` comment (matches rustel-studio scene_strip.rs). */
 function syncSceneNameFromTitle(scene: SceneItem): boolean {
   if (!prefs.syncNameFromTitle) return false;
-  const raw = extractScoreTitle(scene.text);
-  const next = raw !== null ? sanitizeSceneName(raw) : null;
+  const next = titleSceneName(scene.text);
   if (next === null || next === scene.name) return false;
   if (set.scenes.some((other) => other.id !== scene.id && other.name === next)) return false;
   scene.name = next;
@@ -1541,9 +1519,10 @@ async function allocations(): Promise<number> {
   return reply.count;
 }
 
-function theEditor(): Editor {
-  if (editor === undefined) throw new Error("The editor has not arrived.");
-  return editor;
+function mustEditor(): Editor {
+  const ed = activeEditor();
+  if (ed === undefined) throw new Error("The editor has not arrived.");
+  return ed;
 }
 
 function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Promise<T> {
@@ -1581,8 +1560,7 @@ function sendScore(rewind = false): void {
     syncEngineFramePlacement();
   }
   const targetId = set.activeId;
-  const ed = activeEditor() ?? theEditor();
-  const text = ed.text();
+  const text = mustEditor().text();
   const shouldRewind = rewind || Boolean(sceneById(targetId)?.rewind);
   const task: Promise<unknown> =
     phase.get() === "playing" && !shouldRewind ? evaluate(text, targetId) : play(text, targetId);
@@ -1591,7 +1569,7 @@ function sendScore(rewind = false): void {
 
 const stopScore = (): Promise<void> => show(stop());
 
-const focusedText = (): string => (activeEditor() ?? theEditor()).text();
+const focusedText = (): string => mustEditor().text();
 
 const saveFile = (name: string, data: BlobPart, mime: string) =>
   void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
@@ -1957,6 +1935,15 @@ for (const [act, keys] of Object.entries({
   for (const ch of keys.split(" ")) CHORDS.set(ch, act);
 }
 
+const CODE_KEYS: Record<string, string> = {
+  BracketLeft: "[",
+  BracketRight: "]",
+  Period: ".",
+  Comma: ",",
+  Slash: "/",
+  Backslash: "\\",
+};
+
 function normKey(e: KeyboardEvent): string {
   if (e.key.length > 1 && e.key !== "Dead") return e.key;
   const low = e.key.toLowerCase();
@@ -1964,18 +1951,7 @@ function normKey(e: KeyboardEvent): string {
   const c = e.code;
   if (c.startsWith("Key")) return c[3].toLowerCase();
   if (c.startsWith("Digit")) return c[5];
-  return (
-    (
-      {
-        BracketLeft: "[",
-        BracketRight: "]",
-        Period: ".",
-        Comma: ",",
-        Slash: "/",
-        Backslash: "\\",
-      } as Record<string, string>
-    )[c] ?? low
-  );
+  return CODE_KEYS[c] ?? low;
 }
 
 window.addEventListener("keydown", (event) => {
@@ -2071,10 +2047,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
           location.hash,
           set,
           fallbackText,
-          (t) => {
-            const raw = extractScoreTitle(t);
-            return raw !== null ? sanitizeSceneName(raw) : null;
-          },
+          titleSceneName,
           syncSceneNameFromTitle,
           () => {
             showToast("Invalid or corrupt share link");
@@ -2260,17 +2233,13 @@ editorReady.catch((error: Error) => {
 
 effect(() => {
   const err = errorText.get();
-  errorBtn.hidden = err === "";
-  errorBtn.textContent = err ? `✗ ${err}` : "";
+  const ok = err === "";
+  errorBtn.hidden = ok;
+  errorBtn.textContent = ok ? "" : `✗ ${err}`;
   if (toolsMod !== null) scheduleLint(0);
   const narrow = isNarrow.get();
-  if (err === "") {
-    problemBadge.className = "go-chip is-ok";
-    problemBadge.textContent = narrow ? "✓" : "✓ ready";
-  } else {
-    problemBadge.className = "go-chip is-err";
-    problemBadge.textContent = narrow ? "✗" : "✗ 1 problem";
-  }
+  problemBadge.className = ok ? "go-chip is-ok" : "go-chip is-err";
+  problemBadge.textContent = ok ? (narrow ? "✓" : "✓ ready") : narrow ? "✗" : "✗ 1 problem";
 });
 
 effect(() => {

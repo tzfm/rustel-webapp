@@ -11,30 +11,10 @@ const MAX_DEPTH = 128;
 const MAX_RANGE = 1024;
 const NONE = 0xffffffff;
 
-const TIDAL_LIST_FNS = new Set([
-  "stack",
-  "cat",
-  "slowcat",
-  "fastcat",
-  "seq",
-  "sequence",
-  "timecat",
-  "layer",
-  "choose",
-  "chooseCycles",
-  "randcat",
-]);
-const MONDO_UNREIFIED = new Set([
-  "!",
-  "extend",
-  "@",
-  "expand",
-  "square",
-  "angle",
-  "all",
-  "setcpm",
-  "setcps",
-]);
+const TIDAL_LIST_FNS = new Set(
+  "stack cat slowcat fastcat seq sequence timecat layer choose chooseCycles randcat".split(" "),
+);
+const MONDO_UNREIFIED = new Set("! extend @ expand square angle all setcpm setcps".split(" "));
 const TIDAL_BASE_OPS: Record<string, string> = {
   ">": "set",
   "#": "set",
@@ -43,7 +23,7 @@ const TIDAL_BASE_OPS: Record<string, string> = {
   "*": "mul",
   "/": "div",
 };
-const LANES = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"] as const;
+const LANES = "d1 d2 d3 d4 d5 d6 d7 d8 d9".split(" ");
 
 type Env = Record<string, unknown>;
 type Fn = (...args: unknown[]) => unknown;
@@ -431,7 +411,6 @@ export function installLanguages(
       case "z":
         return silence();
       case "n":
-        return withSpan(reify(node[1]), node[2], node[3]);
       case "s":
         return withSpan(reify(node[1]), node[2], node[3]);
       case "y": {

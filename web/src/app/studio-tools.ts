@@ -2716,7 +2716,7 @@ export class StudioTools {
   private renderSlotsDeck(entry: (typeof this.detachedVisuals)[number]): void {
     const canvas = entry.canvas2d;
     const ctx = entry.ctx2d;
-    if (entry.cachedW <= 0 || entry.cachedH <= 0) {
+    if (entry.ro === null && (entry.cachedW <= 0 || entry.cachedH <= 0)) {
       entry.cachedW = canvas.clientWidth;
       entry.cachedH = canvas.clientHeight;
     }

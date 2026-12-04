@@ -928,7 +928,7 @@ export class InlineVizManager {
       this.canvasIo?.observe(cv);
     } else if (this.offscreenCanvases.has(cv)) {
       return;
-    } else if (sz.w < 32 || sz.h < 16) {
+    } else if (this.canvasRo === null && (sz.w < 32 || sz.h < 16)) {
       sz.w = cv.clientWidth;
       sz.h = cv.clientHeight;
     }
@@ -1031,7 +1031,7 @@ export class InlineVizManager {
       sz = { w: canvas.clientWidth, h: canvas.clientHeight };
       this.canvasSizes.set(canvas, sz);
       this.canvasRo?.observe(canvas);
-    } else if (sz.w < 32 || sz.h < 16) {
+    } else if (this.canvasRo === null && (sz.w < 32 || sz.h < 16)) {
       sz.w = canvas.clientWidth;
       sz.h = canvas.clientHeight;
     }

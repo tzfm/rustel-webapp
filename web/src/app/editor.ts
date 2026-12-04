@@ -236,8 +236,6 @@ const SHEET_CSS =
   ".ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:none;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
   ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
   ".ed-slider-cv{display:block;width:100%;height:100%}" +
-  ".ed-ac{display:none;position:absolute;left:10px;top:24px;background:var(--surface)}" +
-  ".ed-ac-open{display:block}" +
   ".ed-input{width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;font-size:16px}" +
   ".ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto;isolation:isolate}" +
   ".ed-touch .ed-hl{z-index:-1}.ed-touch .ed-code{z-index:auto}" +
@@ -258,7 +256,8 @@ const SHEET_CSS =
   ".ed-bar-open{display:flex}" +
   ".ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}" +
   ".ed-vim-badge{font-weight:700;color:var(--editor-fg)}" +
-  ".ed-ac{z-index:10;max-height:13rem;min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}" +
+  ".ed-ac{display:none;position:absolute;left:10px;top:24px;background:var(--surface);z-index:10;max-height:13rem;min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}" +
+  ".ed-ac-open{display:block}" +
   ".ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}" +
   ".ed-touch .ed-ac-item{padding:7px 10px}" +
   ".ed-ac-sel{background:var(--focus);color:var(--accent-fg)}" +
@@ -2599,6 +2598,7 @@ export function createEditor(options: EditorOptions): Editor {
     e.pointerType === "touch" ||
     Boolean((e.target as HTMLElement | null)?.closest(".ed-inline-slot"));
 
+  const focusInput = () => input.focus({ preventScroll: true });
   on(stage, "pointerdown", (e) => {
     if (skipStagePtr(e) || e.button !== 0) return;
     e.preventDefault();
@@ -2633,7 +2633,7 @@ export function createEditor(options: EditorOptions): Editor {
     try {
       stage.setPointerCapture(e.pointerId);
     } catch {}
-    input.focus({ preventScroll: true });
+    focusInput();
     updateCursorVisuals();
   });
 
@@ -2677,7 +2677,7 @@ export function createEditor(options: EditorOptions): Editor {
   });
   on(stage, "click", (e) => {
     if ((e.target as HTMLElement | null)?.closest(".ed-inline-slot")) return;
-    input.focus({ preventScroll: true });
+    focusInput();
   });
 
   let navSyncRaf = 0;
@@ -2809,7 +2809,7 @@ export function createEditor(options: EditorOptions): Editor {
     },
     caret: () => input.selectionStart,
     selection: () => [input.selectionStart, input.selectionEnd],
-    focus: () => input.focus({ preventScroll: true }),
+    focus: focusInput,
     blur: () => input.blur(),
     mark(line, column) {
       const clampedLine = clamp(line - 1, 0, Math.max(0, cached.length - 1));
@@ -2826,19 +2826,49 @@ export function createEditor(options: EditorOptions): Editor {
       syncDOM();
     },
     setHighlights(spans) {
+      let lo = 0;
+      let hi = docText.length;
       if (
-        spans.length === highlights.length &&
-        spans.every(
-          (a, i) =>
-            a.from === highlights[i].from &&
-            a.to === highlights[i].to &&
-            a.color === highlights[i].color,
-        )
+        !tileLayoutDirty &&
+        tileW > 0 &&
+        tileH > 0 &&
+        lineTops.length === cached.length &&
+        cached.length > 0
       ) {
-        return;
+        lo = lineStarts[findLineIndex(lineTops, tileY)] ?? 0;
+        hi = lineStarts[findLineIndex(lineTops, tileY + tileH) + 1] ?? hi;
+      }
+      let i = 0;
+      let j = 0;
+      let same = true;
+      for (;;) {
+        let a: HighlightSpan | undefined;
+        let b: HighlightSpan | undefined;
+        while (i < spans.length) {
+          const s = spans[i++];
+          if (s.to > s.from && s.to > lo && s.from < hi) {
+            a = s;
+            break;
+          }
+        }
+        while (j < highlights.length) {
+          const s = highlights[j++];
+          if (s.to > s.from && s.to > lo && s.from < hi) {
+            b = s;
+            break;
+          }
+        }
+        if (a === undefined || b === undefined) {
+          same = a === b;
+          break;
+        }
+        if (a.from !== b.from || a.to !== b.to || a.color !== b.color) {
+          same = false;
+          break;
+        }
       }
       highlights = spans;
-      drawOverlay(false);
+      if (!same) drawOverlay(false);
     },
     setOverlayPainter(painter) {
       if (overlayPainter === null && painter === null) return;
@@ -2929,7 +2959,7 @@ export function createEditor(options: EditorOptions): Editor {
       } else {
         replaceRange(s, e, snippet, Math.max(s, s + snippet.length - cursorBack));
       }
-      input.focus({ preventScroll: true });
+      focusInput();
     },
     replaceSlice(from, to, insert, coalesceKey = "") {
       const s = input.selectionStart;
@@ -2949,7 +2979,7 @@ export function createEditor(options: EditorOptions): Editor {
       const ln = clamp(line - 1, 0, Math.max(0, lineStarts.length - 1));
       const off = lineStarts[ln] + clamp(column - 1, 0, cached[ln]?.text.length ?? 0);
       setSel(off);
-      input.focus({ preventScroll: true });
+      focusInput();
       updateCursorVisuals();
       centerLine(ln);
     },
