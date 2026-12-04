@@ -1510,6 +1510,7 @@ export class MetricsHud {
   private readonly lateChip: HTMLSpanElement | null = null;
 
   private readonly tipSheet: CSSStyleSheet | null = null;
+  private readonly tipStyle: CSSStyleDeclaration | null = null;
   private tipEl: HTMLDivElement | null = null;
   private tipTarget: HTMLElement | null = null;
   private tipPinned = false;
@@ -1541,6 +1542,8 @@ export class MetricsHud {
 
     if (typeof CSSStyleSheet === "function" && "adoptedStyleSheets" in document) {
       this.tipSheet = new CSSStyleSheet();
+      this.tipSheet.replaceSync(".metric-tip{}");
+      this.tipStyle = (this.tipSheet.cssRules[0] as CSSStyleRule | undefined)?.style ?? null;
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, this.tipSheet];
     }
 
@@ -1767,7 +1770,34 @@ export class MetricsHud {
     if (preferAbove && top < minTop) top = rect.bottom + 6;
     if (!preferAbove && top + th > vvTop + vh - pad) top = rect.top - th - 6;
     top = Math.round(Math.max(minTop, Math.min(top, maxTop)));
-    this.tipSheet?.replaceSync(`.metric-tip{left:${left}px;top:${top}px}`);
+    if (this.tipStyle !== null) {
+      this.tipStyle.cssText = `left:${left}px;top:${top}px`;
+    } else {
+      this.tipSheet?.replaceSync(`.metric-tip{left:${left}px;top:${top}px}`);
+    }
+  }
+
+  destroy(): void {
+    this.hideTip();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("pointerover", this.onPointerOver, true);
+      document.removeEventListener("pointerout", this.onPointerOut, true);
+      document.removeEventListener("focusin", this.onFocusIn, true);
+      document.removeEventListener("focusout", this.onFocusOut, true);
+      document.removeEventListener("click", this.onClick, true);
+      document.removeEventListener("keydown", this.onKeyDown, true);
+      if (this.tipSheet !== null && "adoptedStyleSheets" in document) {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+          (s) => s !== this.tipSheet,
+        );
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("scroll", this.hideTip, true);
+      window.removeEventListener("resize", this.hideTip);
+    }
+    this.tipEl?.remove();
+    this.tipEl = null;
   }
 
   private readonly hideTip = (): void => {
@@ -1861,6 +1891,7 @@ export class StudioTools {
   private examples: ExampleItem[] | null = null;
 
   private mixerStrips: {
+    el: HTMLElement;
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D | null;
     w: number;
@@ -1874,6 +1905,8 @@ export class StudioTools {
     kind: "master" | "limiter" | "orbit";
     index: number;
   }[] = [];
+  private mixerDeskEl: HTMLElement | null = null;
+  private mixerRo: ResizeObserver | null = null;
   private mixerPalette: {
     low: string;
     mid: string;
@@ -2006,6 +2039,8 @@ export class StudioTools {
     clearTimeout(this.knobsDebounce);
     clearTimeout(this.editorChangeTimer);
     this.closeSheet();
+    this.clearMixerRefs();
+    this.metrics.destroy();
     this.piano.destroy();
     for (const v of this.detachedVisuals) {
       v.disposed = true;
@@ -2666,7 +2701,7 @@ export class StudioTools {
       if (this.detachedHosts.get(panelId) === scroll) {
         this.detachedHosts.delete(panelId);
       }
-      if (panelId === "mixer" && this.bottomPanel !== "mixer") this.mixerStrips = [];
+      if (panelId === "mixer" && this.bottomPanel !== "mixer") this.clearMixerRefs();
       if (panelId === "memory" && this.bottomPanel !== "memory") this.memoryEls = null;
       if (panelId === "log" && this.bottomPanel !== "log") this.logListEl = null;
       if (panelId === "outline" && this.sidePanel !== "outline") this.outlineItems = [];
@@ -2842,7 +2877,7 @@ export class StudioTools {
     }
     this.bottomPanel = id;
     this.bottomEl.hidden = id === "closed";
-    if (!this.detachedHosts.has("mixer")) this.mixerStrips = [];
+    if (!this.detachedHosts.has("mixer")) this.clearMixerRefs();
     if (!this.detachedHosts.has("memory")) {
       this.memoryEls = null;
       this.lastMemoryMs = 0;
@@ -2857,7 +2892,8 @@ export class StudioTools {
     if (this.isPanelActive("knobs")) this.renderKnobs(false);
     if (this.isPanelActive("outline")) this.renderOutline();
     if (this.isPanelActive("mixer") && !this.mixerDragging) {
-      if (this.computeActiveOrbitMask() !== this.activeOrbitMask) this.renderMixer();
+      const nextMask = this.computeActiveOrbitMask();
+      if (nextMask !== this.activeOrbitMask) this.syncMixerOrbits(nextMask);
     }
     if (this.findOpen) this.runFind(false);
   }
@@ -2931,8 +2967,9 @@ export class StudioTools {
         }
       }
       if (!this.mixerDragging) {
-        if (this.computeActiveOrbitMask(now) !== this.activeOrbitMask) {
-          this.renderMixer();
+        const nextMask = this.computeActiveOrbitMask(now);
+        if (nextMask !== this.activeOrbitMask) {
+          this.syncMixerOrbits(nextMask, now);
         }
       }
       if (this.mixerStrips.length > 0) this.drawAllMixerStrips(now);
@@ -3644,10 +3681,17 @@ export class StudioTools {
     }
   }
 
+  private clearMixerRefs(): void {
+    this.mixerRo?.disconnect();
+    this.mixerRo = null;
+    this.mixerDeskEl = null;
+    this.mixerStrips = [];
+  }
+
   private renderMixer(): void {
     const body = this.hostForBottom("mixer");
     body.replaceChildren();
-    this.mixerStrips = [];
+    this.clearMixerRefs();
     const st = this.host.getMixerState();
     const prefs = this.host.getPrefs();
     let master = st.master;
@@ -3660,7 +3704,7 @@ export class StudioTools {
     };
 
     const top = document.createElement("div");
-    top.className = "panel-row";
+    top.className = "panel-row mixer-hint";
 
     const hint = document.createElement("span");
     hint.className = "panel-muted";
@@ -3670,6 +3714,27 @@ export class StudioTools {
 
     const desk = document.createElement("div");
     desk.className = "mixer-desk";
+    this.mixerDeskEl = desk;
+    if (typeof ResizeObserver !== "undefined") {
+      this.mixerRo = new ResizeObserver((entries) => {
+        let resized = false;
+        for (let i = 0; i < entries.length; i += 1) {
+          const cr = entries[i].contentRect;
+          const w = Math.round(cr.width);
+          const h = Math.round(cr.height);
+          if (w <= 0 || h <= 0) continue;
+          const s = this.mixerStrips.find((item) => item.canvas === entries[i].target);
+          if (s !== undefined && (s.w !== w || s.h !== h)) {
+            s.w = w;
+            s.h = h;
+            s.lastLit = -1;
+            s.lastFy = -1;
+            resized = true;
+          }
+        }
+        if (resized) this.drawAllMixerStrips();
+      });
+    }
 
     // 1. MASTER strip (level meter + draggable fader + mute)
     {
@@ -3792,6 +3857,7 @@ export class StudioTools {
       ms.append(mBtn);
       col.append(lbl, cv, dbEl, ms);
       this.mixerStrips.push({
+        el: col,
         canvas: cv,
         ctx: cv.getContext("2d"),
         w: 36,
@@ -3805,6 +3871,7 @@ export class StudioTools {
         kind: "master",
         index: -1,
       });
+      this.mixerRo?.observe(cv);
       desk.append(col);
     }
 
@@ -3941,6 +4008,7 @@ export class StudioTools {
       ms.append(cSel, bBtn);
       col.append(lbl, cv, dbEl, ms);
       this.mixerStrips.push({
+        el: col,
         canvas: cv,
         ctx: cv.getContext("2d"),
         w: 36,
@@ -3954,14 +4022,53 @@ export class StudioTools {
         kind: "limiter",
         index: -2,
       });
+      this.mixerRo?.observe(cv);
       desk.append(col);
     }
 
-    // 3. ACTIVE ORBITS ONLY (read-only peak meters — no orbit volume faders!)
-    const activeMask = this.computeActiveOrbitMask();
-    this.activeOrbitMask = activeMask;
+    body.append(top, desk);
+    this.mixerPalette = null;
+    for (const s of this.mixerStrips) {
+      s.w = s.canvas.clientWidth || 36;
+      s.h = s.canvas.clientHeight || 82;
+    }
+    this.activeOrbitMask = 0;
+    this.syncMixerOrbits(this.computeActiveOrbitMask());
+    this.drawAllMixerStrips();
+  }
+
+  /** Incrementally adds/removes only `.mixer-col.is-orbit` strips so MASTER/LIMIT canvases and focus persist. */
+  private syncMixerOrbits(nextMask: number, now = performance.now()): void {
+    const desk = this.mixerDeskEl;
+    if (desk === null || !desk.isConnected) {
+      this.renderMixer();
+      return;
+    }
+    if (nextMask === this.activeOrbitMask) return;
+    this.activeOrbitMask = nextMask;
+
+    let write = 0;
+    for (let i = 0; i < this.mixerStrips.length; i += 1) {
+      const s = this.mixerStrips[i];
+      if (s.kind === "orbit" && (nextMask & (1 << s.index)) === 0) {
+        this.mixerRo?.unobserve(s.canvas);
+        s.el.remove();
+        continue;
+      }
+      this.mixerStrips[write] = s;
+      write += 1;
+    }
+    this.mixerStrips.length = write;
+
+    const existing = new Map<number, (typeof this.mixerStrips)[number]>();
+    for (let i = 0; i < this.mixerStrips.length; i += 1) {
+      const s = this.mixerStrips[i];
+      if (s.kind === "orbit") existing.set(s.index, s);
+    }
+
+    let added = false;
     for (let orbitIdx = 0; orbitIdx < 16; orbitIdx += 1) {
-      if ((activeMask & (1 << orbitIdx)) === 0) continue;
+      if ((nextMask & (1 << orbitIdx)) === 0 || existing.has(orbitIdx)) continue;
       const col = document.createElement("div");
       col.className = "mixer-col is-orbit";
       col.title = `orbit ${orbitIdx} peak meter · adjust orbit volume in code with .gain()`;
@@ -3980,11 +4087,22 @@ export class StudioTools {
       dbEl.textContent = "-inf";
 
       col.append(lbl, cv, dbEl);
-      this.mixerStrips.push({
+
+      let beforeNode: Element | null = null;
+      for (let k = orbitIdx + 1; k < 16; k += 1) {
+        const nextStrip = existing.get(k);
+        if (nextStrip !== undefined) {
+          beforeNode = nextStrip.el;
+          break;
+        }
+      }
+      desk.insertBefore(col, beforeNode);
+      const strip: (typeof this.mixerStrips)[number] = {
+        el: col,
         canvas: cv,
         ctx: cv.getContext("2d"),
-        w: 34,
-        h: 82,
+        w: cv.clientWidth || 34,
+        h: cv.clientHeight || 82,
         lastLit: -1,
         lastFy: -1,
         lastMuted: false,
@@ -3993,17 +4111,13 @@ export class StudioTools {
         dbEl,
         kind: "orbit",
         index: orbitIdx,
-      });
-      desk.append(col);
+      };
+      this.mixerStrips.push(strip);
+      existing.set(orbitIdx, strip);
+      this.mixerRo?.observe(cv);
+      added = true;
     }
-
-    body.append(top, desk);
-    this.mixerPalette = null;
-    for (const s of this.mixerStrips) {
-      s.w = s.canvas.clientWidth || 34;
-      s.h = s.canvas.clientHeight || 82;
-    }
-    this.drawAllMixerStrips();
+    if (added) this.drawAllMixerStrips(now);
   }
 
   private renderMemory(): void {

@@ -65,11 +65,53 @@ function defaultUniforms(): HydraUniformState {
   };
 }
 
+const STRIP_SCAN_RE = /\/\/|\/\*|["'`]/g;
+
+/** Strips JS comments and quoted strings in linear O(n) time using SIMD token jumps without backtracking. */
 function stripCommentsAndStrings(src: string): string {
-  return src.replace(
-    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`/g,
-    " ",
-  );
+  const len = src.length;
+  STRIP_SCAN_RE.lastIndex = 0;
+  let m = STRIP_SCAN_RE.exec(src);
+  if (m === null) return src;
+  const chunks: string[] = [];
+  let segStart = 0;
+  while (m !== null) {
+    const at = m.index;
+    const ch = src.charCodeAt(at);
+    if (at > segStart) chunks.push(src.slice(segStart, at));
+    chunks.push(" ");
+    let end: number;
+    if (ch === 47) {
+      if (src.charCodeAt(at + 1) === 47) {
+        const nl = src.indexOf("\n", at + 2);
+        end = nl < 0 ? len : nl;
+      } else {
+        const close = src.indexOf("*/", at + 2);
+        end = close < 0 ? len : close + 2;
+      }
+    } else {
+      const q = m[0];
+      let p = at + 1;
+      end = len;
+      while (p < len) {
+        const nextQ = src.indexOf(q, p);
+        if (nextQ < 0) break;
+        let bs = nextQ - 1;
+        while (bs >= at + 1 && src.charCodeAt(bs) === 92) bs -= 1;
+        if (((nextQ - 1 - bs) & 1) === 1) {
+          p = nextQ + 1;
+          continue;
+        }
+        end = nextQ + 1;
+        break;
+      }
+    }
+    segStart = end;
+    STRIP_SCAN_RE.lastIndex = end;
+    m = STRIP_SCAN_RE.exec(src);
+  }
+  if (segStart < len) chunks.push(src.slice(segStart));
+  return chunks.join("");
 }
 
 function extractCallArgs(code: string, headRe: RegExp): string | null {
@@ -96,6 +138,7 @@ export function parseHydraFromScore(source: string): {
   state: HydraUniformState;
 } {
   const s = defaultUniforms();
+  if (!source.includes(".out")) return { hasHydra: false, state: s };
   const code = stripCommentsAndStrings(source);
   const hasHydra =
     /\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code) &&
@@ -534,9 +577,13 @@ export class HydraEngine {
     const w = this.cachedW;
     const h = this.cachedH;
     if (w <= 0 || h <= 0) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    const pw = Math.round(w * dpr);
-    const ph = Math.round(h * dpr);
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    // Cap internal shader pixel budget (~520k px) to cut GPU fragment load 2x-5x on Retina/iPad backdrops.
+    const maxPixels = 520_000;
+    const rawArea = w * h * rawDpr * rawDpr;
+    const dpr = rawArea > maxPixels ? rawDpr * Math.sqrt(maxPixels / rawArea) : rawDpr;
+    const pw = Math.max(1, Math.round(w * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
     if (this.canvas.width !== pw || this.canvas.height !== ph) {
       this.canvas.width = pw;
       this.canvas.height = ph;
@@ -572,27 +619,25 @@ export class HydraEngine {
     const ctx = this.ctx2d;
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const grd = ctx.createRadialGradient(
-      w * 0.5,
-      h * 0.5,
-      4,
-      w * 0.5,
-      h * 0.5,
-      Math.max(w, h) * 0.65,
-    );
-    const hue = (t * 42 + this.fft[0] * 120) % 360;
-    grd.addColorStop(0, `hsl(${hue}, 82%, ${38 + peak * 26}%)`);
-    grd.addColorStop(0.55, `hsl(${(hue + 65) % 360}, 70%, 24%)`);
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const grd = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(w, h) * 0.65);
+    const hue = ((t * 42 + this.fft[0] * 120) | 0) % 360;
+    const lum = (38 + peak * 26) | 0;
+    grd.addColorStop(0, `hsl(${hue},82%,${lum}%)`);
+    grd.addColorStop(0.55, `hsl(${(hue + 65) % 360},70%,24%)`);
     grd.addColorStop(1, "#0d1117");
     ctx.fillStyle = grd;
     ctx.fillRect(0, 0, w, h);
     const rings = 7;
+    const maxR = Math.min(w, h) * 0.55;
+    const phase = (t * 0.6) % 1;
     ctx.lineWidth = 2;
     for (let i = 0; i < rings; i += 1) {
-      const r = ((i + ((t * 0.6) % 1)) / rings) * Math.min(w, h) * 0.55;
-      ctx.strokeStyle = `hsla(${(hue + i * 32) % 360}, 85%, 64%, 0.5)`;
+      const r = ((i + phase) / rings) * maxR * (1 + this.fft[i & 3] * 0.35);
+      ctx.strokeStyle = `hsla(${(hue + i * 32) % 360},85%,64%,.5)`;
       ctx.beginPath();
-      ctx.arc(w * 0.5, h * 0.5, r * (1 + this.fft[i & 3] * 0.35), 0, Math.PI * 2);
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.stroke();
     }
   }

@@ -9,7 +9,13 @@
 import type { TraceEvent, WidgetInfo } from "../protocol.ts";
 import type { EditorBlockWidget, OverlayMetrics } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
-import { computeLogSpectrum, hasVisualSlot, LOG_SPEC_BINS } from "./visuals.ts";
+import {
+  buildSpecRowBounds,
+  computeLogSpectrum,
+  hasVisualSlot,
+  LOG_SPEC_BINS,
+  packRgba32,
+} from "./visuals.ts";
 
 export type InlineVizKind =
   | "scope"
@@ -162,10 +168,13 @@ function parseRgbTuple(css: string): readonly [number, number, number] {
   return tuple;
 }
 
+const WF_120_BOUNDS = buildSpecRowBounds(120);
+
 interface WaterfallSurface {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   strip: ImageData | null;
+  stripU32: Uint32Array | null;
   cursor: number;
 }
 
@@ -1334,7 +1343,7 @@ export class InlineVizManager {
       return;
     }
     if (this.specCacheTick !== this.frameTick || this.specCacheTap !== tap) {
-      if (!computeLogSpectrum(tap, this.specScratch, 0)) return;
+      if (!computeLogSpectrum(tap, this.specScratch, 0, this.nowFrame)) return;
       this.specCacheTick = this.frameTick;
       this.specCacheTap = tap;
     }
@@ -1386,7 +1395,7 @@ export class InlineVizManager {
   ): void {
     if (!tap || tap.length < 64) return;
     if (this.specCacheTick !== this.frameTick || this.specCacheTap !== tap) {
-      if (!computeLogSpectrum(tap, this.specScratch, 0)) return;
+      if (!computeLogSpectrum(tap, this.specScratch, 0, this.nowFrame)) return;
       this.specCacheTick = this.frameTick;
       this.specCacheTap = tap;
     }
@@ -1431,16 +1440,18 @@ export class InlineVizManager {
       if (!wCtx) return;
       const strip =
         typeof wCtx.createImageData === "function" ? wCtx.createImageData(stepPx, wfH) : null;
-      surf = { canvas, ctx: wCtx, strip, cursor: 0 };
+      const stripU32 =
+        strip !== null
+          ? new Uint32Array(strip.data.buffer, strip.data.byteOffset, strip.data.byteLength >>> 2)
+          : null;
+      surf = { canvas, ctx: wCtx, strip, stripU32, cursor: 0 };
       this.waterfallCache.set(widgetId, surf);
     }
-    const { canvas: wf, ctx: wCtx, strip } = surf;
+    const { canvas: wf, ctx: wCtx, strip, stripU32 } = surf;
     const writeX = surf.cursor;
     const drawCols = Math.min(stepPx, wfW - writeX);
-    const cellH = wfH / LOG_SPEC_BINS;
-    if (strip !== null && drawCols === stepPx) {
-      const data = strip.data;
-      data.fill(0);
+    if (strip !== null && stripU32 !== null && drawCols === stepPx) {
+      stripU32.fill(0);
       const rgbAccent = parseRgbTuple(accent);
       const rgbWarn = this.theme.rgbWarn;
       const rgbError = this.theme.rgbError;
@@ -1448,22 +1459,19 @@ export class InlineVizManager {
         const norm = bins[b];
         if (norm < 0.04) continue;
         const rgb = norm > 0.78 ? rgbError : norm > 0.52 ? rgbWarn : rgbAccent;
-        const alpha = Math.min(255, Math.round((0.14 + norm * 0.92) * 255));
-        const y0 = Math.max(0, Math.floor(wfH - (b + 1) * cellH));
-        const y1 = Math.min(wfH, Math.max(y0 + 1, Math.ceil(wfH - b * cellH)));
+        const alpha = Math.min(255, ((0.14 + norm * 0.92) * 255 + 0.5) | 0);
+        const px = packRgba32(rgb[0], rgb[1], rgb[2], alpha);
+        const y0 = WF_120_BOUNDS[b * 2];
+        const y1 = WF_120_BOUNDS[b * 2 + 1];
         for (let row = y0; row < y1; row += 1) {
-          let off = row * stepPx * 4;
-          for (let col = 0; col < stepPx; col += 1) {
-            data[off] = rgb[0];
-            data[off + 1] = rgb[1];
-            data[off + 2] = rgb[2];
-            data[off + 3] = alpha;
-            off += 4;
-          }
+          const off = row * 2;
+          stripU32[off] = px;
+          stripU32[off + 1] = px;
         }
       }
       wCtx.putImageData(strip, writeX, 0);
     } else {
+      const cellH = wfH / LOG_SPEC_BINS;
       wCtx.clearRect(writeX, 0, drawCols, wfH);
       for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
         const norm = bins[b];

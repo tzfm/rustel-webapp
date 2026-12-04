@@ -878,10 +878,17 @@
   align-items: center;
   gap: 2px;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
+}
+
+.pane-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .pane-tab {
@@ -1492,6 +1499,9 @@
   align-items: stretch;
   gap: 6px;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
   padding-bottom: 2px;
 }
 
@@ -1825,14 +1835,30 @@
     min-height: 0;
   }
   .find-bar {
-    gap: 4px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    touch-action: pan-x;
+    scrollbar-width: none;
+    gap: 3px;
     padding: 4px 6px;
   }
+  .find-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .find-lbl {
+    display: none;
+  }
+  .find-count {
+    flex: 0 0 auto;
+    font-size: 11px;
+    white-space: nowrap;
+  }
   .find-input {
-    flex: 1 1 110px;
-    min-width: 90px;
+    flex: 1 1 80px;
+    min-width: 72px;
     width: auto;
-    max-width: 190px;
+    max-width: none;
   }
 }
 
@@ -1856,6 +1882,24 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-rows: 26px minmax(0, 1fr);
+  }
+  .mixer-hint {
+    display: none;
+  }
+  .bottom-dock .dock-body {
+    padding: 2px 6px;
+  }
+  .mixer-col {
+    gap: 1px;
+  }
+  .mixer-lbl {
+    line-height: 1.15;
+  }
+  .mixer-db {
+    line-height: 1.1;
+  }
+  .mixer-strip-cv {
+    height: 32px;
   }
   .activity-rail {
     grid-column: 1 / -1;
@@ -1915,6 +1959,24 @@
     flex: 0 0 var(--mobile-dock-h, 118px);
     max-height: 75%;
     min-height: 76px;
+  }
+  html.is-kbd .main-split {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  html.is-kbd .split-root {
+    grid-row: 1;
+  }
+  html.is-dock-kbd .main-split {
+    display: flex;
+    flex-direction: column;
+  }
+  html.is-dock-kbd .split-root {
+    display: none;
+  }
+  html.is-dock-kbd .side-dock {
+    width: 100%;
+    flex: 1 1 auto;
+    border-left: 0;
   }
 }
 

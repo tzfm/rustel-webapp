@@ -186,6 +186,7 @@ export class SplitDock {
           tabEl.classList.toggle("is-active", active);
           tabEl.setAttribute("aria-selected", String(active));
           tabEl.tabIndex = active ? 0 : -1;
+          if (active) tabEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
         }
       }
       if (primaryInPlace) this.host.onPrimarySceneChanged?.(sceneId);
@@ -356,6 +357,9 @@ export class SplitDock {
     this.sheet.flush();
 
     this.rootEl.replaceChildren(frag);
+    this.rootEl
+      .querySelector<HTMLElement>(".pane-leaf.is-focused .pane-tab.is-active")
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     if (primaryLeafId === null && stageWrap.parentElement !== null) {
       stageWrap.hidden = true;
     } else {

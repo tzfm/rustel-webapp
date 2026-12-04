@@ -238,35 +238,119 @@ const EMPTY_HIGHLIGHTS: readonly HighlightSpan[] = [];
 const TWO_PI = Math.PI * 2;
 const HALF_PI = Math.PI * 0.5;
 const SPEC_DB_SCALE = 10 / 72;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/** Packs 8-bit RGBA channels into a single native-endian `Uint32Array` pixel for `ImageData`. */
+export function packRgba32(r: number, g: number, b: number, a: number): number {
+  return IS_LITTLE_ENDIAN
+    ? (((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255)) >>> 0
+    : (((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)) >>> 0;
+}
+
+/** Precomputes `[y0, y1]` pixel row bounds for each log-spectrum bin in a spectrogram of height `wfH`. */
+export function buildSpecRowBounds(wfH: number): Uint16Array {
+  const out = new Uint16Array(SPEC_BINS * 2);
+  const cellH = wfH / SPEC_BINS;
+  for (let b = 0; b < SPEC_BINS; b += 1) {
+    const y0 = Math.max(0, Math.floor(wfH - (b + 1) * cellH));
+    const y1 = Math.min(wfH, Math.max(y0 + 1, Math.ceil(wfH - b * cellH)));
+    out[b * 2] = y0;
+    out[b * 2 + 1] = y1;
+  }
+  return out;
+}
+
+const WF_128_BOUNDS = buildSpecRowBounds(128);
+const SHARED_FFT_DB = new Float32Array(SPEC_BINS);
+let lastFftTap: Float32Array | undefined;
+let lastFftToken = Number.NaN;
+let lastFftLen = 0;
+let lastFftSilent = true;
+
+function applySpectrumOut(outBins: Float32Array, holdDecay: number, silent: boolean): void {
+  if (silent) {
+    if (holdDecay > 0) {
+      for (let b = 0; b < SPEC_BINS; b += 1) {
+        const next = outBins[b] * holdDecay;
+        outBins[b] = next < 1e-4 ? 0 : next;
+      }
+    } else {
+      outBins.fill(0);
+    }
+    return;
+  }
+  if (holdDecay > 0) {
+    for (let b = 0; b < SPEC_BINS; b += 1) {
+      const db = SHARED_FFT_DB[b];
+      const prev = outBins[b] * holdDecay;
+      outBins[b] = db > prev ? db : prev;
+    }
+  } else {
+    outBins.set(SHARED_FFT_DB);
+  }
+}
 
 /** Computes a 64-bin Hann-windowed 512-point radix-2 log-frequency spectrum into `outBins` ([0..1]).
- * Shared by both docked/backdrop `VisualEngine` and inline/stage `InlineVizManager` (`_spectrum`/`spectrum`). */
+ * Shared by both docked/backdrop `VisualEngine` and inline/stage `InlineVizManager` (`_spectrum`/`spectrum`).
+ * Pass a per-frame `cacheToken` (e.g. `nowFrame`) to reuse raw FFT bins across multiple visualizers reading the same tap. */
 export function computeLogSpectrum(
   audioTap: Float32Array | undefined,
   outBins: Float32Array,
   holdDecay = 0,
+  cacheToken?: number,
 ): boolean {
   if (audioTap === undefined || audioTap.length < 64) return false;
+  const tapLen = audioTap.length;
+  if (
+    cacheToken !== undefined &&
+    audioTap === lastFftTap &&
+    cacheToken === lastFftToken &&
+    tapLen === lastFftLen
+  ) {
+    applySpectrumOut(outBins, holdDecay, lastFftSilent);
+    return true;
+  }
+
+  // Silent fast-path: breaks on index 0..1 for active audio and skips all 2,304 FFT butterflies on silence.
+  const winStart = tapLen >= FFT_N ? tapLen - FFT_N : 0;
+  const winEnd = tapLen >= FFT_N ? tapLen : tapLen;
+  let silent = true;
+  for (let i = winStart; i < winEnd; i += 1) {
+    const s = audioTap[i];
+    if (s >= 1e-6 || s <= -1e-6) {
+      silent = false;
+      break;
+    }
+  }
+  if (silent) {
+    if (cacheToken !== undefined) {
+      lastFftTap = audioTap;
+      lastFftToken = cacheToken;
+      lastFftLen = tapLen;
+      lastFftSilent = true;
+    }
+    applySpectrumOut(outBins, holdDecay, true);
+    return true;
+  }
+
   const re = SHARED_FFT_RE;
   const im = SHARED_FFT_IM;
   let invNormSq = SPEC_INV_NORM_SQ;
-  if (audioTap.length >= FFT_N) {
-    const startIdx = audioTap.length - FFT_N;
+  if (tapLen >= FFT_N) {
     for (let i = 0; i < FFT_N; i += 1) {
-      re[BITREV[i]] = audioTap[startIdx + i] * HANN[i];
+      re[BITREV[i]] = audioTap[winStart + i] * HANN[i];
       im[i] = 0;
     }
   } else {
     // Zero-padded fallback for short synthetic taps (< 512 samples)
-    const len = audioTap.length;
-    const invDenom = len > 1 ? TWO_PI / (len - 1) : 0;
+    const invDenom = tapLen > 1 ? TWO_PI / (tapLen - 1) : 0;
     re.fill(0);
     im.fill(0);
-    for (let i = 0; i < len; i += 1) {
+    for (let i = 0; i < tapLen; i += 1) {
       const w = 0.5 * (1 - Math.cos(invDenom * i));
       re[BITREV[i]] = audioTap[i] * w;
     }
-    const halfSum = len * 0.25;
+    const halfSum = tapLen * 0.25;
     invNormSq = 1 / (halfSum * halfSum);
   }
   // Iterative radix-2 Cooley-Tukey FFT
@@ -289,7 +373,6 @@ export function computeLogSpectrum(
       }
     }
   }
-  const hasHold = holdDecay > 0;
   for (let b = 0; b < SPEC_BINS; b += 1) {
     const f0 = SPEC_F0[b];
     const f1 = SPEC_F1[b];
@@ -302,14 +385,15 @@ export function computeLogSpectrum(
     }
     const normSq = magSq * invNormSq;
     const raw = normSq > 1e-12 ? Math.log10(normSq) * SPEC_DB_SCALE + 1 : 0;
-    const db = raw > 0 ? raw : 0;
-    if (hasHold) {
-      const prev = outBins[b] * holdDecay;
-      outBins[b] = db > prev ? db : prev;
-    } else {
-      outBins[b] = db;
-    }
+    SHARED_FFT_DB[b] = raw > 0 ? raw : 0;
   }
+  if (cacheToken !== undefined) {
+    lastFftTap = audioTap;
+    lastFftToken = cacheToken;
+    lastFftLen = tapLen;
+    lastFftSilent = false;
+  }
+  applySpectrumOut(outBins, holdDecay, false);
   return true;
 }
 const ACTIVE_BG_CACHE = new Map<string, string>();
@@ -364,6 +448,7 @@ export class VisualEngine {
   private waterfallCanvas: HTMLCanvasElement | null = null;
   private waterfallCtx: CanvasRenderingContext2D | null = null;
   private waterfallStrip: ImageData | null = null;
+  private waterfallStripU32: Uint32Array | null = null;
   private waterfallCursor = 0;
   private ro: ResizeObserver | null = null;
   private lastSource = "";
@@ -437,6 +522,7 @@ export class VisualEngine {
     this.waterfallCanvas = null;
     this.waterfallCtx = null;
     this.waterfallStrip = null;
+    this.waterfallStripU32 = null;
     this.waterfallCursor = 0;
   }
 
@@ -792,7 +878,7 @@ export class VisualEngine {
         this.drawScope(ctx, w, h, audioTap);
         break;
       case "spectrum":
-        this.drawSpectrum(ctx, w, h, audioTap);
+        this.drawSpectrum(ctx, w, h, nowFrame, audioTap);
         break;
       case "vectorscope":
         this.drawVectorscope(ctx, w, h, audioTapL ?? audioTap, audioTapR ?? audioTap);
@@ -1130,11 +1216,12 @@ export class VisualEngine {
     ctx: CanvasRenderingContext2D,
     w: number,
     h: number,
+    nowFrame: number,
     audioTap?: Float32Array,
   ): void {
     const useBars = this.spectrumStyle === "bars" || typeof document === "undefined";
     const hold = this.spectrumHold;
-    if (!computeLogSpectrum(audioTap, hold, useBars ? 0.9 : 0)) return;
+    if (!computeLogSpectrum(audioTap, hold, useBars ? 0.9 : 0, nowFrame)) return;
 
     if (useBars) {
       const barW = w / SPEC_BINS;
@@ -1180,6 +1267,14 @@ export class VisualEngine {
         this.waterfallCtx !== null && typeof this.waterfallCtx.createImageData === "function"
           ? this.waterfallCtx.createImageData(stepPx, wfH)
           : null;
+      this.waterfallStripU32 =
+        this.waterfallStrip !== null
+          ? new Uint32Array(
+              this.waterfallStrip.data.buffer,
+              this.waterfallStrip.data.byteOffset,
+              this.waterfallStrip.data.byteLength >>> 2,
+            )
+          : null;
     }
     const wf = this.waterfallCanvas;
     const wCtx = this.waterfallCtx;
@@ -1188,11 +1283,10 @@ export class VisualEngine {
     // Circular ring write: avoids WebKit/Metal self-blit drawImage glitches and shifts 0 pixels.
     const writeX = this.waterfallCursor;
     const drawCols = Math.min(stepPx, wfW - writeX);
-    const cellH = wfH / SPEC_BINS;
     const strip = this.waterfallStrip;
-    if (strip !== null && drawCols === stepPx) {
-      const data = strip.data;
-      data.fill(0);
+    const u32 = this.waterfallStripU32;
+    if (strip !== null && u32 !== null && drawCols === stepPx) {
+      u32.fill(0);
       const rgbErr = this.theme.rgbError;
       const rgbWarn = this.theme.rgbWarn;
       const rgbOk = this.theme.rgbOk;
@@ -1201,22 +1295,19 @@ export class VisualEngine {
         const norm = hold[b];
         if (norm < 0.04) continue;
         const rgb = norm > 0.78 ? rgbErr : norm > 0.52 ? rgbWarn : norm > 0.28 ? rgbOk : rgbAcc;
-        const alpha = Math.min(255, Math.round((0.14 + norm * 0.92) * 255));
-        const y0 = Math.max(0, Math.floor(wfH - (b + 1) * cellH));
-        const y1 = Math.min(wfH, Math.max(y0 + 1, Math.ceil(wfH - b * cellH)));
+        const alpha = Math.min(255, ((0.14 + norm * 0.92) * 255 + 0.5) | 0);
+        const px = packRgba32(rgb[0], rgb[1], rgb[2], alpha);
+        const y0 = WF_128_BOUNDS[b * 2];
+        const y1 = WF_128_BOUNDS[b * 2 + 1];
         for (let row = y0; row < y1; row += 1) {
-          let off = row * stepPx * 4;
-          for (let col = 0; col < stepPx; col += 1) {
-            data[off] = rgb[0];
-            data[off + 1] = rgb[1];
-            data[off + 2] = rgb[2];
-            data[off + 3] = alpha;
-            off += 4;
-          }
+          const off = row * 2;
+          u32[off] = px;
+          u32[off + 1] = px;
         }
       }
       wCtx.putImageData(strip, writeX, 0);
     } else {
+      const cellH = wfH / SPEC_BINS;
       wCtx.clearRect(writeX, 0, drawCols, wfH);
       for (let b = 0; b < SPEC_BINS; b += 1) {
         const norm = hold[b];
@@ -1618,6 +1709,7 @@ export class VisualEngine {
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.moveTo(cx + rad * 0.5, cy);
     ctx.arc(cx, cy, rad * 0.5, 0, Math.PI * 2);
     ctx.moveTo(cx, cy - rad);
     ctx.lineTo(cx, cy + rad);
@@ -1640,31 +1732,57 @@ export class VisualEngine {
     let corr = 0;
     if (tapL && tapR && tapL.length >= 8) {
       const n = Math.min(tapL.length, tapR.length);
-      let sumLR = 0;
-      let sumLL = 0;
-      let sumRR = 0;
-      // Build goniometer path once, then stroke glow + sharp core (2x faster than dual path build).
-      const scale = rad * 0.75;
-      ctx.beginPath();
+      // Fast silence probe: breaks on index 0 for active audio and skips 2x 2,048-vertex strokes on silence.
+      let active = false;
       for (let i = 0; i < n; i += 1) {
         const l = tapL[i];
         const r = tapR[i];
-        sumLR += l * r;
-        sumLL += l * l;
-        sumRR += r * r;
-        const x = cx + (r - l) * scale;
-        const y = cy - (l + r) * scale;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        if (l >= 1e-5 || l <= -1e-5 || r >= 1e-5 || r <= -1e-5) {
+          active = true;
+          break;
+        }
       }
-      ctx.strokeStyle = this.theme.accentGlow25;
-      ctx.lineWidth = 3.5;
-      ctx.stroke();
-      ctx.strokeStyle = this.theme.accent;
-      ctx.lineWidth = 1.3;
-      ctx.stroke();
-      const denom = Math.sqrt(sumLL * sumRR);
-      corr = denom > 1e-8 ? Math.max(-1, Math.min(1, sumLR / denom)) : 0;
+      if (!active) {
+        ctx.fillStyle = this.theme.accent;
+        ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      } else {
+        // Single-pass exact stereo correlation + spatially decimated goniometer polyline.
+        const scale = rad * 0.75;
+        const l0 = tapL[0];
+        const r0 = tapR[0];
+        let sumLR = l0 * r0;
+        let sumLL = l0 * l0;
+        let sumRR = r0 * r0;
+        let lastX = cx + (r0 - l0) * scale;
+        let lastY = cy - (l0 + r0) * scale;
+        ctx.beginPath();
+        ctx.moveTo(lastX, lastY);
+        const lastIdx = n - 1;
+        for (let i = 1; i < n; i += 1) {
+          const l = tapL[i];
+          const r = tapR[i];
+          sumLR += l * r;
+          sumLL += l * l;
+          sumRR += r * r;
+          const x = cx + (r - l) * scale;
+          const y = cy - (l + r) * scale;
+          const dx = x - lastX;
+          const dy = y - lastY;
+          if ((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) >= 1.25 || i === lastIdx) {
+            ctx.lineTo(x, y);
+            lastX = x;
+            lastY = y;
+          }
+        }
+        ctx.strokeStyle = this.theme.accentGlow25;
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+        ctx.strokeStyle = this.theme.accent;
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        const denom = Math.sqrt(sumLL * sumRR);
+        corr = denom > 1e-8 ? Math.max(-1, Math.min(1, sumLR / denom)) : 0;
+      }
     }
 
     // Phase correlation meter bar (-1 .. +1)

@@ -9,6 +9,7 @@ import {
   resolveDocTarget,
   resolveHoverTarget,
 } from "../../src/app/complete.ts";
+import { HydraEngine, parseHydraFromScore } from "../../src/app/hydra.ts";
 import {
   formatSliderValue,
   InlineSliderManager,
@@ -29,7 +30,13 @@ import {
 import { type MenuState, StudioMenuBar } from "../../src/app/menus.ts";
 import { MasterDockMeter } from "../../src/app/meter.ts";
 import { createEditorMinimap } from "../../src/app/minimap.ts";
-import { computeLogSpectrum, LOG_SPEC_BINS, VisualEngine } from "../../src/app/visuals.ts";
+import {
+  buildSpecRowBounds,
+  computeLogSpectrum,
+  LOG_SPEC_BINS,
+  packRgba32,
+  VisualEngine,
+} from "../../src/app/visuals.ts";
 import { SampleManager } from "../../src/engine/samples.ts";
 import type { WidgetInfo } from "../../src/protocol.ts";
 
@@ -2916,6 +2923,183 @@ describe("SampleManager waveform preview", () => {
     } finally {
       g.window = origWin;
       g.document = origDoc;
+      g.ResizeObserver = origRo;
+    }
+  });
+
+  test("computeLogSpectrum silent fast-path, cacheToken reuse, and packed RGBA32 row LUTs", () => {
+    const silent = new Float32Array(1024);
+    const active = new Float32Array(1024);
+    for (let i = 0; i < active.length; i += 1) {
+      active[i] = 0.6 * Math.sin((2 * Math.PI * 440 * i) / 48_000);
+    }
+
+    const outA = new Float32Array(LOG_SPEC_BINS);
+    const outB = new Float32Array(LOG_SPEC_BINS);
+    assert.equal(computeLogSpectrum(active, outA, 0, 1001), true);
+    assert.equal(computeLogSpectrum(active, outB, 0, 1001), true);
+    assert.deepEqual([...outA], [...outB], "same-frame cacheToken must return identical FFT bins");
+    assert.ok(
+      outA.some((v) => v > 0.3),
+      "active 440 Hz tone must produce strong spectrum energy",
+    );
+
+    // Silent tap decays held bins cleanly and zeroes non-held bins
+    const held = new Float32Array(outA);
+    assert.equal(computeLogSpectrum(silent, held, 0.5, 1002), true);
+    for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
+      assert.ok(held[b] <= outA[b] * 0.5 + 1e-6);
+    }
+    assert.equal(computeLogSpectrum(silent, outB, 0, 1002), true);
+    assert.ok(
+      outB.every((v) => v === 0),
+      "non-held silent FFT must zero all output bins",
+    );
+
+    // Endian-safe RGBA32 packing matches byte layout of ImageData
+    const u32 = new Uint32Array([packRgba32(12, 34, 56, 200)]);
+    const bytes = new Uint8Array(u32.buffer);
+    assert.deepEqual([...bytes], [12, 34, 56, 200]);
+
+    const bounds = buildSpecRowBounds(128);
+    assert.equal(bounds.length, LOG_SPEC_BINS * 2);
+    assert.equal(bounds[1], 128);
+    assert.equal(bounds[(LOG_SPEC_BINS - 1) * 2], 0);
+  });
+
+  test("VisualEngine drawVectorscope skips silent strokes, decimates dense paths, and separates graticule rings", () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origWin = g.window;
+    const origDoc = g.document;
+    const origRo = g.ResizeObserver;
+    g.window = { devicePixelRatio: 2 };
+    g.document = undefined;
+    g.ResizeObserver = undefined;
+    try {
+      let lineTos = 0;
+      let strokes = 0;
+      let moveToBeforeSecondArc = false;
+      let arcCount = 0;
+      let lastOp = "";
+      const ctx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: "",
+        textAlign: "left",
+        textBaseline: "alphabetic",
+        setTransform() {},
+        clearRect() {},
+        beginPath() {
+          lastOp = "begin";
+        },
+        arc() {
+          arcCount += 1;
+          if (arcCount === 2 && lastOp === "moveTo") moveToBeforeSecondArc = true;
+          lastOp = "arc";
+        },
+        moveTo() {
+          lastOp = "moveTo";
+        },
+        lineTo() {
+          lineTos += 1;
+          lastOp = "lineTo";
+        },
+        stroke() {
+          strokes += 1;
+          lastOp = "stroke";
+        },
+        fillRect() {},
+        fillText() {},
+      };
+      const canvas = {
+        width: 640,
+        height: 192,
+        clientWidth: 320,
+        clientHeight: 96,
+        getContext: () => ctx,
+      };
+      const ve = new VisualEngine(canvas as unknown as HTMLCanvasElement);
+      ve.setMode("vectorscope");
+
+      const silent = new Float32Array(2048);
+      ve.render(48_000, 48_000, silent, silent, silent);
+      assert.equal(moveToBeforeSecondArc, true, "graticule inner ring must moveTo before arc");
+      assert.equal(strokes, 1, "silent vectorscope must only stroke graticule (0 trace strokes)");
+      assert.equal(lineTos, 4, "silent vectorscope must only emit the 4 graticule axis lines");
+
+      const tapL = new Float32Array(2048);
+      const tapR = new Float32Array(2048);
+      for (let i = 0; i < 2048; i += 1) {
+        const t = i / 48_000;
+        tapL[i] = 0.5 * Math.sin(2 * Math.PI * 110 * t);
+        tapR[i] = 0.5 * Math.cos(2 * Math.PI * 110 * t);
+      }
+      lineTos = 0;
+      strokes = 0;
+      ve.render(48_800, 48_000, tapL, tapL, tapR);
+      assert.equal(strokes, 3, "active vectorscope strokes graticule + glow + core");
+      assert.ok(
+        lineTos > 30 && lineTos < 900,
+        `expected spatially decimated vectorscope vertices < 900 (was 2051), got ${lineTos}`,
+      );
+    } finally {
+      g.window = origWin;
+      g.document = origDoc;
+      g.ResizeObserver = origRo;
+    }
+  });
+
+  test("HydraEngine caps large Retina pixel budget and parseHydraFromScore strips comments linearly", () => {
+    const parsed = parseHydraFromScore(
+      '// osc(99).out()\n/* noise(50).out() */\n"osc(77).out()"\nosc(20, 0.2, 1.1).kaleid(8).color(0.4, 0.8, 1.2).out()',
+    );
+    assert.equal(parsed.hasHydra, true);
+    assert.equal(parsed.state.oscFreq, 20);
+    assert.equal(parsed.state.kaleid, 8);
+    assert.equal(parsed.state.colorG, 0.8);
+
+    const commentedOnly = parseHydraFromScore('// osc(20).out()\n/* shape(4).out() */\nnote("c3")');
+    assert.equal(commentedOnly.hasHydra, false);
+
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origWin = g.window;
+    const origRo = g.ResizeObserver;
+    g.window = { devicePixelRatio: 2 };
+    g.ResizeObserver = undefined;
+    try {
+      const ctx2d = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        setTransform() {},
+        createRadialGradient: () => ({ addColorStop() {} }),
+        fillRect() {},
+        beginPath() {},
+        arc() {},
+        stroke() {},
+      };
+      const canvas = {
+        width: 0,
+        height: 0,
+        clientWidth: 1440,
+        clientHeight: 900,
+        addEventListener() {},
+        removeEventListener() {},
+        getContext(type: string) {
+          return type === "2d" ? ctx2d : null;
+        },
+      };
+      const hydra = new HydraEngine(canvas as unknown as HTMLCanvasElement);
+      hydra.render(new Float32Array(256));
+      assert.ok(
+        canvas.width * canvas.height <= 525_000,
+        `large backdrop Hydra buffer must be capped near 520k px (got ${canvas.width}x${canvas.height} = ${canvas.width * canvas.height})`,
+      );
+      hydra.destroy();
+    } finally {
+      g.window = origWin;
       g.ResizeObserver = origRo;
     }
   });
