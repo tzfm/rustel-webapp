@@ -160,7 +160,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const hydraChain: Record<string, unknown> = new Proxy(Object.freeze(Object.create(null)), {
     get: (_, k) => (typeof k === "symbol" || k === "then" ? undefined : hydraSelf),
   });
-  const hydraSelf = () => hydraChain;
+  const hydraSelf = () => {
+    hydraActive = true;
+    return hydraChain;
+  };
   const noop = () => undefined;
   const fft = Object.freeze([0, 0, 0, 0]);
   const hydraAudio = new Proxy(Object.freeze({ fft }), {
@@ -170,15 +173,18 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     hydraActive = true;
     return Promise.resolve();
   };
-  for (const fn of "osc noise voronoi gradient solid shape src render".split(" ")) {
+  for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
     const orig = scope[fn];
     if (typeof orig === "function") {
       scope[fn] = function (this: unknown, ...args: unknown[]) {
-        return hydraActive ? hydraChain : (orig as (...a: unknown[]) => unknown).apply(this, args);
+        if (hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)) {
+          return hydraSelf();
+        }
+        return (orig as (...a: unknown[]) => unknown).apply(this, args);
       };
     } else if (orig === undefined) scope[fn] = hydraSelf;
   }
-  for (const buf of "o0 o1 o2 o3 s0".split(" ")) scope[buf] ??= hydraChain;
+  for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) scope[buf] ??= hydraChain;
   scope.H ??= (p: unknown) => p;
   scope.a ??= hydraAudio;
 
@@ -205,9 +211,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       }
       if (!solo || isSolo) selected.push(pattern);
     }
+    const base = returned === hydraChain ? undefined : returned;
     let result =
       selected.length === 0
-        ? applyList(eachTransforms, "each", returned)
+        ? applyList(eachTransforms, "each", base)
         : stack(...selected.map((p) => applyList(eachTransforms, "each", p)));
     result = applyList(allTransforms, "all", result);
     if (typeof gainCurve === "function")

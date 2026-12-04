@@ -372,6 +372,7 @@ async function runMobileProfile(
       const ctrlHeights = [...b.querySelectorAll<HTMLElement>(".settings-toggle, .knob-seg-btn")]
         .map((el) => Math.round(el.getBoundingClientRect().height))
         .filter((h) => h > 0);
+      const hasVimRow = (b.textContent ?? "").includes("Vim mode");
       tabs[0]?.click();
       return {
         w: Math.round(r.width),
@@ -379,6 +380,7 @@ async function runMobileProfile(
         vw: window.innerWidth,
         vh: window.innerHeight,
         tabCount: tabs.length,
+        hasVimRow,
         tabMinH:
           tabs.length > 0
             ? Math.min(...tabs.map((t) => Math.round(t.getBoundingClientRect().height)))
@@ -392,9 +394,10 @@ async function runMobileProfile(
       };
     });
     check(
-      "settings sheet, tabs (>=34px), and controls (>=28px) fit cleanly inside viewport",
+      "settings sheet, tabs (>=34px), and controls (>=28px) fit cleanly inside viewport (no Vim mode on mobile)",
       Boolean(
         settingsBox?.fits &&
+          !settingsBox.hasVimRow &&
           settingsBox.tabCount === 4 &&
           settingsBox.tabMinH >= 34 &&
           settingsBox.ctrlMinH >= 28 &&
@@ -406,6 +409,29 @@ async function runMobileProfile(
     );
     await page.keyboard.press("Escape");
     await page.waitForTimeout(150);
+
+    // 4z. Zen Mode and Vim Mode are omitted from mobile View / Options menus
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('.menu-trigger[data-m="4"]')?.click();
+    });
+    await page.waitForTimeout(120);
+    const viewHasZen = await page.evaluate(() =>
+      (document.querySelector(".menu-popup")?.textContent ?? "").includes("Zen Mode"),
+    );
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('.menu-trigger[data-m="5"]')?.click();
+    });
+    await page.waitForTimeout(120);
+    const optHasVim = await page.evaluate(() =>
+      (document.querySelector(".menu-popup")?.textContent ?? "").includes("Vim Mode"),
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    check(
+      "mobile menus omit Zen Mode and Vim Mode",
+      !viewHasZen && !optHasVim,
+      JSON.stringify({ viewHasZen, optHasVim }),
+    );
 
     // 4a. Export WAV modal fits cleanly inside viewport and duration .chip buttons are >=28x28
     await tapCenter(page, page.locator('.menu-trigger:has-text("Transport")'));
@@ -1131,6 +1157,44 @@ async function runMobileProfile(
         !playingState.statusText.includes("late"),
       JSON.stringify(playingState),
     );
+
+    // 8a. Mobile auto-format ("always") formats cleanly on live auto-eval, and initCam() / initHydra() work with 0 errors
+    await page.evaluate(() => {
+      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      // Tap until in "always" mode (clean score -> always)
+      if (b?.dataset.fmt === "off") b.click();
+      if (b?.dataset.fmt === "manual") b.click();
+      if (b?.dataset.fmt === "manual") b.click();
+    });
+    await page.waitForTimeout(120);
+    await setEditorText(
+      page,
+      'await initHydra()\ninitCam()\nsrc(s0).out()\nnote("c3 e3").s("sawtooth").gain(0.0001)',
+    );
+    await page.waitForTimeout(1200);
+    const autoFmtHydra = await page.evaluate(() => {
+      const val =
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "";
+      return {
+        err: document.getElementById("error")?.textContent?.trim() ?? "",
+        formatted: val.includes('\n  .s("sawtooth")\n  .gain(0.0001)'),
+        fmtMode: document.querySelector<HTMLButtonElement>('[data-mb="fmt"]')?.dataset.fmt ?? "",
+        val,
+      };
+    });
+    check(
+      "mobile auto-format runs on auto-eval and initHydra()/initCam()/src(s0).out() runs with zero errors",
+      autoFmtHydra.err === "" && autoFmtHydra.formatted && autoFmtHydra.fmtMode === "always",
+      JSON.stringify(autoFmtHydra),
+    );
+    // Restore fmt to manual so subsequent slider tests stay untouched
+    await page.evaluate(() => {
+      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
+      if (b?.dataset.fmt === "always") b.click();
+      if (b?.dataset.fmt === "off") b.click();
+    });
 
     // Tap bottom-left audio chip to open Rustel Studio Audio & Devices Dock (Profiles, Recording, MIDI Sync, Camera)
     await tapCenter(page, page.locator("#audio-chip"));

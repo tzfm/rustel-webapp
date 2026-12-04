@@ -139,14 +139,15 @@ export function parseHydraFromScore(source: string): {
   state: HydraUniformState;
 } {
   const s = defaultUniforms();
-  if (!source.includes(".out") && !source.includes("initCam")) {
+  if (!source.includes(".out") && !source.includes("initCam") && !source.includes("initHydra")) {
     return { hasHydra: false, usesCam: false, state: s };
   }
   const code = stripCommentsAndStrings(source);
   const usesCam = /\binitCam\s*\(/.test(code) || /\bsrc\s*\(\s*s0\s*\)/.test(code);
   const hasHydra =
-    (usesCam || /\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code)) &&
-    /\.out\s*\(/.test(code);
+    usesCam ||
+    (/\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code) &&
+      /\.out\s*\(/.test(code));
   if (!hasHydra) return { hasHydra: false, usesCam, state: s };
 
   s.preset = 5;
@@ -409,6 +410,8 @@ export class HydraEngine {
   private vbo: WebGLBuffer | null = null;
   private camTex: WebGLTexture | null = null;
   private camVideo: HTMLVideoElement | null = null;
+  private camRaf = 0;
+  private lastExtRender = 0;
   private locs: Record<string, WebGLUniformLocation | null> = {};
   private preset: HydraPresetId = "kaleid";
   private state: HydraUniformState = defaultUniforms();
@@ -547,6 +550,24 @@ export class HydraEngine {
 
   setWebcamVideo(video: HTMLVideoElement | null): void {
     this.camVideo = video;
+    if (video === null) {
+      if (this.camRaf !== 0 && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.camRaf);
+      }
+      this.camRaf = 0;
+      return;
+    }
+    if (this.camRaf === 0 && typeof requestAnimationFrame === "function") {
+      const tick = () => {
+        this.camRaf = 0;
+        if (this.camVideo === null) return;
+        if (!document.hidden && performance.now() - this.lastExtRender > 80) {
+          this.renderFrame();
+        }
+        this.camRaf = requestAnimationFrame(tick);
+      };
+      this.camRaf = requestAnimationFrame(tick);
+    }
   }
 
   getPreset(): HydraPresetId {
@@ -617,6 +638,11 @@ export class HydraEngine {
   }
 
   render(audioTap?: Float32Array): void {
+    this.lastExtRender = performance.now();
+    this.renderFrame(audioTap);
+  }
+
+  private renderFrame(audioTap?: Float32Array): void {
     if (this.ro === null && (this.cachedW <= 0 || this.cachedH <= 0)) {
       this.cachedW = this.canvas.clientWidth;
       this.cachedH = this.canvas.clientHeight;
@@ -710,6 +736,10 @@ export class HydraEngine {
   }
 
   destroy(): void {
+    if (this.camRaf !== 0 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.camRaf);
+    }
+    this.camRaf = 0;
     this.ro?.disconnect();
     this.ro = null;
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);

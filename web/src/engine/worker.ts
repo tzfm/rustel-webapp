@@ -69,9 +69,9 @@ export type ToWorker =
       sampleRate: number;
       standby: boolean;
     }
-  | { type: "attach"; buffer: SharedArrayBuffer; standby: boolean; owner: number }
-  | { type: "hold"; id: number; text: string; transpiled?: Transpiled }
-  | { type: "promote"; id: number; silent: boolean }
+  | { type: "at"; buffer: SharedArrayBuffer; standby: boolean; owner: number }
+  | { type: "hd"; id: number; text: string; transpiled?: Transpiled }
+  | { type: "pr"; id: number; silent: boolean }
   | { type: "is"; json: string }
   | { type: "vb"; entries: [string, number][] }
   | { type: "sr"; meta: ReadySampleMeta }
@@ -120,10 +120,10 @@ export type ToWorker =
   | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
 
 export type FromWorker =
-  | { type: "layout"; recordBytes: number; canonical: Uint8Array }
-  | { type: "ready" }
-  | { type: "held"; id: number; error?: string }
-  | { type: "promoted"; id: number; playing: boolean }
+  | { type: "ly"; recordBytes: number; canonical: Uint8Array }
+  | { type: "ry" }
+  | { type: "hl"; id: number; error?: string }
+  | { type: "pd"; id: number; playing: boolean }
   | {
       type: "done";
       id: number;
@@ -358,7 +358,7 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
   // Active Worker instantiates transpiler immediately; standby instantiates lazily on promotion.
   if (!message.standby) ensureTranspiler();
   const canonical = bytesAt(engine.engine_canonical_event(), recBytes).slice();
-  send({ type: "layout", recordBytes: recBytes, canonical });
+  send({ type: "ly", recordBytes: recBytes, canonical });
 }
 
 function generation(): number {
@@ -497,17 +497,17 @@ async function evaluate(message: Extract<ToWorker, { type: "play" | "set" }>): P
   });
 }
 
-async function hold(message: Extract<ToWorker, { type: "hold" }>): Promise<void> {
+async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
   const reason = refusal();
   if (reason !== null || evaluator === undefined) {
-    send({ type: "held", id: message.id, error: reason ?? NO_POLICY });
+    send({ type: "hl", id: message.id, error: reason ?? NO_POLICY });
     return;
   }
   const outcome = await evaluator(message.text, message.transpiled);
-  send({ type: "held", id: message.id, error: outcome.ok ? undefined : outcome.error });
+  send({ type: "hl", id: message.id, error: outcome.ok ? undefined : outcome.error });
 }
 
-function promote(message: Extract<ToWorker, { type: "promote" }>): void {
+function promote(message: Extract<ToWorker, { type: "pr" }>): void {
   const frame = audioFrame(bridge);
   if (message.silent) engine.engine_set_score(silence.handle, frame);
   const words = new Int32Array(POSITION_WORDS);
@@ -524,7 +524,7 @@ function promote(message: Extract<ToWorker, { type: "promote" }>): void {
   ensureTranspiler();
   startTurns();
   turn(false);
-  send({ type: "promoted", id: message.id, playing: words[P_PLAYING] !== 0 });
+  send({ type: "pd", id: message.id, playing: words[P_PLAYING] !== 0 });
 }
 
 /** Sandboxed faster-than-real-time offline WAV renderer using fresh engine + dsp instances. */
@@ -736,7 +736,7 @@ async function handle(message: ToWorker): Promise<void> {
     case "init":
       await init(message);
       break;
-    case "attach":
+    case "at":
       bridge = openBridge(message.buffer, recBytes);
       owner = message.owner;
       phase = message.standby ? "standby" : "active";
@@ -744,12 +744,12 @@ async function handle(message: ToWorker): Promise<void> {
         turn();
         startTurns();
       }
-      send({ type: "ready" });
+      send({ type: "ry" });
       break;
-    case "hold":
+    case "hd":
       await hold(message);
       break;
-    case "promote":
+    case "pr":
       promote(message);
       break;
     case "set":

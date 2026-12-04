@@ -283,6 +283,20 @@ function formatExpr(src: string, baseIndent: string): string {
       continue;
     }
 
+    // Trim redundant horizontal spaces after `,` or before `,` (outside strings/comments).
+    if (ch === ",") {
+      out = out.replace(/[ \t]+$/, "");
+      out += ",";
+      let j = i + 1;
+      while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
+      if (j < src.length && src[j] !== "\n" && src[j] !== ")" && src[j] !== "]" && src[j] !== "}") {
+        out += " ";
+      }
+      lastSig = ",";
+      i = j;
+      continue;
+    }
+
     // Break top-level chained `.method` calls onto indented lines (only after `)`, `]`, or `` ` ``).
     if (
       depth === 0 &&
@@ -330,6 +344,46 @@ function formatExpr(src: string, baseIndent: string): string {
  * comments, strings, and blank lines intact. */
 function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string }[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const splitLines: string[] = [];
+  for (const rawLine of lines) {
+    let q: "" | '"' | "'" | "`" = "";
+    let d = 0;
+    let segStart = 0;
+    let pushed = false;
+    for (let i = 0; i < rawLine.length; i += 1) {
+      const ch = rawLine[i];
+      if (q !== "") {
+        if (ch === "\\") {
+          i += 1;
+          continue;
+        }
+        if (ch === q) q = "";
+        continue;
+      }
+      if (ch === "/" && rawLine[i + 1] === "/") break;
+      if (ch === "/" && rawLine[i + 1] === "*") {
+        const end = rawLine.indexOf("*/", i + 2);
+        if (end < 0) break;
+        i = end + 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        q = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") d += 1;
+      else if (ch === ")" || ch === "]" || ch === "}") d = Math.max(0, d - 1);
+      else if (ch === ";" && d === 0) {
+        const after = rawLine.slice(i + 1).trim();
+        if (after !== "" && !after.startsWith("//")) {
+          splitLines.push(rawLine.slice(segStart, i).trimEnd());
+          segStart = i + 1;
+          pushed = true;
+        }
+      }
+    }
+    splitLines.push(pushed ? rawLine.slice(segStart).trimStart() : rawLine);
+  }
   const blocks: { kind: "blank" | "code"; raw: string }[] = [];
   const state: ScanState = { quote: "", blockComment: false };
   let depth = 0;
@@ -342,8 +396,8 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
     }
   };
 
-  for (let li = 0; li < lines.length; li += 1) {
-    const line = lines[li];
+  for (let li = 0; li < splitLines.length; li += 1) {
+    const line = splitLines[li];
     const trimmed = line.trim();
 
     if (depth === 0 && state.quote === "" && !state.blockComment && trimmed === "") {
@@ -440,9 +494,8 @@ export function formatScore(text: string): string {
       outLines.push(raw.replace(/[ \t]+$/gm, ""));
       continue;
     }
-    const indentMatch = /^[ \t]*/.exec(raw);
-    const baseIndent = indentMatch ? indentMatch[0].replace(/\t/g, "  ") : "";
-    const formatted = `${baseIndent}${formatExpr(raw.trimStart(), baseIndent)}`;
+    const body = raw.trimStart().replace(/^(_?\$[A-Za-z0-9_]*)\s*:[ \t]*(\S)/, "$1: $2");
+    const formatted = formatExpr(body, "");
     outLines.push(formatted.replace(/[ \t]+$/gm, ""));
   }
 

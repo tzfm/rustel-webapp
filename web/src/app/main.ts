@@ -21,6 +21,7 @@ import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
 import {
   defaultSet,
   extractScoreTitle,
+  isMobileViewport,
   loadPrefs,
   loadStoredSet,
   playerFacingError,
@@ -450,7 +451,8 @@ function ensureStageHydra(): void {
 
 function syncVizVisibility(): void {
   const showPrimaryViz =
-    phase.get() === "playing" && (playingSceneId === null || primarySceneId === playingSceneId);
+    (activeWebcamVideo !== null && vizMode === "hydra") ||
+    (phase.get() === "playing" && (playingSceneId === null || primarySceneId === playingSceneId));
   const hasStage = showPrimaryViz && (inlineVizInstance?.hasStageWidgets() ?? false);
   stageWrap.classList.toggle("viz-backdrop", prefs.vizBackdrop || hasStage);
   const isHydra = !hasStage && vizMode === "hydra";
@@ -562,6 +564,7 @@ function buildMenuState(): MenuState {
     pianoMode: toolsInstance?.isPianoMode() ?? false,
     recMode: toolsInstance?.getRecMode() ?? "idle",
     zen: zenMode.get(),
+    isMobile: isMobileViewport(),
     masterMuted: masterDock.isMuted(),
     sceneCount: set.scenes.length,
     sceneRewinds: Boolean(activeScene().rewind),
@@ -827,7 +830,9 @@ function ensureTools(): Promise<StudioTools> {
           onLog: appendLog,
           onSetWebcamVideo(video) {
             activeWebcamVideo = video;
+            if (video !== null && vizMode !== "hydra") setVizMode("hydra");
             stageHydra?.setWebcamVideo(video);
+            syncVizVisibility();
           },
           getLaneState: () =>
             workstationInstance?.getLaneState() ?? {
@@ -1050,7 +1055,7 @@ async function initWorkstation(): Promise<void> {
       });
       secondaryEditors.set(sceneId, secondary);
       applyEditorPrefs(secondary);
-      secondary.setVimEnabled(prefs.vim);
+      secondary.setVimEnabled(prefs.vim && !isMobileViewport());
       secondary.setCompletionProvider(provideCompletions);
       return () => {
         if (secondaryEditors.get(sceneId) === secondary) {
@@ -1151,8 +1156,9 @@ function syncActiveText(): void {
 }
 
 function syncVimBtn(on: boolean): void {
-  vimToggleBtn.hidden = !on;
-  vimToggleBtn.setAttribute("aria-pressed", String(on));
+  const active = on && !isMobileViewport();
+  vimToggleBtn.hidden = !active;
+  vimToggleBtn.setAttribute("aria-pressed", String(active));
 }
 
 function switchScene(id: number, fromDock = false): void {
@@ -1459,6 +1465,9 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
     toolsInstance?.setDetachedCps(reply.cps);
   }
   if (evaluatedText !== undefined) {
+    if (vizMode !== "hydra" && /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(\s*\)/.test(evaluatedText)) {
+      setVizMode("hydra");
+    }
     stageHydra?.syncScore(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
     if (highlightTracker !== null && toolsMod !== null) {
@@ -1553,7 +1562,7 @@ async function runScore(
   const ed = editorForScene(cur.id);
   const liveText = ed?.text();
   const editedDuringEval = liveText !== undefined && liveText !== text;
-  if (!editedDuringEval && flash && prefs.formatMode === "always") {
+  if (!editedDuringEval && prefs.formatMode === "always") {
     if (workstationInstance?.formatActive(true)) {
       const fmtText = ed?.text() ?? text;
       lastEvalText = cur.text = cur.savedText = fmtText;
@@ -1793,6 +1802,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.formatMode !== undefined) workstationInstance?.syncFormatMode(prefs.formatMode);
   if (patch.laneControls !== undefined) workstationInstance?.syncLaneControls(prefs.laneControls);
   if (patch.vim !== undefined) {
+    if (isMobileViewport()) prefs.vim = false;
     syncVimBtn(prefs.vim);
     eachEditor((ed) => ed.setVimEnabled(prefs.vim));
   }
@@ -1849,6 +1859,7 @@ function flipPref<K extends keyof UserPrefs>(key: K): void {
 }
 
 function setZen(on: boolean): void {
+  if (on && isMobileViewport()) return;
   if (zenMode.get() === on) return;
   zenMode.set(on);
   toolsInstance?.setZenHidden(on);
@@ -1939,6 +1950,7 @@ const ACTIONS: Record<string, () => void> = {
   "view:zen": () => setZen(!zenMode.get()),
   "opt:themes": () => void openSheet("settings", "theme"),
   "opt:vim": () => {
+    if (isMobileViewport()) return;
     flipPref("vim");
     editor?.focus();
   },
@@ -2110,11 +2122,12 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       syncHoverAndDoc(null);
     },
     onVimStatus(st) {
-      syncVimBtn(st.enabled);
-      vimBadge.hidden = !st.enabled;
+      const en = st.enabled && !isMobileViewport();
+      syncVimBtn(en);
+      vimBadge.hidden = !en;
       vimBadge.textContent = `VIM ${st.mode.toUpperCase()}`;
-      if (prefs.vim !== st.enabled) {
-        prefs.vim = st.enabled;
+      if (prefs.vim !== en) {
+        prefs.vim = en;
         savePrefs(prefs);
       }
     },
@@ -2147,8 +2160,9 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   created.setCompletionProvider(provideCompletions);
   applyEditorPrefs(created);
   if (prefs.masterMuted && !masterDock.isMuted()) masterDock.toggleMute();
-  syncVimBtn(prefs.vim);
-  if (prefs.vim) created.setVimEnabled(true);
+  const vimOn = prefs.vim && !isMobileViewport();
+  syncVimBtn(vimOn);
+  if (vimOn) created.setVimEnabled(true);
   await initWorkstation().catch(() => {});
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   if (toolsPromise !== null) {

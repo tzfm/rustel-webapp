@@ -20,6 +20,7 @@ export interface MenuState {
   laneControls: boolean;
   recMode: "idle" | "perf" | "take" | "sample";
   zen: boolean;
+  isMobile?: boolean;
   showMenu: boolean;
   showHeader: boolean;
   showFooter: boolean;
@@ -42,6 +43,7 @@ type MenuEntry =
       key?: string;
       checked?: (s: MenuState) => boolean;
       disabled?: (s: MenuState) => boolean;
+      hidden?: (s: MenuState) => boolean;
       previewTheme?: ThemeId;
     };
 
@@ -235,7 +237,13 @@ const MENUS: MenuGroup[] = [
       { id: "view:minimap", label: "Minimap", checked: (s) => s.minimap },
       { id: "view:wordwrap", label: "Word Wrap", checked: (s) => s.wordWrap },
       { id: "view:lanes", label: "Lane Solo / Mute", checked: (s) => s.laneControls },
-      { id: "view:zen", label: "Zen Mode", key: "Ctrl+K / F11", checked: (s) => s.zen },
+      {
+        id: "view:zen",
+        label: "Zen Mode",
+        key: "Ctrl+K / F11",
+        checked: (s) => s.zen,
+        hidden: (s) => Boolean(s.isMobile),
+      },
     ],
   },
   {
@@ -256,7 +264,12 @@ const MENUS: MenuGroup[] = [
         label: "Auto-suggest (Autocomplete)",
         checked: (s) => s.intellisense,
       },
-      { id: "opt:vim", label: "Vim Mode", checked: (s) => s.vim },
+      {
+        id: "opt:vim",
+        label: "Vim Mode",
+        checked: (s) => s.vim,
+        hidden: (s) => Boolean(s.isMobile),
+      },
       { id: "opt:limiter", label: "Master Limiter", checked: (s) => s.limiterOn },
       { sep: true },
       {
@@ -495,6 +508,7 @@ export class StudioMenuBar {
         menu.append(hr);
         continue;
       }
+      if (entry.hidden?.(state)) continue;
       const item = document.createElement("button");
       item.type = "button";
       item.className = "menu-item";

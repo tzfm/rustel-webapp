@@ -109,6 +109,9 @@ export {
   VisualEngine,
 };
 
+const isMobileTools = (): boolean =>
+  typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
+
 export function syncEditorHover(
   ed: {
     text(): string;
@@ -2185,8 +2188,14 @@ export class StudioTools {
       },
       getWebcam: () => this.webcam,
       onInsertCamSnippet: () => {
-        host.onInsertSnippet("initCam()\nsrc(s0).out()\n");
-        host.onToast("Inserted Hydra initCam() snippet");
+        if (!this.ioPrefs.hydraWebcam) this.updateIoPrefs({ hydraWebcam: true });
+        const cur = host.getText();
+        if (/\binitCam\s*\(/.test(cur)) {
+          host.onToast("Hydra initCam() is already in this score");
+          return;
+        }
+        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n", true);
+        host.onToast("Inserted Hydra webcam snippet at top of score");
       },
       onOpenMemory: () => this.setBottomPanel("memory"),
       onOpenMidiPanel: () => this.setBottomPanel("midi"),
@@ -2694,6 +2703,7 @@ export class StudioTools {
       return `${verb} ${arg}`;
     }
     if (verb === "zen") {
+      if (isMobileTools()) return null;
       ctx.toggleZen();
       return "zen";
     }
@@ -2770,6 +2780,44 @@ export class StudioTools {
         const low = key.toLowerCase();
         if (!refByName.has(low)) refByName.set(low, item);
       };
+      const hydraDocs: RefItem[] = [
+        {
+          name: "initHydra",
+          summary: "Built-in WebGL2 Hydra visual synth (optional; Hydra chains work directly).",
+          description:
+            "Initializes Hydra visuals. In Rustel, Hydra is always built-in so await initHydra() is optional and s0.initCam() / osc().out() also work directly.",
+          params: [],
+          tags: ["visuals", "hydra"],
+          examples: ["await initHydra()\ns0.initCam()\nsrc(s0).kaleid(4).out()"],
+        },
+        {
+          name: "initCam",
+          summary: "Feeds the enabled webcam into Hydra source s0 for src(s0).out().",
+          params: [],
+          tags: ["visuals", "hydra"],
+          examples: ["s0.initCam()\nsrc(s0).out()"],
+        },
+        {
+          name: "s0",
+          summary: "Hydra external visual source buffer (webcam input).",
+          valueOnly: true,
+          tags: ["visuals", "hydra"],
+          examples: ["s0.initCam()\nsrc(s0).out()"],
+        },
+        {
+          name: "voronoi",
+          summary: "Hydra Voronoi cellular shader source.",
+          params: ["scale", "speed", "blending"],
+          tags: ["visuals", "hydra"],
+          examples: ["voronoi(6, 0.3).color(0.4, 0.9, 1).out()"],
+        },
+      ];
+      for (const h of hydraDocs) {
+        if (!refByName.has(h.name)) {
+          refs.push(h);
+          registerRef(h.name, h);
+        }
+      }
       for (const r of refs) {
         if (!r.params && r.paramDocs && r.paramDocs.length > 0) {
           r.params = r.paramDocs.map((p) => p.name);
@@ -5441,7 +5489,9 @@ export class StudioTools {
         ["F10", "Hop between split panes"],
         ["Shift+F1 / Shift+F2", "Toggle top visuals / Visuals tab"],
         ["Ctrl+J", "Toggle bottom dock"],
-        ["Ctrl+K / F11", "Toggle Zen Mode (Esc to exit)"],
+        ...(isMobileTools()
+          ? []
+          : ([["Ctrl+K / F11", "Toggle Zen Mode (Esc to exit)"]] as [string, string][])),
         ["Ctrl+Shift+Up / Down (Ctrl+F12/F11)", "Master volume +1 dB / -1 dB"],
         ["Alt+N / Alt+W / F3 / F2", "New / Close / Duplicate / Rename scene"],
         ["Ctrl+[ / Ctrl+] / F6 / F7 / Alt+1-9", "Previous / Next / Jump to scene"],
@@ -5844,14 +5894,16 @@ export class StudioTools {
           (v) => this.host.onUpdatePrefs({ intellisense: v }),
         ),
       );
-      addRow(
-        "Vim mode",
-        "Modal normal/insert/visual keybindings",
-        makeToggle(
-          () => this.host.getPrefs().vim,
-          (v) => this.host.onUpdatePrefs({ vim: v }),
-        ),
-      );
+      if (!isMobileTools()) {
+        addRow(
+          "Vim mode",
+          "Modal normal/insert/visual keybindings",
+          makeToggle(
+            () => this.host.getPrefs().vim,
+            (v) => this.host.onUpdatePrefs({ vim: v }),
+          ),
+        );
+      }
       addRow(
         "Auto-save scenes",
         "Automatically save edits to browser storage after a short pause",

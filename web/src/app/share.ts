@@ -291,18 +291,23 @@ export function saveStoredSet(set: StoredSet): boolean {
   }
 }
 
+export const isMobileViewport = (): boolean =>
+  typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
+
 export function loadPrefs(): UserPrefs {
-  const mob =
-    typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
+  const mob = isMobileViewport();
   try {
     const raw = localStorage.getItem(STORAGE_PREFS);
     const parsed = raw
       ? (JSON.parse(raw) as Partial<UserPrefs> & { evalFlash?: boolean; mobV3?: boolean })
       : null;
     const prefs = { ...DEFAULT_PREFS, ...parsed };
-    if (mob && !parsed?.mobV3) {
-      prefs.minimap = prefs.vizBackdrop = false;
-      prefs.wordWrap = prefs.autoEvaluate = prefs.laneControls = true;
+    if (mob) {
+      prefs.vim = false;
+      if (!parsed?.mobV3) {
+        prefs.minimap = prefs.vizBackdrop = false;
+        prefs.wordWrap = prefs.autoEvaluate = prefs.laneControls = true;
+      }
     }
     if (!parsed) return prefs;
     if (parsed.evalAnim === undefined && parsed.evalFlash === false) prefs.evalAnim = "off";

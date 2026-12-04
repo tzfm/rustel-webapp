@@ -791,6 +791,7 @@ export class Workstation {
     const btn = this.mobileFmtBtn;
     if (btn === null) return;
     btn.dataset.fmt = mode;
+    btn.textContent = mode === "always" ? "fmt*" : "fmt";
     btn.classList.toggle("is-off", mode === "off");
     btn.classList.toggle("is-manual", mode === "manual");
     btn.classList.toggle("is-always", mode === "always");
@@ -800,10 +801,10 @@ export class Workstation {
     );
     btn.title =
       mode === "always"
-        ? "Auto-format on eval (tap to turn off · hold to cycle)"
+        ? "Auto-format on eval (tap to format or turn off · hold to cycle)"
         : mode === "off"
-          ? "Format off (tap to enable manual format · hold to cycle)"
-          : "Manual format (tap to format · tap when clean for always · hold to cycle)";
+          ? "Format off (tap to format & enable manual · hold to cycle)"
+          : "Manual format (tap to format · tap when clean for auto · hold to cycle)";
   }
 
   formatActive(silent = false): boolean {
@@ -815,7 +816,31 @@ export class Workstation {
       if (!silent) this.host.onToast?.("Already formatted");
       return false;
     }
-    ed.replaceSlice(0, prev.length, next);
+    const caret = ed.caret();
+    let nonWs = 0;
+    for (let i = 0; i < caret && i < prev.length; i += 1) {
+      if (prev.charCodeAt(i) > 32) nonWs += 1;
+    }
+    let start = 0;
+    const minLen = Math.min(prev.length, next.length);
+    while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) start += 1;
+    let prevEnd = prev.length;
+    let nextEnd = next.length;
+    while (
+      prevEnd > start &&
+      nextEnd > start &&
+      prev.charCodeAt(prevEnd - 1) === next.charCodeAt(nextEnd - 1)
+    ) {
+      prevEnd -= 1;
+      nextEnd -= 1;
+    }
+    let pos = 0;
+    let seen = 0;
+    while (pos < next.length && seen < nonWs) {
+      if (next.charCodeAt(pos) > 32) seen += 1;
+      pos += 1;
+    }
+    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", pos);
     if (!silent) this.host.onToast?.("Formatted score");
     return true;
   }
@@ -1066,13 +1091,21 @@ export class Workstation {
         return;
       }
       if (this.formatMode === "off") {
-        cycleFmt("manual", "Format: manual (tap to format)");
+        const formatted = this.formatActive(true);
+        cycleFmt(
+          "manual",
+          formatted ? "Formatted score · manual" : "Format: manual (tap to format)",
+        );
       } else if (this.formatMode === "manual") {
         if (!this.formatActive(false)) {
-          cycleFmt("always", "Format: always on eval");
+          cycleFmt("always", "Format: auto on eval");
         }
       } else {
-        cycleFmt("off", "Format: off");
+        if (!this.formatActive(true)) {
+          cycleFmt("off", "Format: off");
+        } else {
+          this.host.onToast?.("Formatted score (auto on eval)");
+        }
       }
       keepKbdFocus();
     });
@@ -1088,12 +1121,12 @@ export class Workstation {
           cycleFmt(
             next,
             next === "always"
-              ? "Format: always on eval"
+              ? "Format: auto on eval"
               : next === "manual"
                 ? "Format: manual"
                 : "Format: off",
           );
-        }, 420);
+        }, 550);
       },
       { passive: true },
     );

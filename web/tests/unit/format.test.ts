@@ -69,6 +69,22 @@ describe("formatScore", () => {
     );
     assert.equal(formatScore(formatted), formatted);
   });
+
+  test("splits semicolons, normalizes lane labels, comma spacing, and stray top-level indentation", () => {
+    const input =
+      '   setcps(0.5); $drums:s("bd sd").gain(0.7,0.8)\n    osc(10,0.1,0.8).kaleid(4).out()';
+    const expected = [
+      "setcps(0.5)",
+      '$drums: s("bd sd")',
+      "  .gain(0.7, 0.8)",
+      "osc(10, 0.1, 0.8)",
+      "  .kaleid(4)",
+      "  .out()",
+    ].join("\n");
+    const out = formatScore(input);
+    assert.equal(out, expected);
+    assert.equal(formatScore(out), expected);
+  });
 });
 
 describe("mobile default prefs", () => {
@@ -92,22 +108,30 @@ describe("mobile default prefs", () => {
       assert.equal(fresh.vizBackdrop, false);
       assert.equal(fresh.vizMode, "pianoroll");
 
-      // Legacy saved prefs from before mobV3 mobile defaults migration
+      // Legacy saved prefs from before mobV3 mobile defaults migration (vim forced off on mobile)
       store.set(
         "rustel.prefs.v2",
-        JSON.stringify({ wordWrap: false, minimap: true, vizBackdrop: true, laneControls: false }),
+        JSON.stringify({
+          wordWrap: false,
+          minimap: true,
+          vizBackdrop: true,
+          laneControls: false,
+          vim: true,
+        }),
       );
       const migrated = loadPrefs();
       assert.equal(migrated.wordWrap, true);
       assert.equal(migrated.laneControls, true);
       assert.equal(migrated.minimap, false);
       assert.equal(migrated.vizBackdrop, false);
+      assert.equal(migrated.vim, false);
 
-      // Explicit user toggle saved on mobile persists across reloads
-      savePrefs({ ...migrated, wordWrap: false, laneControls: false });
+      // Explicit user toggle saved on mobile persists across reloads (vim remains disabled on mobile)
+      savePrefs({ ...migrated, wordWrap: false, laneControls: false, vim: true });
       const reloaded = loadPrefs();
       assert.equal(reloaded.wordWrap, false);
       assert.equal(reloaded.laneControls, false);
+      assert.equal(reloaded.vim, false);
     } finally {
       (globalThis as unknown as { localStorage?: unknown }).localStorage = origLs;
       (globalThis as unknown as { matchMedia?: unknown }).matchMedia = origMm;

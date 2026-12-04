@@ -360,4 +360,24 @@ describe("score callback and registered body reclamation", () => {
     assert.equal(m3.ok, true);
     assert.equal(queryLast(0, 1).count, 4);
   });
+
+  test("Hydra chains work with or without initHydra(), support initCam() and s0.initCam(), and never throw on visual-only scores", async () => {
+    const { evaluate, queryLast } = await setup();
+    for (const score of [
+      `initCam()\nsrc(s0).out()`,
+      `s0.initCam()\nsrc(s0).out()`,
+      `src(s0).out()`,
+      `await initHydra()\ns0.initCam()\nsrc(s0).out()`,
+      `osc(10, 0.1, 0.8).kaleid(4).out()`,
+      `await initHydra()\ns0.initCam()\nsrc(s0).out()\nnote("c3 e3").s("sawtooth")`,
+    ]) {
+      const res = await evaluate(score);
+      assert.equal(
+        res.ok,
+        true,
+        `expected Hydra score to succeed: ${score} => ${JSON.stringify(res)}`,
+      );
+    }
+    assert.equal(queryLast(0, 1).count, 2);
+  });
 });

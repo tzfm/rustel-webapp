@@ -1189,6 +1189,12 @@ export class DeviceDockPopover {
             : "camera off (privacy protected)";
     body.append(status);
 
+    const hint = document.createElement("div");
+    hint.className = "dd-hint";
+    hint.textContent =
+      "Hydra is built-in (await initHydra() is optional). Use s0.initCam() + src(s0).out() in your score.";
+    body.append(hint);
+
     const devHead = document.createElement("div");
     devHead.className = "dd-sec-row";
     const devLbl = document.createElement("span");
@@ -1227,7 +1233,7 @@ export class DeviceDockPopover {
     const snipBtn = document.createElement("button");
     snipBtn.type = "button";
     snipBtn.className = "dd-mini-btn";
-    snipBtn.textContent = "insert initCam()";
+    snipBtn.textContent = "insert s0.initCam()";
     snipBtn.addEventListener("click", () => {
       this.host.onInsertCamSnippet();
       this.close();

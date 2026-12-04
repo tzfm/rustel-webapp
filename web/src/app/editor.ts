@@ -148,7 +148,13 @@ export interface Editor {
   setDocHint(text: string | null): void;
   setHoverTip(tip: EditorHoverTip | null): void;
   insertSnippet(text: string, cursorBack?: number): void;
-  replaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
+  replaceSlice(
+    from: number,
+    to: number,
+    insert: string,
+    coalesceKey?: string,
+    nextCaret?: number,
+  ): void;
   offsetFromPoint(clientX: number, clientY: number): number;
   selectRange(from: number, to: number): void;
   jumpToLine(line: number, column?: number): void;
@@ -2980,12 +2986,12 @@ export function createEditor(options: EditorOptions): Editor {
       }
       focusInput();
     },
-    replaceSlice(from, to, insert, coalesceKey = "") {
+    replaceSlice(from, to, insert, coalesceKey = "", nextCaret) {
       const s = input.selectionStart;
       const e = input.selectionEnd;
       const d = insert.length - (to - from);
-      const map = (p: number) => (p > to ? p + d : Math.min(p, from + insert.length));
-      replaceRange(from, to, insert, map(s), map(e), coalesceKey, false);
+      const map = (p: number) => (p >= to ? p + d : Math.min(p, from + insert.length));
+      replaceRange(from, to, insert, nextCaret ?? map(s), nextCaret ?? map(e), coalesceKey, false);
     },
     offsetFromPoint,
     selectRange(from, to) {

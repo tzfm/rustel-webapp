@@ -110,7 +110,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
     };
     worker.onmessage = (event: MessageEvent<FromWorker>) => received(slot, event.data);
     worker.onerror = (event) => failed(slot, "death", `The engine Worker failed. ${event.message}`);
-    const layout = ask(slot, "layout", {
+    const layout = ask(slot, "ly", {
       type: "init",
       engine: parts.engine,
       transpiler: parts.transpiler,
@@ -162,12 +162,12 @@ export async function openPair(parts: Parts): Promise<Opened> {
   function received(slot: Slot, data: FromWorker): void {
     if (slot.gone) return;
     switch (data.type) {
-      case "layout":
-      case "ready":
+      case "ly":
+      case "ry":
         answer(slot, data.type, data);
         break;
-      case "held":
-      case "promoted":
+      case "hl":
+      case "pd":
         answer(slot, data.id, data);
         break;
       case "done": {
@@ -237,8 +237,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
     slot.held = null;
     try {
       const id = ++ids;
-      const reply = await ask(slot, id, { type: "hold", id, text, transpiled }, HOLD_MS);
-      const error = reply.type === "held" ? reply.error : undefined;
+      const reply = await ask(slot, id, { type: "hd", id, text, transpiled }, HOLD_MS);
+      const error = reply.type === "hl" ? reply.error : undefined;
       if (error === undefined) {
         slot.held = text;
         slot.second = false;
@@ -276,7 +276,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
     slot.settled = (async () => {
       try {
         await layout;
-        await ask(slot, "ready", { type: "attach", buffer, standby: true, owner: slot.id });
+        await ask(slot, "ry", { type: "at", buffer, standby: true, owner: slot.id });
         parts.onWorkerStarted((msg) => postSlot(slot, msg));
         if (text !== null) await hold(slot, text, transpiled);
         else slot.second = false;
@@ -315,9 +315,9 @@ export async function openPair(parts: Parts): Promise<Opened> {
     standby = undefined;
     active = next;
     const id = ++ids;
-    const reply = await ask(next, id, { type: "promote", id, silent: !plays });
+    const reply = await ask(next, id, { type: "pr", id, silent: !plays });
     pulse = pulseAt(turnCount(bridge), performance.now());
-    const kept = plays && reply.type === "promoted" && reply.playing;
+    const kept = plays && reply.type === "pd" && reply.playing;
     send({ type: "recovered", reason, kept, detectMs, promoteMs: performance.now() - decided });
     for (const refusedId of refused) {
       send({ type: "failed", id: refusedId, error: recoveryText(reason, kept) });
@@ -353,13 +353,13 @@ export async function openPair(parts: Parts): Promise<Opened> {
 
   const { slot: first, layout } = spawn(false, false, parts.first);
   active = first;
-  const { recordBytes, canonical } = (await layout) as Extract<FromWorker, { type: "layout" }>;
+  const { recordBytes, canonical } = (await layout) as Extract<FromWorker, { type: "ly" }>;
   buffer = new SharedArrayBuffer(bridgeBytes(recordBytes));
   bridge = openBridge(buffer, recordBytes);
   const mixerState = initMixerDefaults(bridge);
   setStop(bridge, true);
   handOver(bridge, 0, first.id);
-  await ask(first, "ready", { type: "attach", buffer, standby: false, owner: first.id });
+  await ask(first, "ry", { type: "at", buffer, standby: false, owner: first.id });
   live = true;
   pulse = pulseAt(turnCount(bridge), performance.now());
   watchTimer = setInterval(watch, WATCH_MS);
