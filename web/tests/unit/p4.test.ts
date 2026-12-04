@@ -3120,4 +3120,50 @@ describe("SampleManager waveform preview", () => {
       g.ResizeObserver = origRo;
     }
   });
+
+  test("parseSlidersFromText SIMD scanner skips comments/escapes/$slider and applyValue avoids duplicate redraw on rewrite", () => {
+    const src = [
+      "// slider(0.5, 0, 1)",
+      "/* slider(0.2, 0, 1) */",
+      'const a = "slider(0.3, 0, 1) \\"quoted\\""',
+      'const b = "escaped\\\\"',
+      "$slider(0.4, 0, 1)",
+      's("bd").lpf(slider(440, 100, 2000, 1)).gain(slider(0.5, 0, 1, 0.05))',
+      "`multiline\nslider(0.6, 0, 1)`",
+    ].join("\n");
+    const parsed = parseSlidersFromText(src);
+    assert.deepEqual(
+      parsed.map((p) => [p.value, p.min, p.max, p.step, p.frequency, src.slice(p.from, p.to)]),
+      [
+        [440, 100, 2000, 1, true, "440"],
+        [0.5, 0, 1, 0.05, false, "0.5"],
+      ],
+    );
+
+    let rewrites = 0;
+    let redraws = 0;
+    const score = 's("bd").lpf(slider(440, 100, 2000, 1))';
+    const mgr = new InlineSliderManager({
+      onLiveValue() {},
+      onRewriteLiteral() {
+        rewrites += 1;
+      },
+      onRedraw() {
+        redraws += 1;
+      },
+    });
+    mgr.setWidgets(
+      [makeWidget("s0", score, "440", "slider(440, 100, 2000, 1)", 100, 2000, 1)],
+      score,
+    );
+    // rewriteSource=true already triggers editor.replaceSlice() -> syncDOM() -> drawOverlay(),
+    // so applyValue must NOT invoke redundant onRedraw().
+    assert.equal(mgr.setById("s0", 880, true), true);
+    assert.equal(rewrites, 1);
+    assert.equal(redraws, 0);
+    // rewriteSource=false still invokes onRedraw().
+    assert.equal(mgr.setById("s0", 1200, false), true);
+    assert.equal(rewrites, 1);
+    assert.equal(redraws, 1);
+  });
 });

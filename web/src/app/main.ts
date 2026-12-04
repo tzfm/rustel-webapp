@@ -465,7 +465,8 @@ function syncVizVisibility(): void {
 function syncVisualConfig(): void {
   syncVizVisibility();
   const playing = phase.get() === "playing";
-  const scopeVisible = prefs.showScope && window.innerWidth > 920;
+  const scopeVisible =
+    prefs.showScope && prefs.showFooter && !zenMode.get() && window.innerWidth > 920;
   const detachedTap = toolsInstance?.needsDetachedAudioTap() ?? false;
   const stereo =
     playing && (vizMode === "vectorscope" || (toolsInstance?.needsDetachedStereoTap() ?? false));
@@ -1740,7 +1741,7 @@ function setZen(on: boolean): void {
   if (on) showToast("Zen Mode (F11 or Esc to restore)");
   eachEditor((ed) => ed.setMinimap(prefs.minimap && !on));
   syncChromeVisibility();
-  syncVizVisibility();
+  syncVisualConfig();
 }
 
 const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {

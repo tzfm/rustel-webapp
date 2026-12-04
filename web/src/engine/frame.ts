@@ -604,7 +604,10 @@ function startPump(context: AudioContext): void {
     tick();
     if (alive()) {
       if (!document.hidden && !pumpIdle) rafId = requestAnimationFrame(step);
-      timerId = setTimeout(step, document.hidden ? 250 : pumpIdle ? 120 : 50);
+      timerId = setTimeout(
+        step,
+        document.hidden ? 250 : idleFrames > 16 ? 500 : pumpIdle ? 120 : 50,
+      );
     }
   };
   wakePump = () => {

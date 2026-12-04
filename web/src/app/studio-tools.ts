@@ -1906,10 +1906,19 @@ export class StudioTools {
   private lastMemoryMs = 0;
   private outlineItems: {
     el: HTMLButtonElement;
+    lnEl: HTMLSpanElement;
+    lblEl: HTMLSpanElement;
+    detEl: HTMLSpanElement;
+    depth: number;
+    line: number;
+    label: string;
+    detail: string;
     offset: number;
     endOffset: number;
     lit: boolean;
   }[] = [];
+  private outlineHostEl: HTMLElement | null = null;
+  private outlineListEl: HTMLDivElement | null = null;
   private memoryEls: {
     total: HTMLElement;
     wasmGauge: HTMLElement;
@@ -3475,14 +3484,23 @@ export class StudioTools {
   private renderOutline(): void {
     const body = this.hostForSide("outline");
     const text = this.host.getText();
-    if (text === this.lastOutlineText && this.outlineItems.length > 0) return;
+    if (
+      text === this.lastOutlineText &&
+      this.outlineHostEl === body &&
+      this.outlineItems.length > 0 &&
+      this.outlineListEl?.parentNode === body
+    ) {
+      return;
+    }
     this.lastOutlineText = text;
     const caret = this.host.getCaret();
     const rows = extractOutline(text);
-    body.replaceChildren();
-    this.outlineItems = [];
 
     if (rows.length === 0) {
+      body.replaceChildren();
+      this.outlineItems = [];
+      this.outlineListEl = null;
+      this.outlineHostEl = body;
       const p = document.createElement("p");
       p.className = "panel-muted";
       p.textContent = "No statements in this score yet.";
@@ -3490,37 +3508,101 @@ export class StudioTools {
       return;
     }
 
-    const list = document.createElement("div");
-    list.className = "outline-list";
-    const frag = document.createDocumentFragment();
-    for (const row of rows) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      const lit = caret >= row.offset && caret <= row.endOffset;
-      btn.className = row.depth > 0 ? "outline-row is-child" : "outline-row";
-      if (lit) btn.classList.add("is-lit");
+    const canReuse =
+      this.outlineHostEl === body &&
+      this.outlineListEl !== null &&
+      this.outlineListEl.parentNode === body;
 
-      const ln = document.createElement("span");
-      ln.className = "outline-ln";
-      ln.textContent = String(row.line);
-
-      const lbl = document.createElement("span");
-      lbl.className = row.depth > 0 ? "outline-fn" : "outline-head";
-      lbl.textContent = row.label;
-
-      const det = document.createElement("span");
-      det.className = "outline-det";
-      det.textContent = row.detail;
-
-      btn.append(ln, lbl, det);
-      btn.addEventListener("click", () => {
-        this.host.onJumpOffset(row.offset);
-      });
-      this.outlineItems.push({ el: btn, offset: row.offset, endOffset: row.endOffset, lit });
-      frag.append(btn);
+    let list: HTMLDivElement;
+    if (canReuse && this.outlineListEl !== null) {
+      list = this.outlineListEl;
+    } else {
+      body.replaceChildren();
+      this.outlineItems = [];
+      list = document.createElement("div");
+      list.className = "outline-list";
+      this.outlineListEl = list;
+      this.outlineHostEl = body;
+      body.append(list);
     }
-    list.append(frag);
-    body.append(list);
+
+    const existingLen = this.outlineItems.length;
+    const common = Math.min(existingLen, rows.length);
+    for (let i = 0; i < common; i += 1) {
+      const item = this.outlineItems[i];
+      const row = rows[i];
+      const lit = caret >= row.offset && caret <= row.endOffset;
+      item.offset = row.offset;
+      item.endOffset = row.endOffset;
+      if (item.depth !== row.depth || item.lit !== lit) {
+        item.depth = row.depth;
+        item.lit = lit;
+        item.el.className =
+          (row.depth > 0 ? "outline-row is-child" : "outline-row") + (lit ? " is-lit" : "");
+        item.lblEl.className = row.depth > 0 ? "outline-fn" : "outline-head";
+      }
+      if (item.line !== row.line) {
+        item.line = row.line;
+        item.lnEl.textContent = String(row.line);
+      }
+      if (item.label !== row.label) {
+        item.label = row.label;
+        item.lblEl.textContent = row.label;
+      }
+      if (item.detail !== row.detail) {
+        item.detail = row.detail;
+        item.detEl.textContent = row.detail;
+      }
+    }
+
+    while (this.outlineItems.length > rows.length) {
+      this.outlineItems.pop()?.el.remove();
+    }
+
+    if (rows.length > common) {
+      const frag = document.createDocumentFragment();
+      for (let i = common; i < rows.length; i += 1) {
+        const row = rows[i];
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const lit = caret >= row.offset && caret <= row.endOffset;
+        btn.className =
+          (row.depth > 0 ? "outline-row is-child" : "outline-row") + (lit ? " is-lit" : "");
+
+        const ln = document.createElement("span");
+        ln.className = "outline-ln";
+        ln.textContent = String(row.line);
+
+        const lbl = document.createElement("span");
+        lbl.className = row.depth > 0 ? "outline-fn" : "outline-head";
+        lbl.textContent = row.label;
+
+        const det = document.createElement("span");
+        det.className = "outline-det";
+        det.textContent = row.detail;
+
+        btn.append(ln, lbl, det);
+        const item = {
+          el: btn,
+          lnEl: ln,
+          lblEl: lbl,
+          detEl: det,
+          depth: row.depth,
+          line: row.line,
+          label: row.label,
+          detail: row.detail,
+          offset: row.offset,
+          endOffset: row.endOffset,
+          lit,
+        };
+        btn.addEventListener("click", () => {
+          this.host.onJumpOffset(item.offset);
+        });
+        this.outlineItems.push(item);
+        frag.append(btn);
+      }
+      list.append(frag);
+    }
   }
 
   private renderReferenceOrSounds(): void {
@@ -3960,6 +4042,7 @@ export class StudioTools {
         if (dragH <= 0) return;
         const frac = Math.max(0, Math.min(1, 1 - (clientY - dragTop) / dragH));
         const db = Math.round((-24 + frac * 24) * 2) / 2;
+        if (db === this.host.getPrefs().limiterCeilingDb) return;
         this.host.onUpdatePrefs({ limiterCeilingDb: db });
         this.drawAllMixerStrips();
       };

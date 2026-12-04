@@ -234,6 +234,25 @@ function isIdentChar(c: number): boolean {
 }
 
 const NUM_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/y;
+const SLIDER_SCAN_RE = /\/\/|\/\*|["'`]|\bslider(?=[ \t]*\()/g;
+
+function skipQuotedEnd(text: string, open: number, quote: string): number {
+  const len = text.length;
+  const multi = quote === "`";
+  let p = open + 1;
+  while (p < len) {
+    const nextQ = text.indexOf(quote, p);
+    const nextNl = multi ? -1 : text.indexOf("\n", p);
+    let stop = nextQ;
+    if (nextNl >= 0 && (stop < 0 || nextNl < stop)) stop = nextNl;
+    if (stop < 0) return len;
+    let bs = stop - 1;
+    while (bs > open && text.charCodeAt(bs) === 92) bs -= 1;
+    if (((stop - 1 - bs) & 1) === 0) return stop + 1;
+    p = stop + 1;
+  }
+  return len;
+}
 
 export interface ParsedSliderCall {
   callFrom: number;
@@ -252,106 +271,93 @@ export function parseSlidersFromText(text: string): ParsedSliderCall[] {
   if (!text.includes("slider")) return [];
   const out: ParsedSliderCall[] = [];
   const len = text.length;
-  let i = 0;
+  SLIDER_SCAN_RE.lastIndex = 0;
 
-  while (i < len) {
-    const ch = text.charCodeAt(i);
+  let m = SLIDER_SCAN_RE.exec(text);
+  while (m !== null) {
+    const at = m.index;
+    const tok = m[0];
     // Skip comments and strings cleanly so commented-out sliders never spawn pills.
-    if (ch === 47) {
-      const next = text.charCodeAt(i + 1);
-      if (next === 47) {
-        const nl = text.indexOf("\n", i + 2);
-        i = nl < 0 ? len : nl + 1;
-        continue;
-      }
-      if (next === 42) {
-        const end = text.indexOf("*/", i + 2);
-        i = end < 0 ? len : end + 2;
-        continue;
-      }
+    if (tok === "//") {
+      const nl = text.indexOf("\n", at + 2);
+      if (nl < 0) break;
+      SLIDER_SCAN_RE.lastIndex = nl + 1;
+      m = SLIDER_SCAN_RE.exec(text);
+      continue;
     }
-    if (ch === 34 || ch === 39 || ch === 96) {
-      i += 1;
-      while (i < len) {
-        const sc = text.charCodeAt(i);
-        if (sc === 92) {
-          i += 2;
-          continue;
-        }
-        if (sc === ch || (sc === 10 && ch !== 96)) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
+    if (tok === "/*") {
+      const end = text.indexOf("*/", at + 2);
+      if (end < 0) break;
+      SLIDER_SCAN_RE.lastIndex = end + 2;
+      m = SLIDER_SCAN_RE.exec(text);
+      continue;
+    }
+    if (tok.length === 1) {
+      SLIDER_SCAN_RE.lastIndex = skipQuotedEnd(text, at, tok);
+      m = SLIDER_SCAN_RE.exec(text);
       continue;
     }
 
-    // Match word `slider` followed by `(`
-    if (
-      ch === 115 &&
-      text.startsWith("slider", i) &&
-      (i === 0 || !isIdentChar(text.charCodeAt(i - 1))) &&
-      (i + 6 >= len || !isIdentChar(text.charCodeAt(i + 6)))
-    ) {
-      const callFrom = i;
-      let p = i + 6;
+    // Match word `slider` followed by `(` (reject `$slider(...)`).
+    const callFrom = at;
+    if (callFrom > 0 && isIdentChar(text.charCodeAt(callFrom - 1))) {
+      m = SLIDER_SCAN_RE.exec(text);
+      continue;
+    }
+    let p = callFrom + 6;
+    while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
+    if (p >= len || text.charCodeAt(p) !== 40) {
+      m = SLIDER_SCAN_RE.exec(text);
+      continue;
+    }
+    p += 1; // past `(`
+    // Parse up to 4 numeric literal arguments inside single-line `slider(...)`.
+    const nums: { from: number; to: number; val: number }[] = [];
+    let valid = true;
+    let closePos = -1;
+    while (p < len) {
       while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
-      if (p >= len || text.charCodeAt(p) !== 40) {
-        i += 6;
-        continue;
+      if (p < len && text.charCodeAt(p) === 41) {
+        closePos = p;
+        break;
       }
-      p += 1; // past `(`
-      // Parse up to 4 numeric literal arguments inside single-line `slider(...)`.
-      const nums: { from: number; to: number; val: number }[] = [];
-      let valid = true;
-      let closePos = -1;
-      while (p < len) {
-        while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
-        if (p < len && text.charCodeAt(p) === 41) {
-          closePos = p;
-          break;
-        }
-        NUM_RE.lastIndex = p;
-        const m = NUM_RE.exec(text);
-        if (m === null) {
-          valid = false;
-          break;
-        }
-        const val = Number(m[0]);
-        if (!Number.isFinite(val)) {
-          valid = false;
-          break;
-        }
-        nums.push({ from: p, to: p + m[0].length, val });
-        p += m[0].length;
-        while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
-        if (p < len && text.charCodeAt(p) === 44) {
-          p += 1;
-          if (nums.length >= 4) {
-            valid = false;
-            break;
-          }
-          continue;
-        }
-        if (p < len && text.charCodeAt(p) === 41) {
-          closePos = p;
-          break;
-        }
+      NUM_RE.lastIndex = p;
+      const nm = NUM_RE.exec(text);
+      if (nm === null) {
         valid = false;
         break;
       }
-
-      if (valid && closePos > callFrom && nums.length >= 1) {
-        const value = nums[0].val;
-        const min = nums.length >= 2 ? nums[1].val : 0;
-        const max = nums.length >= 3 ? nums[2].val : 1;
-        const hasStep = nums.length >= 4;
-        const step = hasStep ? nums[3].val : (max - min) / 100;
-        if (!isValidSliderParams(value, min, max, step)) {
-          i = closePos + 1;
-          continue;
+      const val = Number(nm[0]);
+      if (!Number.isFinite(val)) {
+        valid = false;
+        break;
+      }
+      nums.push({ from: p, to: p + nm[0].length, val });
+      p += nm[0].length;
+      while (p < len && (text.charCodeAt(p) === 32 || text.charCodeAt(p) === 9)) p += 1;
+      if (p < len && text.charCodeAt(p) === 44) {
+        p += 1;
+        if (nums.length >= 4) {
+          valid = false;
+          break;
         }
+        continue;
+      }
+      if (p < len && text.charCodeAt(p) === 41) {
+        closePos = p;
+        break;
+      }
+      valid = false;
+      break;
+    }
+
+    if (valid && closePos > callFrom && nums.length >= 1) {
+      const value = nums[0].val;
+      const min = nums.length >= 2 ? nums[1].val : 0;
+      const max = nums.length >= 3 ? nums[2].val : 1;
+      const hasStep = nums.length >= 4;
+      const step = hasStep ? nums[3].val : (max - min) / 100;
+      if (isValidSliderParams(value, min, max, step)) {
         // Detect enclosing frequency callee (e.g. `.lpf(slider(...))`) for logarithmic travel.
         let b = callFrom - 1;
         while (b >= 0 && text.charCodeAt(b) <= 32) b -= 1;
@@ -375,13 +381,10 @@ export function parseSlidersFromText(text: string): ParsedSliderCall[] {
           step,
           frequency,
         });
-        i = closePos + 1;
-        continue;
       }
-      i += 6;
-      continue;
+      SLIDER_SCAN_RE.lastIndex = closePos + 1;
     }
-    i += 1;
+    m = SLIDER_SCAN_RE.exec(text);
   }
 
   return out;
@@ -1064,7 +1067,8 @@ export class InlineSliderManager {
       } finally {
         this.internalRewrite = false;
       }
+    } else {
+      this.cb.onRedraw();
     }
-    this.cb.onRedraw();
   }
 }

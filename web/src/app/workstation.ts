@@ -748,14 +748,33 @@ export class Workstation {
       strip.append(sep);
     };
 
+    let hadEdFocus = false;
+    bar.addEventListener(
+      "pointerdown",
+      () => {
+        const ae = document.activeElement;
+        hadEdFocus = ae?.id === "editor" || Boolean(ae?.closest?.("#split-root"));
+      },
+      { passive: true },
+    );
+
+    const keepKbdFocus = () => {
+      if (hadEdFocus || document.documentElement.classList.contains("is-kbd")) {
+        hadEdFocus = false;
+        this.host.getEditor?.()?.focus();
+      }
+    };
+
     const autoBtn = mkBtn("auto", "auto", "mb-btn", "Toggle auto-evaluate while typing", () => {
       this.host.onAction?.("opt:autoeval");
+      keepKbdFocus();
     });
     this.mobileAutoBtn = autoBtn;
     this.syncAutoEval(this.host.getAutoEval?.() ?? true);
 
     const wrapBtn = mkBtn("wrap", "wrap", "mb-btn", "Toggle word wrap", () => {
       this.host.onAction?.("view:wordwrap");
+      keepKbdFocus();
     });
     this.mobileWrapBtn = wrapBtn;
     this.syncWordWrap(this.host.getWordWrap?.() ?? false);
@@ -765,6 +784,7 @@ export class Workstation {
       wrapBtn,
       mkBtn("fmt", "fmt", "mb-btn", "Autoformat score chains", () => {
         this.formatActive();
+        keepKbdFocus();
       }),
       mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
         const ed = this.host.getEditor?.();
@@ -846,7 +866,8 @@ export class Workstation {
               node.classList.contains("ed-inline-slot") ||
               node.classList.contains("ed-minimap") ||
               node.classList.contains("splitter") ||
-              node.classList.contains("mixer-strip-cv") ||
+              (node.classList.contains("mixer-strip-cv") &&
+                !node.classList.contains("is-meter-only")) ||
               node.classList.contains("master-canvas") ||
               node.classList.contains("aud-meter") ||
               node.classList.contains("mini-piano")
@@ -922,7 +943,7 @@ export class Workstation {
           ae === null ||
           ae === document.body ||
           ae.id === "editor" ||
-          Boolean(ae.closest?.("#split-root, #find-bar"));
+          Boolean(ae.closest?.("#split-root, #find-bar, #mobile-bar"));
         document.documentElement.classList.toggle("is-kbd", kbdOpen && kbdInEditor);
         document.documentElement.classList.toggle("is-dock-kbd", kbdOpen && kbdInDock);
         const pin = !zoomed && (window.innerHeight - curVv.height > 40 || curVv.offsetTop > 1);

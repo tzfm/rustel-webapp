@@ -234,15 +234,10 @@ function syncTouchVizSlots(blocks: readonly { id: string; kind: string }[]): voi
   touchVizEl.hidden = false;
 }
 
-function renderTouchSliders(widgets: readonly WidgetInfo[]): void {
-  if (sliders !== null && isTouchEditor()) {
-    sliders.renderFallbackBar(slidersBarEl, widgets, (sliderId, value) =>
-      sendEngine((id) => ({ type: "slider", id, sliderId, value })),
-    );
-  } else {
-    slidersBarEl.replaceChildren();
-    slidersBarEl.hidden = true;
-  }
+function renderTouchSliders(_widgets: readonly WidgetInfo[]): void {
+  // Inline code sliders render directly inside the editor on all desktop & touch devices.
+  if (slidersBarEl.childElementCount > 0) slidersBarEl.replaceChildren();
+  slidersBarEl.hidden = true;
 }
 
 function syncVisualSubscriptions(): void {

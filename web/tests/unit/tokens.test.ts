@@ -411,3 +411,25 @@ test("ASCII fast paths and Unicode fallbacks tokenize edge cases identically", (
     ['🎵"', "string"],
   ]);
 });
+
+test("findPlainStringStarts SIMD scanner handles comments, escaped quotes/backslashes, unclosed lines, and templates", () => {
+  const src = [
+    '// "commented"',
+    '/* "block" */',
+    'const esc = "a\\"b\\\\"',
+    'const unclosed = "oops',
+    'note("c3 e3").s(`bd\nsd`)',
+  ].join("\n");
+  const c3 = src.indexOf("c3");
+  const bd = src.indexOf("bd");
+  const plain = findPlainStringStarts(src, [
+    [c3, c3 + 2],
+    [bd, bd + 2],
+  ]);
+  assert.equal(plain.has(src.indexOf('"commented"')), false);
+  assert.equal(plain.has(src.indexOf('"block"')), false);
+  assert.equal(plain.has(src.indexOf('"a\\"b\\\\"')), true);
+  assert.equal(plain.has(src.indexOf('"oops')), true);
+  assert.equal(plain.has(src.indexOf('"c3 e3"')), false);
+  assert.equal(plain.has(src.indexOf("`bd")), false);
+});

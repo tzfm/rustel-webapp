@@ -160,6 +160,8 @@ export function convertByteRangesToUtf16(
   return out;
 }
 
+const PLAIN_SCAN_RE = /\/\/|\/\*|["'`]/g;
+
 /**
  * Given source text and transpiler-verified UTF-16 `miniRanges`, returns the
  * set of opening-quote offsets for double-quoted/backtick strings that are NOT
@@ -171,51 +173,56 @@ export function findPlainStringStarts(
 ): Set<number> {
   const plain = new Set<number>();
   const n = text.length;
-  let i = 0;
   let miniCursor = 0;
-  while (i < n) {
-    const ch = text[i];
-    if (ch === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i + 2);
-      i = nl < 0 ? n : nl + 1;
+  PLAIN_SCAN_RE.lastIndex = 0;
+  let m = PLAIN_SCAN_RE.exec(text);
+  while (m !== null) {
+    const at = m.index;
+    const tok = m[0];
+    if (tok === "//") {
+      const nl = text.indexOf("\n", at + 2);
+      if (nl < 0) break;
+      PLAIN_SCAN_RE.lastIndex = nl + 1;
+      m = PLAIN_SCAN_RE.exec(text);
       continue;
     }
-    if (ch === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? n : end + 2;
+    if (tok === "/*") {
+      const end = text.indexOf("*/", at + 2);
+      if (end < 0) break;
+      PLAIN_SCAN_RE.lastIndex = end + 2;
+      m = PLAIN_SCAN_RE.exec(text);
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const open = i;
-      const quote = ch;
-      i += 1;
-      while (i < n) {
-        const c = text[i];
-        if (c === "\\") {
-          i += 2;
-          continue;
-        }
-        if (c === quote) {
-          i += 1;
-          break;
-        }
-        if (c === "\n" && quote !== "`") break;
-        i += 1;
+    const multi = tok === "`";
+    let p = at + 1;
+    let close = n;
+    while (p < n) {
+      const nextQ = text.indexOf(tok, p);
+      const nextNl = multi ? -1 : text.indexOf("\n", p);
+      let stop = nextQ;
+      const isNl = nextNl >= 0 && (stop < 0 || nextNl < stop);
+      if (isNl) stop = nextNl;
+      if (stop < 0) break;
+      let bs = stop - 1;
+      while (bs > at && text.charCodeAt(bs) === 92) bs -= 1;
+      if (((stop - 1 - bs) & 1) === 0) {
+        close = isNl ? stop : stop + 1;
+        break;
       }
-      if (quote !== "'") {
-        const close = i;
-        while (miniCursor < miniRanges.length && miniRanges[miniCursor][1] <= open) {
-          miniCursor += 1;
-        }
-        const hasMini =
-          miniCursor < miniRanges.length &&
-          miniRanges[miniCursor][0] > open &&
-          miniRanges[miniCursor][1] <= close;
-        if (!hasMini) plain.add(open);
-      }
-      continue;
+      p = stop + 1;
     }
-    i += 1;
+    PLAIN_SCAN_RE.lastIndex = close;
+    if (tok !== "'") {
+      while (miniCursor < miniRanges.length && miniRanges[miniCursor][1] <= at) {
+        miniCursor += 1;
+      }
+      const hasMini =
+        miniCursor < miniRanges.length &&
+        miniRanges[miniCursor][0] > at &&
+        miniRanges[miniCursor][1] <= close;
+      if (!hasMini) plain.add(at);
+    }
+    m = PLAIN_SCAN_RE.exec(text);
   }
   return plain;
 }
