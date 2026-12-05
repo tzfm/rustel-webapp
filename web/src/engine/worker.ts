@@ -54,8 +54,7 @@ import { createTranspiler, type Transpiled, type Transpiler } from "./transpiler
 const TURN_MS = 10;
 const READ_TRIES = 100;
 const PROBE = "data:text/javascript,export default 0";
-const NO_POLICY =
-  "The engine Worker has no content security policy of its own, so the Worker refuses every score. Send the policy header with worker.js.";
+const NO_POLICY = "Worker has no content security policy.";
 
 type WorkerPhase = "uninit" | "standby" | "active" | "dead";
 
@@ -262,11 +261,8 @@ let stops = 0;
 let lastGen = 0;
 
 function send(message: FromWorker, transfer?: Transferable[]): void {
-  if (transfer !== undefined) {
-    post(message, transfer);
-  } else {
-    post(message);
-  }
+  if (transfer) post(message, transfer);
+  else post(message);
 }
 
 async function policyHolds(): Promise<boolean> {
@@ -409,9 +405,12 @@ function turn(notifyGen = true): void {
   drainSampleRequests();
 }
 
+const takeSampleReqs = () =>
+  parseJsonBytes<[string, number][]>(engine.engine_take_sample_requests());
+
 function drainSampleRequests(): void {
-  const items = parseJsonBytes<[string, number][]>(engine.engine_take_sample_requests());
-  if (items !== null && items.length > 0) send({ type: "sq", items });
+  const items = takeSampleReqs();
+  if (items?.length) send({ type: "sq", items });
 }
 
 type PendingAudition = Extract<ToWorker, { type: "audition" }>;
@@ -535,8 +534,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     fail(message.id, reason);
     return;
   }
-  const sr = Math.max(8000, Math.min(96000, Math.trunc(Number(message.sampleRate) || 48000)));
-  const duration = Math.max(0.5, Math.min(120, Number(message.seconds) || 8));
+  const sr = Math.min(96000, Math.max(8000, message.sampleRate | 0 || 48000));
+  const duration = Math.min(120, Math.max(0.5, +message.seconds || 8));
   const tp = createTranspiler(message.transpiler);
   const host = await openScoreHost(message.engine, () => tp);
   engine = host.binding.exports as unknown as EngineExports;
@@ -612,7 +611,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     engine.engine_play(0);
     for (let f = 0; f < totalFrames; f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
-      const reqs = parseJsonBytes<[string, number][]>(engine.engine_take_sample_requests());
+      const reqs = takeSampleReqs();
       if (reqs) for (const it of reqs) if (needed.length < 96) needed.push(it);
     }
     engine.engine_stop();
@@ -811,6 +810,7 @@ async function handle(message: ToWorker): Promise<void> {
     }
     case "cs":
       engine.engine_clear_samples();
+      if (phase === "active") turn();
       break;
     case "lane": {
       const { action, lane, value } = message;

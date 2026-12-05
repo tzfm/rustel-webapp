@@ -277,7 +277,7 @@ function createRenderer(
       case "sa":
         for (let id = 1; id < 2048; id += 1) dsp.dsp_sample_clear(id);
         ensureViews();
-        cachedSampleBytes = 0;
+        stagingPtr = stagingId = stagingLen = cachedSampleBytes = 0;
         break;
       case "rec":
         if (message.on) {
@@ -493,9 +493,9 @@ function createRenderer(
     } else if (auditionGrace > 0) {
       auditionGrace -= 1;
     }
-    if (peakL > windowPeakL) windowPeakL = peakL;
-    if (peakR > windowPeakR) windowPeakR = peakR;
-    if (auditionPeak > windowAuditionPeak) windowAuditionPeak = auditionPeak;
+    windowPeakL = Math.max(windowPeakL, peakL);
+    windowPeakR = Math.max(windowPeakR, peakR);
+    windowAuditionPeak = Math.max(windowAuditionPeak, auditionPeak);
     const shownL = Math.max(windowPeakL, lastWindowPeakL);
     const shownR = Math.max(windowPeakR, lastWindowPeakR);
     const shown = Math.max(shownL, shownR);

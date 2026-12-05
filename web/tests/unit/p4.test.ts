@@ -1267,6 +1267,115 @@ describe("SampleManager waveform preview", () => {
     assert.equal(afterClear.samples.length, 0);
   });
 
+  test("SampleManager resamples mono Int16 GM fonts to targetSampleRate, stages zones sequentially, and refetches after clearAll", async () => {
+    const origFetch = globalThis.fetch;
+    const rawInt16 = new Int16Array([0, 16384, 32767, 16384, 0, -16384, -32768, -16384]);
+    const b64 = Buffer.from(rawInt16.buffer).toString("base64");
+    const fontJs = `var _tone={zones:[{originalPitch:6000,keyRangeLow:0,keyRangeHigh:60,sampleRate:24000,sample:'${b64}'},{originalPitch:7200,keyRangeLow:61,keyRangeHigh:127,sampleRate:24000,sample:'${b64}'}]};`;
+    const gmJson = JSON.stringify({
+      base: "https://example.com/sf/",
+      fonts: { gm_test: ["test_font"] },
+    });
+    let sampleFetches = 0;
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("gm-fonts.json")) {
+        return new Response(gmJson, { status: 200 });
+      }
+      if (url === "https://example.com/sf/test_font.js") {
+        return new Response(fontJs, { status: 200 });
+      }
+      if (url === "https://example.com/kit/snare.wav") {
+        sampleFetches += 1;
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      let activeInstalls = 0;
+      let maxConcurrent = 0;
+      const installed: { id: number; sr: number; len: number; chunkSize: number }[] = [];
+      const readyEvents: string[] = [];
+      let clearCalls = 0;
+      const mgr = new SampleManager({
+        targetSampleRate: 48_000,
+        async decode() {
+          const ch0 = new Float32Array(64).fill(0.25);
+          return {
+            sampleRate: 48_000,
+            duration: 64 / 48_000,
+            length: 64,
+            numberOfChannels: 1,
+            getChannelData: () => ch0,
+          } as unknown as AudioBuffer;
+        },
+        async installToWorklet(id, sampleRate, _channels, pcm, chunkSize) {
+          activeInstalls += 1;
+          maxConcurrent = Math.max(maxConcurrent, activeInstalls);
+          installed.push({ id, sr: sampleRate, len: pcm.length, chunkSize });
+          await new Promise((r) => setTimeout(r, 5));
+          activeInstalls -= 1;
+          return true;
+        },
+        evictFromWorklet() {},
+        clearWorkletSamples() {
+          clearCalls += 1;
+        },
+        notifyWorkersVariantsBatch() {},
+        notifyWorkersReady(meta) {
+          readyEvents.push(`sample:${meta.sound}:${meta.variant}`);
+        },
+        notifyWorkersFontReady(meta) {
+          readyEvents.push(`font:${meta.sound}:${meta.zones.length}`);
+        },
+        notifyWorkersState() {},
+        onStatus() {},
+      });
+
+      await mgr.registerSpecs([{ source: { _base: "https://example.com/kit/", sd: "snare.wav" } }]);
+      mgr.requestBatch([
+        ["gm_test", 0],
+        ["sd", 0],
+      ]);
+      for (let i = 0; i < 60 && readyEvents.length < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(readyEvents.includes("font:gm_test:2"));
+      assert.ok(readyEvents.includes("sample:sd:0"));
+      assert.equal(sampleFetches, 1);
+
+      // Both 24 kHz mono Int16 zones were resampled off-thread to 48 kHz (8 -> 16 frames)
+      // and installed with <= 16_384 float chunks.
+      const fontZones = installed.filter((x) => x.len === 16);
+      assert.equal(fontZones.length, 2);
+      assert.ok(fontZones.every((x) => x.sr === 48_000 && x.chunkSize === 16_384));
+
+      // Clear cache, then re-request the same sound without reloading: must refetch cleanly!
+      mgr.clearAll();
+      assert.equal(clearCalls, 1);
+      readyEvents.length = 0;
+      maxConcurrent = 0;
+      mgr.requestBatch([["gm_test", 0]]);
+      for (let i = 0; i < 60 && readyEvents.length < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.deepEqual(readyEvents, ["font:gm_test:2"]);
+      // Zones of a single soundfont are installed strictly sequentially (no concurrent staging collision).
+      assert.equal(maxConcurrent, 1);
+
+      readyEvents.length = 0;
+      mgr.requestBatch([["sd", 0]]);
+      for (let i = 0; i < 60 && readyEvents.length < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.deepEqual(readyEvents, ["sample:sd:0"]);
+      assert.equal(sampleFetches, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   test("computeLogSpectrum isolates 100Hz bass and 4kHz tones cleanly with Hann 512-pt FFT", () => {
     const sr = 48_000;
     const bassTap = new Float32Array(2048);

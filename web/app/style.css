@@ -595,6 +595,7 @@ input:focus-visible {
   z-index: 1;
   --editor-bg: transparent;
   --editor-gutter-bg: color-mix(in srgb, var(--bg) 58%, transparent);
+  text-shadow: 0 1px 2px #000c;
 }
 
 .editor pre {
@@ -954,7 +955,7 @@ input:focus-visible {
   html.is-kbd .menu-row,
   html.is-kbd .activity-rail,
   html.is-kbd .sliders-bar,
-  html.is-kbd .viz-canvas,
+  html.is-kbd .stage-wrap:not(.viz-backdrop) > .viz-canvas,
   html.is-kbd .side-dock,
   html.is-kbd .bottom-dock,
   html.is-kbd .splitter,

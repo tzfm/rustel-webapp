@@ -16,8 +16,8 @@ const MAX_SINGLE_BYTES = 16 * 1024 * 1024;
 const MAX_FETCH_BYTES = 8 * 1024 * 1024;
 /** Maximum manifest JSON fetch size (2 MiB). */
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
-/** Maximum PCM floats transferred in one chunk (64K floats = 256 KiB). */
-const CHUNK_FLOATS = 65_536;
+/** Maximum PCM floats transferred in one chunk (16K floats = 64 KiB) to avoid audio thread stalls. */
+const CHUNK_FLOATS = 16_384;
 /** Valid sample slot IDs in rustel-audio: 1..2047 (0 = bundled bd). */
 const MAX_SLOT_ID = 2047;
 
@@ -73,6 +73,7 @@ export interface OfflineSamplesResult {
 
 export interface SampleManagerCallbacks {
   decode(bytes: ArrayBuffer): Promise<AudioBuffer>;
+  targetSampleRate?: number;
   installToWorklet(
     id: number,
     sampleRate: number,
@@ -127,7 +128,6 @@ const DEFAULT_PACKS: readonly string[] = [
   `${DOUGH}vcsl.json`,
 ];
 const decoder = new TextDecoder();
-const SIMPLE_REL_RE = /^[A-Za-z0-9_][A-Za-z0-9._/% -]*$/;
 
 /** Rejects non-HTTPS, credentials, localhost, and raw IP literals. */
 export function isAllowedSampleUrl(raw: string): boolean {
@@ -179,8 +179,7 @@ export function resolvePackShorthand(spec: string): string {
 }
 
 function joinUrl(base: string, rel: string): string {
-  if (rel.startsWith("https://")) return rel;
-  if (base === "") return rel;
+  if (rel.startsWith("https://") || !base) return rel;
   try {
     return new URL(rel, base.endsWith("/") ? base : `${base}/`).toString();
   } catch {
@@ -190,19 +189,15 @@ function joinUrl(base: string, rel: string): string {
 
 function extractInterleaved(buffer: AudioBuffer): { pcm: Float32Array; channels: number } {
   const frames = buffer.length;
-  const ch = buffer.numberOfChannels >= 2 ? 2 : 1;
-  const pcm = new Float32Array(frames * ch);
-  if (ch === 1) {
-    pcm.set(buffer.getChannelData(0));
-  } else {
-    const l = buffer.getChannelData(0);
-    const r = buffer.getChannelData(1);
-    for (let i = 0; i < frames; i += 1) {
-      pcm[i * 2] = l[i];
-      pcm[i * 2 + 1] = r[i];
-    }
+  const l = buffer.getChannelData(0);
+  if (buffer.numberOfChannels < 2) return { pcm: l.slice(), channels: 1 };
+  const r = buffer.getChannelData(1);
+  const pcm = new Float32Array(frames * 2);
+  for (let i = 0; i < frames; i += 1) {
+    pcm[i * 2] = l[i];
+    pcm[i * 2 + 1] = r[i];
   }
-  return { pcm, channels: ch };
+  return { pcm, channels: 2 };
 }
 
 const decodeBase64Bytes = (b64: string): Uint8Array =>
@@ -314,27 +309,12 @@ export class SampleManager {
       outBatch?: Map<string, number>,
     ): void => {
       const base = typeof map._base === "string" ? map._base : fallbackBase;
-      const fastBase =
-        base !== "" && !base.includes("?") && !base.includes("#") && isAllowedSampleUrl(base)
-          ? base.endsWith("/")
-            ? base
-            : `${base}/`
-          : "";
       const target = outBatch ?? new Map<string, number>();
       for (const [key, value] of Object.entries(map)) {
         if (key.startsWith("_")) continue;
         const list: string[] = [];
         const add = (item: unknown): boolean => {
           if (typeof item !== "string") return false;
-          if (
-            fastBase !== "" &&
-            SIMPLE_REL_RE.test(item) &&
-            !item.includes("/.") &&
-            !item.includes("//")
-          ) {
-            list.push(fastBase + (item.includes(" ") ? item.replace(/ /g, "%20") : item));
-            return true;
-          }
           const u = joinUrl(base, item);
           if (!isAllowedSampleUrl(u)) return false;
           list.push(u);
@@ -462,15 +442,17 @@ export class SampleManager {
           ids.push(id);
         }
       }
-      const results = await Promise.all(
-        items.map((it, i) =>
-          cb.installToWorklet(ids[i], it.sampleRate, it.channels, it.pcm, CHUNK_FLOATS),
-        ),
-      );
-      if (myEpoch !== epoch) return null;
-      if (results.includes(false)) {
-        releaseSlotIds(ids);
-        throw new Error("commit failed");
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i];
+        const ok =
+          myEpoch === epoch &&
+          (await cb.installToWorklet(ids[i], it.sampleRate, it.channels, it.pcm, CHUNK_FLOATS)) !==
+            false;
+        if (myEpoch !== epoch || !ok) {
+          releaseSlotIds(ids);
+          if (myEpoch !== epoch) return null;
+          throw new Error("commit failed");
+        }
       }
       resident.set(key, { key, sound, variant, ids, bytes, lastUsed: ++tick });
       residentBytes += bytes;
@@ -552,22 +534,19 @@ export class SampleManager {
 
       // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
       const bins = 96;
-      const frames = Math.floor(pcm.length / channels);
+      const frames = (pcm.length / channels) | 0;
       const peaks = new Array<number>(bins).fill(0);
-      if (frames > 0) {
-        const step = frames / bins;
-        for (let b = 0; b < bins; b += 1) {
-          const f0 = Math.floor(b * step);
-          const f1 = Math.max(f0 + 1, Math.min(frames, Math.floor((b + 1) * step)));
-          const stride = Math.max(1, (f1 - f0) >> 6) * channels;
-          let maxAbs = 0;
-          for (let k = f0 * channels; k < f1 * channels; k += stride) {
-            let m = Math.abs(pcm[k]);
-            if (channels === 2) m = Math.max(m, Math.abs(pcm[k + 1]));
-            if (m > maxAbs) maxAbs = m;
-          }
-          peaks[b] = Math.min(255, Math.round(maxAbs * 255));
+      for (let b = 0; frames > 0 && b < bins; b += 1) {
+        const f0 = ((b * frames) / bins) | 0;
+        const f1 = Math.max(f0 + 1, Math.min(frames, (((b + 1) * frames) / bins) | 0));
+        const stride = Math.max(1, (f1 - f0) >> 6) * channels;
+        let maxAbs = 0;
+        for (let k = f0 * channels; k < f1 * channels; k += stride) {
+          const m =
+            channels > 1 ? Math.max(Math.abs(pcm[k]), Math.abs(pcm[k + 1])) : Math.abs(pcm[k]);
+          if (m > maxAbs) maxAbs = m;
         }
+        peaks[b] = Math.min(255, Math.round(maxAbs * 255));
       }
 
       const ids = await stageAndCommit(
@@ -602,8 +581,9 @@ export class SampleManager {
     type StagedZone = OfflineFontPcm["zones"][number];
 
     const decodeFontUrl = async (url: string): Promise<StagedZone[]> => {
-      const rawBytes = await fetchCapped(url, MAX_FETCH_BYTES);
-      const rawZones = parseWebAudioFontZones(decoder.decode(rawBytes));
+      const rawZones = parseWebAudioFontZones(
+        decoder.decode(await fetchCapped(url, MAX_FETCH_BYTES)),
+      );
       const fin = (v: unknown): v is number => Number.isFinite(v);
       const num = (v: unknown, fallback = 0) => (fin(v) ? v : fallback);
       const decodedZones = await Promise.all(
@@ -613,24 +593,28 @@ export class SampleManager {
           const loopStartRaw = num(z.loopStart);
           const loopEndRaw = num(z.loopEnd);
           const isFile = typeof z.file === "string";
-          const rawStr = isFile
-            ? (z.file as string)
-            : typeof z.sample === "string"
-              ? z.sample
-              : null;
-          if (rawStr === null) return null;
+          const rawStr = isFile ? (z.file as string) : typeof z.sample === "string" ? z.sample : "";
+          if (!rawStr) return null;
           let d: { pcm: Float32Array; channels: number; sampleRate: number; durationSecs: number };
           try {
             const b = decodeBase64Bytes(rawStr);
             if (isFile) {
               d = await decodeOne(b.buffer as ArrayBuffer);
             } else {
-              const frames = b.byteLength >> 1;
-              if (frames * 4 > MAX_SINGLE_BYTES) return null;
-              const i16 = new Int16Array(b.buffer, b.byteOffset, frames);
-              const pcm = new Float32Array(frames);
-              for (let f = 0; f < frames; f += 1) pcm[f] = i16[f] * (1 / 32_768);
-              d = { pcm, channels: 1, sampleRate: zoneRate, durationSecs: frames / zoneRate };
+              const srcN = b.byteLength >> 1;
+              const toRate = cb.targetSampleRate || zoneRate;
+              const dstN = Math.max(1, Math.round((srcN * toRate) / zoneRate));
+              if (!srcN || dstN * 4 > MAX_SINGLE_BYTES) return null;
+              const i16 = new Int16Array(b.buffer, b.byteOffset, srcN);
+              const pcm = new Float32Array(dstN);
+              const step = srcN / dstN;
+              for (let f = 0; f < dstN; f += 1) {
+                const p = f * step;
+                const i0 = Math.min(srcN - 1, p | 0);
+                pcm[f] =
+                  (i16[i0] + (i16[Math.min(srcN - 1, i0 + 1)] - i16[i0]) * (p - i0)) / 32_768;
+              }
+              d = { pcm, channels: 1, sampleRate: toRate, durationSecs: srcN / zoneRate };
             }
           } catch {
             return null;
@@ -778,9 +762,9 @@ export class SampleManager {
         if (!localNames.has(name)) entries.push({ name, count: urls.length, kind: "sample" });
       }
       for (const [name, files] of gmFonts) {
-        entries.push({ name, count: Math.max(1, files.length), kind: "gm" });
+        entries.push({ name, count: files.length, kind: "gm" });
       }
-      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      entries.sort((a, b) => +(a.name > b.name) - +(a.name < b.name));
       return entries;
     };
 

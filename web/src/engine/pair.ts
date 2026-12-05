@@ -48,6 +48,7 @@ export interface Opened {
   postActive: (message: ToWorker) => void;
   /** Broadcasts state updates (samples, scales, sliders, lanes, MIDI CC) to active + standby. */
   broadcast: (message: ToWorker) => void;
+  close: () => void;
 }
 
 interface Waiter {
@@ -173,15 +174,9 @@ export async function openPair(parts: Parts): Promise<Opened> {
       case "done": {
         const text = inflight.get(data.id);
         clearInflight(data.id);
-        if (data.sampleSpecs !== undefined && data.sampleSpecs.length > 0) {
-          parts.onSampleSpecs(data.sampleSpecs);
-        }
-        if (data.sliderBindings !== undefined) {
-          parts.onSliderBindings(data.sliderBindings);
-        }
-        if (text !== undefined) {
-          remember(text, data.transpiled);
-        }
+        if (data.sampleSpecs?.length) parts.onSampleSpecs(data.sampleSpecs);
+        if (data.sliderBindings) parts.onSliderBindings(data.sliderBindings);
+        if (text !== undefined) remember(text, data.transpiled);
         send({
           type: "done",
           id: data.id,
@@ -212,8 +207,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
     }
   }
 
-  function end(slot: Slot, detail: string): void {
-    if (slot.gone) return;
+  function end(slot: Slot | undefined, detail: string): void {
+    if (!slot || slot.gone) return;
     slot.gone = true;
     slot.worker.terminate();
     for (const { reject } of slot.waiting.values()) reject(new Error(detail));
@@ -390,6 +385,13 @@ export async function openPair(parts: Parts): Promise<Opened> {
     broadcast(message) {
       postSlot(active, message);
       postSlot(standby, message);
+    },
+    close() {
+      live = false;
+      fatalDead = true;
+      clearInterval(watchTimer);
+      end(active, "closed");
+      end(standby, "closed");
     },
   };
 }

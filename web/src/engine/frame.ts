@@ -71,10 +71,11 @@ import {
 } from "./bridge.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import { SampleManager } from "./samples.ts";
-import { getLoadedScalesJson, hasLoadedScales, loadScalesJson } from "./scales.ts";
+import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
 
+const noop = (): void => undefined;
 const APP_ORIGIN = __APP_ORIGIN__;
 const TAP_SEND_SAMPLES = 2048;
 
@@ -96,21 +97,23 @@ const sReplays = new Map<string, Extract<ToWorker, { type: "sl" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
 let wakePump: (() => void) | undefined;
+let catalogMgr: SampleManager | undefined;
+let hiddenAt = 0;
+let staleAudio = false;
+let resumeWatch: ReturnType<typeof setTimeout> | undefined;
 
 const WASMS = ["engine.wasm", "dsp.wasm", "transpiler.wasm"] as const;
 const modCache: Record<string, Promise<WebAssembly.Module> | undefined> = {};
 
 function getMod(name: string): Promise<WebAssembly.Module> {
-  if (modCache[name] === undefined) {
-    modCache[name] = WebAssembly.compileStreaming(fetch(engineUrl(name))).catch((err) => {
-      modCache[name] = undefined;
-      throw err;
-    });
-  }
+  modCache[name] ??= WebAssembly.compileStreaming(fetch(engineUrl(name))).catch((err) => {
+    modCache[name] = undefined;
+    throw err;
+  });
   return modCache[name];
 }
 
-for (const name of WASMS) void getMod(name).catch(() => {});
+for (const name of WASMS) void getMod(name).catch(noop);
 
 function send(message: FromFrame, transfer?: Transferable[]): void {
   if (parent === window) return;
@@ -153,39 +156,46 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
 
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
-  const commitWaiters = new Map<number, (ok: boolean) => void>();
+  let commitWaiter: ((ok: boolean) => void) | undefined;
 
   const bcast = (msg: ToWorker) => pairRef?.broadcast(msg);
   const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
 
+  let installChain: Promise<unknown> = Promise.resolve();
   const samples = new SampleManager({
     decode: (bytes) => context.decodeAudioData(bytes),
+    targetSampleRate: context.sampleRate,
     installToWorklet(id, sampleRate, channels, pcm, chunkSize) {
-      if (nodeRef === undefined) return Promise.resolve(false);
-      commitWaiters.get(id)?.(false);
-      const ack = new Promise<boolean>((resolve) => {
-        const finish = (ok: boolean) => {
-          clearTimeout(timer);
-          if (commitWaiters.get(id) === finish) commitWaiters.delete(id);
-          resolve(ok);
-        };
-        const timer = setTimeout(() => finish(false), 3000);
-        commitWaiters.set(id, finish);
-      });
-      postW({ type: "sb", id, sampleRate, channels, totalSamples: pcm.length });
-      const direct =
-        pcm.length <= chunkSize && pcm.byteOffset === 0 && pcm.byteLength === pcm.buffer.byteLength;
-      for (let offset = 0; offset < pcm.length; offset += chunkSize) {
-        const chunk = direct ? pcm : pcm.slice(offset, Math.min(pcm.length, offset + chunkSize));
-        nodeRef.port.postMessage({ type: "sc", id, offset, data: chunk }, [chunk.buffer]);
-      }
-      postW({ type: "sk", id });
-      return ack;
+      const job = async (): Promise<boolean> => {
+        if (!nodeRef || context !== startedCtx) return false;
+        postW({ type: "sb", id, sampleRate, channels, totalSamples: pcm.length });
+        const direct =
+          pcm.length <= chunkSize && !pcm.byteOffset && pcm.byteLength === pcm.buffer.byteLength;
+        for (let o = 0; o < pcm.length; o += chunkSize) {
+          if (o > 0) await new Promise((r) => setTimeout(r, 0));
+          if (context !== startedCtx) return false;
+          const chunk = direct ? pcm : pcm.slice(o, Math.min(pcm.length, o + chunkSize));
+          nodeRef.port.postMessage({ type: "sc", id, offset: o, data: chunk }, [chunk.buffer]);
+        }
+        return new Promise<boolean>((resolve) => {
+          commitWaiter?.(false);
+          const done = (ok: boolean) => {
+            clearTimeout(timer);
+            if (commitWaiter === done) commitWaiter = undefined;
+            resolve(ok);
+          };
+          const timer = setTimeout(() => done(false), 8000);
+          commitWaiter = done;
+          postW({ type: "sk", id });
+        });
+      };
+      const p = installChain.then(job, job);
+      installChain = p;
+      return p;
     },
-    evictFromWorklet(id) {
-      postW({ type: "sx", id });
-    },
+    evictFromWorklet: (id) => postW({ type: "sx", id }),
     clearWorkletSamples() {
+      commitWaiter?.(false);
       postW({ type: "sa" });
       bcast({ type: "cs" });
     },
@@ -193,12 +203,10 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     notifyWorkersReady: (meta) => bcast({ type: "sr", meta }),
     notifyWorkersFontReady: (meta) => bcast({ type: "fr", meta }),
     notifyWorkersState: (sound, variant, state) => bcast({ type: "ss", sound, variant, state }),
-    onStatus(sound, variant, state, detail) {
-      send({ type: "sampleStatus", sound, variant, state, detail });
-    },
-    onWaveform(sound, variant, peaks, durationSecs) {
-      send({ type: "sampleWaveform", sound, variant, peaks, durationSecs });
-    },
+    onStatus: (sound, variant, state, detail) =>
+      send({ type: "sampleStatus", sound, variant, state, detail }),
+    onWaveform: (sound, variant, peaks, durationSecs) =>
+      send({ type: "sampleWaveform", sound, variant, peaks, durationSecs }),
   });
 
   const [pair, dspModule] = await Promise.all([
@@ -225,6 +233,10 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     workletAdded,
   ]);
   pairRef = pair;
+  if (context !== startedCtx) {
+    pair.close();
+    return;
+  }
 
   const { buffer, bridge, mixerState, recordBytes, canonical } = pair;
   const options: WorkletOptions = { module: dspModule, buffer, recordBytes };
@@ -236,6 +248,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   });
   nodeRef = node;
   node.onprocessorerror = () => {
+    if (context !== startedCtx) return;
     halted = true;
     const err = new Error("The renderer stopped.");
     abortPort?.(err);
@@ -243,7 +256,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   };
   node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
     const data = event.data;
-    if (data?.type === "sm") commitWaiters.get(data.id)?.(data.ok);
+    if (data?.type === "sm") commitWaiter?.(data.ok);
     else if (data?.type === "rec") {
       send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [data.pcm.buffer]);
     }
@@ -251,6 +264,10 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   node.port.start();
   if (!(await askWorklet(node, { type: "c", bytes: canonical }, "c")).ok) {
     throw new Error("Event layout mismatch.");
+  }
+  if (context !== startedCtx) {
+    pair.close();
+    return;
   }
   node.connect(context.destination);
 
@@ -272,15 +289,6 @@ function setPlaybackSession(): void {
   } catch {}
 }
 
-function kickSilentBuffer(context: AudioContext): void {
-  try {
-    const src = context.createBufferSource();
-    src.buffer = context.createBuffer(1, 1, context.sampleRate);
-    src.connect(context.destination);
-    src.start(0);
-  } catch {}
-}
-
 let pendingTap: ReturnType<typeof setTimeout> | undefined;
 
 const emitAudio = (state: AudioContextState, tapped?: boolean): void => {
@@ -288,23 +296,42 @@ const emitAudio = (state: AudioContextState, tapped?: boolean): void => {
   else if (pendingTap === undefined) send({ type: "audioGesture", state });
 };
 
+function resetAudio(): void {
+  staleAudio = ready = false;
+  clearTimeout(resumeWatch);
+  wakePump = undefined;
+  try {
+    sNode?.disconnect();
+    sPair?.close();
+    void startedCtx?.close().catch(noop);
+  } catch {}
+  startedCtx = startedReady = sSamples = undefined;
+}
+
 function start(): { context: AudioContext; ready: Promise<void> } {
   if (!startedCtx || !startedReady || startedCtx.state === "closed") {
-    halted = false;
+    halted = staleAudio = false;
     setPlaybackSession();
     const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     const context = new AudioContext({ latencyHint: "interactive" });
-    context.addEventListener("statechange", () => emitAudio(context.state));
-    const p = bringUp(context, first);
-    p.catch((error) => {
-      startedCtx = startedReady = undefined;
-      ready = false;
-      sSamples = undefined;
-      first?.terminate();
-      void context.close().catch(() => undefined);
-      send({ type: "fatal", error: errText(error) });
+    context.addEventListener("statechange", () => {
+      if (context !== startedCtx) return;
+      if (context.state === "running") {
+        staleAudio = false;
+        clearTimeout(resumeWatch);
+      } else if (context.state === ("interrupted" as AudioContextState)) {
+        staleAudio = true;
+      }
+      emitAudio(context.state);
     });
     startedCtx = context;
+    const p = bringUp(context, first);
+    p.catch((error) => {
+      first?.terminate();
+      if (context !== startedCtx) return;
+      resetAudio();
+      send({ type: "fatal", error: errText(error) });
+    });
     startedReady = p;
   }
   return { context: startedCtx, ready: startedReady };
@@ -312,18 +339,28 @@ function start(): { context: AudioContext; ready: Promise<void> } {
 
 function wakeAudio(context: AudioContext): void {
   setPlaybackSession();
-  void context.resume().then(
-    () => emitAudio(context.state),
-    () => undefined,
-  );
-  kickSilentBuffer(context);
+  void context.resume().then(() => context === startedCtx && emitAudio(context.state), noop);
+  try {
+    const src = context.createBufferSource();
+    src.buffer = context.createBuffer(1, 1, context.sampleRate);
+    src.connect(context.destination);
+    src.start(0);
+  } catch {}
   wakePump?.();
 }
 
 // Direct synchronous user-gesture unlock inside the cross-origin engine frame (required by iOS Safari).
 function unlockFromGesture(notifyTap: boolean): void {
+  if (
+    startedCtx &&
+    startedCtx.state !== "running" &&
+    (staleAudio || startedCtx.state !== "suspended")
+  ) {
+    resetAudio();
+  }
   const { context } = start();
   clearTimeout(pendingTap);
+  clearTimeout(resumeWatch);
   pendingTap = notifyTap
     ? undefined
     : setTimeout(() => {
@@ -331,6 +368,12 @@ function unlockFromGesture(notifyTap: boolean): void {
         emitAudio(context.state, true);
       }, 140);
   wakeAudio(context);
+  resumeWatch = setTimeout(() => {
+    if (context === startedCtx && context.state !== "running") {
+      staleAudio = true;
+      emitAudio(context.state);
+    }
+  }, 400);
   if (notifyTap) emitAudio(context.state, true);
 }
 
@@ -341,8 +384,19 @@ if (unlockBtn !== null) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && ready && startedCtx !== undefined && startedCtx.state !== "running") {
-    wakeAudio(startedCtx);
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    return;
+  }
+  const away = hiddenAt && Date.now() - hiddenAt;
+  hiddenAt = 0;
+  wakePump?.();
+  const ctx = startedCtx;
+  if (ctx && ctx.state !== "closed") {
+    const running = ctx.state === "running";
+    if (!running && away >= 5000) staleAudio = true;
+    emitAudio(ctx.state);
+    if (!running && ready && !staleAudio) wakeAudio(ctx);
   }
 });
 
@@ -356,10 +410,11 @@ function askWorklet<T extends FromWorklet["type"]>(
   return p;
 }
 
-const doneMsg = (id: number) => send({ type: "done", id, generation: controlGeneration(sBridge) });
+const doneMsg = (id: number) =>
+  send({ type: "done", id, generation: ready ? controlGeneration(sBridge) : 0 });
 
 async function ensureScalesInstalled(): Promise<void> {
-  if (hasLoadedScales()) return;
+  if (getLoadedScalesJson() !== null) return;
   try {
     const json = await loadScalesJson();
     sPair.broadcast({ type: "is", json });
@@ -368,31 +423,27 @@ async function ensureScalesInstalled(): Promise<void> {
   }
 }
 
+function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): SampleManager {
+  if (sSamples) return sSamples;
+  catalogMgr ??= new SampleManager({
+    decode: (b) => new OfflineAudioContext(1, 1, sr).decodeAudioData(b),
+  } as ConstructorParameters<typeof SampleManager>[0]);
+  return catalogMgr;
+}
+
 async function runOfflineExport(
   id: number,
   text: string,
   seconds: number,
   lim = true,
 ): Promise<void> {
-  if (startedReady !== undefined && !ready) {
-    await startedReady.catch(() => undefined);
-  }
+  if (startedReady !== undefined && !ready) await startedReady.catch(noop);
   const [engineModule, dspModule, transpilerModule] = await Promise.all(WASMS.map(getMod));
   let scalesJson = getLoadedScalesJson();
   if (scalesJson === null && scoreNeedsNamedScales(text)) {
     scalesJson = await loadScalesJson().catch(() => null);
   }
   const sr = startedCtx?.sampleRate ?? 48_000;
-  let sampleMgr = sSamples;
-  const ensureSampleMgr = (): SampleManager => {
-    if (sampleMgr === undefined) {
-      const ctx = new OfflineAudioContext(1, 1, sr);
-      sampleMgr = new SampleManager({
-        decode: (b) => ctx.decodeAudioData(b),
-      } as ConstructorParameters<typeof SampleManager>[0]);
-    }
-    return sampleMgr;
-  };
   const worker = spawnWorker(`off=${++offlineSeq}`);
   let done = false;
   try {
@@ -408,7 +459,7 @@ async function runOfflineExport(
       worker.onmessage = (event: MessageEvent<FromWorker>) => {
         const data = event.data;
         if (data.type === "on") {
-          void ensureSampleMgr()
+          void getSampleMgr(sr)
             .offline(data.items, data.specs)
             .catch(() => ({ samples: [], fonts: [], variants: [] }))
             .then((res) => {
@@ -424,7 +475,7 @@ async function runOfflineExport(
         finish(undefined, data);
       };
       worker.onerror = (event) => finish(new Error(event.message || "Offline worker failed."));
-      const variants = sampleMgr?.variants();
+      const variants = sSamples?.variants();
       const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
       if (variants?.length) replays.push({ type: "vb", entries: variants });
       const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
@@ -504,13 +555,21 @@ async function handle(message: ToFrame): Promise<void> {
       await runOfflineExport(message.id, message.text, message.seconds, message.limiter !== false);
       return;
     }
+    if (message.type === "getSampleCatalog") {
+      send({ type: "sampleCatalog", id: message.id, items: await getSampleMgr().getCatalog() });
+      return;
+    }
+    if (message.type === "clearSamples") {
+      sSamples?.clearAll();
+      doneMsg(message.id);
+      return;
+    }
     const { context, ready: readyP } = start();
     const needsWake =
       message.type === "play" || message.type === "set" || message.type === "audition";
     if (needsWake) {
       wakePump?.();
-      setPlaybackSession();
-      void context.resume().catch(() => undefined);
+      if (context.state !== "running") wakeAudio(context);
     }
     await readyP;
     if (needsWake && context.state !== "running") wakeAudio(context);
@@ -569,20 +628,10 @@ async function handle(message: ToFrame): Promise<void> {
       case "sink":
         void (startedCtx as AudioContext & { setSinkId?: (id: string) => Promise<void> })
           ?.setSinkId?.(message.sinkId)
-          .catch(() => {});
+          .catch(noop);
         break;
-      case "getSampleCatalog":
-        send({
-          type: "sampleCatalog",
-          id: message.id,
-          items: (await sSamples?.getCatalog()) ?? [],
-        });
-        return;
       case "uploadSample":
         await sSamples?.installLocalFile(message.sound, message.variant, message.bytes);
-        break;
-      case "clearSamples":
-        sSamples?.clearAll();
         break;
       default:
         return;
@@ -620,10 +669,11 @@ function startPump(context: AudioContext): void {
 
   let rafId = 0;
   let timerId: ReturnType<typeof setTimeout> | undefined;
-  const alive = () => !halted && context.state !== "closed";
+  const alive = () => !halted && context === startedCtx && context.state !== "closed";
   const step = (): void => {
     cancelAnimationFrame(rafId);
     clearTimeout(timerId);
+    if (!alive()) return;
     tick();
     if (alive()) {
       if (!document.hidden && !pumpIdle) rafId = requestAnimationFrame(step);
@@ -634,15 +684,12 @@ function startPump(context: AudioContext): void {
     }
   };
   wakePump = () => {
-    if (pumpIdle && alive()) {
+    if (alive()) {
       pumpIdle = false;
       idleFrames = 0;
       step();
     }
   };
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && alive()) step();
-  });
   const f = (i: number) => bitsFloat(orbitPeaks[i]);
   const u = (i: number) => orbitPeaks[i] >>> 0;
   const wu = (i: number) => words[i] >>> 0;

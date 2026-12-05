@@ -1045,6 +1045,10 @@ pub extern "C" fn engine_set_sample_state(name_len: u32, variant: u32, state: u3
 pub extern "C" fn engine_clear_samples() {
     if let Some(engine) = engine() {
         engine.catalog.clear();
+        engine.needs_fill = true;
+        if engine.state.is_playing() {
+            engine.take_over(engine.turned);
+        }
     }
 }
 

@@ -52,6 +52,7 @@ interface PwPage {
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   locator(sel: string, opts?: Record<string, unknown>): PwLocator;
   touchscreen: { tap(x: number, y: number): Promise<void> };
+  mouse: { click(x: number, y: number): Promise<void> };
   keyboard: { press(key: string): Promise<void>; type(text: string): Promise<void> };
   evaluate<T, A = undefined>(fn: (arg: A) => T | Promise<T>, arg?: A): Promise<T>;
 }
@@ -106,6 +107,12 @@ async function tapCenter(page: PwPage, locator: PwLocator): Promise<void> {
   const box = await locator.boundingBox();
   if (!box) throw new Error("Element has no bounding box");
   await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+}
+
+async function clickCenter(page: PwPage, locator: PwLocator): Promise<void> {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error("Element has no bounding box");
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
 }
 
 async function setEditorText(page: PwPage, text: string, selEnd?: number): Promise<void> {
@@ -1696,7 +1703,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       page,
       'setcps(1)\nnote("c3 e3 g3 c4").s("sawtooth").gain(0.5).fscope()._fscope()',
     );
-    await page.locator("#play").click();
+    await clickCenter(page, page.locator("#play"));
     await page.waitForTimeout(900);
     await maybeShot(page, "desktop-02-fscope");
     const fscopeCheck = await page.evaluate(() => {
@@ -2174,7 +2181,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       };
     });
     // Start playback and test live auto-evaluate WITHOUT pressing Eval
-    await page.locator("#play").click();
+    await clickCenter(page, page.locator("#play"));
     await page.waitForTimeout(900);
     const tempoBefore = await page.evaluate(
       () => document.getElementById("tempo")?.textContent ?? "",

@@ -34,15 +34,17 @@ export interface ScoreHost {
   evaluate: (body: string, awaits: boolean, hints?: Hints) => Promise<PatternObject>;
 }
 
-/** Names a function does not accept as parameters. */
-const RESERVED = new Set(
-  "arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield".split(
-    " ",
-  ),
-);
-
-function isParameter(name: string): boolean {
-  return /^[A-Za-z_$][\w$]*$/.test(name) && !RESERVED.has(name);
+/** Keeps valid strict async parameter names via O(k log N) syntax checks. */
+function filterParams(names: string[]): string[] {
+  if (!names.length) return [];
+  try {
+    new Function(`"use strict";async function _(${names.join(",")}){}`);
+    return names;
+  } catch {
+    if (names.length === 1) return [];
+    const mid = names.length >> 1;
+    return [...filterParams(names.slice(0, mid)), ...filterParams(names.slice(mid))];
+  }
 }
 
 /** Lines the wrapper puts before the body: the function line and the directive. */
@@ -72,13 +74,13 @@ export async function openScoreHost(
   };
 
   const paramMap = new Map<string, unknown>();
-  for (const name in surface.scope) {
-    if (isParameter(name)) paramMap.set(name, surface.scope[name]);
-  }
+  const valid = filterParams(
+    Object.keys(surface.scope).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name)),
+  );
+  for (const name of valid) paramMap.set(name, surface.scope[name]);
   paramMap.set("console", quietConsole);
 
-  let allParamList: string | undefined;
-  let allValues: unknown[] | undefined;
+  let allNames: string[] | undefined;
 
   async function evaluate(body: string, awaits: boolean, hints?: Hints): Promise<PatternObject> {
     registrations.rollback();
@@ -89,40 +91,18 @@ export async function openScoreHost(
     // the score shadows a name of the surface. The directive makes the text
     // strict, as the engine runs the text.
     // `WRAPPER_LINES` counts the two lines before the body.
-    const wrapped = awaits
-      ? `return (async function () {\n"use strict";\n${body}\n})();`
-      : `return (function () {\n"use strict";\n${body}\n})();`;
-    let paramHeader: string;
-    let callValues: unknown[];
+    const wrapped = `return (${awaits ? "async " : ""}function () {\n"use strict";\n${body}\n})();`;
     // Pass only identifiers referenced in `body` (typically 5-25 vs ~1,150 globals),
     // falling back to the full scope if dynamic `eval` or unicode escapes appear.
+    let used: string[];
     if (body.includes("eval") || body.includes("\\u")) {
-      if (allParamList === undefined || allValues === undefined) {
-        allParamList = [...paramMap.keys()].join(",");
-        allValues = [...paramMap.values()];
-      }
-      paramHeader = allParamList;
-      callValues = allValues;
+      allNames ??= [...paramMap.keys()];
+      used = allNames;
     } else {
-      const usedNames: string[] = [];
-      const usedValues: unknown[] = [];
-      const seen = new Set<string>();
-      IDENT_RE.lastIndex = 0;
-      let match = IDENT_RE.exec(body);
-      while (match !== null) {
-        const id = match[0];
-        if (!seen.has(id) && paramMap.has(id)) {
-          seen.add(id);
-          usedNames.push(id);
-          usedValues.push(paramMap.get(id));
-        }
-        match = IDENT_RE.exec(body);
-      }
-      paramHeader = usedNames.join(",");
-      callValues = usedValues;
+      used = [...new Set(body.match(IDENT_RE))].filter((id) => paramMap.has(id));
     }
-    const run = new Function(paramHeader, wrapped) as (...values: unknown[]) => unknown;
-    const returned = await run(...callValues);
+    const run = new Function(used.join(","), wrapped) as (...values: unknown[]) => unknown;
+    const returned = await run(...used.map((id) => paramMap.get(id)));
     const result = names.finish(returned);
     if (result instanceof binding.Pattern) return result;
     // A score with nothing to play yet is silence: an empty score, and a score

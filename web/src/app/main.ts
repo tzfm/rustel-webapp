@@ -454,15 +454,16 @@ function syncVizVisibility(): void {
     (activeWebcamVideo !== null && vizMode === "hydra") ||
     (phase.get() === "playing" && (playingSceneId === null || primarySceneId === playingSceneId));
   const hasStage = showPrimaryViz && (inlineVizInstance?.hasStageWidgets() ?? false);
-  stageWrap.classList.toggle("viz-backdrop", prefs.vizBackdrop || hasStage);
   const isHydra = !hasStage && vizMode === "hydra";
-  if (isHydra && showPrimaryViz) ensureStageHydra();
+  const showHydra = isHydra && showPrimaryViz;
+  stageWrap.classList.toggle("viz-backdrop", prefs.vizBackdrop || hasStage || showHydra);
+  if (showHydra) ensureStageHydra();
   vizCanvas.classList.toggle(
     "viz-hidden",
     !showPrimaryViz || (!hasStage && (vizMode === "off" || isHydra)),
   );
   if (stageHydraCanvas !== null) {
-    stageHydraCanvas.classList.toggle("viz-hidden", !showPrimaryViz || !isHydra);
+    stageHydraCanvas.classList.toggle("viz-hidden", !showHydra);
   }
   workstationInstance?.syncDockSplitters();
 }
@@ -1320,6 +1321,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       break;
     case "audioGesture":
       audioState.set(data.state);
+      if (phase.get() === "playing" && data.state !== "running" && !data.tapped) {
+        showUnlockBanner = true;
+      }
       syncEngineFramePlacement();
       if (data.tapped === true && editor !== undefined) {
         const p = phase.get();
@@ -1465,7 +1469,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
     toolsInstance?.setDetachedCps(reply.cps);
   }
   if (evaluatedText !== undefined) {
-    if (vizMode !== "hydra" && /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(\s*\)/.test(evaluatedText)) {
+    if (vizMode !== "hydra" && /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(/.test(evaluatedText)) {
       setVizMode("hydra");
     }
     stageHydra?.syncScore(evaluatedText);
@@ -2218,8 +2222,18 @@ window.addEventListener("pagehide", () => {
   flushSet(false, true);
   midiInstance?.panic();
 });
+let hiddenAt = 0;
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flushSet(false, true);
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    flushSet(false, true);
+  } else if (hiddenAt > 0 && Date.now() - hiddenAt > 1500) {
+    hiddenAt = 0;
+    if (phase.get() !== "playing") {
+      audioState.set("suspended");
+      syncEngineFramePlacement();
+    }
+  }
 });
 const bootFallback = setTimeout(() => appRoot.classList.remove("is-booting"), 1500);
 editorReady.catch((error: Error) => {

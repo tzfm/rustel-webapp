@@ -122,7 +122,9 @@ impl SampleCatalog {
     }
 
     pub fn clear(&mut self) {
-        self.sounds.clear();
+        for entry in self.sounds.values_mut() {
+            entry.variants.clear();
+        }
         self.font_staging.clear();
         self.requests.borrow_mut().clear();
         self.seen_requests.borrow_mut().clear();
@@ -421,5 +423,44 @@ mod tests {
             SampleResolution::Found { id, transpose, .. }
                 if id == SampleId(33) && (transpose - 12.0).abs() < 1e-6
         ));
+    }
+
+    #[test]
+    fn clear_preserves_catalog_metadata_and_refetches_all_slots() {
+        let mut cat = SampleCatalog::default();
+        cat.set_note_keys("piano", vec![21.0, 48.0, 57.0, 60.0]);
+        cat.set_variant_count("bd", 4);
+        let ready_meta = |id| SampleMeta {
+            id: SampleId(id),
+            duration_secs: 1.0,
+            transpose: 0.0,
+            loop_secs: None,
+            envelope_peak: 1.0,
+            soundfont: false,
+        };
+        cat.register_ready("piano", 2, ready_meta(20));
+        cat.register_ready("bd", 0, ready_meta(21));
+
+        cat.clear();
+
+        // Note-keyed piano still requests A3 (index 2), never falling back to index 0 (A0).
+        assert!(matches!(
+            cat.resolve("piano", 0.0, 57.0),
+            SampleResolution::Loading
+        ));
+        // Array bank bd still requests Dirt-Samples slot 0 instead of falling back to bundled bd,
+        // and still wraps negative variant indices using its preserved variant_count.
+        assert!(matches!(
+            cat.resolve("bd", 0.0, 36.0),
+            SampleResolution::Loading
+        ));
+        assert!(matches!(
+            cat.resolve("bd", -1.0, 36.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(
+            cat.take_requests_json(),
+            "[[\"piano\",2],[\"bd\",0],[\"bd\",3]]"
+        );
     }
 }

@@ -126,6 +126,20 @@ export function createTranspiler(
     return JSON.parse(json) as T;
   }
 
+  function tryParse<T>(
+    code: string,
+    invoke: ((n: number) => number) | undefined,
+    label: string,
+  ): ParseResult<T> {
+    if (!invoke) return { err: `${label} parser unavailable` };
+    try {
+      return callJson<ParseResult<T>>(code, invoke);
+    } catch (error) {
+      wasm = make(module);
+      return { err: String((error as Error | undefined)?.message ?? error) };
+    }
+  }
+
   return {
     run(text) {
       try {
@@ -137,26 +151,11 @@ export function createTranspiler(
         );
       }
     },
-    parseTidal(code) {
-      const parse = wasm.tp_parse_tidal;
-      if (parse === undefined) return { err: "tidal parser unavailable" };
-      try {
-        return callJson<ParseResult<TidalStmtNode[]>>(code, (n) => parse(n));
-      } catch (error) {
-        wasm = make(module);
-        return { err: String((error as Error | undefined)?.message ?? error) };
-      }
-    },
+    parseTidal: (code) => tryParse<TidalStmtNode[]>(code, wasm.tp_parse_tidal, "tidal"),
     parseMondo(code, offset, wrapSquare = false) {
-      const parse = wasm.tp_parse_mondo;
-      if (parse === undefined) return { err: "mondo parser unavailable" };
+      const fn = wasm.tp_parse_mondo;
       const off = offset !== undefined && offset >= 0 ? Math.floor(offset) : -1;
-      try {
-        return callJson<ParseResult<MondoExprNode>>(code, (n) => parse(n, off, wrapSquare ? 1 : 0));
-      } catch (error) {
-        wasm = make(module);
-        return { err: String((error as Error | undefined)?.message ?? error) };
-      }
+      return tryParse<MondoExprNode>(code, fn && ((n) => fn(n, off, wrapSquare ? 1 : 0)), "mondo");
     },
     original(line, column) {
       const packed = BigInt.asUintN(64, wasm.tp_original_position(line, column));
