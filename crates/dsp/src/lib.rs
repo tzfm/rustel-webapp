@@ -40,10 +40,19 @@ const RING_RECORDS: usize = 64;
 const DEFAULT_WEB_POLYPHONY: usize = 128;
 const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_REVERB_CACHE_BYTES: usize = 5 * 1024 * 1024;
-const MAX_REVERB_UNUSED_BYTES: usize = 3 * 1024 * 1024;
+const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REVERB_UNUSED_BYTES: usize = 5 * 1024 * 1024;
 const MAX_REVERB_TOTAL_BYTES: usize = 18 * 1024 * 1024;
 const MAX_REVERB_RESPONSES: usize = 4;
+const PREWARM_VOICE_THRESHOLD: u32 = 64;
+const PREWARM_HEAP_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_REVERB_PARAMS: ReverbParams = ReverbParams {
+    size_secs: 2.0,
+    fade_secs: 0.1,
+    lp_start_hz: 15_000.0,
+    lp_end_hz: 1_000.0,
+    ir: None,
+};
 const FX_REVERB_ORBIT: u32 = u32::MAX;
 const MIN_SAMPLE_RATE: u32 = 8_000;
 const MAX_SAMPLE_RATE: u32 = 384_000;
@@ -359,6 +368,7 @@ struct Dsp {
     pending_fx_reverb: Option<ReverbParams>,
     staging: Option<StagingSample>,
     sample_bytes: usize,
+    default_reverb: Option<ReverbResponse>,
     reverb_cache: Vec<CachedReverb>,
     uncached_reverb_bytes: [usize; MAX_ORBITS],
     orbit_reverb_state_bytes: [usize; MAX_ORBITS],
@@ -540,6 +550,11 @@ impl Dsp {
     }
 
     fn active_reverb_bytes(&self, exclude_orbit: Option<usize>) -> usize {
+        let used_default = self
+            .default_reverb
+            .as_ref()
+            .filter(|r| r.in_use())
+            .map_or(0, ReverbResponse::approx_bytes);
         let used_cached: usize = self
             .reverb_cache
             .iter()
@@ -560,7 +575,8 @@ impl Dsp {
             .filter(|(idx, _)| exclude_orbit != Some(*idx))
             .map(|(_, &bytes)| bytes)
             .sum();
-        used_cached
+        used_default
+            .saturating_add(used_cached)
             .saturating_add(used_uncached)
             .saturating_add(used_state)
             .saturating_add(self.fx_reverb_bytes)
@@ -576,6 +592,25 @@ impl Dsp {
             {
                 entry.last_gen = cur_gen;
             }
+            return true;
+        }
+        if self
+            .default_reverb
+            .as_ref()
+            .is_some_and(|r| r.params() == params)
+        {
+            if self.active_reverb_bytes(Some(orbit)) >= MAX_REVERB_TOTAL_BYTES {
+                return false;
+            }
+            drop(self.live.clear_reverb(orbit));
+            self.uncached_reverb_bytes[orbit] = 0;
+            self.orbit_reverb_state_bytes[orbit] = 0;
+            if let Some(default_resp) = self.default_reverb.as_ref() {
+                let reverb = Box::new(default_resp.reverb());
+                self.orbit_reverb_state_bytes[orbit] = reverb.state_bytes();
+                drop(self.live.install_reverb(orbit, reverb));
+            }
+            self.evict_unused_reverbs(cur_gen, 0);
             return true;
         }
         if let Some(at) = self
@@ -886,6 +921,20 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
     ring.push(unpack(canonical));
     ring.pop();
     let kweight = KWeightState::new(sample_rate);
+    // Pre-warm the default `.room()` reverb spectra and fault linear-memory headroom
+    // before quantum 0 so live sample loads and orbit reverbs never stall the audio
+    // thread with FFT synthesis or `memory.grow` page-fault storms on mobile WebKit.
+    let default_reverb = if voice_capacity >= PREWARM_VOICE_THRESHOLD && sample_rate <= 96_000 {
+        let dispatch = live.dispatch();
+        Some(OrbitReverb::generate_with_dispatch(sample_rate, DEFAULT_REVERB_PARAMS, dispatch).response())
+    } else {
+        None
+    };
+    if voice_capacity >= PREWARM_VOICE_THRESHOLD {
+        let mut headroom = vec![0u8; PREWARM_HEAP_BYTES];
+        let _ = std::hint::black_box(headroom.as_mut_ptr());
+        drop(headroom);
+    }
     if !tripwire::allocator_is_armed() {
         return ptr::null();
     }
@@ -933,6 +982,7 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         pending_fx_reverb: None,
         staging: None,
         sample_bytes: 0,
+        default_reverb,
         reverb_cache: Vec::new(),
         uncached_reverb_bytes: [0; MAX_ORBITS],
         orbit_reverb_state_bytes: [0; MAX_ORBITS],
@@ -1330,6 +1380,11 @@ pub extern "C" fn dsp_clear_reverbs() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_reverb_bytes() -> u32 {
     let Some(dsp) = dsp() else { return 0 };
+    let default_used = dsp
+        .default_reverb
+        .as_ref()
+        .filter(|r| r.in_use())
+        .map_or(0, ReverbResponse::approx_bytes);
     let cached: usize = dsp
         .reverb_cache
         .iter()
@@ -1337,7 +1392,8 @@ pub extern "C" fn dsp_reverb_bytes() -> u32 {
         .sum();
     let uncached: usize = dsp.uncached_reverb_bytes.iter().sum();
     let state: usize = dsp.orbit_reverb_state_bytes.iter().sum();
-    cached
+    default_used
+        .saturating_add(cached)
         .saturating_add(uncached)
         .saturating_add(state)
         .saturating_add(dsp.fx_reverb_bytes) as u32
@@ -1975,5 +2031,32 @@ mod tests {
         let before_allocs = dsp_allocations();
         dsp_render(0.0, 0);
         assert_eq!(dsp_allocations(), before_allocs);
+    }
+
+    #[test]
+    fn default_reverb_prewarm_installs_cleanly_and_tracks_live_bytes() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 128).as_ref() }.expect("the renderer starts");
+        assert_eq!(
+            dsp_reverb_bytes(),
+            0,
+            "pre-warmed spectra stay out of active reverb byte count until used"
+        );
+        let dsp = dsp().expect("dsp live");
+        assert!(dsp.default_reverb.is_some());
+        assert!(dsp.prepare_and_install_reverb(0, DEFAULT_REVERB_PARAMS));
+        assert!(dsp.reverb_cache.is_empty());
+        let b1 = dsp_reverb_bytes();
+        assert!(b1 > 0);
+        assert!(dsp.prepare_and_install_reverb(1, DEFAULT_REVERB_PARAMS));
+        let b2 = dsp_reverb_bytes();
+        assert!(
+            b2 > b1 && b2 < b1 * 2,
+            "second orbit shares pre-warmed spectra (b1={b1}, b2={b2})"
+        );
+        dsp_clear_reverbs();
+        assert_eq!(dsp_reverb_bytes(), 0);
+        assert!(dsp.default_reverb.is_some());
+        assert_eq!(dsp_allocations(), 0);
     }
 }

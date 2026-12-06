@@ -214,15 +214,6 @@ function appendLog(line: string, warn = false): void {
   toolsInstance?.onLogAppended(stamped);
 }
 
-// Enable iOS 17+ WebAudio playback even when hardware silent switch is toggled on.
-function primeAudioSession(): void {
-  try {
-    const s = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
-    if (s) s.type = "playback";
-  } catch {}
-}
-window.addEventListener("pointerdown", primeAudioSession, { passive: true });
-
 // ── Theme & Chrome Application ───────────────────────────────────────────────
 
 let toolsCssPromise: Promise<void> | undefined;
@@ -444,8 +435,13 @@ let pendingWidgets: { widgets: WidgetInfo[]; text: string } | null = null;
 let midiInstance: MidiBridge | null = null;
 let menuBarInstance: StudioMenuBar | null = null;
 const pendingTraces: TraceEvent[] = [];
+let scoreHasHydra = false;
 let vizMode: VisualMode = (prefs.vizMode as VisualMode) || "pianoroll";
-stageWrap.classList.toggle("viz-backdrop", prefs.vizBackdrop);
+if (vizMode === "hydra") {
+  prefs.vizMode = vizMode = "pianoroll";
+  savePrefs(prefs);
+}
+const hydraOn = (): boolean => scoreHasHydra || vizMode === "hydra";
 
 function ensureStageHydra(): void {
   if (stageHydra !== null || stageHydraCanvas !== null) return;
@@ -456,27 +452,23 @@ function ensureStageHydra(): void {
   stageHydraCanvas = cv;
   void import("./hydra.ts").then(({ HydraEngine: Cls }) => {
     stageHydra = new Cls(cv);
-    stageHydra.syncScore(editor?.text() ?? "");
+    stageHydra.syncScore(lastEvalText || editor?.text() || "");
     stageHydra.setWebcamVideo(activeWebcamVideo);
   });
 }
 
 function syncVizVisibility(): void {
-  const showPrimaryViz =
-    (activeWebcamVideo !== null && vizMode === "hydra") ||
-    (phase.get() === "playing" && (playingSceneId === null || primarySceneId === playingSceneId));
-  const hasStage = showPrimaryViz && (inlineVizInstance?.hasStageWidgets() ?? false);
-  const isHydra = !hasStage && vizMode === "hydra";
-  const showHydra = isHydra && showPrimaryViz;
+  const playingPrimary =
+    phase.get() === "playing" && (playingSceneId === null || primarySceneId === playingSceneId);
+  const hasStage = playingPrimary && (inlineVizInstance?.hasStageWidgets() ?? false);
+  const showHydra = activeWebcamVideo !== null || (playingPrimary && hydraOn());
   stageWrap.classList.toggle("viz-backdrop", prefs.vizBackdrop || hasStage || showHydra);
   if (showHydra) ensureStageHydra();
   vizCanvas.classList.toggle(
     "viz-hidden",
-    !showPrimaryViz || (!hasStage && (vizMode === "off" || isHydra)),
+    !playingPrimary || (!hasStage && (vizMode === "off" || showHydra)),
   );
-  if (stageHydraCanvas !== null) {
-    stageHydraCanvas.classList.toggle("viz-hidden", !showHydra);
-  }
+  stageHydraCanvas?.classList.toggle("viz-hidden", !showHydra);
   workstationInstance?.syncDockSplitters();
 }
 
@@ -491,10 +483,10 @@ function syncVisualConfig(): void {
   const inlineMask = inlineVizInstance?.audioMask() ?? { maskLo: 0, maskHi: 0, needsTap: false };
   const tap =
     playing &&
-    (vizMode === "scope" ||
+    (hydraOn() ||
+      vizMode === "scope" ||
       vizMode === "spectrum" ||
       vizMode === "vectorscope" ||
-      vizMode === "hydra" ||
       scopeVisible ||
       detachedTap ||
       inlineMask.needsTap);
@@ -771,7 +763,6 @@ function ensureTools(): Promise<StudioTools> {
             }
           },
           onAudition(req) {
-            primeAudioSession();
             sendFireAndForget((id) => ({ type: "audition", id, ...req }));
           },
           onAuditionStop() {
@@ -843,7 +834,6 @@ function ensureTools(): Promise<StudioTools> {
           onLog: appendLog,
           onSetWebcamVideo(video) {
             activeWebcamVideo = video;
-            if (video !== null && vizMode !== "hydra") setVizMode("hydra");
             stageHydra?.setWebcamVideo(video);
             syncVizVisibility();
           },
@@ -1039,7 +1029,7 @@ async function initWorkstation(): Promise<void> {
     },
     onDropFiles: (files) => void ingestFiles(files),
     mountSecondaryScene(sceneId, container) {
-      const scene = set.scenes.find((s) => s.id === sceneId);
+      const scene = sceneById(sceneId);
       const wrap = document.createElement("div");
       wrap.className = "editor";
       container.replaceChildren(wrap);
@@ -1113,10 +1103,8 @@ async function initWorkstation(): Promise<void> {
   workstationInstance.focusScene(set.activeId);
 }
 
-async function openSheet(sheet: SheetId, focusField?: "theme"): Promise<void> {
-  const t = await ensureTools();
-  t.openSheet(sheet, focusField);
-}
+const openSheet = (sheet: SheetId, focusField?: "theme"): Promise<void> =>
+  ensureTools().then((t) => t.openSheet(sheet, focusField));
 
 // ── Multi-Scene Tab Strip ────────────────────────────────────────────────────
 
@@ -1368,11 +1356,11 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
         const isPlayingScene = primarySceneId === playingSceneId;
         inlineVizInstance?.updateFrame(f, sr, audioTap, slotTaps);
         if (isPlayingScene) {
+          const hy = hydraOn();
+          if (hy || activeWebcamVideo !== null) stageHydra?.render(audioTap);
           if (inlineVizInstance?.hasStageWidgets()) {
             inlineVizInstance.paintStage(vizCanvas);
-          } else if (vizMode === "hydra") {
-            stageHydra?.render(audioTap);
-          } else if (vizMode !== "off") {
+          } else if (!hy && vizMode !== "off") {
             visualsInstance?.render(f, sr, audioTap, audioTapL, audioTapR);
           }
         }
@@ -1426,15 +1414,17 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
     case "recChunk":
       recChunkSink.fn?.(data.pcm, data.sampleRate);
       break;
-    case "recovered":
+    case "recovered": {
       if (!data.kept) {
         playingSceneId = null;
         phase.set("ready");
       }
       recovered.set(data);
-      errorText.set(recoveryText(data.reason, data.kept));
-      appendLog(recoveryText(data.reason, data.kept), true);
+      const msg = recoveryText(data.reason, data.kept);
+      errorText.set(msg);
+      appendLog(msg, true);
       break;
+    }
     case "fatal":
       clearTimeout(bannerTimer);
       showUnlockBanner = false;
@@ -1473,9 +1463,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
   if (reply.type !== "done") throw failureOf(reply);
   if (reply.widgets !== undefined) {
     if (evaluatedText !== undefined) {
-      if (inlineSlidersInstance !== null) {
-        inlineSlidersInstance.setWidgets(reply.widgets, evaluatedText);
-      }
+      inlineSlidersInstance?.setWidgets(reply.widgets, evaluatedText);
       if (inlineVizInstance !== null) {
         inlineVizInstance.setWidgets(reply.widgets, evaluatedText);
       } else if (reply.widgets.length > 0) {
@@ -1492,9 +1480,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
     toolsInstance?.setDetachedCps(reply.cps);
   }
   if (evaluatedText !== undefined) {
-    if (vizMode !== "hydra" && /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(/.test(evaluatedText)) {
-      setVizMode("hydra");
-    }
+    scoreHasHydra = /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText);
     stageHydra?.syncScore(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
     if (highlightTracker !== null && toolsMod !== null) {
@@ -1625,7 +1611,6 @@ const evaluate = (text: string, targetId = set.activeId, flash = true): Promise<
   runScore("set", text, targetId, flash);
 
 async function play(text: string, targetId = set.activeId): Promise<void> {
-  primeAudioSession();
   await runScore("play", text, targetId);
   clearTimeout(bannerTimer);
   bannerTimer = setTimeout(() => {
@@ -1644,6 +1629,7 @@ async function stop(): Promise<void> {
   showUnlockBanner = false;
   handleDone(await ask((id) => ({ type: "stop", id })));
   playingSceneId = null;
+  scoreHasHydra = false;
   phase.set("ready");
   pendingTraces.length = 0;
   pendingHighlightGen = null;
@@ -1803,8 +1789,10 @@ async function ingestFiles(files: FileList): Promise<void> {
 function setVizMode(mode: VisualMode): void {
   vizMode = mode;
   visualsInstance?.setMode(mode);
-  prefs.vizMode = mode;
-  savePrefs(prefs);
+  if (mode !== "hydra") {
+    prefs.vizMode = mode;
+    savePrefs(prefs);
+  }
   syncVisualConfig();
 }
 

@@ -524,16 +524,15 @@ export class SampleManager {
       const bytes = pcm.byteLength;
 
       // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
-      const frames = (pcm.length / channels) | 0;
+      const n = pcm.length;
       const peaks = new Array<number>(96).fill(0);
-      for (let b = 0; frames > 0 && b < 96; b += 1) {
-        const f0 = ((b * frames) / 96) | 0;
-        const f1 = Math.max(f0 + 1, Math.min(frames, (((b + 1) * frames) / 96) | 0));
-        const stride = Math.max(1, (f1 - f0) >> 6) * channels;
+      for (let b = 0; n > 0 && b < 96; b += 1) {
+        const s0 = ((b * n) / 96) | 0;
+        const s1 = Math.max(s0 + 1, Math.min(n, (((b + 1) * n) / 96) | 0));
+        const stride = ((s1 - s0) >> 6) | 1;
         let maxAbs = 0;
-        for (let k = f0 * channels; k < f1 * channels; k += stride) {
-          const m =
-            channels > 1 ? Math.max(Math.abs(pcm[k]), Math.abs(pcm[k + 1])) : Math.abs(pcm[k]);
+        for (let k = s0; k < s1; k += stride) {
+          const m = Math.abs(pcm[k]);
           if (m > maxAbs) maxAbs = m;
         }
         peaks[b] = Math.min(255, Math.round(maxAbs * 255));

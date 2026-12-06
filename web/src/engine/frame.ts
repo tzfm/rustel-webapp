@@ -399,7 +399,7 @@ function unlockFromGesture(notifyTap: boolean): void {
         pendingTap = undefined;
         emitAudio(context.state, true);
       }, 140);
-  watchAudio(context, 1500);
+  watchAudio(context, 1200);
   if (notifyTap) emitAudio(context.state, true);
 }
 
@@ -530,7 +530,7 @@ async function runOfflineExport(
     if (result.type === "wavReady") {
       send({ type: "wavReady", id, bytes: result.bytes }, [result.bytes]);
     } else if (result.type === "failed" || result.type === "fatal") {
-      send(result.type === "failed" ? result : { type: "failed", id, error: result.error });
+      send({ type: "failed", id, error: result.error });
     }
   } finally {
     done = true;
@@ -593,6 +593,12 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       doneMsg(message.id);
       return;
     }
+    if (message.type === "resetAudio") {
+      resetAudio();
+      staleAudio = true;
+      emitAudio("interrupted");
+      return;
+    }
     const { context, ready: readyP } = start();
     const needsWake =
       message.type === "play" || message.type === "set" || message.type === "audition";
@@ -610,6 +616,7 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
     switch (message.type) {
       case "play":
       case "set":
+        if (message.type === "play") watchAudio(context, 1200);
         if (scoreNeedsNamedScales(message.text)) await ensureScalesInstalled();
         if (myOp !== scoreOp) throw new Error("superseded");
         sReplays.clear();

@@ -18,15 +18,10 @@ export async function loadScalesJson(): Promise<string> {
   if (cachedJson !== null) return cachedJson;
   if (inflight !== null) return inflight;
   inflight = (async () => {
-    const response = await fetch(new URL("scales.json.gz", import.meta.url));
-    if (!response.ok || response.body === null) {
-      throw new Error(`scales.json.gz HTTP ${response.status}`);
-    }
-    const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
-    const text = await new Response(stream).text();
-    JSON.parse(text);
-    cachedJson = text;
-    return text;
+    const res = await fetch(new URL("scales.json.gz", import.meta.url));
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    cachedJson = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).text();
+    return cachedJson;
   })();
   try {
     return await inflight;

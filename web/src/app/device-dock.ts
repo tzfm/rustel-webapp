@@ -372,6 +372,7 @@ export interface DeviceDockHost {
   getWebcam(): WebcamManager;
   onInsertCamSnippet(): void;
   onOpenMemory(): void;
+  onResetAudio(): void;
   onOpenMidiPanel(): void;
   onOpenSettings(tab?: string): void;
 }
@@ -743,7 +744,17 @@ export class DeviceDockPopover {
       this.close();
       this.host.onOpenMemory();
     });
-    limRow.append(limBtn, memBtn);
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "dd-mini-btn";
+    resetBtn.dataset.audioReset = "1";
+    resetBtn.textContent = "reset audio";
+    resetBtn.title = "Rebuild audio engine and unlock mobile sound without reloading";
+    resetBtn.addEventListener("click", () => {
+      this.close();
+      this.host.onResetAudio();
+    });
+    limRow.append(limBtn, memBtn, resetBtn);
     body.append(limRow);
 
     const lat = document.createElement("div");

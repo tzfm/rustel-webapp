@@ -133,6 +133,102 @@ export interface ScoreLaneInfo {
   codeMuted: boolean;
 }
 
+let silentWavUrl: string | null = null;
+let silentAudioEl: HTMLAudioElement | null = null;
+let mobileAudioArmed = false;
+let mobileAudioUnlocked = false;
+let mobileAudioHiddenAt = 0;
+
+function isTouchDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    navigator.maxTouchPoints > 0 ||
+    (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches)
+  );
+}
+
+function getSilentWavUrl(): string | null {
+  if (silentWavUrl !== null) return silentWavUrl;
+  if (typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+    return null;
+  }
+  const dataBytes = 1600; // 800 frames @ 8 kHz mono 16-bit PCM = 100ms digital silence
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const v = new DataView(buf);
+  const putStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) v.setUint8(off + i, s.charCodeAt(i));
+  };
+  putStr(0, "RIFF");
+  v.setUint32(4, 36 + dataBytes, true);
+  putStr(8, "WAVE");
+  putStr(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true);
+  v.setUint32(28, 16000, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  putStr(36, "data");
+  v.setUint32(40, dataBytes, true);
+  silentWavUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+  return silentWavUrl;
+}
+
+function unlockMobileAudioSession(force = false): void {
+  if (typeof document === "undefined" || typeof Audio === "undefined") return;
+  if (!force && (mobileAudioUnlocked || !isTouchDevice())) return;
+  try {
+    const s = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+    if (s) s.type = "playback";
+  } catch {}
+  const url = getSilentWavUrl();
+  if (url === null) return;
+  try {
+    if (silentAudioEl === null) {
+      const el = new Audio();
+      el.setAttribute("playsinline", "");
+      el.setAttribute("x-webkit-airplay", "deny");
+      el.preload = "auto";
+      el.muted = false;
+      el.src = url;
+      silentAudioEl = el;
+    }
+    silentAudioEl.currentTime = 0;
+    const p = silentAudioEl.play();
+    if (p && typeof p.then === "function") {
+      void p.then(
+        () => {
+          mobileAudioUnlocked = true;
+        },
+        () => {},
+      );
+    } else {
+      mobileAudioUnlocked = true;
+    }
+  } catch {}
+}
+
+function armMobileAudioUnlock(): void {
+  if (mobileAudioArmed || typeof window === "undefined" || typeof document === "undefined") return;
+  mobileAudioArmed = true;
+  window.addEventListener("rustel:unlockAudio", () => unlockMobileAudioSession(true));
+  if (!isTouchDevice()) return;
+  const onGesture = (): void => {
+    if (!mobileAudioUnlocked) unlockMobileAudioSession(false);
+  };
+  window.addEventListener("touchend", onGesture, { capture: true, passive: true });
+  window.addEventListener("click", onGesture, { capture: true, passive: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      mobileAudioHiddenAt = Date.now();
+    } else if (mobileAudioHiddenAt > 0 && Date.now() - mobileAudioHiddenAt > 1500) {
+      mobileAudioHiddenAt = 0;
+      mobileAudioUnlocked = false;
+    }
+  });
+}
+
 const LANE_LABEL_RE = /^[ \t]*([_$][\w$]*|d[1-9])[ \t]*:(?!:)/;
 
 /** Parses top-level labeled score lanes (`$:`, `$name:`, `_$name:`, `d1:`) matching rustel-transpiler numbering. */
@@ -254,6 +350,7 @@ export class Workstation {
     this.mountLaneBar();
     this.wireGlobalKeys();
     this.wireFileDrop();
+    armMobileAudioUnlock();
 
     // Restore persisted side & bottom docks on boot (before first paint).
     const tasks: Promise<void>[] = [];
@@ -1055,6 +1152,7 @@ export class Workstation {
     const transport = document.createElement("div");
     transport.className = "mb-transport";
     const playBtn = mkBtn("▶ play", "play", "mb-btn mb-play", "Play or evaluate score", () => {
+      unlockMobileAudioSession(true);
       if (this.host.onPlay) this.host.onPlay(false);
       else document.getElementById("play")?.click();
       keepKbdFocus();

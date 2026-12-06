@@ -2371,6 +2371,99 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     );
 
     await page.locator("#stop").click();
+    await page.waitForTimeout(150);
+
+    // 14. Hydra backdrop never persists into prefs.vizMode, stale localStorage heals on reload,
+    //     multi-orbit .room() hits pre-warmed reverb with zero memory.grow, and [reset audio] works.
+    await page.evaluate(() => {
+      const raw = localStorage.getItem("rustel.prefs.v2");
+      const p = raw ? JSON.parse(raw) : {};
+      p.vizMode = "hydra";
+      localStorage.setItem("rustel.prefs.v2", JSON.stringify(p));
+    });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+    const healedPrefs = await page.evaluate(() => {
+      const p = JSON.parse(localStorage.getItem("rustel.prefs.v2") ?? "{}");
+      return p.vizMode as string;
+    });
+    // Play a Hydra score -> Hydra canvas visible in stage backdrop, prefs.vizMode STILL not "hydra"
+    await setEditorText(
+      page,
+      'await initHydra()\nosc(20).out()\nnote("c3").s("sine").gain(0.0001)',
+    );
+    await clickCenter(page, page.locator("#play"));
+    await page.waitForTimeout(900);
+    const hydraPlaying = await page.evaluate(() => {
+      const canvases = [
+        ...document.querySelectorAll<HTMLCanvasElement>("#stage-wrap > .viz-canvas"),
+      ];
+      const hydraCv = canvases.find((c) => c.id !== "viz-canvas");
+      const p = JSON.parse(localStorage.getItem("rustel.prefs.v2") ?? "{}");
+      return {
+        hydraVisible: Boolean(hydraCv && !hydraCv.classList.contains("viz-hidden")),
+        backdropOn:
+          document.getElementById("stage-wrap")?.classList.contains("viz-backdrop") ?? false,
+        persistedVizMode: p.vizMode as string,
+      };
+    });
+    // Switch to a multi-orbit .room() non-Hydra score -> Hydra hides immediately & reverb uses 0 memory.grow
+    await setEditorText(
+      page,
+      'stack(note("c3").s("sine").room(0.5).orbit(0), note("g3").s("sine").room(0.5).orbit(1)).gain(0.0001)',
+    );
+    await clickCenter(page, page.locator("#play"));
+    await page.waitForTimeout(250);
+    const memBeforeReverb = await page.evaluate(
+      () => window.__rustelBench.telemetry()?.dspMemBytes ?? 0,
+    );
+    await page.waitForTimeout(1000);
+    const afterNonHydra = await page.evaluate(() => {
+      const canvases = [
+        ...document.querySelectorAll<HTMLCanvasElement>("#stage-wrap > .viz-canvas"),
+      ];
+      const hydraCv = canvases.find((c) => c.id !== "viz-canvas");
+      const t = window.__rustelBench.telemetry();
+      return {
+        hydraHidden: !hydraCv || hydraCv.classList.contains("viz-hidden"),
+        reverbBytes: t?.reverbBytes ?? 0,
+        dspMemBytes: t?.dspMemBytes ?? 0,
+        late: t?.late ?? -1,
+      };
+    });
+    // Open Audio Dock and verify 1-tap [reset audio] button exists and resets cleanly
+    await page.locator("#audio-chip").click();
+    await page.waitForTimeout(200);
+    const hasResetAudio = await page.locator('[data-audio-reset="1"]').isVisible();
+    await page.locator('[data-audio-reset="1"]').click();
+    await page.waitForTimeout(250);
+    const resetState = await page.evaluate(() => ({
+      toast: document.getElementById("toast")?.textContent ?? "",
+      engineClass: document.getElementById("engine")?.className ?? "",
+    }));
+    check(
+      "Hydra heals stale vizMode, stays score-scoped, multi-orbit .room() avoids memory.grow, and Audio Dock exposes reset audio",
+      healedPrefs !== "hydra" &&
+        hydraPlaying.hydraVisible &&
+        hydraPlaying.backdropOn &&
+        hydraPlaying.persistedVizMode !== "hydra" &&
+        afterNonHydra.hydraHidden &&
+        afterNonHydra.reverbBytes > 0 &&
+        afterNonHydra.dspMemBytes === memBeforeReverb &&
+        afterNonHydra.late === 0 &&
+        hasResetAudio &&
+        resetState.toast.includes("Audio reset"),
+      JSON.stringify({
+        healedPrefs,
+        hydraPlaying,
+        memBeforeReverb,
+        afterNonHydra,
+        hasResetAudio,
+        resetState,
+      }),
+    );
+
+    await page.locator("#stop").click();
     check("zero uncaught page errors", pageErrors.length === 0, pageErrors.join("; "));
   } finally {
     await browser.close();

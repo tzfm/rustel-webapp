@@ -2214,6 +2214,15 @@ export class StudioTools {
         host.onToast("Inserted Hydra webcam snippet at top of score");
       },
       onOpenMemory: () => this.setBottomPanel("memory"),
+      onResetAudio: () => {
+        if (typeof window !== "undefined") window.dispatchEvent(new Event("rustel:unlockAudio"));
+        host.sendFrame((id) => ({ type: "resetAudio", id }));
+        host.onToast(
+          host.isPlaying()
+            ? "Audio reset · tap banner to enable sound"
+            : "Audio reset · tap ▶ play to start",
+        );
+      },
       onOpenMidiPanel: () => this.setBottomPanel("midi"),
       onOpenSettings: (tab) => {
         if (tab) this.settingsTab = tab;
@@ -6395,6 +6404,7 @@ export class StudioTools {
             sw: navigator.serviceWorker?.controller?.scriptURL ?? null,
             engineClass: eng?.className ?? null,
             engineSrc: eng?.src ?? null,
+            vizMode: this.host.getPrefs().vizMode,
             telemetry: t
               ? {
                   audio: t.audio,
