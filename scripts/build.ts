@@ -592,10 +592,6 @@ export async function bundle(options: Options): Promise<void> {
   });
 
   // Compact inter-tag HTML indentation outside `<pre>` while preserving exact DOM & default score text.
-  const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8")
-    .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
-    .replace(/(<pre>[\s\S]*?<\/pre>)|>\s+</g, (_m, pre) => (pre ? pre : "><"));
-  writeFileSync(join(app, "index.html"), indexHtml.trim());
   copyFileSync(join(root, "web/app/embed.html"), join(app, "embed.html"));
   const minCss = await transform(readFileSync(join(root, "web/app/style.css"), "utf8"), {
     loader: "css",
@@ -619,25 +615,41 @@ export async function bundle(options: Options): Promise<void> {
   copyFileSync(join(root, "web/app/icon-192.png"), join(app, "icon-192.png"));
   copyFileSync(join(root, "web/app/icon-512.png"), join(app, "icon-512.png"));
   copyFileSync(join(root, "web/app/manifest.webmanifest"), join(app, "manifest.webmanifest"));
-  const buildId = createHash("sha256")
-    .update(readFileSync(join(app, "main.js")))
-    .update(readFileSync(join(app, "editor.js")))
-    .update(readFileSync(join(app, "studio-tools.js")))
-    .update(readFileSync(join(app, "workstation.js")))
-    .digest("hex")
-    .slice(0, 12);
-  writeFileSync(
-    join(app, "sw.js"),
-    readFileSync(join(root, "web/app/sw.js"), "utf8").replace("__BUILD_ID__", buildId),
-  );
   copyFileSync(join(root, "web/app/examples.json"), join(app, "examples.json"));
-  copyFileSync(join(root, "web/engine/frame.html"), join(engine, "frame.html"));
   const minFrameCss = await transform(readFileSync(join(root, "web/engine/frame.css"), "utf8"), {
     loader: "css",
     minify: true,
     legalComments: "none",
   });
   writeFileSync(join(engine, "frame.css"), minFrameCss.code);
+  const buildId = createHash("sha256")
+    .update(readFileSync(join(app, "main.js")))
+    .update(readFileSync(join(app, "editor.js")))
+    .update(readFileSync(join(app, "studio-tools.js")))
+    .update(readFileSync(join(app, "workstation.js")))
+    .update(minCss.code)
+    .update(minToolsCss.code)
+    .update(readFileSync(join(engine, "frame.js")))
+    .update(readFileSync(join(engine, "worker.js")))
+    .update(readFileSync(join(engine, "worklet.js")))
+    .update(minFrameCss.code)
+    .update(readFileSync(join(root, "web/app/index.html")))
+    .update(readFileSync(join(root, "web/engine/frame.html")))
+    .digest("hex")
+    .slice(0, 12);
+  const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8")
+    .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
+    .replaceAll("__BUILD_ID__", buildId)
+    .replace(/(<pre>[\s\S]*?<\/pre>)|>\s+</g, (_m, pre) => (pre ? pre : "><"));
+  writeFileSync(join(app, "index.html"), indexHtml.trim());
+  writeFileSync(
+    join(engine, "frame.html"),
+    readFileSync(join(root, "web/engine/frame.html"), "utf8").replaceAll("__BUILD_ID__", buildId),
+  );
+  writeFileSync(
+    join(app, "sw.js"),
+    readFileSync(join(root, "web/app/sw.js"), "utf8").replaceAll("__BUILD_ID__", buildId),
+  );
   copyFileSync(join(release, "rustel_web_dsp.wasm"), join(engine, "dsp.wasm"));
   copyFileSync(join(release, "rustel_web_engine.wasm"), join(engine, "engine.wasm"));
   copyFileSync(join(release, "rustel_web_transpiler.wasm"), join(engine, "transpiler.wasm"));

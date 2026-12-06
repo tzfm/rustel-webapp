@@ -1488,10 +1488,38 @@ export function createWorkstation(host: WorkstationHost): Workstation {
       location.hostname === "localhost" ||
       location.hostname === "127.0.0.1")
   ) {
+    const build = document.documentElement.dataset.v ?? "";
+    const reloadForBuild = (nextBuild: string) => {
+      if (!nextBuild || !build || nextBuild === build) return;
+      const key = `rustel.reloaded.${nextBuild}`;
+      try {
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, "1");
+      } catch {}
+      location.reload();
+    };
+    navigator.serviceWorker.addEventListener(
+      "message",
+      (e: MessageEvent<{ type?: string; build?: string }>) => {
+        if (e.data?.type === "sw-updated" && typeof e.data.build === "string") {
+          reloadForBuild(e.data.build);
+        }
+      },
+    );
     // Defer PWA precaching past initial render, Wasm compilation, and first sound.
     const registerSw = () =>
       setTimeout(() => {
-        navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+        navigator.serviceWorker
+          .register(build ? `./sw.js?v=${build}` : "./sw.js", {
+            scope: "./",
+            updateViaCache: "none",
+          })
+          .then((reg) => {
+            document.addEventListener("visibilitychange", () => {
+              if (!document.hidden) void reg.update().catch(() => {});
+            });
+          })
+          .catch(() => {});
       }, 1500);
     if (document.readyState === "complete") registerSw();
     else window.addEventListener("load", registerSw, { once: true });

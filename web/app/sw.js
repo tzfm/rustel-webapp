@@ -1,11 +1,13 @@
 // Rustel Studio PWA Service Worker (same-origin app shell only; never touches engine frame or external samples).
-const CACHE = "rustel-app-__BUILD_ID__";
+const BUILD = "__BUILD_ID__";
+const CACHE = `rustel-app-${BUILD}`;
+const VER_Q = `?v=${BUILD}`;
 const SHELL = [
   "./",
   "./index.html",
-  "./style.css",
+  `./style.css${VER_Q}`,
   "./tools.css",
-  "./main.js",
+  `./main.js${VER_Q}`,
   "./editor.js",
   "./workstation.js",
   "./studio-tools.js",
@@ -26,7 +28,7 @@ self.addEventListener("install", (event) => {
       .then((cache) =>
         Promise.allSettled(
           SHELL.map(async (url) => {
-            const res = await fetch(new Request(url, { cache: "no-cache" }));
+            const res = await fetch(new Request(url, { cache: "reload" }));
             if (res.ok) await cache.put(url, res);
           }),
         ),
@@ -46,7 +48,12 @@ self.addEventListener("activate", (event) => {
             .map((k) => caches.delete(k)),
         ),
       )
-      .then(() => self.clients.claim()),
+      .then(() => self.clients.claim())
+      .then(() =>
+        self.clients.matchAll({ type: "window" }).then((clients) => {
+          for (const c of clients) c.postMessage({ type: "sw-updated", build: BUILD });
+        }),
+      ),
   );
 });
 
@@ -56,7 +63,8 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (
     url.origin !== self.location.origin ||
-    url.search !== "" ||
+    (url.search !== "" && url.search !== VER_Q) ||
+    url.pathname === "/sw.js" ||
     url.pathname === "/embed" ||
     url.pathname === "/embed/" ||
     url.pathname.startsWith("/embed.") ||
@@ -65,9 +73,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Always revalidate against the server when online so deploys never mix stale/new JS modules.
+  // Always bypass browser HTTP disk cache when online so deploys invalidate immediately on iOS Safari & PWAs.
   event.respondWith(
-    fetch(req, { cache: "no-cache" })
+    fetch(req, { cache: "reload" })
       .then((res) => {
         if (res.ok && res.type === "basic") {
           const copy = res.clone();

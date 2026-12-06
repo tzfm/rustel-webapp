@@ -1945,6 +1945,17 @@ export class StudioTools {
   private visualsTab: VisualMode | "slots" = "pianoroll";
   private visualModes: Record<string, VisualMode | "slots"> = {};
   private lastMemoryMs = 0;
+  private readonly diagTrace: string[] = [];
+  private diagPrev = {
+    audio: "",
+    playing: false,
+    frame: 0,
+    at: 0,
+    late: 0,
+    smp: 0,
+    rev: 0,
+    mem: 0,
+  };
   private outlineItems: {
     el: HTMLDivElement;
     jumpBtn: HTMLButtonElement;
@@ -3506,6 +3517,40 @@ export class StudioTools {
     this.metrics.update(t, isPlaying);
     this.syncAudioChip(t);
     this.deviceDock.tickLive();
+    {
+      const now = Math.round(performance.now());
+      const dp = this.diagPrev;
+      const pushDiag = (ev: string) => {
+        this.diagTrace.push(`+${now}ms ${ev}`);
+        if (this.diagTrace.length > 60) this.diagTrace.shift();
+      };
+      const smp = t.sampleBytes ?? 0;
+      const rev = t.reverbBytes ?? 0;
+      const mem = t.dspMemBytes ?? 0;
+      if (t.audio !== dp.audio || Boolean(t.playing) !== dp.playing) {
+        pushDiag(
+          `state audio=${t.audio} playing=${Boolean(t.playing)} uiPlay=${isPlaying} f=${t.frame} pk=${t.peak.toFixed(3)}`,
+        );
+      } else if (isPlaying && dp.at > 0 && now - dp.at >= 180 && t.frame === dp.frame) {
+        pushDiag(
+          `STALL dt=${now - dp.at}ms audio=${t.audio} f=${t.frame} dsp=${(t.dspPeakLoad ?? 0).toFixed(1)}%`,
+        );
+      }
+      if (t.late > dp.late) pushDiag(`late=${t.late} ahead=${t.ahead}`);
+      if (smp !== dp.smp) pushDiag(`sampleBytes=${smp} mem=${mem}`);
+      if (rev !== dp.rev) pushDiag(`reverbBytes=${rev} mem=${mem}`);
+      if ((t.dspPeakLoad ?? 0) >= 60 && now - dp.at >= 200) {
+        pushDiag(`dspPeak=${(t.dspPeakLoad ?? 0).toFixed(1)}%`);
+      }
+      dp.audio = t.audio;
+      dp.playing = Boolean(t.playing);
+      dp.frame = t.frame;
+      dp.at = now;
+      dp.late = t.late;
+      dp.smp = smp;
+      dp.rev = rev;
+      dp.mem = mem;
+    }
     if (this.isPanelActive("reference")) {
       this.browser.onTelemetry(t.auditionPeak ?? 0);
     }
@@ -6331,8 +6376,68 @@ export class StudioTools {
       p1.textContent = "Live-coding pattern studio powered by rustel (Rust + WebAssembly).";
       const p2 = document.createElement("p");
       p2.className = "panel-muted";
-      p2.textContent = "Press F1 for keyboard shortcuts.";
-      body.append(p1, p2);
+      const build = document.documentElement.dataset.v || "dev";
+      p2.textContent = `Build: ${build} · Press F1 for keyboard shortcuts.`;
+      const acts = document.createElement("div");
+      acts.className = "sheet-actions";
+      const copyDiagBtn = document.createElement("button");
+      copyDiagBtn.type = "button";
+      copyDiagBtn.className = "tui-act";
+      copyDiagBtn.textContent = "[copy diagnostics]";
+      copyDiagBtn.addEventListener("click", () => {
+        const t = this.host.getTelemetry();
+        const eng = document.getElementById("engine") as HTMLIFrameElement | null;
+        const dump = JSON.stringify(
+          {
+            build,
+            ua: navigator.userAgent,
+            coi: self.crossOriginIsolated,
+            sw: navigator.serviceWorker?.controller?.scriptURL ?? null,
+            engineClass: eng?.className ?? null,
+            engineSrc: eng?.src ?? null,
+            telemetry: t
+              ? {
+                  audio: t.audio,
+                  playing: t.playing,
+                  sr: t.sampleRate,
+                  frame: t.frame,
+                  peak: Number(t.peak.toFixed(4)),
+                  ahead: t.ahead,
+                  late: t.late,
+                  dspLoad: t.dspLoad,
+                  dspPeakLoad: t.dspPeakLoad,
+                  sampleBytes: t.sampleBytes,
+                  reverbBytes: t.reverbBytes,
+                  dspMemBytes: t.dspMemBytes,
+                }
+              : null,
+            trace: this.diagTrace,
+            logs: this.host.getLogs().slice(-25),
+          },
+          null,
+          2,
+        );
+        void navigator.clipboard
+          ?.writeText(dump)
+          .then(() => this.host.onToast("Copied audio diagnostics"))
+          .catch(() => this.host.onToast("Could not copy diagnostics"));
+      });
+      const refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "tui-act";
+      refreshBtn.textContent = "[clear app cache & reload]";
+      refreshBtn.addEventListener("click", () => {
+        void Promise.all([
+          typeof caches !== "undefined"
+            ? caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k))))
+            : Promise.resolve(),
+          navigator.serviceWorker
+            ?.getRegistrations?.()
+            .then((rs) => Promise.all(rs.map((r) => r.unregister()))) ?? Promise.resolve(),
+        ]).finally(() => location.reload());
+      });
+      acts.append(copyDiagBtn, refreshBtn);
+      body.append(p1, p2, acts);
     }
 
     if (tabsBar !== null) box.append(head, tabsBar, body);

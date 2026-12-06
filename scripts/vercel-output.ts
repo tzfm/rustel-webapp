@@ -60,7 +60,11 @@ const EMBED_ASSET_PATTERN =
   "(?:embed(?:/|\\.html|\\.js|\\.css|-app\\.js|-widgets\\.js)?|editor\\.js|chunk-[^/]+\\.js|style\\.css|icon\\.svg)";
 
 stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
-  { src: "^/sw\\.js$", headers: { ...appHeaders, "Cache-Control": "no-cache" }, continue: true },
+  {
+    src: "^/(?:sw\\.js|index\\.html)?$",
+    headers: { ...appHeaders, "Cache-Control": "no-store" },
+    continue: true,
+  },
   {
     src: "^/manifest\\.webmanifest$",
     headers: { ...appHeaders, "Content-Type": "application/manifest+json; charset=utf-8" },
@@ -68,12 +72,12 @@ stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
   },
   {
     src: `^/${EMBED_ASSET_PATTERN}$`,
-    headers: { ...embedHeaders, "Cache-Control": "no-cache" },
+    headers: { ...embedHeaders, "Cache-Control": "no-store" },
     continue: true,
   },
   {
-    src: `^/(?!(?:sw\\.js|manifest\\.webmanifest|${EMBED_ASSET_PATTERN})$).*$`,
-    headers: { ...appHeaders, "Cache-Control": "no-cache" },
+    src: `^/(?!(?:sw\\.js|index\\.html|manifest\\.webmanifest|${EMBED_ASSET_PATTERN})$).+$`,
+    headers: { ...appHeaders, "Cache-Control": "no-store" },
     continue: true,
   },
   { src: "^/embed/?$", dest: "/embed.html" },
@@ -87,7 +91,7 @@ stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
   },
   { src: "^/(?!worker\\.js$).*$", headers: engineHeaders, continue: true },
   {
-    src: "^/(?:worklet\\.js|frame\\.html)$",
+    src: "^/(?:worklet\\.js|frame\\.html|frame\\.js|frame\\.css)$",
     headers: { "Cache-Control": "no-store" },
     continue: true,
   },

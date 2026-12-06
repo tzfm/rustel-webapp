@@ -178,7 +178,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
         const direct =
           pcm.length <= chunkSize && !pcm.byteOffset && pcm.byteLength === pcm.buffer.byteLength;
         for (let o = 0; o < pcm.length; o += chunkSize) {
-          if (o > 0) await new Promise((r) => setTimeout(r, 0));
+          if (o > 0) await new Promise((r) => setTimeout(r, 4));
           if (context !== startedCtx) return false;
           const chunk = direct ? pcm : pcm.slice(o, o + chunkSize);
           nodeRef.port.postMessage({ type: "sc", id, offset: o, data: chunk }, [chunk.buffer]);
@@ -285,7 +285,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   sMixer = mixerState;
   sAudioTap = sStereoTap = false;
   ready = true;
+  lastQuanta = 0;
   startPump(context);
+  watchAudio(context, 1200);
 }
 
 function setPlaybackSession(): void {
@@ -301,11 +303,30 @@ const emitAudio = (state: AudioContextState, tapped?: boolean): void => {
   if (tapped) {
     send({ type: "audioGesture", state, tapped, reset: pendingReset });
     pendingReset = false;
-  } else if (pendingTap === undefined) send({ type: "audioGesture", state });
+  } else if (pendingTap === undefined) {
+    send({ type: "audioGesture", state: staleAudio ? "interrupted" : state });
+  }
 };
+
+function watchAudio(ctx: AudioContext, ms: number): void {
+  clearTimeout(resumeWatch);
+  const q0 = lastQuanta;
+  resumeWatch = setTimeout(() => {
+    if (
+      ctx === startedCtx &&
+      ready &&
+      !document.hidden &&
+      (ctx.state !== "running" || lastQuanta === q0)
+    ) {
+      staleAudio = true;
+      emitAudio(ctx.state);
+    }
+  }, ms);
+}
 
 function resetAudio(): void {
   staleAudio = ready = ctxGestured = false;
+  lastQuanta = 0;
   clearTimeout(resumeWatch);
   wakePump = undefined;
   try {
@@ -322,19 +343,18 @@ function start(fromGesture = false): { context: AudioContext; ready: Promise<voi
     setPlaybackSession();
     const context = new AudioContext({ latencyHint: "interactive" });
     ctxGestured = fromGesture;
+    startedCtx = context;
     if (fromGesture) wakeAudio(context);
     const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     context.addEventListener("statechange", () => {
       if (context !== startedCtx) return;
       if (context.state === "running") {
         staleAudio = false;
-        clearTimeout(resumeWatch);
       } else if (context.state === ("interrupted" as AudioContextState)) {
         staleAudio = true;
       }
       emitAudio(context.state);
     });
-    startedCtx = context;
     const p = bringUp(context, first);
     p.catch((error) => {
       first?.terminate();
@@ -373,19 +393,13 @@ function unlockFromGesture(notifyTap: boolean): void {
   }
   const { context } = start(true);
   clearTimeout(pendingTap);
-  clearTimeout(resumeWatch);
   pendingTap = notifyTap
     ? undefined
     : setTimeout(() => {
         pendingTap = undefined;
         emitAudio(context.state, true);
       }, 140);
-  resumeWatch = setTimeout(() => {
-    if (ready && context === startedCtx && context.state !== "running") {
-      staleAudio = true;
-      emitAudio(context.state);
-    }
-  }, 1500);
+  watchAudio(context, 1500);
   if (notifyTap) emitAudio(context.state, true);
 }
 
@@ -394,6 +408,8 @@ if (unlockBtn !== null) {
   unlockBtn.addEventListener("touchend", () => unlockFromGesture(false), { passive: true });
   unlockBtn.addEventListener("click", () => unlockFromGesture(true));
 }
+
+addEventListener("pagehide", resetAudio);
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
@@ -409,15 +425,7 @@ document.addEventListener("visibilitychange", () => {
     if (!running && away >= 5000) staleAudio = true;
     emitAudio(ctx.state);
     if (!running && ready && !staleAudio) wakeAudio(ctx);
-    else if (running && ready && away >= 5000) {
-      const q0 = lastQuanta;
-      setTimeout(() => {
-        if (ctx === startedCtx && ready && !document.hidden && lastQuanta === q0) {
-          staleAudio = true;
-          emitAudio("interrupted" as AudioContextState);
-        }
-      }, 300);
-    }
+    else if (running && ready && away >= 5000) watchAudio(ctx, 450);
   }
 });
 
@@ -766,7 +774,7 @@ function startPump(context: AudioContext): void {
     const now = performance.now();
     if (!isIdle && now - lastPost < 14) return;
     lastPost = now;
-    p.audio = context.state;
+    p.audio = staleAudio ? "interrupted" : context.state;
     p.sampleRate = sr;
     p.frame = frame;
     p.generation = wu(T_GENERATION);
