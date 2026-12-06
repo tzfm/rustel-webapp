@@ -137,12 +137,10 @@ export function openBridge(buffer: SharedArrayBuffer, recordBytes: number): Brid
 /** Initializes mixer defaults (master = 1.0, all orbits = 1.0) and clears slot tap IDs. */
 export function initMixerDefaults(bridge: Bridge): Int32Array {
   const defaults = new Int32Array(MIXER_WORDS);
-  const one = floatBits(1.0);
-  defaults[MX_MASTER] = one;
-  for (let i = 0; i < MAX_ORBITS; i += 1) defaults[MX_ORBITS + i] = one;
-  defaults[MX_LIMIT_CEILING] = floatBits(-1.0);
+  defaults.fill(floatBits(1), 0, MAX_ORBITS + 1);
+  defaults[MX_LIMIT_CEILING] = floatBits(-1);
   lockWrite(bridge.words, MIXER_SEQ, MIXER, defaults);
-  for (let i = 0; i < SLOT_TAP_MAX; i += 1) Atom.store(bridge.words, SLOT_TAP_IDS + i, -1);
+  bridge.words.fill(-1, SLOT_TAP_IDS, SLOT_TAP_IDS + SLOT_TAP_MAX);
   return defaults;
 }
 
@@ -260,10 +258,7 @@ export function lockWrite(
   source: ArrayLike<number>,
 ): void {
   Atom.add(words, sequence, 1);
-  const len = source.length;
-  for (let index = 0; index < len; index += 1) {
-    words[at + index] = source[index] | 0;
-  }
+  words.set(source, at);
   Atom.add(words, sequence, 1);
 }
 
@@ -371,8 +366,8 @@ export function tapReadLatestStereo(
     const idx = ((start + i) & (TAP_FRAMES - 1)) * 2;
     const l = tap[idx];
     const r = tap[idx + 1];
-    if (outL !== undefined) outL[i] = l;
-    if (outR !== undefined) outR[i] = r;
+    if (outL) outL[i] = l;
+    if (outR) outR[i] = r;
     outMono[i] = 0.5 * (l + r);
   }
 }

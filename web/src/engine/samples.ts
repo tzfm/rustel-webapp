@@ -314,27 +314,20 @@ export class SampleManager {
         if (key.startsWith("_")) continue;
         const list: string[] = [];
         const add = (item: unknown): boolean => {
-          if (typeof item !== "string") return false;
-          const u = joinUrl(base, item);
-          if (!isAllowedSampleUrl(u)) return false;
-          list.push(u);
-          return true;
+          const u = typeof item === "string" ? joinUrl(base, item) : "";
+          return Boolean(u && isAllowedSampleUrl(u) && list.push(u));
         };
-        let keysCsv = "";
-        if (typeof value === "string") {
-          add(value);
-        } else if (Array.isArray(value)) {
-          for (const item of value) add(item);
-        } else if (value !== null && typeof value === "object") {
-          const ks: string[] = [];
+        const ks: string[] = [];
+        if (typeof value === "string") add(value);
+        else if (Array.isArray(value)) for (const item of value) add(item);
+        else if (value && typeof value === "object") {
           for (const [nk, item] of Object.entries(value as Record<string, unknown>)) {
             if (add(item)) ks.push(nk);
           }
-          if (ks.length === list.length) keysCsv = ks.join(",");
         }
         if (list.length > 0) {
           catalog.set(key, list);
-          if (keysCsv) noteKeys.set(key, keysCsv);
+          if (ks.length > 0 && ks.length === list.length) noteKeys.set(key, ks.join(","));
           else noteKeys.delete(key);
           target.set(key, list.length);
         }
@@ -388,10 +381,8 @@ export class SampleManager {
       freeSlotIds.pop() ?? (nextSlotId > MAX_SLOT_ID ? null : nextSlotId++);
 
     const releaseSlotIds = (ids: readonly number[]): void => {
-      for (const id of ids) {
-        cb.evictFromWorklet(id);
-        freeSlotIds.push(id);
-      }
+      for (const id of ids) cb.evictFromWorklet(id);
+      freeSlotIds.push(...ids);
     };
 
     const dropResident = (key: string, previous: ResidentEntry, release = true): void => {
@@ -468,10 +459,10 @@ export class SampleManager {
 
     const beginLoad = (sound: string, variant: number, url: string): string | null => {
       const key = `${sound}:${variant}`;
-      const current = states.get(key) ?? "absent";
+      const current = states.get(key);
       if (current === "loading" || current === "ready") {
         const existing = resident.get(key);
-        if (existing !== undefined) existing.lastUsed = ++tick;
+        if (existing) existing.lastUsed = ++tick;
         return null;
       }
       if (!isAllowedSampleUrl(url)) {
@@ -533,12 +524,11 @@ export class SampleManager {
       const bytes = pcm.byteLength;
 
       // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
-      const bins = 96;
       const frames = (pcm.length / channels) | 0;
-      const peaks = new Array<number>(bins).fill(0);
-      for (let b = 0; frames > 0 && b < bins; b += 1) {
-        const f0 = ((b * frames) / bins) | 0;
-        const f1 = Math.max(f0 + 1, Math.min(frames, (((b + 1) * frames) / bins) | 0));
+      const peaks = new Array<number>(96).fill(0);
+      for (let b = 0; frames > 0 && b < 96; b += 1) {
+        const f0 = ((b * frames) / 96) | 0;
+        const f1 = Math.max(f0 + 1, Math.min(frames, (((b + 1) * frames) / 96) | 0));
         const stride = Math.max(1, (f1 - f0) >> 6) * channels;
         let maxAbs = 0;
         for (let k = f0 * channels; k < f1 * channels; k += stride) {
@@ -570,10 +560,7 @@ export class SampleManager {
       readyMeta.set(key, meta);
       cb.notifyWorkersReady(meta);
       cb.onStatus(sound, variant, "ready");
-      if (waveforms.size >= 64) {
-        const oldest = waveforms.keys().next().value;
-        if (oldest !== undefined) waveforms.delete(oldest);
-      }
+      if (waveforms.size >= 64) waveforms.delete(waveforms.keys().next().value as string);
       waveforms.set(key, [peaks, durationSecs]);
       cb.onWaveform?.(sound, variant, peaks, durationSecs);
     };
@@ -592,13 +579,12 @@ export class SampleManager {
           const zoneRate = Math.max(1, num(z.sampleRate, 44_100));
           const loopStartRaw = num(z.loopStart);
           const loopEndRaw = num(z.loopEnd);
-          const isFile = typeof z.file === "string";
-          const rawStr = isFile ? (z.file as string) : typeof z.sample === "string" ? z.sample : "";
-          if (!rawStr) return null;
+          const rawStr = z.file ?? z.sample;
+          if (typeof rawStr !== "string" || !rawStr) return null;
           let d: { pcm: Float32Array; channels: number; sampleRate: number; durationSecs: number };
           try {
             const b = decodeBase64Bytes(rawStr);
-            if (isFile) {
+            if (typeof z.file === "string") {
               d = await decodeOne(b.buffer as ArrayBuffer);
             } else {
               const srcN = b.byteLength >> 1;
@@ -608,11 +594,11 @@ export class SampleManager {
               const i16 = new Int16Array(b.buffer, b.byteOffset, srcN);
               const pcm = new Float32Array(dstN);
               const step = srcN / dstN;
+              const last = srcN - 1;
               for (let f = 0; f < dstN; f += 1) {
                 const p = f * step;
-                const i0 = Math.min(srcN - 1, p | 0);
-                pcm[f] =
-                  (i16[i0] + (i16[Math.min(srcN - 1, i0 + 1)] - i16[i0]) * (p - i0)) / 32_768;
+                const i0 = p < last ? p | 0 : last;
+                pcm[f] = (i16[i0] + (i16[i0 < last ? i0 + 1 : last] - i16[i0]) * (p - i0)) / 32_768;
               }
               d = { pcm, channels: 1, sampleRate: toRate, durationSecs: srcN / zoneRate };
             }
@@ -757,15 +743,13 @@ export class SampleManager {
     this.getCatalog = async (): Promise<SampleCatalogEntry[]> => {
       await Promise.all([ensureDefaults(), ensureGmFonts()]);
       const entries: SampleCatalogEntry[] = [];
-      for (const [name, count] of localNames) entries.push({ name, count, kind: "local" });
-      for (const [name, urls] of catalog) {
-        if (!localNames.has(name)) entries.push({ name, count: urls.length, kind: "sample" });
-      }
-      for (const [name, files] of gmFonts) {
-        entries.push({ name, count: files.length, kind: "gm" });
-      }
-      entries.sort((a, b) => +(a.name > b.name) - +(a.name < b.name));
-      return entries;
+      const push = (name: string, count: number, kind: SampleCatalogEntry["kind"]) =>
+        entries.push({ name, count, kind });
+      for (const [name, count] of localNames) push(name, count, "local");
+      for (const [name, urls] of catalog)
+        if (!localNames.has(name)) push(name, urls.length, "sample");
+      for (const [name, files] of gmFonts) push(name, files.length, "gm");
+      return entries.sort((a, b) => +(a.name > b.name) - +(a.name < b.name));
     };
 
     this.emitCachedWaveform = (sound: string, variant: number): void => {

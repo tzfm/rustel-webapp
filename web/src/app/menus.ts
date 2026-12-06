@@ -86,6 +86,7 @@ const MENUS: MenuGroup[] = [
       { id: "edit:format", label: "Format Score", key: "Shift+Alt+F" },
       { id: "edit:find", label: "Find...", key: "Ctrl+F" },
       { id: "edit:autocomplete", label: "Autocomplete", key: "Alt+Space / Ctrl+I" },
+      { id: "edit:clear", label: "Clear All..." },
       { sep: true },
       {
         id: "edit:jump-error",

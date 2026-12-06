@@ -2717,7 +2717,9 @@ export function createEditor(options: EditorOptions): Editor {
     });
   }
   const onSelChange = () => {
-    if (!destroyed && isFocused()) syncCursorIfMoved(true);
+    if (!destroyed && isFocused()) {
+      syncCursorIfMoved(!(touchNative && input.selectionStart !== input.selectionEnd));
+    }
   };
   on(input, "selectionchange", onSelChange);
   on(document, "selectionchange", onSelChange);

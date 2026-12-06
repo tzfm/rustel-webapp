@@ -244,8 +244,7 @@ function loadToolsStylesheet(): Promise<void> {
   return toolsCssPromise;
 }
 
-const lightMedia =
-  typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
+const lightMedia = matchMedia("(prefers-color-scheme: light)");
 
 function eachEditor(fn: (ed: Editor) => void): void {
   if (editor !== undefined) fn(editor);
@@ -267,7 +266,7 @@ function refreshAllThemeConsumers(): void {
 }
 
 function applyThemeDom(theme: ThemeId): void {
-  const effective = theme === "system" ? (lightMedia?.matches ? "light" : "dark") : theme;
+  const effective = theme === "system" ? (lightMedia.matches ? "light" : "dark") : theme;
   if (effective !== "dark" && effective !== "light") {
     void loadToolsStylesheet().then(refreshAllThemeConsumers);
   }
@@ -279,7 +278,7 @@ function applyThemeDom(theme: ThemeId): void {
   refreshAllThemeConsumers();
 }
 
-lightMedia?.addEventListener("change", () => {
+lightMedia.addEventListener("change", () => {
   if (prefs.theme === "system") applyThemeDom("system");
 });
 
@@ -300,11 +299,12 @@ function syncChromeVisibility(): void {
 
 // ── Cross-Origin Engine Frame (with direct iOS Safari gesture unlock) ────────
 
+const frameUrl = `${ENGINE_ORIGIN}/frame.html`;
 const frame = document.createElement("iframe");
 frame.id = "engine";
 frame.title = "audio engine";
 frame.allow = "cross-origin-isolated; autoplay";
-frame.src = `${ENGINE_ORIGIN}/frame.html`;
+frame.src = frameUrl;
 frame.className = "engine-parked";
 let frameLoaded = false;
 const engineArmed = signal(false);
@@ -317,7 +317,19 @@ const loaded = new Promise<void>((resolve) => {
     syncEngineFramePlacement();
     resolve();
   };
-  frame.addEventListener("load", markFrameLoaded, { once: true });
+  frame.addEventListener("load", () => {
+    setTimeout(() => {
+      if (frameLoaded) return;
+      if (!frame.src.includes("?")) frame.src = `${frameUrl}?${Date.now()}`;
+      else markFrameLoaded();
+    }, 1500);
+  });
+});
+addEventListener("pageshow", (e) => {
+  if (e.persisted) {
+    audioState.set("suspended");
+    syncEngineFramePlacement();
+  }
 });
 setTimeout(() => engineArmed.set(true), 4000);
 transportWrap.append(frame);
@@ -1181,7 +1193,7 @@ function switchScene(id: number, fromDock = false): void {
   toolsInstance?.onEditorChanged();
 }
 
-function createScene(name?: string, text = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth")'): void {
+function createScene(name?: string, text = ""): void {
   clearAutoEval();
   clearStaleHash();
   syncActiveText();
@@ -1247,9 +1259,9 @@ function setStatusText(text: string): void {
   }
 }
 
-const narrowMedia = typeof matchMedia === "function" ? matchMedia("(max-width: 519px)") : null;
-const isNarrow = signal(narrowMedia ? narrowMedia.matches : window.innerWidth < 520);
-narrowMedia?.addEventListener("change", (e) => {
+const narrowMedia = matchMedia("(max-width: 519px)");
+const isNarrow = signal(narrowMedia.matches);
+narrowMedia.addEventListener("change", (e) => {
   lastTempoText = "";
   isNarrow.set(e.matches);
 });
@@ -1321,14 +1333,25 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       break;
     case "audioGesture":
       audioState.set(data.state);
+      if (data.reset) {
+        hasTelemetry = false;
+        latest.set(null);
+      }
       if (phase.get() === "playing" && data.state !== "running" && !data.tapped) {
         showUnlockBanner = true;
       }
       syncEngineFramePlacement();
-      if (data.tapped === true && editor !== undefined) {
-        const p = phase.get();
-        if (p === "ready" || (p === "broken" && !hasTelemetry)) sendScore();
-        else if (p === "playing" && (latest.get()?.frame ?? 0) === 0) sendScore();
+      if (data.tapped) {
+        void editorReady.then(() => {
+          const p = phase.get();
+          if (
+            p === "ready" ||
+            p === "broken" ||
+            (p === "playing" && (data.reset || !latest.get()?.playing))
+          ) {
+            sendScore();
+          }
+        });
       }
       break;
     case "generation":
@@ -1610,7 +1633,7 @@ async function play(text: string, targetId = set.activeId): Promise<void> {
       showUnlockBanner = true;
       syncEngineFramePlacement();
     }
-  }, 350);
+  }, 180);
 }
 
 async function stop(): Promise<void> {
@@ -1675,7 +1698,7 @@ function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Prom
 }
 
 function sendScore(rewind = false): void {
-  if (phase.get() === "broken" && !hasTelemetry) {
+  if (phase.get() === "broken") {
     broken.set(null);
     phase.set("ready");
   }
@@ -1687,7 +1710,9 @@ function sendScore(rewind = false): void {
   const text = mustEditor().text();
   const shouldRewind = rewind || Boolean(sceneById(targetId)?.rewind);
   const task: Promise<unknown> =
-    phase.get() === "playing" && !shouldRewind ? evaluate(text, targetId) : play(text, targetId);
+    phase.get() === "playing" && !shouldRewind && latest.get()?.playing
+      ? evaluate(text, targetId)
+      : play(text, targetId);
   show(task, text, targetId);
 }
 
@@ -1888,6 +1913,7 @@ const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
 };
 
 const SHEET_ACTIONS: Record<string, SheetId> = {
+  "edit:clear": "clear",
   "scene:rename": "rename",
   "transport:export-wav": "export",
   "opt:settings": "settings",
@@ -2285,7 +2311,7 @@ effect(() => {
 effect(() => {
   const p = phase.get();
   const armed = engineArmed.get();
-  const unavailable = p === "booting" || !armed || (p === "broken" && hasTelemetry);
+  const unavailable = p === "booting" || !armed;
   playBtn.disabled = unavailable;
   rewindBtn.disabled = unavailable;
   stopBtn.disabled = unavailable || p !== "playing";

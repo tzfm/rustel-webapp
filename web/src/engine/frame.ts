@@ -100,6 +100,10 @@ let wakePump: (() => void) | undefined;
 let catalogMgr: SampleManager | undefined;
 let hiddenAt = 0;
 let staleAudio = false;
+let ctxGestured = false;
+let pendingReset = false;
+let workletSeq = 0;
+let lastQuanta = 0;
 let resumeWatch: ReturnType<typeof setTimeout> | undefined;
 
 const WASMS = ["engine.wasm", "dsp.wasm", "transpiler.wasm"] as const;
@@ -151,7 +155,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     throw new Error("Cross-origin isolation required.");
   }
   // Load worklet script in parallel with Wasm streaming compilation and active Worker startup.
-  const workletAdded = context.audioWorklet.addModule(engineUrl(`worklet.js?${BOOT_NONCE}`));
+  const workletAdded = context.audioWorklet.addModule(
+    engineUrl(`worklet.js?${BOOT_NONCE}&w=${++workletSeq}`),
+  );
   const [engine, transpiler] = await Promise.all([getMod(WASMS[0]), getMod(WASMS[2])]);
 
   let nodeRef: AudioWorkletNode | undefined;
@@ -174,7 +180,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
         for (let o = 0; o < pcm.length; o += chunkSize) {
           if (o > 0) await new Promise((r) => setTimeout(r, 0));
           if (context !== startedCtx) return false;
-          const chunk = direct ? pcm : pcm.slice(o, Math.min(pcm.length, o + chunkSize));
+          const chunk = direct ? pcm : pcm.slice(o, o + chunkSize);
           nodeRef.port.postMessage({ type: "sc", id, offset: o, data: chunk }, [chunk.buffer]);
         }
         return new Promise<boolean>((resolve) => {
@@ -292,12 +298,14 @@ function setPlaybackSession(): void {
 let pendingTap: ReturnType<typeof setTimeout> | undefined;
 
 const emitAudio = (state: AudioContextState, tapped?: boolean): void => {
-  if (tapped) send({ type: "audioGesture", state, tapped });
-  else if (pendingTap === undefined) send({ type: "audioGesture", state });
+  if (tapped) {
+    send({ type: "audioGesture", state, tapped, reset: pendingReset });
+    pendingReset = false;
+  } else if (pendingTap === undefined) send({ type: "audioGesture", state });
 };
 
 function resetAudio(): void {
-  staleAudio = ready = false;
+  staleAudio = ready = ctxGestured = false;
   clearTimeout(resumeWatch);
   wakePump = undefined;
   try {
@@ -308,12 +316,14 @@ function resetAudio(): void {
   startedCtx = startedReady = sSamples = undefined;
 }
 
-function start(): { context: AudioContext; ready: Promise<void> } {
-  if (!startedCtx || !startedReady || startedCtx.state === "closed") {
+function start(fromGesture = false): { context: AudioContext; ready: Promise<void> } {
+  if (!startedCtx || startedCtx.state === "closed") {
     halted = staleAudio = false;
     setPlaybackSession();
-    const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     const context = new AudioContext({ latencyHint: "interactive" });
+    ctxGestured = fromGesture;
+    if (fromGesture) wakeAudio(context);
+    const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     context.addEventListener("statechange", () => {
       if (context !== startedCtx) return;
       if (context.state === "running") {
@@ -333,8 +343,10 @@ function start(): { context: AudioContext; ready: Promise<void> } {
       send({ type: "fatal", error: errText(error) });
     });
     startedReady = p;
+  } else if (fromGesture) {
+    wakeAudio(startedCtx);
   }
-  return { context: startedCtx, ready: startedReady };
+  return { context: startedCtx, ready: startedReady as Promise<void> };
 }
 
 function wakeAudio(context: AudioContext): void {
@@ -353,12 +365,13 @@ function wakeAudio(context: AudioContext): void {
 function unlockFromGesture(notifyTap: boolean): void {
   if (
     startedCtx &&
-    startedCtx.state !== "running" &&
-    (staleAudio || startedCtx.state !== "suspended")
+    (staleAudio ||
+      (startedCtx.state !== "running" && (!ctxGestured || startedCtx.state !== "suspended")))
   ) {
     resetAudio();
+    pendingReset = true;
   }
-  const { context } = start();
+  const { context } = start(true);
   clearTimeout(pendingTap);
   clearTimeout(resumeWatch);
   pendingTap = notifyTap
@@ -367,13 +380,12 @@ function unlockFromGesture(notifyTap: boolean): void {
         pendingTap = undefined;
         emitAudio(context.state, true);
       }, 140);
-  wakeAudio(context);
   resumeWatch = setTimeout(() => {
-    if (context === startedCtx && context.state !== "running") {
+    if (ready && context === startedCtx && context.state !== "running") {
       staleAudio = true;
       emitAudio(context.state);
     }
-  }, 400);
+  }, 1500);
   if (notifyTap) emitAudio(context.state, true);
 }
 
@@ -397,6 +409,15 @@ document.addEventListener("visibilitychange", () => {
     if (!running && away >= 5000) staleAudio = true;
     emitAudio(ctx.state);
     if (!running && ready && !staleAudio) wakeAudio(ctx);
+    else if (running && ready && away >= 5000) {
+      const q0 = lastQuanta;
+      setTimeout(() => {
+        if (ctx === startedCtx && ready && !document.hidden && lastQuanta === q0) {
+          staleAudio = true;
+          emitAudio("interrupted" as AudioContextState);
+        }
+      }, 300);
+    }
   }
 });
 
@@ -541,7 +562,7 @@ function fastHandle(message: ToFrame): boolean {
   }
 }
 
-async function handle(message: ToFrame): Promise<void> {
+async function handle(message: ToFrame, retried = false): Promise<void> {
   const myOp =
     message.type === "play" || message.type === "set" || message.type === "stop"
       ? ++scoreOp
@@ -572,6 +593,10 @@ async function handle(message: ToFrame): Promise<void> {
       if (context.state !== "running") wakeAudio(context);
     }
     await readyP;
+    if (context !== startedCtx || !ready) {
+      if (myOp === scoreOp && !retried) return handle(message, true);
+      throw new Error("superseded");
+    }
     if (needsWake && context.state !== "running") wakeAudio(context);
     if (fastHandle(message)) return;
     switch (message.type) {
@@ -696,7 +721,8 @@ function startPump(context: AudioContext): void {
   const tick = (): void => {
     const w = sBridge.words;
     if (!readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) return;
-    const frame = wu(T_QUANTA) * QUANTUM;
+    lastQuanta = wu(T_QUANTA);
+    const frame = lastQuanta * QUANTUM;
     const sr = context.sampleRate;
     let playing = 0;
     if (readSeq(w, POSITION_SEQ, POSITION, position)) {

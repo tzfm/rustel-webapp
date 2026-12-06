@@ -41,6 +41,7 @@ export interface DockHost {
   onActivateScene(sceneId: number): void;
   onCloseScene(sceneId: number): void;
   onNewScene(): void;
+  onClearScore?(): void;
   onRenameScene(sceneId: number): void;
   onClosePanelTab(panelId: PanelTabId): void;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
@@ -704,6 +705,19 @@ export class SplitDock {
     splitD.addEventListener("click", () => splitPane("col"));
 
     actions.append(addBtn, splitR, splitD);
+    if (!isVisualsLeaf && this.host.onClearScore) {
+      const clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "pane-act pane-act-clr";
+      clrBtn.textContent = "clr";
+      clrBtn.title = "Clear all code in active score";
+      clrBtn.setAttribute("aria-label", "Clear all code");
+      clrBtn.addEventListener("click", () => {
+        this.focusedLeafId = leaf.id;
+        this.host.onClearScore?.();
+      });
+      actions.append(clrBtn);
+    }
     bar.append(tabList, actions);
 
     // ── Pane Body + Dedicated Content Mount + Permanent 5-Zone VS Code Drop Ghost ──

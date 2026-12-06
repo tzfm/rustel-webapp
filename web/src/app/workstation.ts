@@ -234,6 +234,7 @@ export class Workstation {
       onActivateScene: (sceneId) => host.onActivateScene(sceneId),
       onCloseScene: (sceneId) => host.onCloseScene(sceneId),
       onNewScene: () => host.onNewScene(),
+      onClearScore: () => host.onAction?.("edit:clear"),
       onRenameScene: (sceneId) => host.onRenameScene(sceneId),
       onClosePanelTab: () => this.syncRailAndPresets(),
       mountSecondaryScene: (sceneId, el) => host.mountSecondaryScene(sceneId, el),
@@ -1146,6 +1147,9 @@ export class Workstation {
         ed.focus();
         ed.openAutocomplete();
       }),
+      mkBtn("doc", "doc", "mb-btn mb-doc", "Toggle documentation panel", () => {
+        this.host.onAction?.("side:docs");
+      }),
       mkBtn("↺", "undo", "mb-btn mb-ico", "Undo", () => {
         const ed = this.host.getEditor?.();
         ed?.undo();
@@ -1155,6 +1159,9 @@ export class Workstation {
         const ed = this.host.getEditor?.();
         ed?.redo();
         ed?.focus();
+      }),
+      mkBtn("clr", "clear", "mb-btn mb-clr", "Clear all code", () => {
+        this.host.onAction?.("edit:clear");
       }),
     );
 
@@ -1217,6 +1224,7 @@ export class Workstation {
             if (
               node instanceof HTMLInputElement ||
               node instanceof HTMLSelectElement ||
+              (node instanceof HTMLTextAreaElement && node.selectionStart !== node.selectionEnd) ||
               node.classList.contains("ed-inline-slot") ||
               node.classList.contains("ed-minimap") ||
               node.classList.contains("splitter") ||
@@ -1248,6 +1256,8 @@ export class Workstation {
         "touchmove",
         (e) => {
           if (skipGuard || e.touches.length !== 1 || !e.cancelable) return;
+          const sel = this.host.getEditor?.()?.selection?.();
+          if (sel && sel[0] !== sel[1]) return;
           const curX = e.touches[0].clientX;
           const curY = e.touches[0].clientY;
           const stepY = curY - lastY;

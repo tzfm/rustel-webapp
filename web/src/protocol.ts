@@ -214,7 +214,7 @@ export type FromFrame =
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
-  | { type: "audioGesture"; state: string; tapped?: boolean }
+  | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean }
   | { type: "frameReady" }
   | { type: "generation"; generation: number; frame: number }
   | Recovered

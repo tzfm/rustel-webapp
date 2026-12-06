@@ -1226,6 +1226,18 @@
   font-weight: 700;
 }
 
+.tui-act.is-danger {
+  background: var(--error);
+  color: var(--accent-fg);
+  border-color: var(--error);
+  font-weight: 700;
+}
+
+.tui-act.is-danger:hover {
+  color: var(--accent-fg);
+  border-color: var(--fg);
+}
+
 /* ── Studio Knobs Panel ─────────────────────────────────────────────────── */
 
 .knob-row {
@@ -1759,6 +1771,30 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.sheet-msg {
+  margin: 0;
+  color: var(--fg);
+  line-height: 1.45;
+}
+
+.sheet-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.pane-act-clr {
+  width: auto;
+  padding: 0 5px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pane-act-clr:hover {
+  color: var(--error);
 }
 
 @media (max-width: 760px) {
@@ -3177,6 +3213,16 @@ html.is-kbd .lane-bar,
     color: var(--accent);
     border-color: color-mix(in srgb, var(--accent) 45%, var(--rule));
     font-weight: 700;
+  }
+
+  .mb-btn.mb-doc {
+    color: var(--fg);
+    border-color: var(--rule);
+  }
+
+  .mb-btn.mb-clr {
+    color: var(--error);
+    border-color: color-mix(in srgb, var(--error) 45%, var(--rule));
   }
 
   .mb-btn.is-on {

@@ -125,6 +125,11 @@ export function syncEditorHover(
   diags: readonly LintDiagnostic[],
   refByName: CompletionCatalog["refByName"] | null,
 ): void {
+  if (isMobileTools()) {
+    ed.setHoverTip(null);
+    ed.setDocHint(null);
+    return;
+  }
   const findOpen = !document.getElementById("find-bar")?.hidden;
   const { tip, docHint } = resolveHoverTarget(
     ed.text(),
@@ -246,7 +251,7 @@ export type BottomPanelId =
   | "midi"
   | "problems"
   | "log";
-export type SheetId = "help" | "export" | "rename" | "settings" | "about";
+export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
 interface ExampleItem {
   title: string;
@@ -5638,6 +5643,43 @@ export class StudioTools {
         inp.focus();
         inp.select();
       }, 0);
+    } else if (sheet === "clear") {
+      const curText = this.host.getText();
+      if (curText.length === 0) {
+        this.closeSheet();
+        this.host.onToast("Score is already empty");
+        return;
+      }
+      const sceneName = this.host.getActiveSceneName();
+      title.textContent = "clear score";
+      const form = document.createElement("div");
+      form.className = "sheet-form";
+      const msg = document.createElement("p");
+      msg.className = "sheet-msg";
+      msg.textContent = `Clear all code in "${sceneName}"? You can still undo after clearing.`;
+      const actions = document.createElement("div");
+      actions.className = "sheet-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "tui-act";
+      cancelBtn.dataset.cancelClear = "1";
+      cancelBtn.textContent = "[cancel]";
+      cancelBtn.addEventListener("click", () => this.closeSheet());
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "tui-act is-danger";
+      clearBtn.dataset.confirmClear = "1";
+      clearBtn.textContent = "[clear all]";
+      clearBtn.addEventListener("click", () => {
+        const textNow = this.host.getText();
+        if (textNow.length > 0) this.host.onReplaceSlice(0, textNow.length, "", false);
+        this.closeSheet();
+        this.host.onToast(`Cleared "${sceneName}"`);
+      });
+      actions.append(cancelBtn, clearBtn);
+      form.append(msg, actions);
+      body.append(form);
+      setTimeout(() => cancelBtn.focus(), 0);
     } else if (sheet === "settings") {
       title.textContent = "settings";
       if (focusField === "theme") this.settingsTab = "appearance";

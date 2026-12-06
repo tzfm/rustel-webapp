@@ -1500,6 +1500,127 @@ async function runMobileProfile(
       }
     }
 
+    // 9b. Empty new score, Clear All confirmation + Undo, unblocked downward selection drag, and nag-free mobile docs
+    await tapCenter(page, page.locator(".pane-act").first());
+    await page.waitForTimeout(200);
+    const emptyNewText = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "missing",
+    );
+    check("new scene opens completely empty", emptyNewText === "", JSON.stringify(emptyNewText));
+
+    const clearSample = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth")';
+    await setEditorText(page, clearSample);
+    await page.waitForTimeout(120);
+    const tapMb = async (id: string) => {
+      await page.evaluate((k) => {
+        document
+          .querySelector<HTMLElement>(`#mobile-bar [data-mb="${k}"]`)
+          ?.scrollIntoView({ inline: "center", block: "nearest" });
+      }, id);
+      await tapCenter(page, page.locator(`#mobile-bar [data-mb="${id}"]`));
+    };
+    await tapMb("clear");
+    await page.waitForTimeout(180);
+    await tapCenter(page, page.locator("[data-cancel-clear]"));
+    await page.waitForTimeout(100);
+    const afterClearCancel = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await tapMb("clear");
+    await page.waitForTimeout(180);
+    await tapCenter(page, page.locator("[data-confirm-clear]"));
+    await page.waitForTimeout(140);
+    const afterClearConfirm = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "missing",
+    );
+    await tapMb("undo");
+    await page.waitForTimeout(140);
+    const afterClearUndo = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    check(
+      "Clear All requires confirmation, clears editor on confirm, and supports Undo",
+      afterClearCancel === clearSample &&
+        afterClearConfirm === "" &&
+        afterClearUndo === clearSample,
+      JSON.stringify({
+        cancelOk: afterClearCancel === clearSample,
+        confirmEmpty: afterClearConfirm === "",
+        undoOk: afterClearUndo === clearSample,
+      }),
+    );
+
+    const mobileSelAndTip = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      const scroller = root?.querySelector<HTMLElement>(".ed-scroller");
+      if (!ta || !scroller) return { ok: false };
+      scroller.scrollTop = 0;
+      ta.focus();
+      const at = ta.value.indexOf("note");
+      ta.setSelectionRange(at, at + 4);
+      document.dispatchEvent(new Event("selectionchange"));
+      const r = ta.getBoundingClientRect();
+      const mkTouch = (type: string, x: number, y: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
+        Object.defineProperty(ev, "touches", { value: [{ clientX: x, clientY: y }] });
+        return ev;
+      };
+      ta.dispatchEvent(mkTouch("touchstart", r.left + 30, r.top + 10));
+      const mv = mkTouch("touchmove", r.left + 30, r.top + 90);
+      ta.dispatchEvent(mv);
+      return {
+        ok: true,
+        dragPrevented: mv.defaultPrevented,
+        tipOpen: Boolean(root?.querySelector(".ed-tip.ed-tip-open")),
+        barOpen: Boolean(root?.querySelector(".ed-bar.ed-bar-open")),
+      };
+    });
+    await page.waitForTimeout(250);
+    const tipAfterDelay = await page.evaluate(() => {
+      const root = document.getElementById("editor")?.shadowRoot;
+      return {
+        tipOpen: Boolean(root?.querySelector(".ed-tip.ed-tip-open")),
+        barOpen: Boolean(root?.querySelector(".ed-bar.ed-bar-open")),
+      };
+    });
+    await tapMb("doc");
+    await page.waitForTimeout(250);
+    const docPanelOpen = await page.evaluate(
+      () =>
+        !document.getElementById("side-dock")?.hidden &&
+        (document.getElementById("side-body")?.textContent?.includes("note") ?? false),
+    );
+    await tapMb("doc");
+    await page.waitForTimeout(160);
+    const docPanelClosed = await page.evaluate(
+      () => document.getElementById("side-dock")?.hidden === true,
+    );
+    check(
+      "mobile selection drag is unblocked, floating function tooltips stay hidden, and mobile doc opens dedicated Docs panel",
+      mobileSelAndTip.ok &&
+        !mobileSelAndTip.dragPrevented &&
+        !mobileSelAndTip.tipOpen &&
+        !mobileSelAndTip.barOpen &&
+        !tipAfterDelay.tipOpen &&
+        !tipAfterDelay.barOpen &&
+        docPanelOpen &&
+        docPanelClosed,
+      JSON.stringify({ mobileSelAndTip, tipAfterDelay, docPanelOpen, docPanelClosed }),
+    );
+
     // 10. /embed.html mobile/tablet check: >=16px anti-zoom editor, live touch sliders, and live _scope() strip
     const embedScore =
       'setcps(0.6)\nnote("c3 e3 g3 c4").s("sawtooth").lpf(slider(900, 200, 4000, 10)).gain(0.0001)._scope()';

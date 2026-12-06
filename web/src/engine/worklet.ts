@@ -246,8 +246,8 @@ function createRenderer(
         );
         ensureViews();
         stagingPtr = ptr;
-        stagingId = ptr !== 0 ? message.id : 0;
-        stagingLen = ptr !== 0 ? message.totalSamples : 0;
+        stagingId = ptr ? message.id : 0;
+        stagingLen = ptr ? message.totalSamples : 0;
         break;
       }
       case "sc": {
@@ -259,9 +259,8 @@ function createRenderer(
         break;
       }
       case "sk": {
-        let ok = false;
+        const ok = stagingId === message.id && dsp.dsp_sample_commit(message.id) >= 0;
         if (stagingId === message.id) {
-          ok = dsp.dsp_sample_commit(message.id) >= 0;
           ensureViews();
           cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
           stagingPtr = stagingId = stagingLen = 0;
