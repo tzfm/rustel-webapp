@@ -926,7 +926,10 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
     // thread with FFT synthesis or `memory.grow` page-fault storms on mobile WebKit.
     let default_reverb = if voice_capacity >= PREWARM_VOICE_THRESHOLD && sample_rate <= 96_000 {
         let dispatch = live.dispatch();
-        Some(OrbitReverb::generate_with_dispatch(sample_rate, DEFAULT_REVERB_PARAMS, dispatch).response())
+        Some(
+            OrbitReverb::generate_with_dispatch(sample_rate, DEFAULT_REVERB_PARAMS, dispatch)
+                .response(),
+        )
     } else {
         None
     };
