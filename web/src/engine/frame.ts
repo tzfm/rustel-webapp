@@ -285,7 +285,6 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   sMixer = mixerState;
   sAudioTap = sStereoTap = false;
   ready = true;
-  lastQuanta = 0;
   startPump(context);
   watchAudio(context, 1200);
 }
@@ -312,14 +311,9 @@ function watchAudio(ctx: AudioContext, ms: number): void {
   clearTimeout(resumeWatch);
   const q0 = lastQuanta;
   resumeWatch = setTimeout(() => {
-    if (
-      ctx === startedCtx &&
-      ready &&
-      !document.hidden &&
-      (ctx.state !== "running" || lastQuanta === q0)
-    ) {
-      staleAudio = true;
-      emitAudio(ctx.state);
+    if (ctx === startedCtx && ready && !document.hidden) {
+      if (ctx.state === "running" && lastQuanta === q0) staleAudio = true;
+      if (ctx.state !== "running" || staleAudio) emitAudio(ctx.state);
     }
   }, ms);
 }
@@ -736,7 +730,11 @@ function startPump(context: AudioContext): void {
   const tick = (): void => {
     const w = sBridge.words;
     if (!readSeq(w, TELEMETRY_SEQ, TELEMETRY, words)) return;
-    lastQuanta = wu(T_QUANTA);
+    const q = wu(T_QUANTA);
+    if (q !== lastQuanta) {
+      lastQuanta = q;
+      if (context.state === "running") staleAudio = false;
+    }
     const frame = lastQuanta * QUANTUM;
     const sr = context.sampleRate;
     let playing = 0;

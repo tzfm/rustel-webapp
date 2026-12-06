@@ -2318,6 +2318,7 @@ effect(() => {
     stateDot.className = p === "broken" ? "pulse-dot is-broken" : "pulse-dot";
   }
   syncVizVisibility();
+  syncEngineFramePlacement();
 });
 
 const bench: Bench = {

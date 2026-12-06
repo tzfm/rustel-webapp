@@ -2215,7 +2215,6 @@ export class StudioTools {
       },
       onOpenMemory: () => this.setBottomPanel("memory"),
       onResetAudio: () => {
-        if (typeof window !== "undefined") window.dispatchEvent(new Event("rustel:unlockAudio"));
         host.sendFrame((id) => ({ type: "resetAudio", id }));
         host.onToast(
           host.isPlaying()

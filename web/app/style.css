@@ -271,7 +271,7 @@ input:focus-visible {
 }
 
 .header-row {
-  overflow: hidden;
+  overflow: visible;
 }
 
 .menu-bar,
@@ -849,6 +849,7 @@ input:focus-visible {
 #engine {
   border: 0;
   background: transparent;
+  touch-action: manipulation;
 }
 
 /* Sits invisibly over the header Play target before audio unlocks so iOS Safari taps directly into engine origin. */
