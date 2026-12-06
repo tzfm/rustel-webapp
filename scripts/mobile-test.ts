@@ -2434,7 +2434,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     // Open Audio Dock and verify 1-tap [reset audio] button exists and resets cleanly
     await page.locator("#audio-chip").click();
     await page.waitForTimeout(200);
-    const hasResetAudio = await page.locator('[data-audio-reset="1"]').isVisible();
+    const hasResetAudio = Boolean(await page.locator('[data-audio-reset="1"]').boundingBox());
     await page.locator('[data-audio-reset="1"]').click();
     await page.waitForTimeout(250);
     const resetState = await page.evaluate(() => ({
