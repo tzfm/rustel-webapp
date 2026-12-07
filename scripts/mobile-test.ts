@@ -1621,6 +1621,91 @@ async function runMobileProfile(
       JSON.stringify({ mobileSelAndTip, tipAfterDelay, docPanelOpen, docPanelClosed }),
     );
 
+    // 9c. Hidden header (Show Header = off) keeps #engine on document.body, overlays mobile play in 1 tap, and keeps engine-wake full-width visible
+    await page.evaluate(() => {
+      const raw = localStorage.getItem("rustel.prefs.v2");
+      const p = raw ? JSON.parse(raw) : {};
+      p.showHeader = false;
+      localStorage.setItem("rustel.prefs.v2", JSON.stringify(p));
+    });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+    await setEditorText(page, 'setcps(0.5)\nnote("c3 e3 g3").s("sine").gain(0.0001)');
+    await page.waitForTimeout(150);
+    const hiddenHdrBefore = await page.evaluate(() => {
+      const eng = document.getElementById("engine");
+      const er = eng?.getBoundingClientRect();
+      const pb = document.querySelector<HTMLElement>('#mobile-bar [data-mb="play"]');
+      const pr = pb?.getBoundingClientRect();
+      return {
+        headerHidden: document.getElementById("header-row")?.hidden ?? false,
+        onBody: eng?.parentElement === document.body,
+        cls: eng?.className ?? "",
+        engW: Math.round(er?.width ?? 0),
+        engH: Math.round(er?.height ?? 0),
+        dx: er && pr ? Math.abs(Math.round(er.left - pr.left)) : 999,
+        dy: er && pr ? Math.abs(Math.round(er.top - pr.top)) : 999,
+      };
+    });
+    await tapCenter(page, page.locator('#mobile-bar [data-mb="play"]'));
+    await page.waitForTimeout(900);
+    const hiddenHdrPlaying = await page.evaluate(() => ({
+      cls: document.getElementById("engine")?.className ?? "",
+      audio: window.__rustelBench.telemetry()?.audio ?? "",
+      playing: window.__rustelBench.telemetry()?.playing ?? false,
+      mobPlay: document.querySelector('#mobile-bar [data-mb="play"]')?.textContent?.trim() ?? "",
+    }));
+    await tapCenter(page, page.locator("#audio-chip"));
+    await page.waitForTimeout(200);
+    await tapCenter(page, page.locator('[data-audio-reset="1"]'));
+    await page.waitForTimeout(260);
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(120);
+    const hiddenHdrWake = await page.evaluate(() => {
+      const eng = document.getElementById("engine");
+      const er = eng?.getBoundingClientRect();
+      return {
+        cls: eng?.className ?? "",
+        vw: window.innerWidth,
+        w: Math.round(er?.width ?? 0),
+        h: Math.round(er?.height ?? 0),
+        t: Math.round(er?.top ?? -1),
+        cx: er ? er.left + er.width / 2 : 0,
+        cy: er ? er.top + er.height / 2 : 0,
+      };
+    });
+    if (hiddenHdrWake.cx > 0 && hiddenHdrWake.cy > 0) {
+      await page.touchscreen.tap(hiddenHdrWake.cx, hiddenHdrWake.cy);
+      await page.waitForTimeout(750);
+    }
+    const hiddenHdrResumed = await page.evaluate(() => ({
+      cls: document.getElementById("engine")?.className ?? "",
+      audio: window.__rustelBench.telemetry()?.audio ?? "",
+      playing: window.__rustelBench.telemetry()?.playing ?? false,
+    }));
+    check(
+      "hidden header keeps #engine on body, overlays mobile play for 1-tap unlock, and shows full-width engine-wake on audio reset",
+      hiddenHdrBefore.headerHidden &&
+        hiddenHdrBefore.onBody &&
+        hiddenHdrBefore.cls === "engine-cover" &&
+        hiddenHdrBefore.engW >= 48 &&
+        hiddenHdrBefore.engH >= 28 &&
+        hiddenHdrBefore.dx <= 2 &&
+        hiddenHdrBefore.dy <= 2 &&
+        hiddenHdrPlaying.cls === "engine-parked" &&
+        hiddenHdrPlaying.audio === "running" &&
+        hiddenHdrPlaying.playing &&
+        hiddenHdrPlaying.mobPlay === "▶ eval" &&
+        hiddenHdrWake.cls === "engine-wake" &&
+        hiddenHdrWake.w >= hiddenHdrWake.vw - 2 &&
+        hiddenHdrWake.h >= 40 &&
+        hiddenHdrWake.t >= 0 &&
+        hiddenHdrResumed.cls === "engine-parked" &&
+        hiddenHdrResumed.audio === "running" &&
+        hiddenHdrResumed.playing,
+      JSON.stringify({ hiddenHdrBefore, hiddenHdrPlaying, hiddenHdrWake, hiddenHdrResumed }),
+    );
+
     // 10. /embed.html mobile/tablet check: >=16px anti-zoom editor, live touch sliders, and live _scope() strip
     const embedScore =
       'setcps(0.6)\nnote("c3 e3 g3 c4").s("sawtooth").lpf(slider(900, 200, 4000, 10)).gain(0.0001)._scope()';

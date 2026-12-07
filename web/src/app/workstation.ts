@@ -1321,6 +1321,7 @@ export class Workstation {
           vpSheet.replaceSync(rule);
         }
         if (pin && window.scrollY !== 0) window.scrollTo(0, 0);
+        this.syncEngineOverlay();
       };
       vv.addEventListener("resize", syncVp);
       vv.addEventListener("scroll", syncVp);
@@ -1329,6 +1330,46 @@ export class Workstation {
       document.addEventListener("focusout", () => setTimeout(syncVp, 0));
       syncVp();
     }
+
+    const syncOverlay = () => this.syncEngineOverlay();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(syncOverlay);
+      for (const node of [
+        bar,
+        playBtn,
+        document.querySelector(".studio-top"),
+        document.querySelector(".workspace"),
+        document.getElementById("play"),
+      ]) {
+        if (node) ro.observe(node);
+      }
+    }
+    window.addEventListener("resize", syncOverlay, { passive: true });
+    this.syncEngineOverlay();
+    requestAnimationFrame(syncOverlay);
+  }
+
+  syncEngineOverlay(): void {
+    const pick = (el: Element | null): DOMRect | null => {
+      if (el === null) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? r : null;
+    };
+    const rect = pick(this.mobilePlayBtn) ?? pick(document.getElementById("play"));
+    this.sheet.setRule(
+      "#engine.engine-cover",
+      rect !== null
+        ? `left:${Math.round(rect.left)}px;top:${Math.round(rect.top)}px;width:${Math.round(rect.width)}px;height:${Math.round(rect.height)}px`
+        : "left:-9999px;top:-9999px;width:0;height:0",
+    );
+    const topEl = document.querySelector(".studio-top");
+    const topRect = topEl?.getBoundingClientRect();
+    const topBottom =
+      topRect && (topRect.width > 0 || topRect.height > 0)
+        ? Math.max(0, Math.round(topRect.bottom))
+        : Math.max(0, Math.round(window.visualViewport?.offsetTop ?? 0));
+    this.sheet.setRule("#engine.engine-wake", `top:max(env(safe-area-inset-top),${topBottom}px)`);
+    this.sheet.flush();
   }
 
   private wireGlobalKeys(): void {

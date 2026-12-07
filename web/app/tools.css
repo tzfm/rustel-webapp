@@ -3290,11 +3290,6 @@ html.is-kbd .lane-bar,
     height: 44px;
   }
 
-  html.is-kbd #engine.engine-wake {
-    top: calc(36px + env(safe-area-inset-top));
-    height: 44px;
-  }
-
   /* Comfortable touch chrome sizes on phones & tablets */
   .menu-row {
     height: 30px;

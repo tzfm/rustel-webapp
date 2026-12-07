@@ -6417,6 +6417,7 @@ export class StudioTools {
                   };
                 })()
               : null,
+            showHeader: this.host.getPrefs().showHeader,
             vizMode: this.host.getPrefs().vizMode,
             telemetry: t
               ? {

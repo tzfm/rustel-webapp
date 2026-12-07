@@ -77,7 +77,6 @@ const menuRow = el("menu-row");
 const menuBarEl = el("menu-bar");
 const presetBar = el("preset-bar");
 const headerRow = el("header-row");
-const transportWrap = el("transport-wrap");
 const footerEl = el("studio-footer");
 
 const playBtn = el<HTMLButtonElement>("play");
@@ -323,7 +322,7 @@ addEventListener("pageshow", (e) => {
   }
 });
 setTimeout(() => engineArmed.set(true), 4000);
-transportWrap.append(frame);
+document.body.append(frame);
 
 function syncEngineFramePlacement(): void {
   const st = audioState.get();
@@ -336,6 +335,7 @@ function syncEngineFramePlacement(): void {
     frame.className = "engine-parked";
     return;
   }
+  workstationInstance?.syncEngineOverlay();
   if (isPlaying && (showUnlockBanner || st === "interrupted")) {
     frame.className = "engine-wake";
     return;

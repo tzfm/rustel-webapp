@@ -320,6 +320,7 @@ function watchAudio(ctx: AudioContext, ms: number): void {
 
 function resetAudio(): void {
   staleAudio = ready = false;
+  pendingReset = true;
   ctxBornAt = lastQuanta = 0;
   clearTimeout(resumeWatch);
   wakePump = undefined;
@@ -386,7 +387,6 @@ function unlockFromGesture(notifyTap: boolean): void {
     (staleAudio || startedCtx.state !== "running")
   ) {
     resetAudio();
-    pendingReset = true;
   }
   const { context } = start(true);
   clearTimeout(pendingTap);
