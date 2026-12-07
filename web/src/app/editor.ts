@@ -809,16 +809,22 @@ export function createEditor(options: EditorOptions): Editor {
     return v;
   }
 
+  const snapNow = (): Snapshot => ({
+    text: docText,
+    start: input.selectionStart,
+    end: input.selectionEnd,
+  });
+
   function stepHistory(src: Snapshot[], dst: Snapshot[]): void {
     const snap = src.pop();
     if (snap === undefined) return;
-    dst.push({ text: docText, start: input.selectionStart, end: input.selectionEnd });
+    dst.push(snapNow());
     const prev = docText;
     docText = snap.text;
     input.value = docText;
     const s = clamp(snap.start, 0, docText.length);
     setSel(s, clamp(snap.end, s, docText.length));
-    lastCoalesceKey = "";
+    lastCoalesceKey = "\0";
     emitDiffEdit(prev, docText, true);
   }
   const doUndo = () => stepHistory(undoStack, redoStack);
@@ -833,7 +839,12 @@ export function createEditor(options: EditorOptions): Editor {
     coalesceKey = "",
     scroll = true,
   ): void {
-    pushUndo({ text: docText, start: input.selectionStart, end: input.selectionEnd }, coalesceKey);
+    if (coalesceKey === "\0") {
+      if (lastCoalesceKey === "\0") return;
+      if (undoStack.length) lastCoalesceKey = "";
+      else coalesceKey = "";
+    }
+    if (coalesceKey !== "\0") pushUndo(snapNow(), coalesceKey);
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
     const a = clamp(nextA, 0, docText.length);
@@ -2832,6 +2843,7 @@ export function createEditor(options: EditorOptions): Editor {
       forceRetokenize = true;
       undoStack.length = 0;
       redoStack.length = 0;
+      lastCoalesceKey = "";
       syncDOM();
     },
     caret: () => input.selectionStart,

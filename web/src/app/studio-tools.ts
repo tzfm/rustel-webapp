@@ -36,6 +36,13 @@ import {
 } from "./device-dock.ts";
 import type { EditorHoverTip } from "./editor.ts";
 import {
+  composeExamplePreview,
+  type ExampleEntry,
+  insertExampleIntoScore,
+  lanedExample,
+  stackedExample,
+} from "./example-helpers.ts";
+import {
   findPlainStringsFromBytes,
   HighlightTracker,
   refreshHighlightTheme,
@@ -253,15 +260,9 @@ export type BottomPanelId =
   | "log";
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
-interface ExampleItem {
-  title: string;
-  category: string;
-  description: string;
-  code: string;
-}
-
 export interface ToolsHost {
   getText(): string;
+  playingText(): string;
   getCaret(): number;
   getCps(): number;
   getSceneCount(): number;
@@ -291,11 +292,8 @@ export interface ToolsHost {
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
   onInsertSnippet(snippet: string): void;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
-  onAudition(req: AuditionReq): void;
-  onAuditionStop(): void;
-  onAuditionGain(gain: number): void;
   onFetchSampleCatalog(): Promise<SampleCatalogEntry[]>;
-  onLoadExample(code: string, title: string): void;
+  onPreview(code: string | null, isHydra?: boolean): void;
   onMixerChange(master: number, orbits: number[], muted: boolean[], solo: number): void;
   onUploadFiles(files: FileList): void;
   onClearSamples(): void;
@@ -1905,7 +1903,17 @@ export class StudioTools {
   private inlineVizRef: InlineVizManager | null = null;
   private logQuery = "";
   private logQueryLower = "";
-  private examples: ExampleItem[] | null = null;
+  private examples: ExampleEntry[] | null = null;
+  private exQuery = "";
+  private exSection = "all";
+  private exAsStack = false;
+  private exPreviewId: string | null = null;
+  private exPreviewBase: string | null = null;
+  private exPreviewTitle = "";
+  private exPreviewKind: "music" | "hydra" = "music";
+  private exExpandedId: string | null = null;
+  private exPreviewBarEl: HTMLElement | null = null;
+  private exListEl: HTMLElement | null = null;
 
   private mixerStrips: {
     el: HTMLElement;
@@ -2074,16 +2082,15 @@ export class StudioTools {
     this.modalHost = modalHost;
     this.host = host;
     this.metrics = new MetricsHud();
-    this.piano = new PianoSynth(
-      (text, chord) => host.onPianoStatus(text, chord),
-      (req) => host.onAudition(req),
-      () => host.onAuditionStop(),
-    );
+    const sendAud = (req: AuditionReq) =>
+      host.sendFrame((id) => ({ type: "audition", id, ...req }));
+    const stopAud = () => host.sendFrame((id) => ({ type: "auditionStop", id }));
+    this.piano = new PianoSynth((text, chord) => host.onPianoStatus(text, chord), sendAud, stopAud);
     this.browser = new StudioBrowser({
       getLocalSounds: () => host.getLocalSounds(),
-      onAudition: (req) => host.onAudition(req),
-      onAuditionStop: () => host.onAuditionStop(),
-      onAuditionGain: (g) => host.onAuditionGain(g),
+      onAudition: sendAud,
+      onAuditionStop: stopAud,
+      onAuditionGain: (gain) => host.sendFrame((id) => ({ type: "auditionGain", id, gain })),
       onFetchSampleCatalog: () => host.onFetchSampleCatalog(),
       onLoadCatalog: () =>
         this.ensureIntelligenceCatalogAsync().then((cat) => ({
@@ -2196,7 +2203,7 @@ export class StudioTools {
         host.onToast(`Inserted s("${take.sound}:${take.variant}")`);
       },
       onAuditionTake: (take: RecordedTake) => {
-        host.onAudition({ sound: take.sound, variant: take.variant });
+        sendAud({ sound: take.sound, variant: take.variant });
       },
       onDownloadTake: (take: RecordedTake) => {
         downloadBlob(take.name, take.wav, "audio/wav");
@@ -2505,6 +2512,7 @@ export class StudioTools {
   }
 
   onPerfEval(scene: string, text: string, rewind?: boolean): void {
+    this.clearExamplePreview();
     this.perfRecorder.recordEval(scene, text, rewind);
   }
 
@@ -2526,6 +2534,7 @@ export class StudioTools {
   }
 
   onPerfStop(): void {
+    this.clearExamplePreview();
     this.perfRecorder.recordStop();
   }
 
@@ -3274,6 +3283,10 @@ export class StudioTools {
       if (panelId === "outline" && this.sidePanel !== "outline") this.outlineItems = [];
       if (panelId === "knobs" && this.sidePanel !== "knobs") this.knobPool = null;
       if (panelId === "problems" && this.bottomPanel !== "problems") this.lastProblemsSig = "";
+      if (panelId === "examples" && this.bottomPanel !== "examples") {
+        this.exPreviewBarEl = this.exListEl = null;
+        this.stopExamplePreview();
+      }
       scroll.remove();
     };
   }
@@ -3454,6 +3467,10 @@ export class StudioTools {
     }
     if (!this.detachedHosts.has("log")) this.logListEl = null;
     if (!this.detachedHosts.has("problems")) this.lastProblemsSig = "";
+    if (id !== "examples" && !this.detachedHosts.has("examples")) {
+      this.exPreviewBarEl = this.exListEl = null;
+      this.stopExamplePreview();
+    }
     if (id === "closed") return;
     this.renderBottom();
   }
@@ -4995,6 +5012,252 @@ export class StudioTools {
     if (t !== null) this.onTelemetry(t);
   }
 
+  clearExamplePreview(): void {
+    if (this.exPreviewId === null) return;
+    this.exPreviewId = null;
+    this.exPreviewBase = null;
+    this.exPreviewTitle = "";
+    this.syncExamplePreviewUi();
+  }
+
+  private stopExamplePreview(restoreHost = true): void {
+    if (this.exPreviewId === null) return;
+    const wasHydra = this.exPreviewKind === "hydra";
+    const base = this.exPreviewBase;
+    this.exPreviewId = null;
+    this.exPreviewBase = null;
+    this.exPreviewTitle = "";
+    if (restoreHost) {
+      if (wasHydra) {
+        this.host.onPreview(null, true);
+      } else {
+        this.host.onPreview(null, false);
+        if (this.host.isPlaying() && base) {
+          this.host.sendFrame((id) => ({ type: "set", id, text: base }));
+        } else if (!this.host.isPlaying()) {
+          this.host.sendFrame((id) => ({ type: "stop", id }));
+        }
+      }
+    }
+    this.syncExamplePreviewUi();
+  }
+
+  private toggleExamplePreview(ex: ExampleEntry): void {
+    if (this.exPreviewId === ex.id) {
+      this.stopExamplePreview(true);
+      return;
+    }
+    if (ex.kind === "hydra") {
+      if (this.exPreviewId !== null && this.exPreviewKind !== "hydra") {
+        this.stopExamplePreview(true);
+      }
+      this.exPreviewId = ex.id;
+      this.exPreviewTitle = ex.title;
+      this.exPreviewKind = "hydra";
+      this.host.onPreview(ex.code, true);
+    } else {
+      if (this.exPreviewId === null || this.exPreviewKind === "hydra") {
+        if (this.exPreviewKind === "hydra" && this.exPreviewId !== null) {
+          this.host.onPreview(null, true);
+        }
+        this.exPreviewBase = this.host.isPlaying() ? this.host.playingText() : null;
+      }
+      const composite = composeExamplePreview(this.exPreviewBase, ex.code, ex.bpm);
+      if (!composite) {
+        this.host.onToast("Nothing to preview");
+        return;
+      }
+      this.exPreviewId = ex.id;
+      this.exPreviewTitle = ex.title;
+      this.exPreviewKind = "music";
+      const type = this.host.isPlaying() ? "set" : "play";
+      this.host.sendFrame((id) => ({ type, id, text: composite }));
+      this.host.onPreview(composite, false);
+    }
+    this.syncExamplePreviewUi();
+  }
+
+  private insertExample(ex: ExampleEntry): void {
+    const wasPlaying = this.host.isPlaying();
+    const restoreOld = !wasPlaying || ex.kind === "hydra";
+    this.stopExamplePreview(restoreOld);
+    const cur = this.host.getText();
+    const res = insertExampleIntoScore(cur, this.host.getCaret(), ex.code, {
+      asStack: this.exAsStack,
+      kind: ex.kind,
+      bpm: ex.bpm,
+    });
+    this.host.onReplaceSlice(res.from, res.to, res.insert, false);
+    if (wasPlaying) this.host.onReplaceSlice(0, 0, "", true);
+    this.host.onToast(
+      `Inserted "${ex.title}" (${ex.kind === "hydra" ? "hydra" : this.exAsStack ? "$: stack" : "$: lanes"})`,
+    );
+  }
+
+  private syncExamplePreviewUi(): void {
+    const bar = this.exPreviewBarEl;
+    if (bar !== null) {
+      const active =
+        this.exPreviewId !== null && this.examples !== null
+          ? (this.examples.find((e) => e.id === this.exPreviewId) ?? null)
+          : null;
+      bar.hidden = active === null;
+      if (active !== null) {
+        bar.replaceChildren();
+        const label = document.createElement("span");
+        label.className = "ex-pv-label";
+        const mode =
+          this.exPreviewKind === "hydra"
+            ? "hydra backdrop"
+            : this.exPreviewBase !== null
+              ? "playing over score"
+              : "standalone";
+        label.textContent = `▶ ${this.exPreviewTitle} · ${mode}`;
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "ex-act is-stop";
+        stopBtn.dataset.exStop = "1";
+        stopBtn.textContent = "■ stop";
+        stopBtn.addEventListener("click", () => this.stopExamplePreview(true));
+        const insBtn = document.createElement("button");
+        insBtn.type = "button";
+        insBtn.className = "ex-act is-insert";
+        insBtn.dataset.exBarInsert = "1";
+        insBtn.textContent = "+ insert";
+        insBtn.addEventListener("click", () => this.insertExample(active));
+        bar.append(label, stopBtn, insBtn);
+      }
+    }
+    const list = this.exListEl;
+    if (list !== null) {
+      for (const card of list.querySelectorAll<HTMLElement>(".ex-card")) {
+        const isActive = card.dataset.exId === this.exPreviewId;
+        card.classList.toggle("is-previewing", isActive);
+        const btn = card.querySelector<HTMLButtonElement>("[data-ex-preview]");
+        if (btn) {
+          btn.textContent = isActive ? "■ stop" : "▶ preview";
+          btn.setAttribute("aria-pressed", String(isActive));
+        }
+      }
+    }
+  }
+
+  private renderExamplesList(): void {
+    const list = this.exListEl;
+    if (list === null || this.examples === null) return;
+    list.replaceChildren();
+    const q = this.exQuery.trim().toLowerCase();
+    const terms = q.length > 0 ? q.split(/\s+/) : [];
+    const matched = this.examples.filter((ex) => {
+      if (this.exSection !== "all" && ex.section !== this.exSection) return false;
+      if (terms.length === 0) return true;
+      const hay =
+        `${ex.title} ${ex.category} ${ex.section} ${ex.description} ${(ex.tags ?? []).join(" ")}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+    if (matched.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "panel-muted";
+      empty.textContent = "No examples match this filter.";
+      list.append(empty);
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "card-grid";
+    const frag = document.createDocumentFragment();
+    for (const ex of matched) {
+      const card = document.createElement("div");
+      const isActive = this.exPreviewId === ex.id;
+      card.className = isActive ? "card-btn ex-card is-previewing" : "card-btn ex-card";
+      card.dataset.exId = ex.id;
+
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const title = document.createElement("strong");
+      title.textContent = ex.title;
+      const cat = document.createElement("span");
+      cat.className = "tag";
+      cat.textContent = ex.bpm ? `${ex.category} · ${ex.bpm}bpm` : ex.category;
+      head.append(title, cat);
+
+      const desc = document.createElement("div");
+      desc.className = "card-desc";
+      desc.textContent = ex.description;
+
+      const bodyHit = document.createElement("button");
+      bodyHit.type = "button";
+      bodyHit.className = "ex-hit";
+      bodyHit.title = "Preview over playing score (does not replace your code)";
+      bodyHit.append(head, desc);
+      bodyHit.addEventListener("click", () => this.toggleExamplePreview(ex));
+
+      const acts = document.createElement("div");
+      acts.className = "ex-acts";
+
+      const pvBtn = document.createElement("button");
+      pvBtn.type = "button";
+      pvBtn.className = "ex-act is-play";
+      pvBtn.dataset.exPreview = ex.id;
+      pvBtn.setAttribute("aria-pressed", String(isActive));
+      pvBtn.textContent = isActive ? "■ stop" : "▶ preview";
+      pvBtn.title = "Layer example on top of playing music (toggle)";
+      pvBtn.addEventListener("click", () => this.toggleExamplePreview(ex));
+
+      const insBtn = document.createElement("button");
+      insBtn.type = "button";
+      insBtn.className = "ex-act is-insert";
+      insBtn.dataset.exInsert = ex.id;
+      insBtn.textContent = "+ insert";
+      insBtn.title = "Insert into current score without replacing your code";
+      insBtn.addEventListener("click", () => this.insertExample(ex));
+
+      const codeBtn = document.createElement("button");
+      codeBtn.type = "button";
+      codeBtn.className = "ex-act";
+      codeBtn.textContent = this.exExpandedId === ex.id ? "hide" : "code";
+      codeBtn.addEventListener("click", () => {
+        this.exExpandedId = this.exExpandedId === ex.id ? null : ex.id;
+        this.renderExamplesList();
+      });
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "ex-act";
+      copyBtn.textContent = "copy";
+      copyBtn.addEventListener("click", () => {
+        const shaped =
+          ex.kind === "music"
+            ? this.exAsStack
+              ? stackedExample(ex.code)
+              : lanedExample(ex.code)
+            : ex.code;
+        void navigator.clipboard?.writeText(shaped).then(
+          () => this.host.onToast(`Copied "${ex.title}"`),
+          () => this.host.onToast("Copy failed"),
+        );
+      });
+
+      acts.append(pvBtn, insBtn, codeBtn, copyBtn);
+      card.append(bodyHit, acts);
+
+      if (this.exExpandedId === ex.id) {
+        const pre = document.createElement("pre");
+        pre.className = "ex-code";
+        pre.textContent =
+          ex.kind === "music"
+            ? this.exAsStack
+              ? stackedExample(ex.code)
+              : lanedExample(ex.code)
+            : ex.code;
+        card.append(pre);
+      }
+
+      frag.append(card);
+    }
+    grid.append(frag);
+    list.append(grid);
+  }
+
   private async renderExamples(): Promise<void> {
     const body = this.hostForBottom("examples");
     body.replaceChildren();
@@ -5005,7 +5268,19 @@ export class StudioTools {
       body.append(loading);
       try {
         const res = await fetch("examples.json");
-        this.examples = (await res.json()) as ExampleItem[];
+        const raw = (await res.json()) as Partial<ExampleEntry>[];
+        this.examples = raw.map((e, idx) => ({
+          id: e.id ?? `ex-${idx}`,
+          title: e.title ?? "Example",
+          kind: e.kind === "hydra" ? "hydra" : "music",
+          section: e.section ?? "featured",
+          category: e.category ?? "General",
+          description: e.description ?? "",
+          change: e.change,
+          bpm: e.bpm,
+          tags: e.tags,
+          code: e.code ?? "",
+        }));
       } catch {
         loading.textContent = "Failed to load examples.";
         return;
@@ -5013,28 +5288,78 @@ export class StudioTools {
       if (!this.isPanelActive("examples")) return;
       body.replaceChildren();
     }
-    const grid = document.createElement("div");
-    grid.className = "card-grid";
-    for (const ex of this.examples) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "card-btn";
-      const head = document.createElement("div");
-      head.className = "card-head";
-      const title = document.createElement("strong");
-      title.textContent = ex.title;
-      const cat = document.createElement("span");
-      cat.className = "tag";
-      cat.textContent = ex.category;
-      head.append(title, cat);
-      const desc = document.createElement("div");
-      desc.className = "card-desc";
-      desc.textContent = ex.description;
-      btn.append(head, desc);
-      btn.addEventListener("click", () => this.host.onLoadExample(ex.code, ex.title));
-      grid.append(btn);
+
+    const wrap = document.createElement("div");
+    wrap.className = "ex-panel";
+
+    const bar = document.createElement("div");
+    bar.className = "ex-toolbar";
+
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "panel-search ex-search";
+    search.placeholder = `Search ${this.examples.length} examples (house, bass, chords, hydra)...`;
+    search.value = this.exQuery;
+    search.addEventListener("input", () => {
+      this.exQuery = search.value;
+      this.renderExamplesList();
+    });
+
+    const stackBtn = document.createElement("button");
+    stackBtn.type = "button";
+    stackBtn.className = "ex-mode-btn";
+    stackBtn.dataset.exStackToggle = "1";
+    const syncStackBtn = () => {
+      stackBtn.textContent = this.exAsStack ? "$: stack" : "$: lanes";
+      stackBtn.setAttribute("aria-pressed", String(this.exAsStack));
+      stackBtn.title = this.exAsStack
+        ? "Insert as one $: stack(...) block (click to switch to $: lanes)"
+        : "Insert as separate $: voice lanes (click to switch to $: stack)";
+    };
+    syncStackBtn();
+    stackBtn.addEventListener("click", () => {
+      this.exAsStack = !this.exAsStack;
+      syncStackBtn();
+      this.host.onToast(
+        this.exAsStack ? "Examples insert as $: stack(...)" : "Examples insert as $: lanes",
+      );
+      if (this.exExpandedId !== null) this.renderExamplesList();
+    });
+
+    bar.append(search, stackBtn);
+
+    const sections = ["all", ...new Set(this.examples.map((e) => e.section))];
+    const secRow = document.createElement("div");
+    secRow.className = "ex-sections";
+    for (const sec of sections) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = sec === this.exSection ? "chip is-active" : "chip";
+      chip.dataset.exSection = sec;
+      chip.textContent = sec;
+      chip.addEventListener("click", () => {
+        this.exSection = sec;
+        for (const c of secRow.querySelectorAll<HTMLButtonElement>(".chip")) {
+          c.classList.toggle("is-active", c.dataset.exSection === sec);
+        }
+        this.renderExamplesList();
+      });
+      secRow.append(chip);
     }
-    body.append(grid);
+
+    const pvBar = document.createElement("div");
+    pvBar.className = "ex-preview-bar";
+    pvBar.hidden = true;
+    this.exPreviewBarEl = pvBar;
+
+    const list = document.createElement("div");
+    list.className = "ex-list";
+    this.exListEl = list;
+
+    wrap.append(bar, secRow, pvBar, list);
+    body.append(wrap);
+    this.renderExamplesList();
+    this.syncExamplePreviewUi();
   }
 
   private renderMidi(): void {

@@ -1196,6 +1196,47 @@ async function runMobileProfile(
       autoFmtHydra.err === "" && autoFmtHydra.formatted && autoFmtHydra.fmtMode === "always",
       JSON.stringify(autoFmtHydra),
     );
+    // Verify auto-format ("always") never fights Undo or wipes Redo after typingPauseMs
+    const beforeAutoFmtEdit = autoFmtHydra.val;
+    await setEditorText(page, 'setcps(0.5)\nnote("c3").s("sine").lpf(900).gain(0.0001)');
+    await page.waitForTimeout(1050);
+    const afterAutoFmt = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="undo"]')?.click();
+    });
+    await page.waitForTimeout(1050);
+    const afterUndoWait = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="redo"]')?.click();
+    });
+    await page.waitForTimeout(250);
+    const afterRedo = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    check(
+      "auto-format never fights Undo or wipes Redo history across auto-eval",
+      afterAutoFmt.includes("\n  .lpf(900)") &&
+        afterUndoWait === beforeAutoFmtEdit &&
+        afterRedo === afterAutoFmt,
+      JSON.stringify({
+        fmtOk: afterAutoFmt.includes("\n  .lpf(900)"),
+        undoStayed: afterUndoWait === beforeAutoFmtEdit,
+        redoRestored: afterRedo === afterAutoFmt,
+      }),
+    );
     // Restore fmt to manual so subsequent slider tests stay untouched
     await page.evaluate(() => {
       const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
@@ -2516,6 +2557,96 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         late: t?.late ?? -1,
       };
     });
+    // Examples panel: preview layers ON TOP of playing music without replacing score, and + insert appends non-destructively (1-step Undoable)
+    const scoreBeforeEx = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await page.locator('[data-rail="examples"]').click();
+    await page.waitForTimeout(400);
+    const exLoaded = await page.evaluate(() => ({
+      cards: document.querySelectorAll(".ex-card").length,
+      inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
+    }));
+    await page.locator("[data-ex-preview]").first().click();
+    await page.waitForTimeout(300);
+    const exPreviewing = await page.evaluate(() => ({
+      barVisible: !(document.querySelector<HTMLElement>(".ex-preview-bar")?.hidden ?? true),
+      barText: document.querySelector(".ex-pv-label")?.textContent ?? "",
+      edVal:
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+      playing: window.__rustelBench.telemetry()?.playing ?? false,
+    }));
+    await page.locator('[data-ex-stop="1"]').click();
+    await page.waitForTimeout(250);
+    const exStopped = await page.evaluate(() => ({
+      barHidden: document.querySelector<HTMLElement>(".ex-preview-bar")?.hidden ?? false,
+      edVal:
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+      playing: window.__rustelBench.telemetry()?.playing ?? false,
+    }));
+    await page.locator("[data-ex-insert]").first().click();
+    await page.waitForTimeout(300);
+    const exInserted = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await page.evaluate(() => {
+      const ed = document.getElementById("editor");
+      const ta = ed?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input");
+      ta?.focus();
+    });
+    await page.keyboard.press("Control+z");
+    await page.waitForTimeout(200);
+    const exUndone = await page.evaluate(
+      () =>
+        document
+          .getElementById("editor")
+          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    );
+    await page.locator('[data-rail="examples"]').click();
+    await page.waitForTimeout(150);
+    check(
+      "Examples previews layered over playing score without replacing code and + insert appends non-destructively (1-step Undo)",
+      exLoaded.cards >= 200 &&
+        exLoaded.inlineStyles === 0 &&
+        exPreviewing.barVisible &&
+        exPreviewing.barText.includes("playing over score") &&
+        exPreviewing.edVal === scoreBeforeEx &&
+        exPreviewing.playing &&
+        exStopped.barHidden &&
+        exStopped.edVal === scoreBeforeEx &&
+        exStopped.playing &&
+        exInserted.includes(scoreBeforeEx) &&
+        exInserted.length > scoreBeforeEx.length + 10 &&
+        exUndone === scoreBeforeEx,
+      JSON.stringify({
+        exLoaded,
+        exPreviewing: {
+          barVisible: exPreviewing.barVisible,
+          barText: exPreviewing.barText,
+          unchanged: exPreviewing.edVal === scoreBeforeEx,
+          playing: exPreviewing.playing,
+        },
+        exStopped: {
+          barHidden: exStopped.barHidden,
+          unchanged: exStopped.edVal === scoreBeforeEx,
+          playing: exStopped.playing,
+        },
+        keptOriginal: exInserted.includes(scoreBeforeEx),
+        addedLen: exInserted.length - scoreBeforeEx.length,
+        undoRestored: exUndone === scoreBeforeEx,
+      }),
+    );
+
     // Open Audio Dock and verify 1-tap [reset audio] button exists and resets cleanly
     await page.locator("#audio-chip").click();
     await page.waitForTimeout(200);

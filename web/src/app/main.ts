@@ -66,11 +66,7 @@ const MAX_LOGS = 200;
 
 type AppPhase = "booting" | "ready" | "playing" | "broken";
 
-function el<T extends HTMLElement>(id: string): T {
-  const found = document.getElementById(id);
-  if (found === null) throw new Error(`Missing #${id}`);
-  return found as T;
-}
+const el = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 const appRoot = el("app");
 const menuRow = el("menu-row");
@@ -336,7 +332,7 @@ function syncEngineFramePlacement(): void {
     return;
   }
   workstationInstance?.syncEngineOverlay();
-  if (isPlaying && (showUnlockBanner || st === "interrupted")) {
+  if (showUnlockBanner || (isPlaying && st === "interrupted")) {
     frame.className = "engine-wake";
     return;
   }
@@ -436,12 +432,15 @@ let midiInstance: MidiBridge | null = null;
 let menuBarInstance: StudioMenuBar | null = null;
 const pendingTraces: TraceEvent[] = [];
 let scoreHasHydra = false;
+let previewScore: string | null = null;
+let previewHydra: string | null = null;
 let vizMode: VisualMode = (prefs.vizMode as VisualMode) || "pianoroll";
 if (vizMode === "hydra") {
   prefs.vizMode = vizMode = "pianoroll";
   savePrefs(prefs);
 }
-const hydraOn = (): boolean => scoreHasHydra || vizMode === "hydra";
+const hydraOn = (): boolean => scoreHasHydra || previewHydra !== null || vizMode === "hydra";
+const hydraSrc = (): string => previewHydra ?? (lastEvalText || editor?.text() || "");
 
 function ensureStageHydra(): void {
   if (stageHydra !== null || stageHydraCanvas !== null) return;
@@ -452,8 +451,9 @@ function ensureStageHydra(): void {
   stageHydraCanvas = cv;
   void import("./hydra.ts").then(({ HydraEngine: Cls }) => {
     stageHydra = new Cls(cv);
-    stageHydra.syncScore(lastEvalText || editor?.text() || "");
+    stageHydra.syncScore(hydraSrc());
     stageHydra.setWebcamVideo(activeWebcamVideo);
+    if (previewHydra) stageHydra.render();
   });
 }
 
@@ -461,7 +461,8 @@ function syncVizVisibility(): void {
   const playingPrimary =
     phase.get() === "playing" && (playingSceneId === null || primarySceneId === playingSceneId);
   const hasStage = playingPrimary && (inlineVizInstance?.hasStageWidgets() ?? false);
-  const showHydra = activeWebcamVideo !== null || (playingPrimary && hydraOn());
+  const showHydra =
+    activeWebcamVideo !== null || previewHydra !== null || (playingPrimary && hydraOn());
   stageWrap.classList.toggle("viz-backdrop", prefs.vizBackdrop || hasStage || showHydra);
   if (showHydra) ensureStageHydra();
   vizCanvas.classList.toggle(
@@ -762,15 +763,6 @@ function ensureTools(): Promise<StudioTools> {
               toolsMod.applySmartInsert(ed, ed.caret(), item, keepFocus);
             }
           },
-          onAudition(req) {
-            sendFireAndForget((id) => ({ type: "audition", id, ...req }));
-          },
-          onAuditionStop() {
-            sendFireAndForget((id) => ({ type: "auditionStop", id }));
-          },
-          onAuditionGain(gain) {
-            sendFireAndForget((id) => ({ type: "auditionGain", id, gain }));
-          },
           async onFetchSampleCatalog() {
             try {
               const reply = await ask((id) => ({ type: "getSampleCatalog", id }));
@@ -779,19 +771,19 @@ function ensureTools(): Promise<StudioTools> {
               return [];
             }
           },
-          onLoadExample(code) {
-            const ed = activeEditor();
-            if (ed === undefined) return;
-            clearAutoEval();
-            clearStaleHash();
-            ed.setText(code);
-            const cur = activeScene();
-            cur.text = code;
-            cur.savedText = code;
-            syncSceneNameFromTitle(cur);
-            setDirty = !saveStoredSet(set);
-            renderSceneTabs();
-            show(play(code, cur.id), code, cur.id);
+          playingText: () => lastEvalText,
+          onPreview(code, isHydra) {
+            if (isHydra) {
+              previewHydra = code;
+              stageHydra?.syncScore(hydraSrc());
+              syncVizVisibility();
+              return stageHydra?.render();
+            }
+            previewScore = code;
+            showUnlockBanner = Boolean(
+              code && phase.get() !== "playing" && audioState.get() !== "running",
+            );
+            syncEngineFramePlacement();
           },
           onMixerChange(master, orbits, muted, solo) {
             for (let i = 0; i < 16; i += 1) {
@@ -1332,6 +1324,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       if (data.tapped) {
         void editorReady.then(() => {
           const p = phase.get();
+          if (previewScore && p !== "playing") {
+            return sendFireAndForget((id) => ({ type: "play", id, text: previewScore as string }));
+          }
           if (
             p === "ready" ||
             p === "broken" ||
@@ -1373,6 +1368,8 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
           );
           if (isPlayingScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
         }
+      } else if (previewHydra && !document.hidden) {
+        stageHydra?.render(data.audioTap);
       }
       break;
     case "traces": {
@@ -1557,6 +1554,7 @@ async function runScore(
   flash = true,
 ): Promise<number> {
   clearAutoEval();
+  previewScore = previewHydra = null;
   const seq = ++evalSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
@@ -1575,12 +1573,13 @@ async function runScore(
   const ed = editorForScene(cur.id);
   const liveText = ed?.text();
   const editedDuringEval = liveText !== undefined && liveText !== text;
-  if (!editedDuringEval && prefs.formatMode === "always") {
-    if (workstationInstance?.formatActive(true)) {
-      const fmtText = ed?.text() ?? text;
-      lastEvalText = cur.text = cur.savedText = fmtText;
-      clearAutoEval();
-    }
+  if (
+    !editedDuringEval &&
+    prefs.formatMode === "always" &&
+    workstationInstance?.formatActive(true, true)
+  ) {
+    lastEvalText = ed?.text() ?? text;
+    clearAutoEval();
   }
   if (editedDuringEval) {
     cur.text = liveText;
@@ -1623,6 +1622,7 @@ async function play(text: string, targetId = set.activeId): Promise<void> {
 
 async function stop(): Promise<void> {
   clearAutoEval();
+  previewScore = previewHydra = null;
   evalSeq += 1;
   lastEvalText = "";
   clearTimeout(bannerTimer);
@@ -1909,6 +1909,8 @@ const SHEET_ACTIONS: Record<string, SheetId> = {
   "help:about": "about",
 };
 
+const withTools = (fn: (t: StudioTools) => void) => () => void ensureTools().then(fn);
+
 const ACTIONS: Record<string, () => void> = {
   "file:import-score": () => pickScore.click(),
   "file:import-midi": () => pickMidi.click(),
@@ -1932,14 +1934,11 @@ const ACTIONS: Record<string, () => void> = {
   "edit:comment": () => activeEditor()?.toggleComment(),
   "edit:format": () => workstationInstance?.formatActive(),
   "edit:find": () => {
-    if (toolsInstance !== null) {
-      toolsInstance.openFind();
-      return;
-    }
+    if (toolsInstance) return toolsInstance.openFind();
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     void ensureTools().then((t) => t.openFind());
   },
-  "edit:autocomplete": () => void ensureTools().then(() => activeEditor()?.openAutocomplete()),
+  "edit:autocomplete": withTools(() => activeEditor()?.openAutocomplete()),
   "edit:jump-error": jumpToError,
   "scene:new": () => createScene(),
   "scene:duplicate": duplicateScene,
@@ -1956,15 +1955,15 @@ const ACTIONS: Record<string, () => void> = {
   "transport:play": () => sendScore(false),
   "transport:rewind": () => sendScore(true),
   "transport:stop": stopScore,
-  "transport:rec-perf": () => void ensureTools().then((t) => t.toggleRecPerf()),
-  "transport:rec-take": () => void ensureTools().then((t) => t.toggleRecTake()),
-  "transport:rec-sample": () => void ensureTools().then((t) => t.toggleRecSample()),
-  "opt:devices": () => void ensureTools().then((t) => t.openDeviceDock("audio-out")),
+  "transport:rec-perf": withTools((t) => t.toggleRecPerf()),
+  "transport:rec-take": withTools((t) => t.toggleRecTake()),
+  "transport:rec-sample": withTools((t) => t.toggleRecSample()),
+  "opt:devices": withTools((t) => t.openDeviceDock("audio-out")),
   "master:up": () => masterDock.nudgeDb(1),
   "master:down": () => masterDock.nudgeDb(-1),
   "master:reset": () => masterDock.setGain(1.0, true),
   "master:mute": () => updatePrefs({ masterMuted: !masterDock.isMuted() }),
-  "view:piano": () => void ensureTools().then((t) => t.togglePianoMode()),
+  "view:piano": withTools((t) => t.togglePianoMode()),
   "view:zen": () => setZen(!zenMode.get()),
   "opt:themes": () => void openSheet("settings", "theme"),
   "opt:vim": () => {
@@ -2010,16 +2009,16 @@ menuBarEl.addEventListener("click", (e) => {
 for (const [node, fn] of [
   [playBtn, () => sendScore(false)],
   [rewindBtn, () => sendScore(true)],
-  [recBtn, () => void ensureTools().then((t) => t.onRecBtnClick())],
+  [recBtn, withTools((t) => t.onRecBtnClick())],
   [stopBtn, stopScore],
   [vimToggleBtn, () => handleAction("opt:vim")],
   [problemBadge, jumpToError],
   [errorBtn, jumpToError],
   [warnBadge, () => void setBottom("log")],
   [hudStats, () => void setBottom("memory")],
-  [audioChip, () => void ensureTools().then((t) => t.toggleDeviceDock("audio-out"))],
+  [audioChip, withTools((t) => t.toggleDeviceDock("audio-out"))],
   [hudScene, () => void openSheet("rename")],
-  [midiChip, () => void ensureTools().then((t) => t.toggleDeviceDock("midi"))],
+  [midiChip, withTools((t) => t.toggleDeviceDock("midi"))],
   [problemsChip, () => void setBottom("problems")],
   [orbitStrip, () => void setBottom("mixer")],
   [sideClose, () => void setSide("closed")],

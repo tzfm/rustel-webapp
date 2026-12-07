@@ -615,7 +615,6 @@ export async function bundle(options: Options): Promise<void> {
   copyFileSync(join(root, "web/app/icon-192.png"), join(app, "icon-192.png"));
   copyFileSync(join(root, "web/app/icon-512.png"), join(app, "icon-512.png"));
   copyFileSync(join(root, "web/app/manifest.webmanifest"), join(app, "manifest.webmanifest"));
-  copyFileSync(join(root, "web/app/examples.json"), join(app, "examples.json"));
   const minFrameCss = await transform(readFileSync(join(root, "web/engine/frame.css"), "utf8"), {
     loader: "css",
     minify: true,
@@ -670,6 +669,85 @@ export async function bundle(options: Options): Promise<void> {
     const theory = buildTheoryJson(coreDir);
     writeFileSync(join(app, "theory.json"), JSON.stringify(theory));
   }
+  const examples = buildExamplesJson(coreDir);
+  writeFileSync(join(app, "examples.json"), JSON.stringify(examples));
+}
+
+interface BuiltExampleItem {
+  id: string;
+  title: string;
+  kind: "music" | "hydra";
+  section: string;
+  category: string;
+  description: string;
+  change?: string;
+  bpm?: number;
+  tags?: string[];
+  code: string;
+}
+
+function buildExamplesJson(coreDir: string | null): BuiltExampleItem[] {
+  const out: BuiltExampleItem[] = [];
+  const seen = new Set<string>();
+  const studioPath = coreDir !== null ? join(coreDir, "../studio/assets/examples.json") : "";
+  if (studioPath && existsSync(studioPath)) {
+    const raw = JSON.parse(readFileSync(studioPath, "utf8")) as {
+      entries?: {
+        id: string;
+        name: string;
+        kind?: string;
+        section: string;
+        category: string;
+        explanation: string;
+        change?: string;
+        bpm?: number | null;
+        tags?: string[];
+        code: string;
+      }[];
+    };
+    for (const e of raw.entries ?? []) {
+      if (!e.id || !e.name || !e.code || seen.has(e.id)) continue;
+      seen.add(e.id);
+      const item: BuiltExampleItem = {
+        id: e.id,
+        title: e.name,
+        kind: e.kind === "hydra" ? "hydra" : "music",
+        section: e.section || "parts",
+        category: e.category || "General",
+        description: e.explanation || "",
+        code: e.code,
+      };
+      if (e.change) item.change = e.change;
+      if (typeof e.bpm === "number" && e.bpm > 0) item.bpm = e.bpm;
+      if (e.tags && e.tags.length > 0) item.tags = e.tags;
+      out.push(item);
+    }
+  }
+  const webPath = join(root, "web/app/examples.json");
+  if (existsSync(webPath)) {
+    const webRaw = JSON.parse(readFileSync(webPath, "utf8")) as {
+      title: string;
+      category: string;
+      description: string;
+      code: string;
+    }[];
+    for (let i = 0; i < webRaw.length; i += 1) {
+      const e = webRaw[i];
+      const id = `web-${i}-${e.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        title: e.title,
+        kind: "music",
+        section: "featured",
+        category: e.category,
+        description: e.description,
+        code: e.code,
+      });
+    }
+  }
+  return out;
 }
 
 export function origins(): { appOrigin: string; engineOrigin: string } {

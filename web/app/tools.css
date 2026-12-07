@@ -1523,6 +1523,152 @@
   color: var(--muted);
 }
 
+.ex-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ex-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ex-search {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ex-mode-btn {
+  flex: 0 0 auto;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 1px solid var(--rule);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ex-mode-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ex-sections {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+}
+
+.ex-sections::-webkit-scrollbar {
+  display: none;
+}
+
+.ex-sections .chip.is-active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
+.ex-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--accent);
+  background: var(--overlay);
+}
+
+.ex-pv-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ex-card {
+  gap: 5px;
+}
+
+.ex-card.is-previewing {
+  border-color: var(--accent);
+  background: var(--overlay);
+}
+
+.ex-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0;
+  text-align: left;
+  width: 100%;
+}
+
+.ex-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ex-act {
+  min-height: 24px;
+  padding: 1px 7px;
+  border: 1px solid var(--rule);
+  font-size: 11px;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.ex-act:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ex-act.is-play[aria-pressed="true"],
+.ex-act.is-stop {
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: 700;
+}
+
+.ex-act.is-insert {
+  border-color: var(--ok);
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.ex-code {
+  margin: 0;
+  padding: 5px 6px;
+  border-top: 1px solid var(--rule);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow: auto;
+}
+
+@media (pointer: coarse), (max-width: 760px) {
+  .ex-act,
+  .ex-mode-btn,
+  .ex-sections .chip {
+    min-height: 28px;
+    padding: 2px 8px;
+  }
+}
+
 /* ── Pure Terminal Vertical Mixer Desk (matches mixer_panel.rs) ──────────── */
 
 .mixer-desk {

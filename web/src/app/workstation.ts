@@ -808,7 +808,7 @@ export class Workstation {
           : "Manual format (tap to format · tap when clean for auto · hold to cycle)";
   }
 
-  formatActive(silent = false): boolean {
+  formatActive(silent = false, auto = false): boolean {
     const ed = this.host.getEditor?.();
     if (!ed) return false;
     const prev = ed.text();
@@ -841,7 +841,8 @@ export class Workstation {
       if (next.charCodeAt(pos) > 32) seen += 1;
       pos += 1;
     }
-    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", pos);
+    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), auto ? "\0" : "", pos);
+    if (ed.text() === prev) return false;
     if (!silent) this.host.onToast?.("Formatted score");
     return true;
   }
