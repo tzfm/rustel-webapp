@@ -2672,7 +2672,71 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       }),
     );
 
-    // Whole-score language switching: Tidal, Mondo, Mini, and back to Strudel
+    // Whole-score language switching + Rustel Studio-parity pre-eval live linting:
+    // Stop first so ZERO evaluation occurs, switch Strudel score -> Tidal, and verify live error squiggles + header/footer/problems badge light up BEFORE evaluate!
+    await clickCenter(page, page.locator("#stop"));
+    await page.waitForTimeout(200);
+    await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
+    await page.waitForTimeout(120);
+    await page.locator('.menu-item[data-action="lang:tidal"]').click();
+    await page.waitForTimeout(300);
+    const preEvalTidalLint = await page.evaluate(() => {
+      const hl = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLCanvasElement>(".ed-hl");
+      let nonZero = 0;
+      if (hl && hl.width > 0 && hl.height > 0) {
+        const d = hl.getContext("2d")?.getImageData(0, 0, hl.width, hl.height).data;
+        if (d) for (let i = 3; i < d.length; i += 16) if (d[i] > 0) nonZero += 1;
+      }
+      return {
+        badgeClass: document.getElementById("problem-badge")?.className ?? "",
+        badgeText: document.getElementById("problem-badge")?.textContent?.trim() ?? "",
+        chipClass: document.getElementById("problems-chip")?.className ?? "",
+        chipText: document.getElementById("problems-chip")?.textContent?.trim() ?? "",
+        errHidden: document.getElementById("error")?.hidden ?? true,
+        errText: document.getElementById("error")?.textContent?.trim() ?? "",
+        squigglePx: nonZero,
+        playing: window.__rustelBench.telemetry()?.playing ?? false,
+      };
+    });
+    // Typing valid Tidal clears pre-eval lint automatically BEFORE evaluate
+    await setEditorText(page, 'd1 $ n "0 2 4 7" # s "sine" # gain "0.0001"');
+    await page.waitForTimeout(450);
+    const preEvalTidalClean = await page.evaluate(() => ({
+      badgeText: document.getElementById("problem-badge")?.textContent?.trim() ?? "",
+      chipText: document.getElementById("problems-chip")?.textContent?.trim() ?? "",
+      errHidden: document.getElementById("error")?.hidden ?? true,
+      playing: window.__rustelBench.telemetry()?.playing ?? false,
+    }));
+    // Switching valid Tidal code back to Strudel flags pre-eval Strudel syntax error BEFORE evaluate
+    await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
+    await page.waitForTimeout(120);
+    await page.locator('.menu-item[data-action="lang:strudel"]').click();
+    await page.waitForTimeout(300);
+    const preEvalStrudelLint = await page.evaluate(() => ({
+      badgeClass: document.getElementById("problem-badge")?.className ?? "",
+      errHidden: document.getElementById("error")?.hidden ?? true,
+      errText: document.getElementById("error")?.textContent?.trim() ?? "",
+    }));
+    check(
+      "Switching between Strudel and Tidal shows live pre-eval lint errors, wavy squiggles, and auto-clears before evaluate",
+      preEvalTidalLint.badgeClass.includes("is-err") &&
+        preEvalTidalLint.badgeText.includes("problem") &&
+        preEvalTidalLint.chipClass.includes("has-err") &&
+        !preEvalTidalLint.errHidden &&
+        preEvalTidalLint.errText.includes("tidal:") &&
+        preEvalTidalLint.squigglePx > 0 &&
+        !preEvalTidalLint.playing &&
+        preEvalTidalClean.badgeText === "✓ ready" &&
+        preEvalTidalClean.chipText === "✓ 0" &&
+        preEvalTidalClean.errHidden &&
+        !preEvalTidalClean.playing &&
+        preEvalStrudelLint.badgeClass.includes("is-err") &&
+        !preEvalStrudelLint.errHidden,
+      JSON.stringify({ preEvalTidalLint, preEvalTidalClean, preEvalStrudelLint }),
+    );
+
     const langResults: Record<string, { badge: string; err: string; playing: boolean }> = {};
     for (const [lang, sample] of [
       ["tidal", 'd1 $ n "0 2 4 7" # s "sine" # gain "0.0001"'],
@@ -2685,7 +2749,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       await page.waitForTimeout(120);
       await setEditorText(page, sample);
       await clickCenter(page, page.locator("#play"));
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(350);
       langResults[lang] = await page.evaluate(() => ({
         badge: document.getElementById("hud-scene")?.textContent ?? "",
         err: document.getElementById("error")?.hidden
@@ -2698,6 +2762,8 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.waitForTimeout(120);
     await page.locator('.menu-item[data-action="lang:strudel"]').click();
     await page.waitForTimeout(120);
+    await setEditorText(page, 'note("c3").s("sine").gain(0.0001)');
+    await page.waitForTimeout(350);
     const strudelBadge = await page.evaluate(
       () => document.getElementById("hud-scene")?.textContent ?? "",
     );

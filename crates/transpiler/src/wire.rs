@@ -539,6 +539,57 @@ pub fn encode_mondo_into(parsed: Result<&MondoExpr, &str>, out: &mut String) {
     }
 }
 
+fn lint_entry_json(out: &mut String, message: &str, from: usize, to: Option<usize>) {
+    out.push_str("{\"m\":");
+    string(out, message);
+    out.push_str(",\"o\":");
+    push_u64(out, from as u64);
+    if let Some(end) = to {
+        out.push_str(",\"e\":");
+        push_u64(out, end as u64);
+    }
+    out.push('}');
+}
+
+/// Encodes syntax lint diagnostics for `source` in whole-score `lang`
+/// (`0` = Strudel, `1` = Mondo, `2` = Tidal, `3` = Mini) into `out` as a JSON array.
+pub fn encode_lint_into(source: &str, lang: u32, out: &mut String) {
+    out.clear();
+    out.push('[');
+    match lang {
+        1 => {
+            if let Err(msg) = rustel_transpiler::parse_mondo(source, None, false) {
+                lint_entry_json(out, &msg, 0, Some(source.len()));
+            }
+        }
+        2 => {
+            if let Err(msg) = rustel_transpiler::parse_tidal(source) {
+                lint_entry_json(out, &msg, 0, Some(source.len()));
+            }
+        }
+        3 => {
+            if !source.trim().is_empty()
+                && let Err(err) = rustel_mini::leaf_locations(source, 0)
+            {
+                lint_entry_json(out, &err.message, err.offset.min(source.len()), None);
+            }
+        }
+        _ => {
+            let output = rustel_transpiler::transpile(source, cached_score_options());
+            for (index, diagnostic) in output.diagnostics.iter().take(8).enumerate() {
+                comma(out, index);
+                lint_entry_json(
+                    out,
+                    &diagnostic.message,
+                    diagnostic.offset.unwrap_or(0),
+                    None,
+                );
+            }
+        }
+    }
+    out.push(']');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,5 +666,41 @@ mod tests {
         let refused = run("s(\"bd\"");
         assert!(!refused.output.diagnostics.is_empty());
         assert_eq!(refused.body, "");
+    }
+
+    #[test]
+    fn lint_checks_strudel_mondo_tidal_and_mini() {
+        let mut out = String::new();
+        // Valid scores in each language produce empty diagnostics
+        for (lang, src) in [
+            (0, "setcps(0.5)\n$: note(\"c3 e3\").s(\"sawtooth\")"),
+            (1, "s sine : note [c3 e3 g3]"),
+            (2, "d1 $ s \"bd*4\""),
+            (3, "bd*4, hh*8"),
+            (0, ""),
+            (1, ""),
+            (2, ""),
+            (3, ""),
+        ] {
+            encode_lint_into(src, lang, &mut out);
+            assert_eq!(out, "[]", "lang={lang} src={src:?}");
+        }
+        // Strudel score linted as Tidal produces a tidal syntax diagnostic spanning the score
+        let strudel = "setcps(0.5)\n$: note(\"c3 e3 g3\").s(\"sawtooth\")";
+        encode_lint_into(strudel, 2, &mut out);
+        assert!(out.contains("tidal:"), "got {out}");
+        assert!(
+            out.contains(&format!("\"e\":{}", strudel.len())),
+            "got {out}"
+        );
+        // Strudel score linted as Mondo produces a mondo diagnostic
+        encode_lint_into(strudel, 1, &mut out);
+        assert!(out.starts_with("[{\"m\":"), "got {out}");
+        // Unclosed mini bracket linted as Mini produces an offset diagnostic
+        encode_lint_into("bd [sd hh", 3, &mut out);
+        assert!(out.starts_with("[{\"m\":"), "got {out}");
+        // Broken Strudel syntax produces a Strudel diagnostic
+        encode_lint_into("note(\"c3\").", 0, &mut out);
+        assert!(out.starts_with("[{\"m\":"), "got {out}");
     }
 }

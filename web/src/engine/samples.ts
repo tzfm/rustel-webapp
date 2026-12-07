@@ -27,21 +27,21 @@ export interface ReadySampleMeta {
   sound: string;
   variant: number;
   id: number;
-  durationSecs: number;
-  sampleRate: number;
-  channels: number;
+  ds: number;
+  sr: number;
+  ch: number;
   bytes: number;
 }
 
 export interface FontZoneMeta {
   id: number;
-  keyLo: number;
-  keyHi: number;
-  baseDetune: number;
-  durationSecs: number;
-  loopStart: number;
-  loopEnd: number;
-  hasLoop: boolean;
+  lo: number;
+  hi: number;
+  bd: number;
+  ds: number;
+  ls: number;
+  le: number;
+  hl: boolean;
 }
 
 export interface ReadyFontMeta {
@@ -53,16 +53,16 @@ export interface ReadyFontMeta {
 export interface OfflineSamplePcm {
   sound: string;
   variant: number;
-  sampleRate: number;
-  channels: number;
-  durationSecs: number;
+  sr: number;
+  ch: number;
+  ds: number;
   pcm: Float32Array;
 }
 
 export interface OfflineFontPcm {
   sound: string;
   variant: number;
-  zones: (Omit<FontZoneMeta, "id"> & { sampleRate: number; channels: number; pcm: Float32Array })[];
+  zones: (Omit<FontZoneMeta, "id"> & { sr: number; ch: number; pcm: Float32Array })[];
 }
 
 export interface OfflineSamplesResult {
@@ -102,7 +102,7 @@ interface ResidentEntry {
   variant: number;
   ids: number[];
   bytes: number;
-  lastUsed: number;
+  t: number;
 }
 
 interface RawFontZone {
@@ -127,7 +127,7 @@ const DEFAULT_PACKS: readonly string[] = [
   `${DOUGH}piano.json`,
   `${DOUGH}vcsl.json`,
 ];
-const decoder = new TextDecoder();
+export const decoder = new TextDecoder();
 
 /** Rejects non-HTTPS, credentials, localhost, and raw IP literals. */
 export function isAllowedSampleUrl(raw: string): boolean {
@@ -397,7 +397,7 @@ export class SampleManager {
       while (residentBytes + neededBytes > MAX_RESIDENT_BYTES && resident.size > 0) {
         let oldest: ResidentEntry | undefined;
         for (const entry of resident.values()) {
-          if (oldest === undefined || entry.lastUsed < oldest.lastUsed) oldest = entry;
+          if (oldest === undefined || entry.t < oldest.t) oldest = entry;
         }
         if (oldest === undefined) break;
         dropResident(oldest.key, oldest);
@@ -412,7 +412,7 @@ export class SampleManager {
       sound: string,
       variant: number,
       bytes: number,
-      items: readonly { sampleRate: number; channels: number; pcm: Float32Array }[],
+      items: readonly { sr: number; ch: number; pcm: Float32Array }[],
       myEpoch: number,
     ): Promise<number[] | null> => {
       const previous = resident.get(key);
@@ -437,15 +437,14 @@ export class SampleManager {
         const it = items[i];
         const ok =
           myEpoch === epoch &&
-          (await cb.installToWorklet(ids[i], it.sampleRate, it.channels, it.pcm, CHUNK_FLOATS)) !==
-            false;
+          (await cb.installToWorklet(ids[i], it.sr, it.ch, it.pcm, CHUNK_FLOATS)) !== false;
         if (myEpoch !== epoch || !ok) {
           releaseSlotIds(ids);
           if (myEpoch !== epoch) return null;
           throw new Error("commit failed");
         }
       }
-      resident.set(key, { key, sound, variant, ids, bytes, lastUsed: ++tick });
+      resident.set(key, { key, sound, variant, ids, bytes, t: ++tick });
       residentBytes += bytes;
       states.set(key, "ready");
       return ids;
@@ -462,7 +461,7 @@ export class SampleManager {
       const current = states.get(key);
       if (current === "loading" || current === "ready") {
         const existing = resident.get(key);
-        if (existing) existing.lastUsed = ++tick;
+        if (existing) existing.t = ++tick;
         return null;
       }
       if (!isAllowedSampleUrl(url)) {
@@ -477,9 +476,9 @@ export class SampleManager {
 
     const decodeOne = async (raw: ArrayBuffer) => {
       const buf = await cb.decode(raw);
-      const { pcm, channels } = extractInterleaved(buf);
+      const { pcm, channels: ch } = extractInterleaved(buf);
       if (pcm.byteLength > MAX_SINGLE_BYTES) throw new Error("size limit");
-      return { pcm, channels, sampleRate: buf.sampleRate, durationSecs: buf.duration };
+      return { pcm, ch, sr: buf.sampleRate, ds: buf.duration };
     };
 
     const wrap = (v: number, n: number): number => ((v % n) + n) % n;
@@ -519,7 +518,7 @@ export class SampleManager {
       myEpoch = epoch,
     ): Promise<void> => {
       const key = `${sound}:${variant}`;
-      const { pcm, channels, sampleRate, durationSecs } = await decodeOne(raw);
+      const { pcm, ch, sr, ds } = await decodeOne(raw);
       if (myEpoch !== epoch) return;
       const bytes = pcm.byteLength;
 
@@ -538,30 +537,15 @@ export class SampleManager {
         peaks[b] = Math.min(255, Math.round(maxAbs * 255));
       }
 
-      const ids = await stageAndCommit(
-        key,
-        sound,
-        variant,
-        bytes,
-        [{ sampleRate, channels, pcm }],
-        myEpoch,
-      );
+      const ids = await stageAndCommit(key, sound, variant, bytes, [{ sr, ch, pcm }], myEpoch);
       if (ids === null) return;
-      const meta: ReadySampleMeta = {
-        sound,
-        variant,
-        id: ids[0],
-        durationSecs,
-        sampleRate,
-        channels,
-        bytes,
-      };
+      const meta: ReadySampleMeta = { sound, variant, id: ids[0], ds, sr, ch, bytes };
       readyMeta.set(key, meta);
       cb.notifyWorkersReady(meta);
       cb.onStatus(sound, variant, "ready");
       if (waveforms.size >= 64) waveforms.delete(waveforms.keys().next().value as string);
-      waveforms.set(key, [peaks, durationSecs]);
-      cb.onWaveform?.(sound, variant, peaks, durationSecs);
+      waveforms.set(key, [peaks, ds]);
+      cb.onWaveform?.(sound, variant, peaks, ds);
     };
 
     type StagedZone = OfflineFontPcm["zones"][number];
@@ -580,7 +564,7 @@ export class SampleManager {
           const loopEndRaw = num(z.loopEnd);
           const rawStr = z.file ?? z.sample;
           if (typeof rawStr !== "string" || !rawStr) return null;
-          let d: { pcm: Float32Array; channels: number; sampleRate: number; durationSecs: number };
+          let d: { pcm: Float32Array; ch: number; sr: number; ds: number };
           try {
             const b = decodeBase64Bytes(rawStr);
             if (typeof z.file === "string") {
@@ -599,19 +583,19 @@ export class SampleManager {
                 const i0 = p < last ? p | 0 : last;
                 pcm[f] = (i16[i0] + (i16[i0 < last ? i0 + 1 : last] - i16[i0]) * (p - i0)) / 32_768;
               }
-              d = { pcm, channels: 1, sampleRate: toRate, durationSecs: srcN / zoneRate };
+              d = { pcm, ch: 1, sr: toRate, ds: srcN / zoneRate };
             }
           } catch {
             return null;
           }
-          const hasLoop = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
+          const hl = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
           return {
-            keyLo: z.keyRangeLow,
-            keyHi: z.keyRangeHigh,
-            baseDetune: z.originalPitch - 100 * num(z.coarseTune) - num(z.fineTune),
-            loopStart: hasLoop ? loopStartRaw / zoneRate : 0,
-            loopEnd: hasLoop ? loopEndRaw / zoneRate : 0,
-            hasLoop,
+            lo: z.keyRangeLow,
+            hi: z.keyRangeHigh,
+            bd: z.originalPitch - 100 * num(z.coarseTune) - num(z.fineTune),
+            ls: hl ? loopStartRaw / zoneRate : 0,
+            le: hl ? loopEndRaw / zoneRate : 0,
+            hl,
             ...d,
           };
         }),
@@ -639,9 +623,10 @@ export class SampleManager {
           if (totalBytes > MAX_RESIDENT_BYTES) throw new Error("size limit");
           const ids = await stageAndCommit(key, sound, variant, totalBytes, staged, myEpoch);
           if (ids === null) return;
-          const zones: FontZoneMeta[] = staged.map(
-            ({ sampleRate: _s, channels: _c, pcm: _p, ...meta }, i) => ({ id: ids[i], ...meta }),
-          );
+          const zones: FontZoneMeta[] = staged.map(({ sr: _s, ch: _c, pcm: _p, ...meta }, i) => ({
+            id: ids[i],
+            ...meta,
+          }));
           const meta: ReadyFontMeta = { sound, variant, zones };
           readyFonts.set(key, meta);
           cb.notifyWorkersFontReady(meta);

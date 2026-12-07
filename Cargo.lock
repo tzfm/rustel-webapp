@@ -679,6 +679,7 @@ dependencies = [
 name = "rustel-web-transpiler"
 version = "0.0.0"
 dependencies = [
+ "rustel-mini",
  "rustel-transpiler",
 ]
 

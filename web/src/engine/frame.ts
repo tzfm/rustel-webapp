@@ -2,7 +2,7 @@
 // active/standby Workers, SampleManager, lazy Tune.js scale loader, and
 // sandboxed offline WAV export.
 
-import type { FromFrame, Telemetry, ToFrame } from "../protocol.ts";
+import type { FromFrame, RawLintDiag, Telemetry, ToFrame } from "../protocol.ts";
 import {
   AUDITION_GAIN_HI,
   AUDITION_GAIN_LO,
@@ -70,7 +70,7 @@ import {
   wordsValue,
 } from "./bridge.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
-import { SampleManager } from "./samples.ts";
+import { decoder, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
@@ -119,6 +119,31 @@ function getMod(name: string): Promise<WebAssembly.Module> {
 
 for (const name of WASMS) void getMod(name).catch(noop);
 
+type LintWasm = {
+  memory: WebAssembly.Memory;
+  tp_scratch: (n: number) => number;
+  tp_lint: (n: number, lang: number) => number;
+  tp_result: () => number;
+};
+let lintWasm: LintWasm | undefined;
+const enc = new TextEncoder();
+
+async function runLint(text: string, lang: number): Promise<RawLintDiag[]> {
+  try {
+    lintWasm ??= new WebAssembly.Instance(await getMod(WASMS[2]), {})
+      .exports as unknown as LintWasm;
+    const w = lintWasm;
+    const b = enc.encode(text);
+    const u8 = (p: number, n: number) => new Uint8Array(w.memory.buffer, p, n);
+    u8(w.tp_scratch(b.length), b.length).set(b);
+    const n = w.tp_lint(b.length, lang);
+    return n < 0 ? [] : (JSON.parse(decoder.decode(u8(w.tp_result(), n))) as RawLintDiag[]);
+  } catch {
+    lintWasm = undefined;
+    return [];
+  }
+}
+
 function send(message: FromFrame, transfer?: Transferable[]): void {
   if (parent === window) return;
   if (transfer) parent.postMessage(message, APP_ORIGIN, transfer);
@@ -164,7 +189,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   let pairRef: Opened | undefined;
   let commitWaiter: ((ok: boolean) => void) | undefined;
 
-  const bcast = (msg: ToWorker) => pairRef?.broadcast(msg);
+  const bcast = (msg: ToWorker) => pairRef?.bc(msg);
   const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
 
   let installChain: Promise<unknown> = Promise.resolve();
@@ -174,14 +199,14 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     installToWorklet(id, sampleRate, channels, pcm, chunkSize) {
       const job = async (): Promise<boolean> => {
         if (!nodeRef || context !== startedCtx) return false;
-        postW({ type: "sb", id, sampleRate, channels, totalSamples: pcm.length });
+        postW({ type: "sb", id, sr: sampleRate, ch: channels, n: pcm.length });
         const direct =
           pcm.length <= chunkSize && !pcm.byteOffset && pcm.byteLength === pcm.buffer.byteLength;
         for (let o = 0; o < pcm.length; o += chunkSize) {
           if (o > 0) await new Promise((r) => setTimeout(r, 4));
           if (context !== startedCtx) return false;
           const chunk = direct ? pcm : pcm.slice(o, o + chunkSize);
-          nodeRef.port.postMessage({ type: "sc", id, offset: o, data: chunk }, [chunk.buffer]);
+          nodeRef.port.postMessage({ type: "sc", id, o, d: chunk }, [chunk.buffer]);
         }
         return new Promise<boolean>((resolve) => {
           commitWaiter?.(false);
@@ -205,9 +230,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       postW({ type: "sa" });
       bcast({ type: "cs" });
     },
-    notifyWorkersVariantsBatch: (entries) => bcast({ type: "vb", entries }),
-    notifyWorkersReady: (meta) => bcast({ type: "sr", meta }),
-    notifyWorkersFontReady: (meta) => bcast({ type: "fr", meta }),
+    notifyWorkersVariantsBatch: (e) => bcast({ type: "vb", e }),
+    notifyWorkersReady: (m) => bcast({ type: "sr", m }),
+    notifyWorkersFontReady: (m) => bcast({ type: "fr", m }),
     notifyWorkersState: (sound, variant, state) => bcast({ type: "ss", sound, variant, state }),
     onStatus: (sound, variant, state, detail) =>
       send({ type: "sampleStatus", sound, variant, state, detail }),
@@ -217,17 +242,17 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
 
   const [pair, dspModule] = await Promise.all([
     openPair({
-      engine,
-      transpiler,
-      sampleRate: context.sampleRate,
+      e: engine,
+      t: transpiler,
+      sr: context.sampleRate,
       first,
       send,
-      onSampleSpecs: (specs) => void samples.registerSpecs(specs),
-      onSampleRequests: samples.requestBatch,
-      onSliderBindings(bindings) {
+      onSs: (specs) => void samples.registerSpecs(specs),
+      onSr: samples.requestBatch,
+      onSb(bindings) {
         sSliders = bindings;
       },
-      onWorkerStarted(postToOne) {
+      onWs(postToOne) {
         const scales = getLoadedScalesJson();
         if (scales !== null) postToOne({ type: "is", json: scales });
         samples.syncWorker();
@@ -244,8 +269,8 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     return;
   }
 
-  const { buffer, bridge, mixerState, recordBytes, canonical } = pair;
-  const options: WorkletOptions = { module: dspModule, buffer, recordBytes };
+  const { buffer, bridge, mx, rb, cn } = pair;
+  const options: WorkletOptions = { module: dspModule, buffer, rb };
   const node = new AudioWorkletNode(context, "renderer", {
     numberOfInputs: 0,
     numberOfOutputs: 1,
@@ -268,7 +293,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     }
   });
   node.port.start();
-  if (!(await askWorklet(node, { type: "c", bytes: canonical }, "c")).ok) {
+  if (!(await askWorklet(node, { type: "c", bytes: cn }, "c")).ok) {
     throw new Error("Event layout mismatch.");
   }
   if (context !== startedCtx) {
@@ -282,7 +307,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   sBridge = bridge;
   sSamples = samples;
   sSliders = {};
-  sMixer = mixerState;
+  sMixer = mx;
   sAudioTap = sStereoTap = false;
   ready = true;
   startPump(context);
@@ -443,7 +468,7 @@ async function ensureScalesInstalled(): Promise<void> {
   if (getLoadedScalesJson() !== null) return;
   try {
     const json = await loadScalesJson();
-    sPair.broadcast({ type: "is", json });
+    sPair.bc({ type: "is", json });
   } catch (error) {
     send({ type: "scalesStatus", loaded: false, error: errText(error) });
   }
@@ -486,7 +511,7 @@ async function runOfflineExport(
         const data = event.data;
         if (data.type === "on") {
           void getSampleMgr(sr)
-            .offline(data.items, data.specs)
+            .offline(data.items, data.ss)
             .catch(() => ({ samples: [], fonts: [], variants: [] }))
             .then((res) => {
               if (done) return;
@@ -503,7 +528,7 @@ async function runOfflineExport(
       worker.onerror = (event) => finish(new Error(event.message || "Offline worker failed."));
       const variants = sSamples?.variants();
       const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
-      if (variants?.length) replays.push({ type: "vb", entries: variants });
+      if (variants?.length) replays.push({ type: "vb", e: variants });
       const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
       if (!ready) {
         mx.fill(floatBits(1), 0, MAX_ORBITS + 1);
@@ -513,15 +538,15 @@ async function runOfflineExport(
       worker.postMessage({
         type: "ow",
         id,
-        engine: engineModule,
-        dsp: dspModule,
-        transpiler: transpilerModule,
+        e: engineModule,
+        d: dspModule,
+        t: transpilerModule,
         text,
-        seconds,
-        sampleRate: sr,
-        scalesJson,
-        mixer: mx,
-        replays,
+        sec: seconds,
+        sr,
+        sj: scalesJson,
+        mx,
+        rp: replays,
       } satisfies ToWorker);
     });
     if (result.type === "wavReady") {
@@ -540,10 +565,10 @@ function fastHandle(message: ToFrame): boolean {
     case "audition":
       wakePump?.();
       sSamples?.emitCachedWaveform(message.sound, message.variant ?? 0);
-      sPair.postActive(message);
+      sPair.pa(message);
       return true;
     case "auditionStop":
-      sPair.postActive(message);
+      sPair.pa(message);
       return true;
     case "auditionGain":
       liveControlPush(sBridge, AUDITION_GAIN_LO, AUDITION_GAIN_HI, message.gain);
@@ -558,7 +583,7 @@ function fastHandle(message: ToFrame): boolean {
       sReplays.set(message.sliderId, msg);
       const binding = sSliders[message.sliderId];
       if (binding !== undefined) liveControlPush(sBridge, binding[0], binding[1], value);
-      sPair.broadcast(msg);
+      sPair.bc(msg);
       doneMsg(message.id);
       return true;
     }
@@ -577,24 +602,30 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
     if (ready && startedCtx?.state === "running" && fastHandle(message)) {
       return;
     }
-    if (message.type === "exportWav") {
-      await runOfflineExport(message.id, message.text, message.seconds, message.limiter !== false);
-      return;
-    }
-    if (message.type === "getSampleCatalog") {
-      send({ type: "sampleCatalog", id: message.id, items: await getSampleMgr().getCatalog() });
-      return;
-    }
-    if (message.type === "clearSamples") {
-      sSamples?.clearAll();
-      doneMsg(message.id);
-      return;
-    }
-    if (message.type === "resetAudio") {
-      resetAudio();
-      staleAudio = true;
-      emitAudio("interrupted");
-      return;
+    switch (message.type) {
+      case "lint":
+        send({ type: "linted", id: message.id, diags: await runLint(message.text, message.lang) });
+        return;
+      case "exportWav":
+        await runOfflineExport(
+          message.id,
+          message.text,
+          message.seconds,
+          message.limiter !== false,
+        );
+        return;
+      case "getSampleCatalog":
+        send({ type: "sampleCatalog", id: message.id, items: await getSampleMgr().getCatalog() });
+        return;
+      case "clearSamples":
+        sSamples?.clearAll();
+        doneMsg(message.id);
+        return;
+      case "resetAudio":
+        resetAudio();
+        staleAudio = true;
+        emitAudio("interrupted");
+        return;
     }
     const { context, ready: readyP } = start();
     const needsWake =
@@ -653,11 +684,11 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       case "lane":
         if (message.action === "clear") lReplays.clear();
         else lReplays.set(`${message.action}:${message.lane ?? ""}`, message);
-        sPair.broadcast(message);
+        sPair.bc(message);
         break;
       case "midiCc":
       case "cps":
-        sPair.broadcast(message);
+        sPair.bc(message);
         return;
       case "rec":
         sNode.port.postMessage(message);

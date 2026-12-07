@@ -61,20 +61,14 @@ type WorkerPhase = "uninit" | "standby" | "active" | "dead";
 export type SliderBindings = Record<string, [number, number]>;
 
 export type ToWorker =
-  | {
-      type: "init";
-      engine: WebAssembly.Module;
-      transpiler: WebAssembly.Module;
-      sampleRate: number;
-      standby: boolean;
-    }
-  | { type: "at"; buffer: SharedArrayBuffer; standby: boolean; owner: number }
-  | { type: "hd"; id: number; text: string; transpiled?: Transpiled }
-  | { type: "pr"; id: number; silent: boolean }
+  | { type: "init"; e: WebAssembly.Module; t: WebAssembly.Module; sr: number; sb: boolean }
+  | { type: "at"; b: SharedArrayBuffer; sb: boolean; o: number }
+  | { type: "hd"; id: number; text: string; tp?: Transpiled }
+  | { type: "pr"; id: number; s: boolean }
   | { type: "is"; json: string }
-  | { type: "vb"; entries: [string, number][] }
-  | { type: "sr"; meta: ReadySampleMeta }
-  | { type: "fr"; meta: ReadyFontMeta }
+  | { type: "vb"; e: [string, number][] }
+  | { type: "sr"; m: ReadySampleMeta }
+  | { type: "fr"; m: ReadyFontMeta }
   | { type: "ss"; sound: string; variant: number; state: "absent" | "loading" | "failed" }
   | { type: "cs" }
   | { type: "sl"; sliderId: string; value: number }
@@ -100,15 +94,15 @@ export type ToWorker =
   | {
       type: "ow";
       id: number;
-      engine: WebAssembly.Module;
-      dsp: WebAssembly.Module;
-      transpiler: WebAssembly.Module;
+      e: WebAssembly.Module;
+      d: WebAssembly.Module;
+      t: WebAssembly.Module;
       text: string;
-      seconds: number;
-      sampleRate: number;
-      scalesJson?: string | null;
-      mixer?: Int32Array;
-      replays?: ToWorker[];
+      sec: number;
+      sr: number;
+      sj?: string | null;
+      mx?: Int32Array;
+      rp?: ToWorker[];
     }
   | {
       type: "or";
@@ -119,7 +113,7 @@ export type ToWorker =
   | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
 
 export type FromWorker =
-  | { type: "ly"; recordBytes: number; canonical: Uint8Array }
+  | { type: "ly"; rb: number; cn: Uint8Array }
   | { type: "ry" }
   | { type: "hl"; id: number; error?: string }
   | { type: "pd"; id: number; playing: boolean }
@@ -130,14 +124,14 @@ export type FromWorker =
       widgets?: WidgetInfo[];
       miniLocations?: [number, number][];
       cps?: number;
-      sampleSpecs?: SampleSpec[];
-      sliderBindings?: SliderBindings;
-      transpiled?: Transpiled;
+      ss?: SampleSpec[];
+      sb?: SliderBindings;
+      tp?: Transpiled;
     }
   | { type: "traces"; events: TraceEvent[] }
   | { type: "generation"; generation: number; frame: number }
   | { type: "sq"; items: [string, number][] }
-  | { type: "on"; specs: SampleSpec[]; items: [string, number][] }
+  | { type: "on"; ss: SampleSpec[]; items: [string, number][] }
   | { type: "si"; count: number }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
@@ -330,11 +324,11 @@ const ensureTranspiler = (): Transpiler =>
 
 async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void> {
   await secured;
-  transpilerModule = message.transpiler;
-  scoreHost = await openScoreHost(message.engine, ensureTranspiler);
+  transpilerModule = message.t;
+  scoreHost = await openScoreHost(message.e, ensureTranspiler);
   silence = scoreHost.surface.scope.silence as PatternObject;
   engine = scoreHost.binding.exports as unknown as EngineExports;
-  const address = engine.engine_init(message.sampleRate);
+  const address = engine.engine_init(message.sr);
   if (address === 0) {
     throw new Error("the engine refused the sample rate");
   }
@@ -352,9 +346,9 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
     frame: () => audioFrame(bridge),
   });
   // Active Worker instantiates transpiler immediately; standby instantiates lazily on promotion.
-  if (!message.standby) ensureTranspiler();
-  const canonical = bytesAt(engine.engine_canonical_event(), recBytes).slice();
-  send({ type: "ly", recordBytes: recBytes, canonical });
+  if (!message.sb) ensureTranspiler();
+  const cn = bytesAt(engine.engine_canonical_event(), recBytes).slice();
+  send({ type: "ly", rb: recBytes, cn });
 }
 
 function generation(): number {
@@ -490,9 +484,9 @@ async function evaluate(message: Extract<ToWorker, { type: "play" | "set" }>): P
     widgets: outcome.widgets,
     miniLocations: outcome.miniLocations,
     cps: outcome.cps,
-    sampleSpecs: outcome.sampleSpecs,
-    sliderBindings: readSliderBindings(),
-    transpiled: outcome.transpiled,
+    ss: outcome.sampleSpecs,
+    sb: readSliderBindings(),
+    tp: outcome.transpiled,
   });
 }
 
@@ -502,13 +496,13 @@ async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
     send({ type: "hl", id: message.id, error: reason ?? NO_POLICY });
     return;
   }
-  const outcome = await evaluator(message.text, message.transpiled);
+  const outcome = await evaluator(message.text, message.tp);
   send({ type: "hl", id: message.id, error: outcome.ok ? undefined : outcome.error });
 }
 
 function promote(message: Extract<ToWorker, { type: "pr" }>): void {
   const frame = audioFrame(bridge);
-  if (message.silent) engine.engine_set_score(silence.handle, frame);
+  if (message.s) engine.engine_set_score(silence.handle, frame);
   const words = new Int32Array(POSITION_WORDS);
   let whole = false;
   for (let tries = 0; tries < READ_TRIES && !whole; tries += 1) {
@@ -534,17 +528,17 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     fail(message.id, reason);
     return;
   }
-  const sr = Math.min(96000, Math.max(8000, message.sampleRate | 0 || 48000));
-  const duration = Math.min(120, Math.max(0.5, +message.seconds || 8));
-  const tp = createTranspiler(message.transpiler);
-  const host = await openScoreHost(message.engine, () => tp);
+  const sr = Math.min(96000, Math.max(8000, message.sr | 0 || 48000));
+  const duration = Math.min(120, Math.max(0.5, +message.sec || 8));
+  const tp = createTranspiler(message.t);
+  const host = await openScoreHost(message.e, () => tp);
   engine = host.binding.exports as unknown as EngineExports;
   const engAddr = engine.engine_init(sr);
   if (engAddr === 0) throw new Error("engine init failed");
   // Skip JSON trace encoding and use tight synchronous lookahead during offline WAV export.
   engine.engine_set_traces(0);
   engine.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
-  if (message.scalesJson) engine.engine_install_scales(writeScratchStr(message.scalesJson));
+  if (message.sj) engine.engine_install_scales(writeScratchStr(message.sj));
   const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
   const engRecords = ef[4];
   const recordBytes = ef[5];
@@ -563,9 +557,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     fail(message.id, outcome.error, outcome.position);
     return;
   }
-  if (message.replays) for (const m of message.replays) await handle(m);
+  if (message.rp) for (const m of message.rp) await handle(m);
 
-  const dsp = new Wasm.Instance(message.dsp, {}).exports as unknown as OfflineDspExports;
+  const dsp = new Wasm.Instance(message.d, {}).exports as unknown as OfflineDspExports;
   const dspAddr = dsp.dsp_init(sr, 128);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
@@ -584,23 +578,23 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     new Float32Array(dsp.memory.buffer, ptr, pcm.length).set(pcm);
     return dsp.dsp_sample_commit(id) >= 0 ? id : 0;
   };
-  const fetchAndApply = async (specs: SampleSpec[], items: [string, number][]) => {
+  const fetchAndApply = async (ss: SampleSpec[], items: [string, number][]) => {
     const reply = await new Promise<Extract<ToWorker, { type: "or" }>>((resolve) => {
       offlineWaiter = resolve;
-      send({ type: "on", specs, items });
+      send({ type: "on", ss, items });
     });
     if (reply.variants.length > 0) {
-      await handle({ type: "vb", entries: reply.variants });
+      await handle({ type: "vb", e: reply.variants });
     }
     for (const s of reply.samples) {
-      const id = installPcm(s.sampleRate, s.channels, s.pcm);
-      if (id > 0) await handle({ type: "sr", meta: { ...s, id, bytes: 0 } });
+      const id = installPcm(s.sr, s.ch, s.pcm);
+      if (id > 0) await handle({ type: "sr", m: { ...s, id, bytes: 0 } });
     }
     for (const f of reply.fonts) {
       const zones = f.zones
-        .map((z) => ({ ...z, id: installPcm(z.sampleRate, z.channels, z.pcm) }))
+        .map((z) => ({ ...z, id: installPcm(z.sr, z.ch, z.pcm) }))
         .filter((z) => z.id > 0);
-      if (zones.length > 0) await handle({ type: "fr", meta: { ...f, zones } });
+      if (zones.length > 0) await handle({ type: "fr", m: { ...f, zones } });
     }
     return reply;
   };
@@ -618,8 +612,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     if (!needed.length || !(await fetchAndApply([], needed)).variants.length) break;
   }
 
-  if (message.mixer !== undefined) {
-    const mx = message.mixer;
+  if (message.mx !== undefined) {
+    const mx = message.mx;
     new Int32Array(dsp.memory.buffer, dspMasterGain, 1)[0] = mx[MX_MASTER];
     new Int32Array(dsp.memory.buffer, dspOrbitGains, MAX_ORBITS).set(
       mx.subarray(MX_ORBITS, MX_ORBITS + MAX_ORBITS),
@@ -736,10 +730,10 @@ async function handle(message: ToWorker): Promise<void> {
       await init(message);
       break;
     case "at":
-      bridge = openBridge(message.buffer, recBytes);
-      owner = message.owner;
-      phase = message.standby ? "standby" : "active";
-      if (!message.standby) {
+      bridge = openBridge(message.b, recBytes);
+      owner = message.o;
+      phase = message.sb ? "standby" : "active";
+      if (!message.sb) {
         turn();
         startTurns();
       }
@@ -764,40 +758,21 @@ async function handle(message: ToWorker): Promise<void> {
       break;
     }
     case "vb":
-      for (const [name, count] of message.entries) {
+      for (const [name, count] of message.e) {
         engine.engine_set_sample_variants(writeScratchStr(name), count);
       }
       break;
     case "sr": {
-      const m = message.meta;
-      engine.engine_register_sample(
-        writeScratchStr(m.sound),
-        m.variant,
-        m.id,
-        m.durationSecs,
-        0,
-        0,
-        0,
-        0,
-        0,
-      );
+      const m = message.m;
+      engine.engine_register_sample(writeScratchStr(m.sound), m.variant, m.id, m.ds, 0, 0, 0, 0, 0);
       retryAudition(m.sound);
       break;
     }
     case "fr": {
-      const f = message.meta;
+      const f = message.m;
       engine.engine_begin_font();
       for (const z of f.zones) {
-        engine.engine_push_font_zone(
-          z.id,
-          z.keyLo,
-          z.keyHi,
-          z.baseDetune,
-          z.durationSecs,
-          z.loopStart,
-          z.loopEnd,
-          z.hasLoop ? 1 : 0,
-        );
+        engine.engine_push_font_zone(z.id, z.lo, z.hi, z.bd, z.ds, z.ls, z.le, z.hl ? 1 : 0);
       }
       engine.engine_commit_font(writeScratchStr(f.sound), f.variant);
       retryAudition(f.sound);

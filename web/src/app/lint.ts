@@ -8,6 +8,7 @@
 // - Unknown scale & chord names with closest-name suggestions
 // - Invalid slider(val, min, max, step) bounds/step & out-of-range orbit() literals
 
+import type { RawLintDiag } from "../protocol.ts";
 import type { OverlayMetrics } from "./editor.ts";
 
 export type DiagnosticSeverity = "error" | "warning";
@@ -779,6 +780,43 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
   return diags.slice(0, 64);
 }
 
+function utf8ByteToUtf16(text: string, byteOffset: number): number {
+  let bytes = 0;
+  let at = 0;
+  while (at < text.length && bytes < byteOffset) {
+    const code = text.codePointAt(at) as number;
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    at += code > 0xffff ? 2 : 1;
+  }
+  return at;
+}
+
+/** Converts UTF-8 byte diagnostics from `transpiler.wasm` `tp_lint` into editor UTF-16 diagnostics. */
+export function convertRawLintDiags(text: string, raw: readonly RawLintDiag[]): LintDiagnostic[] {
+  if (raw.length === 0) return [];
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return raw.map((r) => {
+    const from = Math.min(text.length, utf8ByteToUtf16(text, Math.max(0, r.o)));
+    const to =
+      r.e !== undefined
+        ? Math.max(from, Math.min(text.length, utf8ByteToUtf16(text, Math.max(0, r.e))))
+        : Math.min(text.length, from + 1);
+    const lc = offsetToLineCol(starts, from);
+    return {
+      severity: "error",
+      message: r.m,
+      line: lc.line,
+      column: lc.col,
+      from,
+      to,
+      source: "lint",
+    };
+  });
+}
+
 let cachedSquiggleTheme = "";
 let cachedErrColor = "#ff6b6b";
 let cachedWarnColor = "#f2cc60";
@@ -813,47 +851,53 @@ export function paintDiagnosticSquiggles(
     for (let i = 0; i < diagnostics.length; i += 1) {
       const d = diagnostics[i];
       if ((d.severity === "error") !== wantErr) continue;
-      const ln = Math.max(0, Math.min(lineCount - 1, d.line - 1));
-      const lineStart = m.lineStart(ln);
-      const lineText = m.lineText(ln);
-      const c0 = Math.max(0, Math.min(lineText.length, d.from - lineStart));
-      const rawC1 = d.to > d.from ? d.to - lineStart : c0 + 1;
-      const c1 = Math.max(c0 + 1, Math.min(lineText.length + 1, rawC1));
-      const c1Clamped = Math.min(lineText.length, c1);
+      const firstLn = Math.max(0, Math.min(lineCount - 1, d.line - 1));
+      for (let ln = firstLn; ln < lineCount; ln += 1) {
+        const lineStart = m.lineStart(ln);
+        if (ln > firstLn && lineStart >= d.to) break;
+        const lineText = m.lineText(ln);
+        if (ln > firstLn && lineText.trim().length === 0) continue;
+        const lineEnd = lineStart + lineText.length;
+        const c0 = ln === firstLn ? Math.max(0, Math.min(lineText.length, d.from - lineStart)) : 0;
+        const rawC1 = d.to > d.from ? Math.min(lineEnd, d.to) - lineStart : c0 + 1;
+        const c1 = Math.max(c0 + 1, Math.min(lineText.length + 1, rawC1));
+        const c1Clamped = Math.min(lineText.length, c1);
 
-      const drawWave = (x0: number, x1: number, yBase: number) => {
-        if (yBase < -4 || yBase > height + 4 || x1 < gutterW || x0 > width) return;
-        if (!started) {
-          ctx.strokeStyle = wantErr ? errCol : warnCol;
-          ctx.beginPath();
-          started = true;
-        }
-        const startX = Math.max(gutterW, x0);
-        const endX = Math.min(width, x1);
-        let x = startX;
-        let up = true;
-        ctx.moveTo(x, yBase);
-        while (x < endX) {
-          x = Math.min(endX, x + step);
-          ctx.lineTo(x, up ? yBase - 2 : yBase + 1.5);
-          up = !up;
-        }
-      };
+        const drawWave = (x0: number, x1: number, yBase: number) => {
+          if (yBase < -4 || yBase > height + 4 || x1 < gutterW || x0 > width) return;
+          if (!started) {
+            ctx.strokeStyle = wantErr ? errCol : warnCol;
+            ctx.beginPath();
+            started = true;
+          }
+          const startX = Math.max(gutterW, x0);
+          const endX = Math.min(width, x1);
+          let x = startX;
+          let up = true;
+          ctx.moveTo(x, yBase);
+          while (x < endX) {
+            x = Math.min(endX, x + step);
+            ctx.lineTo(x, up ? yBase - 2 : yBase + 1.5);
+            up = !up;
+          }
+        };
 
-      if (m.spanRects !== undefined && c1Clamped > c0) {
-        const rs = m.spanRects(ln, c0, c1Clamped);
-        for (let k = 0; k < rs.length; k += 4) {
-          const rx = rs[k];
-          const rw = Math.max(charW, rs[k + 2]);
-          drawWave(rx, rx + rw, rs[k + 1] + rs[k + 3] - 2.5);
+        if (m.spanRects !== undefined && c1Clamped > c0) {
+          const rs = m.spanRects(ln, c0, c1Clamped);
+          for (let k = 0; k < rs.length; k += 4) {
+            const rx = rs[k];
+            const rw = Math.max(charW, rs[k + 2]);
+            drawWave(rx, rx + rw, rs[k + 1] + rs[k + 3] - 2.5);
+          }
+        } else {
+          const yBase = (m.lineY ? m.lineY(ln) : oy + padY + ln * lineH) + lineH - 2.5;
+          const x0 = m.colX ? m.colX(ln, c0, true) : ox + padX + m.visualCol(ln, c0) * charW;
+          const x1Raw = m.colX
+            ? m.colX(ln, c1Clamped, false)
+            : ox + padX + m.visualCol(ln, c1Clamped) * charW;
+          drawWave(x0, Math.max(x0 + charW, x1Raw), yBase);
         }
-      } else {
-        const yBase = (m.lineY ? m.lineY(ln) : oy + padY + ln * lineH) + lineH - 2.5;
-        const x0 = m.colX ? m.colX(ln, c0, true) : ox + padX + m.visualCol(ln, c0) * charW;
-        const x1Raw = m.colX
-          ? m.colX(ln, c1Clamped, false)
-          : ox + padX + m.visualCol(ln, c1Clamped) * charW;
-        drawWave(x0, Math.max(x0 + charW, x1Raw), yBase);
+        if (d.to <= lineEnd) break;
       }
     }
     if (started) ctx.stroke();

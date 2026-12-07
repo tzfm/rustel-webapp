@@ -11,6 +11,7 @@ import {
   stripTempoLines,
   tokenizeExampleCode,
 } from "../../src/app/example-helpers.ts";
+import { convertRawLintDiags, paintDiagnosticSquiggles } from "../../src/app/lint.ts";
 import { wrapScoreLanguage } from "../../src/app/share.ts";
 
 describe("Rustel Studio example preview & non-destructive insert helpers", () => {
@@ -165,5 +166,57 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     assert.equal(wrapScoreLanguage("s [bd sd]", "mondo"), "mondo`\ns [bd sd]\n`");
     assert.equal(wrapScoreLanguage("bd*4, [~ cp]*2", "mini"), "s(`\nbd*4, [~ cp]*2\n`)");
     assert.equal(wrapScoreLanguage(`a \`b\` \${c}`, "mondo"), "mondo`\na \\`b\\` \\$" + "{c}\n`");
+  });
+
+  it("converts Wasm lint UTF-8 byte ranges to UTF-16 diagnostics and paints multi-line squiggles", () => {
+    const src = 'setcps(0.5)\n$: note("c3 é").s("sawtooth")';
+    const utf8Len = new TextEncoder().encode(src).length;
+    const diags = convertRawLintDiags(src, [
+      { m: "tidal: unexpected character ':'", o: 0, e: utf8Len },
+    ]);
+    assert.equal(diags.length, 1);
+    assert.equal(diags[0].line, 1);
+    assert.equal(diags[0].column, 1);
+    assert.equal(diags[0].from, 0);
+    assert.equal(diags[0].to, src.length);
+
+    // Multi-line diagnostic should stroke wavy underlines on BOTH lines
+    const moveYs: number[] = [];
+    const lines = src.split("\n");
+    const starts = [0, lines[0].length + 1];
+    const ctx = {
+      save() {},
+      restore() {},
+      beginPath() {},
+      stroke() {},
+      moveTo(_x: number, y: number) {
+        moveYs.push(y);
+      },
+      lineTo() {},
+      lineWidth: 1,
+      strokeStyle: "",
+    } as unknown as CanvasRenderingContext2D;
+    paintDiagnosticSquiggles(
+      {
+        ctx,
+        width: 400,
+        height: 200,
+        gutterW: 20,
+        ox: 0,
+        oy: 0,
+        padX: 8,
+        padY: 6,
+        charW: 8,
+        lineH: 20,
+        lineCount: lines.length,
+        lineStart: (ln) => starts[ln],
+        lineText: (ln) => lines[ln],
+        lineForOffset: (off) => (off >= starts[1] ? 1 : 0),
+        visualCol: (_ln, col) => col,
+      },
+      diags,
+    );
+    assert.equal(moveYs.length, 2, "expected wavy underline on both lines of multi-line error");
+    assert.ok(moveYs[1] > moveYs[0], "second line underline is below first line");
   });
 });

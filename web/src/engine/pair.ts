@@ -26,44 +26,44 @@ const HOLD_MS = 5000;
 export type ToPlaying = Extract<ToFrame, { type: "play" | "set" | "stop" }>;
 
 export interface Parts {
-  engine: WebAssembly.Module;
-  transpiler: WebAssembly.Module;
-  sampleRate: number;
+  e: WebAssembly.Module;
+  t: WebAssembly.Module;
+  sr: number;
   first?: Worker;
   send: (message: FromFrame) => void;
-  onSampleSpecs: (specs: SampleSpec[]) => void;
-  onSampleRequests: (items: [string, number][]) => void;
-  onSliderBindings: (bindings: SliderBindings) => void;
-  onWorkerStarted: (postToOne: (msg: ToWorker) => void) => void;
+  onSs: (specs: SampleSpec[]) => void;
+  onSr: (items: [string, number][]) => void;
+  onSb: (bindings: SliderBindings) => void;
+  onWs: (postToOne: (msg: ToWorker) => void) => void;
 }
 
 export interface Opened {
   buffer: SharedArrayBuffer;
   bridge: Bridge;
-  mixerState: Int32Array;
-  recordBytes: number;
-  canonical: Uint8Array;
+  mx: Int32Array;
+  rb: number;
+  cn: Uint8Array;
   post: (message: ToPlaying) => Promise<void>;
   /** Posts directly to the active Worker only (used for low-latency audition). */
-  postActive: (message: ToWorker) => void;
+  pa: (message: ToWorker) => void;
   /** Broadcasts state updates (samples, scales, sliders, lanes, MIDI CC) to active + standby. */
-  broadcast: (message: ToWorker) => void;
+  bc: (message: ToWorker) => void;
   close: () => void;
 }
 
 interface Waiter {
-  resolve: (reply: FromWorker) => void;
-  reject: (error: Error) => void;
+  r: (reply: FromWorker) => void;
+  j: (error: Error) => void;
 }
 
 interface Slot {
-  worker: Worker;
+  w: Worker;
   id: number;
-  gone: boolean;
-  held: string | null;
-  settled: Promise<void>;
-  second: boolean;
-  waiting: Map<string | number, Waiter>;
+  g: boolean;
+  h: string | null;
+  p: Promise<void>;
+  s2: boolean;
+  q: Map<string | number, Waiter>;
 }
 
 // Per-document nonce prevents WebKit's COEP cache bug from blocking cached module workers across reloads.
@@ -101,22 +101,22 @@ export async function openPair(parts: Parts): Promise<Opened> {
     // Distinct query token avoids a WebKit COEP memory-cache error when spawning a second module worker.
     const worker = pre ?? spawnWorker(`s=${++spawnSeq}`);
     const slot: Slot = {
-      worker,
+      w: worker,
       id: ++ids,
-      gone: false,
-      held: null,
-      settled: Promise.resolve(),
-      second,
-      waiting: new Map(),
+      g: false,
+      h: null,
+      p: Promise.resolve(),
+      s2: second,
+      q: new Map(),
     };
     worker.onmessage = (event: MessageEvent<FromWorker>) => received(slot, event.data);
     worker.onerror = (event) => failed(slot, "death", `The engine Worker failed. ${event.message}`);
     const layout = ask(slot, "ly", {
       type: "init",
-      engine: parts.engine,
-      transpiler: parts.transpiler,
-      sampleRate: parts.sampleRate,
-      standby: isStandby,
+      e: parts.e,
+      t: parts.t,
+      sr: parts.sr,
+      sb: isStandby,
     });
     return { slot, layout };
   }
@@ -132,20 +132,20 @@ export async function openPair(parts: Parts): Promise<Opened> {
         limit === undefined
           ? undefined
           : setTimeout(() => {
-              slot.waiting.delete(key);
+              slot.q.delete(key);
               reject(new Error("The standby gave no answer."));
             }, limit);
-      slot.waiting.set(key, {
-        resolve: (reply) => {
+      slot.q.set(key, {
+        r: (reply) => {
           clearTimeout(timer);
           resolve(reply);
         },
-        reject: (error) => {
+        j: (error) => {
           clearTimeout(timer);
           reject(error);
         },
       });
-      slot.worker.postMessage(message);
+      slot.w.postMessage(message);
     });
   }
 
@@ -156,12 +156,12 @@ export async function openPair(parts: Parts): Promise<Opened> {
   };
 
   function answer(slot: Slot, key: string | number, reply: FromWorker): void {
-    slot.waiting.get(key)?.resolve(reply);
-    slot.waiting.delete(key);
+    slot.q.get(key)?.r(reply);
+    slot.q.delete(key);
   }
 
   function received(slot: Slot, data: FromWorker): void {
-    if (slot.gone) return;
+    if (slot.g) return;
     switch (data.type) {
       case "ly":
       case "ry":
@@ -174,9 +174,9 @@ export async function openPair(parts: Parts): Promise<Opened> {
       case "done": {
         const text = inflight.get(data.id);
         clearInflight(data.id);
-        if (data.sampleSpecs?.length) parts.onSampleSpecs(data.sampleSpecs);
-        if (data.sliderBindings) parts.onSliderBindings(data.sliderBindings);
-        if (text !== undefined) remember(text, data.transpiled);
+        if (data.ss?.length) parts.onSs(data.ss);
+        if (data.sb) parts.onSb(data.sb);
+        if (text !== undefined) remember(text, data.tp);
         send({
           type: "done",
           id: data.id,
@@ -192,7 +192,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         if (slot === active) send(data);
         break;
       case "sq":
-        if (slot === active) parts.onSampleRequests(data.items);
+        if (slot === active) parts.onSr(data.items);
         break;
       case "si":
         send({ type: "scalesStatus", loaded: true, count: data.count });
@@ -208,36 +208,36 @@ export async function openPair(parts: Parts): Promise<Opened> {
   }
 
   function end(slot: Slot | undefined, detail: string): void {
-    if (!slot || slot.gone) return;
-    slot.gone = true;
-    slot.worker.terminate();
-    for (const { reject } of slot.waiting.values()) reject(new Error(detail));
-    slot.waiting.clear();
+    if (!slot || slot.g) return;
+    slot.g = true;
+    slot.w.terminate();
+    for (const { j } of slot.q.values()) j(new Error(detail));
+    slot.q.clear();
   }
 
   function failed(slot: Slot, reason: Reason, detail: string): void {
-    if (slot.gone) return;
+    if (slot.g) return;
     end(slot, detail);
     if (!live) return;
     if (slot === active) {
       begin(reason, 0);
     } else if (slot === standby) {
       standby = undefined;
-      if (!slot.second) startStandby(lastGood, lastTranspiled, true);
+      if (!slot.s2) startStandby(lastGood, lastTranspiled, true);
     }
   }
 
-  async function hold(slot: Slot, text: string, transpiled?: Transpiled): Promise<void> {
-    if (slot.gone) return;
-    slot.held = null;
+  async function hold(slot: Slot, text: string, tp?: Transpiled): Promise<void> {
+    if (slot.g) return;
+    slot.h = null;
     try {
       const id = ++ids;
-      const reply = await ask(slot, id, { type: "hd", id, text, transpiled }, HOLD_MS);
+      const reply = await ask(slot, id, { type: "hd", id, text, tp }, HOLD_MS);
       const error = reply.type === "hl" ? reply.error : undefined;
       if (error === undefined) {
-        slot.held = text;
-        slot.second = false;
-      } else if (!slot.second) {
+        slot.h = text;
+        slot.s2 = false;
+      } else if (!slot.s2) {
         failed(slot, "trap", error);
       }
     } catch (error) {
@@ -253,7 +253,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
     if (standby !== undefined && !holdPending) {
       holdPending = true;
       const slot = standby;
-      slot.settled = slot.settled.then(() => {
+      slot.p = slot.p.then(() => {
         holdPending = false;
         if (slot === standby && lastGood !== null) return hold(slot, lastGood, lastTranspiled);
       });
@@ -261,20 +261,20 @@ export async function openPair(parts: Parts): Promise<Opened> {
   }
 
   const postSlot = (slot: Slot | undefined, msg: ToWorker): void => {
-    if (slot && !slot.gone) slot.worker.postMessage(msg);
+    if (slot && !slot.g) slot.w.postMessage(msg);
   };
 
   function startStandby(text: string | null, transpiled?: Transpiled, second = false): void {
     holdPending = false;
     const { slot, layout } = spawn(second, true);
     standby = slot;
-    slot.settled = (async () => {
+    slot.p = (async () => {
       try {
         await layout;
-        await ask(slot, "ry", { type: "at", buffer, standby: true, owner: slot.id });
-        parts.onWorkerStarted((msg) => postSlot(slot, msg));
+        await ask(slot, "ry", { type: "at", b: buffer, sb: true, o: slot.id });
+        parts.onWs((msg) => postSlot(slot, msg));
         if (text !== null) await hold(slot, text, transpiled);
-        else slot.second = false;
+        else slot.s2 = false;
       } catch (error) {
         failed(slot, "death", errText(error));
       }
@@ -288,8 +288,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
       if (candidate === undefined) {
         throw new Error("The engine Worker failed and no standby runs.");
       }
-      await candidate.settled;
-      if (!candidate.gone) return candidate;
+      await candidate.p;
+      if (!candidate.g) return candidate;
     }
   }
 
@@ -306,11 +306,11 @@ export async function openPair(parts: Parts): Promise<Opened> {
     }
     const next = await standbyReady();
     handOver(bridge, dead.id, next.id, 0);
-    const plays = blamed && lastGood !== null && next.held === lastGood;
+    const plays = blamed && lastGood !== null && next.h === lastGood;
     standby = undefined;
     active = next;
     const id = ++ids;
-    const reply = await ask(next, id, { type: "pr", id, silent: !plays });
+    const reply = await ask(next, id, { type: "pr", id, s: !plays });
     pulse = pulseAt(turnCount(bridge), performance.now());
     const kept = plays && reply.type === "pd" && reply.playing;
     send({ type: "recovered", reason, kept, detectMs, promoteMs: performance.now() - decided });
@@ -348,13 +348,13 @@ export async function openPair(parts: Parts): Promise<Opened> {
 
   const { slot: first, layout } = spawn(false, false, parts.first);
   active = first;
-  const { recordBytes, canonical } = (await layout) as Extract<FromWorker, { type: "ly" }>;
-  buffer = new SharedArrayBuffer(bridgeBytes(recordBytes));
-  bridge = openBridge(buffer, recordBytes);
-  const mixerState = initMixerDefaults(bridge);
+  const { rb, cn } = (await layout) as Extract<FromWorker, { type: "ly" }>;
+  buffer = new SharedArrayBuffer(bridgeBytes(rb));
+  bridge = openBridge(buffer, rb);
+  const mx = initMixerDefaults(bridge);
   setStop(bridge, true);
   handOver(bridge, 0, first.id);
-  await ask(first, "ry", { type: "at", buffer, standby: false, owner: first.id });
+  await ask(first, "ry", { type: "at", b: buffer, sb: false, o: first.id });
   live = true;
   pulse = pulseAt(turnCount(bridge), performance.now());
   watchTimer = setInterval(watch, WATCH_MS);
@@ -368,9 +368,9 @@ export async function openPair(parts: Parts): Promise<Opened> {
   return {
     buffer,
     bridge,
-    mixerState,
-    recordBytes,
-    canonical,
+    mx,
+    rb,
+    cn,
     async post(message) {
       while (recovering !== undefined) await recovering;
       if (fatalDead) throw new Error("The engine Worker failed.");
@@ -379,10 +379,10 @@ export async function openPair(parts: Parts): Promise<Opened> {
         if (inflight.size === 0) inflightSince = performance.now();
         inflight.set(message.id, message.text);
       }
-      active.worker.postMessage(message);
+      active.w.postMessage(message);
     },
-    postActive: (message) => postSlot(active, message),
-    broadcast(message) {
+    pa: (message) => postSlot(active, message),
+    bc(message) {
       postSlot(active, message);
       postSlot(standby, message);
     },

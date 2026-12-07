@@ -148,6 +148,27 @@ pub extern "C" fn tp_parse_mondo(bytes: u32, offset: i32, wrap_square: u32) -> u
     })
 }
 
+/// Lints `bytes` of `SCRATCH` for whole-score `lang` (`0` Strudel, `1` Mondo,
+/// `2` Tidal, `3` Mini) and stores a JSON diagnostic array for `tp_result`.
+/// Does not touch `LINE_MAP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tp_lint(bytes: u32, lang: u32) -> u32 {
+    SCRATCH.with_borrow(|scratch| {
+        let Some(slice) = scratch.get(..bytes as usize) else {
+            RESULT.with_borrow_mut(String::clear);
+            return FAILED;
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            RESULT.with_borrow_mut(String::clear);
+            return FAILED;
+        };
+        RESULT.with_borrow_mut(|result| {
+            rustel_transpiler::on_caller_stack(|| wire::encode_lint_into(text, lang, result));
+            result.len() as u32
+        })
+    })
+}
+
 /// Returns the result text of the last `tp_transpile`. The glue reads as many
 /// bytes as the call returned. The pointer is never null, and the text is empty
 /// before the first call. The pointer stays valid until the next call of an

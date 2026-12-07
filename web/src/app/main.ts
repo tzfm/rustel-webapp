@@ -7,6 +7,7 @@ import {
   type Bench,
   type FromFrame,
   type Position,
+  type RawLintDiag,
   type Recovered,
   type Refusal,
   recoveryText,
@@ -142,6 +143,7 @@ const phase = signal<AppPhase>("booting");
 const latest = signal<Telemetry | null>(null);
 const errorText = signal("");
 const errorPos = signal<Position | null>(null);
+const lintErr = signal<{ count: number; msg: string; pos: Position } | null>(null);
 const recovered = signal<Recovered | null>(null);
 const broken = signal<string | null>(null);
 const currentCps = signal(0.5);
@@ -519,21 +521,47 @@ let lintTimer: ReturnType<typeof setTimeout> | undefined;
 let workstationInstance: Workstation | null = null;
 let createEditorFactory: typeof CreateEditorFn | null = null;
 
+let lintSeq = 0;
+
 function runLintNow(): void {
   if (editor === undefined || toolsMod === null) return;
   const mod = toolsMod;
-  const strudel = (activeScene().lang ?? "strudel") === "strudel";
-  activeDiagnostics = mod.lintAndSyncChip(
-    strudel ? editor.text() : "",
-    strudel ? (intelCatalog?.lint ?? null) : null,
-    errorText.get(),
-    errorPos.get(),
-    problemsChip,
-  );
-  toolsInstance?.setDiagnostics(activeDiagnostics);
-  editor.setOverlayPainter(
-    activeDiagnostics.length > 0 ? (m) => mod.paintDiagnosticSquiggles(m, activeDiagnostics) : null,
-  );
+  const text = editor.text();
+  const lang = activeScene().lang ?? "strudel";
+  const seq = ++lintSeq;
+  const apply = (wasm?: readonly RawLintDiag[]) => {
+    if (editor === undefined) return;
+    const res = mod.lintAndSyncChip(
+      text,
+      intelCatalog?.lint ?? null,
+      errorText.get(),
+      errorPos.get(),
+      problemsChip,
+      lang,
+      wasm,
+    );
+    activeDiagnostics = res.diags;
+    toolsInstance?.setDiagnostics(activeDiagnostics);
+    editor.setOverlayPainter(
+      activeDiagnostics.length > 0
+        ? (m) => mod.paintDiagnosticSquiggles(m, activeDiagnostics)
+        : null,
+    );
+    lintErr.set(res.summary);
+  };
+  if (lang === "strudel") apply();
+  void ask((id) => ({ type: "lint", id, text, lang: mod.LANG_IDS[lang] }))
+    .then((r) => {
+      if (
+        r.type === "linted" &&
+        seq === lintSeq &&
+        editor?.text() === text &&
+        (activeScene().lang ?? "strudel") === lang
+      ) {
+        apply(r.diags);
+      }
+    })
+    .catch(() => {});
 }
 
 function scheduleLint(delayMs = 260): void {
@@ -571,7 +599,7 @@ function buildMenuState(): MenuState {
     sceneCount: set.scenes.length,
     sceneRewinds: Boolean(activeScene().rewind),
     sceneLang: activeScene().lang ?? "strudel",
-    hasError: errorText.get() !== "",
+    hasError: errorText.get() !== "" || lintErr.get() !== null,
   };
 }
 
@@ -871,7 +899,7 @@ function applyDropInsert(target: Editor | undefined, offset: number, rawPayload:
 }
 
 function jumpToError(): void {
-  const pos = errorPos.get();
+  const pos = errorPos.get() ?? lintErr.get()?.pos;
   if (pos) editor?.jumpToLine(pos.line, pos.column);
 }
 
@@ -1979,10 +2007,11 @@ function handleAction(action: string): void {
     const cur = activeScene();
     const lang = action.slice(5) as ScoreLanguage;
     cur.lang = lang === "strudel" ? undefined : lang;
+    errorText.set("");
+    errorPos.set(null);
     saveStoredSet(set);
     renderSceneTabs();
     scheduleLint(0);
-    if (phase.get() === "playing" && cur.id === playingSceneId) sendScore(false);
     showToast(`Language: ${lang}`);
   }
 }
@@ -2180,6 +2209,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   }
   renderSceneTabs();
   refreshAllThemeConsumers();
+  if (activeScene().lang) scheduleLint(0);
   phase.set("ready");
   await Promise.race([new Promise((r) => requestAnimationFrame(r)), wait(50)]);
   clearTimeout(bootFallback);
@@ -2248,15 +2278,28 @@ editorReady.catch((error: Error) => {
 
 // ── Reactive Chrome Effects ──────────────────────────────────────────────────
 
+let prevErrText = "";
 effect(() => {
   const err = errorText.get();
-  const ok = err === "";
+  if (err !== prevErrText) {
+    prevErrText = err;
+    if (toolsMod !== null) scheduleLint(0);
+  }
+  const lint = err === "" ? lintErr.get() : null;
+  const shown = err || lint?.msg || "";
+  const ok = shown === "";
   errorBtn.hidden = ok;
-  errorBtn.textContent = ok ? "" : `✗ ${err}`;
-  if (toolsMod !== null) scheduleLint(0);
+  errorBtn.textContent = ok ? "" : `✗ ${shown}`;
+  const count = err ? 1 : (lint?.count ?? 0);
   const narrow = isNarrow.get();
   problemBadge.className = ok ? "go-chip is-ok" : "go-chip is-err";
-  problemBadge.textContent = ok ? (narrow ? "✓" : "✓ ready") : narrow ? "✗" : "✗ 1 problem";
+  problemBadge.textContent = ok
+    ? narrow
+      ? "✓"
+      : "✓ ready"
+    : narrow
+      ? "✗"
+      : `✗ ${count} problem${count === 1 ? "" : "s"}`;
 });
 
 effect(() => {

@@ -6,7 +6,13 @@
 //
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
-import type { SampleCatalogEntry, Telemetry, ToFrame, TraceEvent } from "../protocol.ts";
+import type {
+  RawLintDiag,
+  SampleCatalogEntry,
+  Telemetry,
+  ToFrame,
+  TraceEvent,
+} from "../protocol.ts";
 import {
   type AuditionReq,
   type BrowserTab,
@@ -55,6 +61,7 @@ import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
 import {
+  convertRawLintDiags,
   type LintCatalog,
   type LintDiagnostic,
   lintScore,
@@ -179,14 +186,34 @@ export function applySmartInsert(
   }
 }
 
+export const LANG_IDS: Record<ScoreLanguage, number> = { strudel: 0, mondo: 1, tidal: 2, mini: 3 };
+
 export function lintAndSyncChip(
   text: string,
   catalog: LintCatalog | null,
   err: string,
   pos: { line: number; column: number } | null,
   chip: HTMLElement,
-): LintDiagnostic[] {
-  const diags = lintScore(text, catalog);
+  lang: ScoreLanguage = "strudel",
+  wasmDiags?: readonly RawLintDiag[],
+): {
+  diags: LintDiagnostic[];
+  summary: { count: number; msg: string; pos: { line: number; column: number } } | null;
+} {
+  const fromWasm = wasmDiags?.length ? convertRawLintDiags(text, wasmDiags) : [];
+  let diags: LintDiagnostic[];
+  if (lang !== "strudel") {
+    diags = fromWasm;
+  } else {
+    diags = lintScore(text, catalog);
+    if (fromWasm.length > 0) {
+      const errLines = new Set(diags.filter((d) => d.severity === "error").map((d) => d.line));
+      for (const d of fromWasm) {
+        if (!errLines.has(d.line)) diags.push(d);
+      }
+      diags.sort((a, b) => a.from - b.from || (a.severity === "error" ? -1 : 1));
+    }
+  }
   if (err !== "") {
     const line = pos?.line ?? 1;
     const col = pos?.column ?? 1;
@@ -209,9 +236,17 @@ export function lintAndSyncChip(
   }
   let errs = 0;
   let warns = 0;
+  let lintCount = 0;
+  let firstLint: LintDiagnostic | null = null;
   for (let i = 0; i < diags.length; i += 1) {
-    if (diags[i].severity === "error") errs += 1;
-    else warns += 1;
+    const d = diags[i];
+    if (d.severity === "error") {
+      errs += 1;
+      if (d.source === "lint") {
+        lintCount += 1;
+        if (firstLint === null) firstLint = d;
+      }
+    } else warns += 1;
   }
   chip.textContent =
     errs > 0
@@ -222,7 +257,15 @@ export function lintAndSyncChip(
         ? `⚠ ${warns}`
         : "✓ 0";
   chip.className = errs > 0 ? "chip-link has-err" : warns > 0 ? "chip-link has-warn" : "chip-link";
-  return diags;
+  const summary =
+    firstLint === null
+      ? null
+      : {
+          count: lintCount,
+          msg: `${firstLint.line}:${firstLint.column} · ${firstLint.message}`,
+          pos: { line: firstLint.line, column: firstLint.column },
+        };
+  return { diags, summary };
 }
 
 function formatGainDb(gain: number): string {

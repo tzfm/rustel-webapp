@@ -72,6 +72,12 @@ export interface SampleCatalogEntry {
   kind: "local" | "sample" | "gm";
 }
 
+export interface RawLintDiag {
+  m: string;
+  o: number;
+  e?: number;
+}
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
   | { type: "play"; id: number; text: string }
@@ -123,7 +129,8 @@ export type ToFrame =
   | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
-  | { type: "cps"; id: number; cps: number };
+  | { type: "cps"; id: number; cps: number }
+  | { type: "lint"; id: number; text: string; lang: number };
 
 /** One snapshot of the engine, sent once per animation frame. */
 export interface Telemetry {
@@ -214,6 +221,7 @@ export type FromFrame =
     }
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  | { type: "linted"; id: number; diags: RawLintDiag[] }
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean }
   | { type: "frameReady" }

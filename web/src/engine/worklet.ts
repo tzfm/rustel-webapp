@@ -77,14 +77,8 @@ const REVERB_NEED_WORDS = 10;
 export type ToWorklet =
   | { type: "c"; bytes: Uint8Array }
   | { type: "a" }
-  | {
-      type: "sb";
-      id: number;
-      sampleRate: number;
-      channels: number;
-      totalSamples: number;
-    }
-  | { type: "sc"; id: number; offset: number; data: Float32Array }
+  | { type: "sb"; id: number; sr: number; ch: number; n: number }
+  | { type: "sc"; id: number; o: number; d: Float32Array }
   | { type: "sk"; id: number }
   | { type: "sx"; id: number }
   | { type: "sa" }
@@ -99,7 +93,7 @@ export type FromWorklet =
 export interface WorkletOptions {
   module: WebAssembly.Module;
   buffer: SharedArrayBuffer;
-  recordBytes: number;
+  rb: number;
 }
 
 interface DspExports {
@@ -124,7 +118,7 @@ function createRenderer(
   options: WorkletOptions,
   port: MessagePort,
 ): (outputs: Float32Array[][]) => boolean {
-  const { module, buffer, recordBytes } = options;
+  const { module, buffer, rb: recordBytes } = options;
   const dsp = new WebAssembly.Instance(module, {}).exports as unknown as DspExports;
   const address = dsp.dsp_init(sampleRate, VOICES);
   if (address === 0) {
@@ -238,23 +232,18 @@ function createRenderer(
         reply({ type: "a", count: dsp.dsp_allocations() });
         break;
       case "sb": {
-        const ptr = dsp.dsp_sample_begin(
-          message.id,
-          message.sampleRate,
-          message.channels,
-          message.totalSamples,
-        );
+        const ptr = dsp.dsp_sample_begin(message.id, message.sr, message.ch, message.n);
         ensureViews();
         stagingPtr = ptr;
         stagingId = ptr ? message.id : 0;
-        stagingLen = ptr ? message.totalSamples : 0;
+        stagingLen = ptr ? message.n : 0;
         break;
       }
       case "sc": {
         if (stagingPtr === 0 || stagingId !== message.id) break;
-        const end = message.offset + message.data.length;
-        if (message.offset >= 0 && end <= stagingLen) {
-          vF32.set(message.data, (stagingPtr >>> 2) + message.offset);
+        const end = message.o + message.d.length;
+        if (message.o >= 0 && end <= stagingLen) {
+          vF32.set(message.d, (stagingPtr >>> 2) + message.o);
         }
         break;
       }

@@ -10,4 +10,5 @@ description = "The score transpiler as a wasm module with no imports"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+rustel-mini.workspace = true
 rustel-transpiler.workspace = true
