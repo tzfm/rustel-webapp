@@ -3286,13 +3286,13 @@ html.is-kbd .lane-bar,
     display: inline-flex;
   }
 
-  #engine.engine-banner {
-    height: 36px;
+  #engine.engine-wake {
+    height: 44px;
   }
 
-  html.is-kbd #engine.engine-banner {
+  html.is-kbd #engine.engine-wake {
     top: calc(36px + env(safe-area-inset-top));
-    height: 36px;
+    height: 44px;
   }
 
   /* Comfortable touch chrome sizes on phones & tablets */

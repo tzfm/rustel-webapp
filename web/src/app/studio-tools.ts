@@ -6403,6 +6403,20 @@ export class StudioTools {
             sw: navigator.serviceWorker?.controller?.scriptURL ?? null,
             engineClass: eng?.className ?? null,
             engineSrc: eng?.src ?? null,
+            engineBox: eng
+              ? (() => {
+                  const r = eng.getBoundingClientRect();
+                  const cs = getComputedStyle(eng);
+                  return {
+                    t: Math.round(r.top),
+                    l: Math.round(r.left),
+                    w: Math.round(r.width),
+                    h: Math.round(r.height),
+                    disp: cs.display,
+                    op: cs.opacity,
+                  };
+                })()
+              : null,
             vizMode: this.host.getPrefs().vizMode,
             telemetry: t
               ? {

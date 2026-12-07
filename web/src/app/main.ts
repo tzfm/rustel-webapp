@@ -337,7 +337,7 @@ function syncEngineFramePlacement(): void {
     return;
   }
   if (isPlaying && (showUnlockBanner || st === "interrupted")) {
-    frame.className = "engine-banner";
+    frame.className = "engine-wake";
     return;
   }
   frame.className = "engine-cover";

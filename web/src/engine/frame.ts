@@ -100,7 +100,7 @@ let wakePump: (() => void) | undefined;
 let catalogMgr: SampleManager | undefined;
 let hiddenAt = 0;
 let staleAudio = false;
-let ctxGestured = false;
+let ctxBornAt = 0;
 let pendingReset = false;
 let workletSeq = 0;
 let lastQuanta = 0;
@@ -319,8 +319,8 @@ function watchAudio(ctx: AudioContext, ms: number): void {
 }
 
 function resetAudio(): void {
-  staleAudio = ready = ctxGestured = false;
-  lastQuanta = 0;
+  staleAudio = ready = false;
+  ctxBornAt = lastQuanta = 0;
   clearTimeout(resumeWatch);
   wakePump = undefined;
   try {
@@ -336,7 +336,7 @@ function start(fromGesture = false): { context: AudioContext; ready: Promise<voi
     halted = staleAudio = false;
     setPlaybackSession();
     const context = new AudioContext({ latencyHint: "interactive" });
-    ctxGestured = fromGesture;
+    ctxBornAt = Date.now();
     startedCtx = context;
     if (fromGesture) wakeAudio(context);
     const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
@@ -365,7 +365,10 @@ function start(fromGesture = false): { context: AudioContext; ready: Promise<voi
 
 function wakeAudio(context: AudioContext): void {
   setPlaybackSession();
-  void context.resume().then(() => context === startedCtx && emitAudio(context.state), noop);
+  void context
+    .resume()
+    .catch(() => context.suspend().then(() => context.resume(), noop))
+    .then(() => context === startedCtx && emitAudio(context.state), noop);
   try {
     const src = context.createBufferSource();
     src.buffer = context.createBuffer(1, 1, context.sampleRate);
@@ -379,8 +382,8 @@ function wakeAudio(context: AudioContext): void {
 function unlockFromGesture(notifyTap: boolean): void {
   if (
     startedCtx &&
-    (staleAudio ||
-      (startedCtx.state !== "running" && (!ctxGestured || startedCtx.state !== "suspended")))
+    Date.now() - ctxBornAt > 1200 &&
+    (staleAudio || startedCtx.state !== "running")
   ) {
     resetAudio();
     pendingReset = true;

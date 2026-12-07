@@ -15,10 +15,11 @@ body {
   margin: 0;
   padding: 0 10px;
   border: 0;
+  border-bottom: 2px solid #121419;
   background: #55d6e8;
   color: #121419;
   font:
-    700 12px / 1 ui-monospace,
+    700 13px / 1 ui-monospace,
     SFMono-Regular,
     Menlo,
     Consolas,

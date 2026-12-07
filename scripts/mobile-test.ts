@@ -1129,7 +1129,7 @@ async function runMobileProfile(
           | undefined,
       };
     });
-    if (engState.cls.includes("engine-banner") && engState.rect) {
+    if (engState.cls.includes("engine-wake") && engState.rect) {
       await page.touchscreen.tap(
         engState.rect.x + engState.rect.width / 2,
         engState.rect.y + engState.rect.height / 2,
@@ -2452,7 +2452,8 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         afterNonHydra.dspMemBytes === memBeforeReverb &&
         afterNonHydra.late === 0 &&
         hasResetAudio &&
-        resetState.toast.includes("Audio reset"),
+        resetState.toast.includes("Audio reset") &&
+        resetState.engineClass === "engine-wake",
       JSON.stringify({
         healedPrefs,
         hydraPlaying,
