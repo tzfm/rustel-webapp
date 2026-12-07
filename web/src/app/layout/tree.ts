@@ -324,6 +324,7 @@ export function reconcileScenes(
   root: LayoutNode,
   validSceneIds: readonly number[],
   fallbackActiveSceneId: number,
+  targetLeafId?: string,
 ): LayoutNode {
   const valid = new Set(validSceneIds);
   let next = root;
@@ -337,13 +338,14 @@ export function reconcileScenes(
       .filter((t) => t.kind === "scene" && t.sceneId !== undefined)
       .map((t) => t.sceneId as number),
   );
-  const firstLeaf = listLeaves(next)[0];
-  if (firstLeaf === undefined) {
+  const targetLeaf =
+    (targetLeafId !== undefined ? findLeaf(next, targetLeafId) : null) ?? listLeaves(next)[0];
+  if (targetLeaf === undefined) {
     return createInitialTree(validSceneIds, fallbackActiveSceneId);
   }
   for (const sid of validSceneIds) {
     if (!presentScenes.has(sid)) {
-      next = addTabToLeaf(next, firstLeaf.id, sceneTab(sid));
+      next = addTabToLeaf(next, targetLeaf.id, sceneTab(sid));
     }
   }
   // If every remaining scene tab was removed leaving an empty sole leaf, reset.

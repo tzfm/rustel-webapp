@@ -1271,7 +1271,11 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
         let peak = peak_l.max(peak_r);
         let lufs = dsp.kweight.process_block(&dsp.out, peak);
         dsp.meters = [peak_l, peak_r, lufs, audition_peak, limit_gr];
-        dsp.orbit_peaks = dsp.live.take_orbit_peaks();
+        let raw_orbits = dsp.live.take_orbit_peaks();
+        for (held, raw) in dsp.orbit_peaks.iter_mut().zip(raw_orbits) {
+            let next = raw.max(*held * 0.97);
+            *held = if next < 1e-6 { 0.0 } else { next };
+        }
         let telemetry = &mut dsp.telemetry;
         count(&mut telemetry[ACCEPTED], report.accepted);
         count(&mut telemetry[STALE], report.stale);

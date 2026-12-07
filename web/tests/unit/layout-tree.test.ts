@@ -97,6 +97,22 @@ describe("binary split-tree layout model", () => {
       ["scene:1", "scene:3"],
     );
 
+    // Reconcile with targetLeafId inserts newly added scenes into the focused split pane.
+    const split2 = moveTab(createInitialTree([1, 2], 1), sceneTab(2), "g1", "right");
+    const splitLeaves = listLeaves(split2);
+    assert.equal(splitLeaves.length, 2);
+    const targeted = reconcileScenes(split2, [1, 2, 3], 3, splitLeaves[1].id);
+    const targetedLeaves = listLeaves(targeted);
+    assert.deepEqual(
+      targetedLeaves[0].tabs.map((x) => x.id),
+      ["scene:1"],
+    );
+    assert.deepEqual(
+      targetedLeaves[1].tabs.map((x) => x.id),
+      ["scene:2", "scene:3"],
+    );
+    assert.equal(targetedLeaves[1].activeTabId, "scene:3");
+
     // Corrupt persisted JSON falls back gracefully.
     const fallback = validateTree({ broken: true }, [1], 1);
     assert.equal(fallback.type, "leaf");

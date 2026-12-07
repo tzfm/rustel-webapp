@@ -54,7 +54,6 @@ interface MeterPalette {
   fader: string;
   accent: string;
   rule: string;
-  surface: string;
 }
 
 function readPalette(): MeterPalette {
@@ -69,7 +68,6 @@ function readPalette(): MeterPalette {
     fader: v("--meter-fader", "#e2e7ef"),
     accent: v("--accent", "#55d6e8"),
     rule: v("--rule", "#303640"),
-    surface: v("--surface", "#181b22"),
   };
 }
 
@@ -105,7 +103,7 @@ export class MasterDockMeter {
   private readonly dbEl: HTMLElement;
   private readonly pkEl: HTMLElement;
   private readonly lufsEl: HTMLElement;
-  private readonly onGainChange: (gain: number) => void;
+  private readonly onGain: (gain: number) => void;
 
   private palette: MeterPalette;
   private gain = 1.0;
@@ -115,19 +113,19 @@ export class MasterDockMeter {
   private dispL = FLOOR_DB;
   private dispR = FLOOR_DB;
   private holdDb = FLOOR_DB;
-  private holdUntilMs = 0;
-  private clipUntilMs = 0;
-  private lastDrawMs = 0;
+  private holdEnd = 0;
+  private clipEnd = 0;
+  private lastDraw = 0;
   private dragging = false;
-  private scopeRested = false;
+  private rested = false;
   private lastM0 = -1;
   private lastM1 = -1;
-  private lastPkText = "";
+  private lastPk = "";
   private lastClip = false;
-  private lastLufsText = "";
-  private lastReadoutMs = 0;
-  private readonly zoneBounds = [0, 0, 0, 0];
-  private readonly zoneCols = ["", "", "", ""];
+  private lastLufs = "";
+  private lastRead = 0;
+  private readonly zb = [0, 0, 0, 0];
+  private readonly zc = ["", "", "", ""];
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -136,7 +134,7 @@ export class MasterDockMeter {
     pkEl: HTMLElement,
     lufsEl: HTMLElement,
     initialGain: number,
-    onGainChange: (gain: number) => void,
+    onGain: (gain: number) => void,
   ) {
     this.canvas = canvas;
     this.scopeCanvas = scopeCanvas;
@@ -159,7 +157,7 @@ export class MasterDockMeter {
           } else if (entry.target === scopeCanvas) {
             this.scopeW = w;
             this.scopeH = h;
-            this.scopeRested = false;
+            this.rested = false;
           }
         }
       });
@@ -169,12 +167,12 @@ export class MasterDockMeter {
     this.dbEl = dbEl;
     this.pkEl = pkEl;
     this.lufsEl = lufsEl;
-    this.onGainChange = onGainChange;
+    this.onGain = onGain;
     this.palette = readPalette();
     this.gain = Math.max(0, Math.min(2.0, initialGain));
     this.dbEl.textContent = formatGainDb(this.gain);
 
-    this.bindPointer();
+    this.bind();
     this.drawMeter(performance.now());
     this.drawScope(undefined);
   }
@@ -182,7 +180,7 @@ export class MasterDockMeter {
   refreshTheme(): void {
     this.palette = readPalette();
     this.lastM0 = -1;
-    this.scopeRested = false;
+    this.rested = false;
     this.drawMeter(performance.now());
     this.drawScope(undefined);
   }
@@ -195,7 +193,7 @@ export class MasterDockMeter {
     return this.muted;
   }
 
-  private syncGainUi(): void {
+  private syncGain(): void {
     this.dbEl.textContent = this.muted ? "MUTE" : formatGainDb(this.gain);
     this.drawMeter(performance.now());
   }
@@ -207,8 +205,8 @@ export class MasterDockMeter {
       this.muted = false;
       this.savedGain = clamped;
     }
-    this.syncGainUi();
-    if (notify) this.onGainChange(this.getGain());
+    this.syncGain();
+    if (notify) this.onGain(this.getGain());
   }
 
   nudgeDb(deltaDb: number): void {
@@ -225,8 +223,8 @@ export class MasterDockMeter {
       if (this.gain > 1e-4) this.savedGain = this.gain;
       this.muted = true;
     }
-    this.syncGainUi();
-    this.onGainChange(this.getGain());
+    this.syncGain();
+    this.onGain(this.getGain());
   }
 
   update(
@@ -239,8 +237,8 @@ export class MasterDockMeter {
     syncText?: boolean,
   ): void {
     const now = performance.now();
-    const dt = this.lastDrawMs > 0 ? Math.min(0.1, (now - this.lastDrawMs) / 1000) : 0.016;
-    this.lastDrawMs = now;
+    const dt = this.lastDraw > 0 ? Math.min(0.1, (now - this.lastDraw) / 1000) : 0.016;
+    this.lastDraw = now;
 
     const dbL = linearToDb(peakL ?? peak);
     const dbR = linearToDb(peakR ?? peak);
@@ -251,13 +249,13 @@ export class MasterDockMeter {
 
     if (maxDb >= this.holdDb) {
       this.holdDb = maxDb;
-      this.holdUntilMs = now + PEAK_HOLD_MS;
-    } else if (now > this.holdUntilMs) {
+      this.holdEnd = now + PEAK_HOLD_MS;
+    } else if (now > this.holdEnd) {
       this.holdDb = Math.max(FLOOR_DB, this.holdDb - PEAK_FALL_DB_PER_S * dt);
     }
 
     if (maxDb >= -0.05) {
-      this.clipUntilMs = now + CLIP_HOLD_MS;
+      this.clipEnd = now + CLIP_HOLD_MS;
     }
 
     this.drawMeter(now);
@@ -266,30 +264,30 @@ export class MasterDockMeter {
       this.drawScope(playing ? audioTap : undefined);
     }
 
-    const isClip = now <= this.clipUntilMs;
+    const isClip = now <= this.clipEnd;
     if (isClip !== this.lastClip) {
       this.lastClip = isClip;
       this.pkEl.classList.toggle("is-clip", isClip);
     }
-    if (!playing || (syncText ?? now - this.lastReadoutMs >= 160)) {
-      this.lastReadoutMs = now;
+    if (!playing || (syncText ?? now - this.lastRead >= 160)) {
+      this.lastRead = now;
       const pkText = this.holdDb > FLOOR_DB + 0.5 ? `pk ${this.holdDb.toFixed(1)}` : "pk --";
-      if (pkText !== this.lastPkText) {
-        this.lastPkText = pkText;
+      if (pkText !== this.lastPk) {
+        this.lastPk = pkText;
         this.pkEl.textContent = pkText;
       }
       const lufsText =
         lufs !== undefined && lufs > -90 && Number.isFinite(lufs)
           ? `LUFS ${lufs.toFixed(1)}`
           : "LUFS --";
-      if (lufsText !== this.lastLufsText) {
-        this.lastLufsText = lufsText;
+      if (lufsText !== this.lastLufs) {
+        this.lastLufs = lufsText;
         this.lufsEl.textContent = lufsText;
       }
     }
   }
 
-  private bindPointer(): void {
+  private bind(): void {
     let left = 0;
     let width = 0;
     const apply = (x: number) => {
@@ -340,7 +338,7 @@ export class MasterDockMeter {
         ? Math.min(w - 2, Math.max(0, Math.round(w * dbToTravel(this.holdDb))))
         : -1;
     const hc = this.holdDb >= -0.05 ? 2 : this.holdDb >= -6 ? 1 : 0;
-    const clip = now <= this.clipUntilMs ? 1 : 0;
+    const clip = now <= this.clipEnd ? 1 : 0;
     const faderDb = this.muted ? FLOOR_DB : linearToDb(this.gain);
     const fx = Math.min(w - 3, Math.max(0, Math.round(w * dbToTravel(faderDb)) - 1));
     const k0 = (endL << 20) | (endR << 10) | (hx + 1);
@@ -373,12 +371,12 @@ export class MasterDockMeter {
     if (endL > 0 || endR > 0) {
       const yR = half + 1;
       const hR = h - yR;
-      const bounds = this.zoneBounds;
+      const bounds = this.zb;
       bounds[0] = xMid;
       bounds[1] = xHigh;
       bounds[2] = xZero;
       bounds[3] = w;
-      const cols = this.zoneCols;
+      const cols = this.zc;
       cols[0] = p.low;
       cols[1] = p.mid;
       cols[2] = p.high;
@@ -439,8 +437,8 @@ export class MasterDockMeter {
       }
     }
     const quiet = peak <= 1e-4;
-    if (!prepCanvas(this.scopeCanvas, ctx, w, h, quiet && this.scopeRested)) return;
-    this.scopeRested = quiet;
+    if (!prepCanvas(this.scopeCanvas, ctx, w, h, quiet && this.rested)) return;
+    this.rested = quiet;
     ctx.clearRect(0, 0, w, h);
 
     const p = this.palette;
@@ -472,10 +470,9 @@ export class MasterDockMeter {
   }
 }
 
-const orbitIdxScratch = new Int32Array(4);
-const orbitPeakScratch = new Float32Array(4);
-const LIT_KEYS = ["0", "1", "2", "3", "4"] as const;
-const ORBIT_LABELS = Array.from({ length: 16 }, (_, i) => String(i));
+const orbitIdxScratch = new Int32Array(8);
+const orbitPeakScratch = new Float32Array(8);
+let orbitSeenMask = 0;
 
 function makeOrbitChip(): HTMLSpanElement {
   const chip = document.createElement("span");
@@ -497,14 +494,22 @@ function makeOrbitChip(): HTMLSpanElement {
 export function renderOrbitChips(
   container: HTMLElement,
   peaks: readonly number[] | undefined,
+  playing?: boolean,
 ): void {
   if (peaks === undefined) return;
   let count = 0;
-  for (let i = 0; i < peaks.length && count < 4; i += 1) {
-    if (peaks[i] > 0.002) {
-      orbitIdxScratch[count] = i;
-      orbitPeakScratch[count] = peaks[i];
-      count += 1;
+  if (playing === false) {
+    orbitSeenMask = 0;
+  } else {
+    for (let i = 0; i < peaks.length; i += 1) {
+      const pk = peaks[i];
+      const bit = 1 << i;
+      if (pk > 0.002 && playing) orbitSeenMask |= bit;
+      if (count < 8 && (pk > 0.002 || (playing && (orbitSeenMask & bit) !== 0))) {
+        orbitIdxScratch[count] = i;
+        orbitPeakScratch[count] = pk;
+        count += 1;
+      }
     }
   }
   if (count === 0) {
@@ -515,33 +520,29 @@ export function renderOrbitChips(
     return;
   }
   if (container.dataset.empty !== "0") container.dataset.empty = "0";
-  while (container.children.length > count) {
-    container.lastElementChild?.remove();
-  }
-  while (container.children.length < count) {
-    container.append(makeOrbitChip());
-  }
+  while (container.children.length > count) container.lastElementChild?.remove();
+  while (container.children.length < count) container.append(makeOrbitChip());
   for (let idx = 0; idx < count; idx += 1) {
-    const orbit = orbitIdxScratch[idx];
     const peak = orbitPeakScratch[idx];
     const db = linearToDb(peak);
-    const lit = db >= -3 ? 4 : db >= -12 ? 3 : db >= -24 ? 2 : 1;
+    const lit = peak <= 0.002 ? 0 : db >= -3 ? 4 : db >= -12 ? 3 : db >= -24 ? 2 : 1;
     const el = container.children[idx] as HTMLElement;
     const idxEl = el.firstElementChild as HTMLElement;
     const segsEl = idxEl.nextElementSibling as HTMLElement;
-    const label = ORBIT_LABELS[orbit] ?? String(orbit);
+    const label = String(orbitIdxScratch[idx]);
     if (idxEl.textContent !== label) idxEl.textContent = label;
-    const key = LIT_KEYS[lit];
+    const key = String(lit);
     if (el.dataset.lit !== key) {
       el.dataset.lit = key;
       for (let s = 0; s < 4; s += 1) {
-        const seg = segsEl.children[s] as HTMLElement;
-        if (s < lit) {
-          seg.className =
-            s === 3 ? "orbit-seg is-peak" : s === 2 ? "orbit-seg is-high" : "orbit-seg is-on";
-        } else {
-          seg.className = "orbit-seg";
-        }
+        (segsEl.children[s] as HTMLElement).className =
+          s >= lit
+            ? "orbit-seg"
+            : s === 3
+              ? "orbit-seg is-peak"
+              : s === 2
+                ? "orbit-seg is-high"
+                : "orbit-seg is-on";
       }
     }
   }

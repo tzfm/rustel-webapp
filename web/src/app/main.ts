@@ -1258,6 +1258,7 @@ function updateHud(t: Telemetry): void {
   const now = performance.now();
   const hudDue = now - lastStatMs >= 160 || isPlaying !== lastHudPlaying;
   masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying, hudDue);
+  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks, isPlaying);
   toolsInstance?.onTelemetry(t, isPlaying);
 
   const cps = currentCps.get();
@@ -1281,7 +1282,6 @@ function updateHud(t: Telemetry): void {
   if (!hudDue) return;
   lastStatMs = now;
   lastHudPlaying = isPlaying;
-  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks);
 
   setStatusText(t.audio !== "running" ? `audio ${t.audio}` : isPlaying ? "playing" : "ready");
 

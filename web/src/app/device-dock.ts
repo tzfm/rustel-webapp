@@ -5,14 +5,12 @@ import type { Telemetry } from "../protocol.ts";
 import type { MidiBridge, MidiDeviceInfo, MidiState } from "./midi.ts";
 import { formatRecDuration, type RecordedTake, type StudioRecorder } from "./recorder.ts";
 import type { PerformanceRecorder, PerformanceTape } from "./session-tape.ts";
-import type { LimiterCharacter, UserPrefs } from "./share.ts";
+import type { UserPrefs } from "./share.ts";
 
-export type AudioProfileId = "standard" | "audiophile" | "daw" | "expert";
 export type DeviceDockTab = "audio-out" | "audio-in" | "midi" | "camera";
 export type WebcamStatus = "off" | "idle" | "opening" | "ready" | "error";
 
 export interface IoPrefs {
-  audioProfile: AudioProfileId;
   audioOutputId: string;
   audioInputId: string;
   audioInputRaw: boolean;
@@ -25,77 +23,10 @@ export interface IoPrefs {
   webcamDeviceId: string;
 }
 
-export interface AudioProfileSpec {
-  id: AudioProfileId;
-  label: string;
-  shortLabel: string;
-  desc: string;
-  limiterOn: boolean;
-  limiterBypass: boolean;
-  limiterChar: LimiterCharacter;
-  limiterCeilingDb: number;
-  limiterMakeup: boolean;
-  rawInput: boolean;
-  showMetrics?: boolean;
-}
-
-export const AUDIO_PROFILES: readonly AudioProfileSpec[] = [
-  {
-    id: "standard",
-    label: "Standard",
-    shortLabel: "",
-    desc: "Clean safety limiter (-1.0 dBFS) for everyday live coding.",
-    limiterOn: true,
-    limiterBypass: false,
-    limiterChar: "clean",
-    limiterCeilingDb: -1.0,
-    limiterMakeup: false,
-    rawInput: true,
-  },
-  {
-    id: "audiophile",
-    label: "Audiophile",
-    shortLabel: "HiFi",
-    desc: "Transparent headroom (-0.3 dBFS, no makeup) + raw unprocessed mic/line input.",
-    limiterOn: true,
-    limiterBypass: false,
-    limiterChar: "clean",
-    limiterCeilingDb: -0.3,
-    limiterMakeup: false,
-    rawInput: true,
-  },
-  {
-    id: "daw",
-    label: "DAW",
-    shortLabel: "DAW",
-    desc: "Punchy master limiter (-0.5 dBFS + auto makeup) + raw DAW input capture.",
-    limiterOn: true,
-    limiterBypass: false,
-    limiterChar: "punch",
-    limiterCeilingDb: -0.5,
-    limiterMakeup: true,
-    rawInput: true,
-  },
-  {
-    id: "expert",
-    label: "Expert",
-    shortLabel: "Expert",
-    desc: "Direct unprocessed float32 bus (limiter bypassed) + live DSP/latency metrics.",
-    limiterOn: false,
-    limiterBypass: true,
-    limiterChar: "clean",
-    limiterCeilingDb: -0.1,
-    limiterMakeup: false,
-    rawInput: true,
-    showMetrics: true,
-  },
-];
-
 const IO_PREFS_KEY = "rustel.io.v1";
 
 export function defaultIoPrefs(): IoPrefs {
   return {
-    audioProfile: "standard",
     audioOutputId: "",
     audioInputId: "",
     audioInputRaw: true,
@@ -115,10 +46,6 @@ export function loadIoPrefs(): IoPrefs {
     const raw = localStorage.getItem(IO_PREFS_KEY);
     if (!raw) return base;
     const p = JSON.parse(raw) as Partial<IoPrefs>;
-    const prof = p.audioProfile;
-    if (prof === "standard" || prof === "audiophile" || prof === "daw" || prof === "expert") {
-      base.audioProfile = prof;
-    }
     if (typeof p.audioOutputId === "string") base.audioOutputId = p.audioOutputId;
     if (typeof p.audioInputId === "string") base.audioInputId = p.audioInputId;
     if (typeof p.audioInputRaw === "boolean") base.audioInputRaw = p.audioInputRaw;
@@ -145,10 +72,6 @@ export function saveIoPrefs(prefs: IoPrefs): void {
   } catch {
     // Ignore storage quota / private mode failures.
   }
-}
-
-export function profileById(id: AudioProfileId): AudioProfileSpec {
-  return AUDIO_PROFILES.find((p) => p.id === id) ?? AUDIO_PROFILES[0];
 }
 
 // ── Hydra Webcam Manager ─────────────────────────────────────────────────────
@@ -343,7 +266,6 @@ export async function enumerateStudioDevices(): Promise<EnumeratedDevices> {
 export interface DeviceDockHost {
   getIoPrefs(): IoPrefs;
   onUpdateIoPrefs(patch: Partial<IoPrefs>): void;
-  onApplyAudioProfile(profile: AudioProfileId): void;
   getUserPrefs(): UserPrefs;
   onUpdateUserPrefs(patch: Partial<UserPrefs>): void;
   getTelemetry(): Telemetry | null;
@@ -637,33 +559,6 @@ export class DeviceDockPopover {
     const io = this.host.getIoPrefs();
     const up = this.host.getUserPrefs();
 
-    const profLabel = document.createElement("div");
-    profLabel.className = "dd-sec-lbl";
-    profLabel.textContent = "audio profile";
-    body.append(profLabel);
-
-    const profBar = document.createElement("div");
-    profBar.className = "dd-profile-bar";
-    for (const spec of AUDIO_PROFILES) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "dd-prof-btn";
-      b.dataset.profile = spec.id;
-      b.textContent = spec.label;
-      b.setAttribute("aria-pressed", String(io.audioProfile === spec.id));
-      b.addEventListener("click", () => {
-        this.host.onApplyAudioProfile(spec.id);
-        this.renderBody();
-      });
-      profBar.append(b);
-    }
-    body.append(profBar);
-
-    const desc = document.createElement("div");
-    desc.className = "dd-hint";
-    desc.textContent = profileById(io.audioProfile).desc;
-    body.append(desc);
-
     const outHead = document.createElement("div");
     outHead.className = "dd-sec-row";
     const outLbl = document.createElement("span");
@@ -872,7 +767,7 @@ export class DeviceDockPopover {
     rawBtn.type = "button";
     rawBtn.className = "dd-toggle-chip";
     rawBtn.setAttribute("aria-pressed", String(io.audioInputRaw));
-    rawBtn.textContent = io.audioInputRaw ? "raw DAW in: on" : "raw DAW in: off";
+    rawBtn.textContent = io.audioInputRaw ? "raw input: on" : "raw input: off";
     rawBtn.title = "Disable browser echo cancellation, noise suppression, and auto gain control";
     rawBtn.addEventListener("click", () => {
       this.host.onUpdateIoPrefs({ audioInputRaw: !io.audioInputRaw });

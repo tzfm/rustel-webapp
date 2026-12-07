@@ -660,7 +660,12 @@ export class Workstation {
   syncScenes(): void {
     const ids = this.host.getScenes().map((s) => s.id);
     const activeId = this.host.getActiveSceneId();
-    const reconciled = reconcileScenes(this.dock.getTree(), ids, activeId);
+    const reconciled = reconcileScenes(
+      this.dock.getTree(),
+      ids,
+      activeId,
+      this.dock.getFocusedLeafId(),
+    );
     if (reconciled !== this.dock.getTree()) {
       this.dock.setTree(reconciled);
     }

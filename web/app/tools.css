@@ -3068,6 +3068,69 @@
   outline: 1px solid var(--accent);
 }
 
+.settings-row.is-select-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.settings-row.is-select-row .settings-info {
+  flex: 0 0 auto;
+}
+
+.settings-row.is-select-row > select {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg);
+  padding: 5px 8px;
+}
+
+@media (min-width: 900px) and (pointer: fine) {
+  .sheet-box.is-settings {
+    width: min(754px, calc(100vw - 16px));
+    height: min(572px, 84dvh, calc(100dvh - 36px));
+    max-height: min(84dvh, calc(100dvh - 36px));
+  }
+  .sheet-box.is-settings .sheet-head {
+    padding: 6px 12px;
+    font-size: 14px;
+  }
+  .sheet-box.is-settings .sheet-body {
+    padding: 14px 18px;
+  }
+  .sheet-box.is-settings .settings-tabs {
+    padding: 0 14px;
+    gap: 4px;
+  }
+  .sheet-box.is-settings .settings-tab {
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+  .sheet-box.is-settings .settings-panel {
+    gap: 14px;
+    padding: 6px 2px;
+  }
+  .sheet-box.is-settings .settings-row {
+    padding: 4px 6px;
+    gap: 8px 18px;
+  }
+  .sheet-box.is-settings .settings-lbl {
+    font-size: 14px;
+  }
+  .sheet-box.is-settings .settings-hint {
+    font-size: 12.5px;
+  }
+  .sheet-box.is-settings .settings-toggle,
+  .sheet-box.is-settings .knob-seg-btn {
+    font-size: 12.5px;
+    padding: 4px 10px;
+  }
+  .sheet-box.is-settings .act-sel {
+    font-size: 13px;
+    padding: 6px 10px;
+  }
+}
+
 .settings-info {
   flex: 1 1 240px;
   min-width: 0;
@@ -3955,9 +4018,9 @@ button.metric-chip {
   left: 8px;
   bottom: 48px;
   z-index: 95;
-  width: 364px;
+  width: 520px;
   max-width: calc(100vw - 16px);
-  max-height: min(470px, calc(100dvh - 80px));
+  max-height: min(520px, calc(100dvh - 80px));
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -4060,35 +4123,6 @@ button.metric-chip {
   font-size: 11px;
   color: var(--muted);
   line-height: 1.35;
-}
-
-.dd-profile-bar {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.dd-prof-btn {
-  padding: 5px 4px;
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--bg);
-  border: 1px solid var(--rule);
-  border-radius: 2px;
-  text-align: center;
-  white-space: nowrap;
-}
-
-.dd-prof-btn:hover {
-  color: var(--fg);
-  border-color: var(--accent);
-}
-
-.dd-prof-btn[aria-pressed="true"] {
-  color: var(--accent-fg);
-  background: var(--accent);
-  border-color: var(--accent);
-  font-weight: 700;
 }
 
 .dd-list {
@@ -4256,9 +4290,9 @@ button.metric-chip {
 
 .dd-sync-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   font-size: 11px;
 }
 
@@ -4269,9 +4303,9 @@ button.metric-chip {
 }
 
 .dd-sync-sel {
-  flex: 1 1 auto;
+  width: 100%;
+  box-sizing: border-box;
   min-width: 0;
-  max-width: 210px;
 }
 
 .dd-midi-leds {
@@ -4326,8 +4360,8 @@ button.metric-chip {
 
 .webcam-preview {
   width: 100%;
-  max-width: 280px;
-  max-height: 160px;
+  max-width: 360px;
+  max-height: 180px;
   border: 1px solid var(--rule);
   border-radius: 3px;
   background: #000;
@@ -4403,7 +4437,6 @@ button.metric-chip {
     padding-bottom: env(safe-area-inset-bottom);
   }
   .dd-tab,
-  .dd-prof-btn,
   .dd-item,
   .dd-rec-btn,
   .dd-toggle-chip,

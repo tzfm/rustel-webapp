@@ -3,17 +3,12 @@
 // - StudioRecorder, trimSilence, encodeWav16, formatRecDuration
 // - MidiBridge per-port In/Out gating & 24 PPQN MIDI Clock Sync In/Out
 // - Hydra initCam() detection
-// - IoPrefs persistence & Audio Profiles (Standard / Audiophile / DAW / Expert)
+// - IoPrefs persistence (output/input routing, MIDI clock sync, Hydra webcam)
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
-import {
-  AUDIO_PROFILES,
-  loadIoPrefs,
-  profileById,
-  saveIoPrefs,
-} from "../../src/app/device-dock.ts";
+import { loadIoPrefs, saveIoPrefs } from "../../src/app/device-dock.ts";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import {
@@ -209,7 +204,7 @@ describe("recorder WAV encoding, silence trimming, and live take capture", () =>
   });
 });
 
-describe("MIDI port gating, clock sync, Hydra webcam, and audio profiles", () => {
+describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
   test("MidiBridge gates per-port input/output and tracks 24 PPQN MIDI clock sync", async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const sentOut: { port: string; data: number[] }[] = [];
@@ -332,14 +327,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and audio profiles", () =>
     assert.equal(parseHydraFromScore(noCam).usesCam, false);
   });
 
-  test("IoPrefs persistence and all 4 Audio Profiles validate cleanly", () => {
-    assert.deepEqual(
-      AUDIO_PROFILES.map((p) => p.id),
-      ["standard", "audiophile", "daw", "expert"],
-    );
-    assert.equal(profileById("expert").limiterBypass, true);
-    assert.equal(profileById("daw").limiterChar, "punch");
-
+  test("IoPrefs persistence validates and round-trips cleanly", () => {
     const store = new Map<string, string>();
     const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
@@ -351,18 +339,17 @@ describe("MIDI port gating, clock sync, Hydra webcam, and audio profiles", () =>
     });
     try {
       const def = loadIoPrefs();
-      assert.equal(def.audioProfile, "standard");
       assert.equal(def.audioInputRaw, true);
       assert.equal(def.trimRecordings, true);
       saveIoPrefs({
         ...def,
-        audioProfile: "audiophile",
+        audioOutputId: "dev-out-1",
         midiClockIn: "KeyStep",
         midiClockOut: "Digitakt",
         midiInDisabled: ["BrokenPort"],
       });
       const loaded = loadIoPrefs();
-      assert.equal(loaded.audioProfile, "audiophile");
+      assert.equal(loaded.audioOutputId, "dev-out-1");
       assert.equal(loaded.midiClockIn, "KeyStep");
       assert.equal(loaded.midiClockOut, "Digitakt");
       assert.deepEqual(loaded.midiInDisabled, ["BrokenPort"]);

@@ -759,6 +759,24 @@ test("MasterDockMeter paints batched L/R zones and renderOrbitChips updates acti
     assert.equal(container.dataset.empty, "1");
     assert.equal(emptyWrites, 2);
     assert.equal(container.children.length, 0);
+
+    // While playing, orbits that have sounded stay latched in place during rests (lit="0")
+    // so chips never pop in/out between notes; stopping clears them cleanly.
+    renderOrbitChips(container as unknown as HTMLElement, [0, 0.8, 0.4, 0.2, 0.1], true);
+    assert.equal(container.children.length, 4);
+    assert.deepEqual(
+      container.children.map((c) => c.firstElementChild?.textContent),
+      ["1", "2", "3", "4"],
+    );
+    renderOrbitChips(container as unknown as HTMLElement, [0, 0, 0.5, 0, 0], true);
+    assert.equal(container.children.length, 4);
+    assert.deepEqual(
+      container.children.map((c) => c.dataset.lit),
+      ["0", "3", "0", "0"],
+    );
+    renderOrbitChips(container as unknown as HTMLElement, [0, 0, 0, 0, 0], false);
+    assert.equal(container.dataset.empty, "1");
+    assert.equal(container.children.length, 0);
   } finally {
     (globalThis as unknown as { document: unknown }).document = origDoc;
     (globalThis as unknown as { window: unknown }).window = origWin;

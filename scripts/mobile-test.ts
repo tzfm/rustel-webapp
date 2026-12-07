@@ -52,7 +52,10 @@ interface PwPage {
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   locator(sel: string, opts?: Record<string, unknown>): PwLocator;
   touchscreen: { tap(x: number, y: number): Promise<void> };
-  mouse: { click(x: number, y: number): Promise<void> };
+  mouse: {
+    click(x: number, y: number): Promise<void>;
+    dblclick(x: number, y: number): Promise<void>;
+  };
   keyboard: { press(key: string): Promise<void>; type(text: string): Promise<void> };
   evaluate<T, A = undefined>(fn: (arg: A) => T | Promise<T>, arg?: A): Promise<T>;
 }
@@ -1251,13 +1254,11 @@ async function runMobileProfile(
       const dock = document.getElementById("device-dock");
       const r = dock?.getBoundingClientRect();
       const doc = document.documentElement;
-      const profs = [...document.querySelectorAll<HTMLButtonElement>(".dd-prof-btn")].map(
-        (b) => b.dataset.profile,
-      );
       return {
         open: Boolean(dock && !dock.hidden && r && r.height > 120),
         fitsX: doc.scrollWidth <= doc.clientWidth + 1,
-        profs,
+        profCount: document.querySelectorAll(".dd-prof-btn").length,
+        outItems: document.querySelectorAll(".dd-item").length,
         inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
       };
     });
@@ -1275,11 +1276,12 @@ async function runMobileProfile(
       hasCamToggle: Boolean(document.querySelector("[data-cam-toggle]")),
     }));
     check(
-      "bottom-left audio chip opens responsive Audio & Devices Dock (profiles, performance/take/sample recording, camera) with zero inline styles",
+      "bottom-left audio chip opens responsive Audio & Devices Dock (output routing, recording, camera; no audio profiles) with zero inline styles",
       dockOut.open &&
         dockOut.fitsX &&
         dockOut.inlineStyles === 0 &&
-        dockOut.profs.join(",") === "standard,audiophile,daw,expert" &&
+        dockOut.profCount === 0 &&
+        dockOut.outItems >= 2 &&
         dockIn.hasPerfRec &&
         dockIn.hasSampleRec &&
         dockIn.hasTakeRec &&
@@ -1905,7 +1907,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       JSON.stringify({ coldCheck, coldAc }),
     );
 
-    // 1. Settings window has compact tabbed dimensions (580x440) and 4 clean tabs
+    // 1. Settings window is 30% larger on desktop (~754x572), stacks full-width dropdowns below labels, and omits Audio profiles
     await page.locator('[data-rail="settings"]').click();
     await page.waitForTimeout(250);
     await maybeShot(page, "desktop-01-settings");
@@ -1923,6 +1925,25 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         row.textContent?.includes("Auto-evaluate while typing"),
       );
       const autoEvalDefaultOn = autoEvalRow?.querySelector("button")?.textContent?.trim() === "on";
+      tabs[3]?.click();
+      const audioPanel = panels[3];
+      const hasAudioProfile = Boolean(audioPanel?.textContent?.includes("Audio profile"));
+      const selectRows = [
+        ...(audioPanel?.querySelectorAll<HTMLElement>(".settings-row.is-select-row") ?? []),
+      ];
+      const allDropdownsBelowFullWidth =
+        selectRows.length >= 4 &&
+        selectRows.every((row) => {
+          const info = row.querySelector<HTMLElement>(".settings-info")?.getBoundingClientRect();
+          const sel = row.querySelector<HTMLSelectElement>("select")?.getBoundingClientRect();
+          const rr = row.getBoundingClientRect();
+          if (!info || !sel) return false;
+          return (
+            sel.top >= info.bottom - 1 &&
+            Math.abs(sel.left - info.left) <= 2 &&
+            sel.width >= rr.width - 20
+          );
+        });
       tabs[0]?.click();
       return {
         w: Math.round(r.width),
@@ -1933,21 +1954,26 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         editorSelected,
         editorPanelVis,
         autoEvalDefaultOn,
+        hasAudioProfile,
+        selectRowCount: selectRows.length,
+        allDropdownsBelowFullWidth,
       };
     });
     check(
-      "desktop settings window is compact (580x440), tabbed cleanly, and defaults auto-evaluate ON",
+      "desktop settings window is 30% larger (~754x572), stacks full-width dropdowns below labels, omits audio profiles, and defaults auto-evaluate ON",
       Boolean(
         box &&
-          box.w >= 560 &&
-          box.w <= 600 &&
-          box.h >= 400 &&
-          box.h <= 460 &&
+          box.w >= 735 &&
+          box.w <= 775 &&
+          box.h >= 550 &&
+          box.h <= 595 &&
           box.tabLabels.join(",") === "Appearance,Editor,Visuals,Audio" &&
           box.initialVis === 1 &&
           box.editorSelected &&
           box.editorPanelVis &&
-          box.autoEvalDefaultOn,
+          box.autoEvalDefaultOn &&
+          !box.hasAudioProfile &&
+          box.allDropdownsBelowFullWidth,
       ),
       JSON.stringify(box),
     );
@@ -2323,7 +2349,8 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     const hasAudioMidiSettings = await page.evaluate(() => {
       const txt = document.body.textContent ?? "";
       return (
-        txt.includes("Audio profile") &&
+        txt.includes("Audio output") &&
+        !txt.includes("Audio profile") &&
         txt.includes("MIDI Input & Output") &&
         txt.includes("MIDI Clock Sync In") &&
         txt.includes("MIDI Clock Sync Out")
@@ -2339,26 +2366,29 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.waitForTimeout(180);
     const desktopDock = await page.evaluate(() => {
       const dock = document.getElementById("device-dock");
-      const profs = [...document.querySelectorAll<HTMLButtonElement>(".dd-prof-btn")].map(
-        (b) => b.dataset.profile,
-      );
+      const r = dock?.getBoundingClientRect();
       return {
         open: Boolean(dock && !dock.hidden),
-        profs,
+        w: r ? Math.round(r.width) : 0,
+        profCount: document.querySelectorAll(".dd-prof-btn").length,
+        outItems: document.querySelectorAll(".dd-item").length,
         inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
       };
     });
     await page.keyboard.press("Escape");
     check(
-      "desktop lane controls are OFF by default and enable via Settings; Settings exposes Webcam/MIDI Sync; bottom-left Audio Dock works",
+      "desktop lane controls are OFF by default and enable via Settings; Settings exposes Webcam/MIDI Sync; bottom-left Audio Dock is wider (>=500px) without audio profiles",
       laneHiddenDesktop &&
         laneShownAfterSetting.visible &&
         laneShownAfterSetting.pills === 2 &&
         hasWebcamSetting &&
         hasAudioMidiSettings &&
         desktopDock.open &&
-        desktopDock.inlineStyles === 0 &&
-        desktopDock.profs.join(",") === "standard,audiophile,daw,expert",
+        desktopDock.w >= 500 &&
+        desktopDock.w <= 540 &&
+        desktopDock.profCount === 0 &&
+        desktopDock.outItems >= 2 &&
+        desktopDock.inlineStyles === 0,
       JSON.stringify({
         laneHiddenDesktop,
         laneShownAfterSetting,
@@ -2782,7 +2812,143 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       JSON.stringify({ langResults, strudelBadge }),
     );
 
-    // Open Audio Dock and verify 1-tap [reset audio] button exists and resets cleanly
+    // Multi-orbit strip stays rock-steady across rests/staccato gaps (never appearing/disappearing mid-song)
+    await setEditorText(
+      page,
+      [
+        "setcps(1)",
+        '$: note("c3 - - -").s("sqr").clip(0.3).o(1)',
+        '$: note("- e3 - -").s("pulse").clip(0.3).o(2)',
+        '$: note("- - g3 -").s("sqr").clip(0.3).o(3)',
+        '$: note("- - - c4").s("sawtooth").clip(0.3).o(4)',
+      ].join("\n"),
+    );
+    await clickCenter(page, page.locator("#play"));
+    await page.waitForTimeout(1150);
+    const orbitSnapshots: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      orbitSnapshots.push(
+        await page.evaluate(() =>
+          [...document.querySelectorAll("#orbit-strip .orbit-idx")]
+            .map((e) => e.textContent ?? "")
+            .join(","),
+        ),
+      );
+      await page.waitForTimeout(140);
+    }
+    await page.locator("#stop").click();
+    await page.waitForTimeout(250);
+    const orbitAfterStop = await page.evaluate(
+      () => document.querySelectorAll("#orbit-strip .orbit-chip").length,
+    );
+    check(
+      "Footer orbit meter strip stays steady across rests on orbits 1..4 and clears on stop",
+      orbitSnapshots.every((s) => s === "1,2,3,4") && orbitAfterStop === 0,
+      JSON.stringify({ orbitSnapshots, orbitAfterStop }),
+    );
+
+    // VS Code-style double-click in empty tab bar space opens a new tab (not on tabs, and targets the clicked split pane)
+    const beforeDbl = await page.evaluate(() => {
+      const leaf = document.querySelector<HTMLElement>(".pane-leaf");
+      const tabs = [...(leaf?.querySelectorAll<HTMLElement>(".pane-tab") ?? [])];
+      const bar = leaf?.querySelector<HTMLElement>(".pane-tabs");
+      const last = tabs[tabs.length - 1];
+      const br = bar?.getBoundingClientRect();
+      const lr = last?.getBoundingClientRect();
+      const firstRect = tabs[0]?.getBoundingClientRect();
+      return {
+        count: tabs.length,
+        emptyX: lr && br ? Math.min(br.right - 12, lr.right + 48) : 0,
+        emptyY: br ? br.top + br.height / 2 : 0,
+        tabX: firstRect ? firstRect.left + firstRect.width / 2 : 0,
+        tabY: firstRect ? firstRect.top + firstRect.height / 2 : 0,
+      };
+    });
+    await page.mouse.dblclick(beforeDbl.emptyX, beforeDbl.emptyY);
+    await page.waitForTimeout(200);
+    const afterEmptyDbl = await page.evaluate(() => {
+      const tabs = [...document.querySelectorAll<HTMLElement>(".pane-tab")];
+      const root = document.getElementById("editor")?.shadowRoot;
+      const ta = root?.querySelector<HTMLTextAreaElement>(".ed-input");
+      return { count: tabs.length, text: ta?.value ?? "" };
+    });
+    // Double-clicking ON a tab opens Rename sheet instead of creating a new tab
+    await page.mouse.dblclick(beforeDbl.tabX, beforeDbl.tabY);
+    await page.waitForTimeout(200);
+    const afterTabDbl = await page.evaluate(() => ({
+      count: document.querySelectorAll(".pane-tab").length,
+      renameOpen: Boolean(document.querySelector(".sheet-box")),
+    }));
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(120);
+    // Split pane right, then double-click empty tab bar space in the SECOND pane -> opens new tab in pane 2
+    await page.locator(".pane-act-split").first().click();
+    await page.waitForTimeout(220);
+    const splitBefore = await page.evaluate(() => {
+      const leaves = [...document.querySelectorAll<HTMLElement>(".pane-leaf")];
+      const p2 = leaves[1];
+      const p2Tabs = [...(p2?.querySelectorAll<HTMLElement>(".pane-tab") ?? [])];
+      const br = p2?.querySelector<HTMLElement>(".pane-tabs")?.getBoundingClientRect();
+      const lr = p2Tabs[p2Tabs.length - 1]?.getBoundingClientRect();
+      return {
+        leafCount: leaves.length,
+        p1Count: leaves[0]?.querySelectorAll(".pane-tab").length ?? 0,
+        p2Count: p2Tabs.length,
+        emptyX: lr && br ? Math.min(br.right - 12, lr.right + 36) : 0,
+        emptyY: br ? br.top + br.height / 2 : 0,
+      };
+    });
+    await page.mouse.dblclick(splitBefore.emptyX, splitBefore.emptyY);
+    await page.waitForTimeout(220);
+    const splitAfter = await page.evaluate(() => {
+      const leaves = [...document.querySelectorAll<HTMLElement>(".pane-leaf")];
+      return {
+        p1Count: leaves[0]?.querySelectorAll(".pane-tab").length ?? 0,
+        p2Count: leaves[1]?.querySelectorAll(".pane-tab").length ?? 0,
+      };
+    });
+    // Double-clicking a tab's close button must close it without spawning a phantom tab in the newly empty area
+    const closeTarget = await page.evaluate(() => {
+      const leaves = [...document.querySelectorAll<HTMLElement>(".pane-leaf")];
+      const p2 = leaves[1];
+      const closeBtns = [...(p2?.querySelectorAll<HTMLElement>(".pane-tab-close") ?? [])];
+      const lastClose = closeBtns[closeBtns.length - 1]?.getBoundingClientRect();
+      return {
+        totalBefore: document.querySelectorAll(".pane-tab").length,
+        x: lastClose ? lastClose.left + lastClose.width / 2 : 0,
+        y: lastClose ? lastClose.top + lastClose.height / 2 : 0,
+      };
+    });
+    await page.mouse.dblclick(closeTarget.x, closeTarget.y);
+    await page.waitForTimeout(200);
+    const totalAfterCloseDbl = await page.evaluate(
+      () => document.querySelectorAll(".pane-tab").length,
+    );
+    check(
+      "Double-clicking empty tab bar space opens a new tab in that pane without misfiring on tabs or close buttons",
+      afterEmptyDbl.count === beforeDbl.count + 1 &&
+        afterEmptyDbl.text === "" &&
+        afterTabDbl.count === afterEmptyDbl.count &&
+        afterTabDbl.renameOpen &&
+        splitBefore.leafCount >= 2 &&
+        splitAfter.p1Count === splitBefore.p1Count &&
+        splitAfter.p2Count === splitBefore.p2Count + 1 &&
+        totalAfterCloseDbl === closeTarget.totalBefore - 1,
+      JSON.stringify({
+        beforeDbl,
+        afterEmptyDbl,
+        afterTabDbl,
+        splitBefore,
+        splitAfter,
+        closeTarget,
+        totalAfterCloseDbl,
+      }),
+    );
+
+    // Restart playback, then open Audio Dock and verify 1-tap [reset audio] button resets cleanly while playing
+    await setEditorText(page, 'note("c3").s("sine").gain(0.0001)');
+    await clickCenter(page, page.locator("#play"));
+    await page.waitForTimeout(250);
     await page.locator("#audio-chip").click();
     await page.waitForTimeout(200);
     const hasResetAudio = Boolean(await page.locator('[data-audio-reset="1"]').boundingBox());
@@ -2815,7 +2981,9 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       }),
     );
 
-    await page.locator("#stop").click();
+    if (await page.locator("#stop").isEnabled()) {
+      await page.locator("#stop").click();
+    }
     check("zero uncaught page errors", pageErrors.length === 0, pageErrors.join("; "));
   } finally {
     await browser.close();

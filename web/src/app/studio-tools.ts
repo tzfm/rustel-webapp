@@ -29,14 +29,11 @@ import {
   resolveHoverTarget,
 } from "./complete.ts";
 import {
-  AUDIO_PROFILES,
-  type AudioProfileId,
   DeviceDockPopover,
   type DeviceDockTab,
   enumerateStudioDevices,
   type IoPrefs,
   loadIoPrefs,
-  profileById,
   saveIoPrefs,
   WebcamManager,
 } from "./device-dock.ts";
@@ -1552,8 +1549,7 @@ const METRIC_TIPS = {
   fps: "Telemetry Rate: live audio-to-UI animation frames per second while playing.",
   buf: "Lookahead Buffer (buf): milliseconds of audio events pre-scheduled ahead of the AudioWorklet playback head, counted in exact audio sample frames (not wall-clock time).",
   late: "Late Events: scheduled events that reached the AudioWorklet past their target audio frame (0 means glitch-free timing).",
-  audio:
-    "Audio & Devices: click for Audio Profiles (Audiophile/DAW/Expert), Output/Input, Live Recording, MIDI Sync & Camera.",
+  audio: "Audio & Devices: click for Output/Input routing, Live Recording, MIDI Sync & Camera.",
   pk: "Master Peak (dBFS): instantaneous stereo peak level before clipping at 0.0 dB.",
   lufs: "Loudness (LUFS): momentary integrated loudness (ITU-R BS.1770).",
 } as const;
@@ -2256,7 +2252,6 @@ export class StudioTools {
     this.deviceDock = new DeviceDockPopover({
       getIoPrefs: () => this.ioPrefs,
       onUpdateIoPrefs: (patch) => this.updateIoPrefs(patch),
-      onApplyAudioProfile: (profile) => this.applyAudioProfile(profile),
       getUserPrefs: () => host.getPrefs(),
       onUpdateUserPrefs: (patch) => host.onUpdatePrefs(patch),
       getTelemetry: () => host.getTelemetry(),
@@ -2424,35 +2419,12 @@ export class StudioTools {
     const chip = document.getElementById("audio-chip");
     if (chip === null) return;
     const sr = t?.sampleRate ?? 48_000;
-    const prof = profileById(this.ioPrefs.audioProfile);
     const text =
-      this.ioPrefs.audioOutputId === "__silent__"
-        ? "♪ Silent"
-        : prof.shortLabel
-          ? `♪ ${(sr / 1000).toFixed(1)}kHz · ${prof.shortLabel}`
-          : `♪ ${(sr / 1000).toFixed(1)}kHz`;
+      this.ioPrefs.audioOutputId === "__silent__" ? "♪ Silent" : `♪ ${(sr / 1000).toFixed(1)}kHz`;
     if (text !== this.lastAudioChipText) {
       this.lastAudioChipText = text;
       chip.textContent = text;
     }
-  }
-
-  private applyAudioProfile(profile: AudioProfileId): void {
-    const spec = profileById(profile);
-    this.ioPrefs.audioProfile = spec.id;
-    this.ioPrefs.audioInputRaw = spec.rawInput;
-    saveIoPrefs(this.ioPrefs);
-    const patch: Partial<UserPrefs> = {
-      limiterOn: spec.limiterOn,
-      limiterBypass: spec.limiterBypass,
-      limiterChar: spec.limiterChar,
-      limiterCeilingDb: spec.limiterCeilingDb,
-      limiterMakeup: spec.limiterMakeup,
-    };
-    if (spec.showMetrics !== undefined) patch.showMetrics = spec.showMetrics;
-    this.host.onUpdatePrefs(patch);
-    this.syncAudioChip(this.host.getTelemetry());
-    this.host.onToast(`Audio profile: ${spec.label}`);
   }
 
   private updateIoPrefs(patch: Partial<IoPrefs>): void {
@@ -6423,7 +6395,8 @@ export class StudioTools {
 
       const addRow = (label: string, hint: string, control: HTMLElement): HTMLElement => {
         const row = document.createElement("div");
-        row.className = "settings-row";
+        row.className =
+          control.tagName === "SELECT" ? "settings-row is-select-row" : "settings-row";
         const info = document.createElement("div");
         info.className = "settings-info";
         const lbl = document.createElement("div");
@@ -6790,15 +6763,6 @@ export class StudioTools {
       curPanel.append(camPreviewHost);
 
       startTab("audio", "Audio");
-      addRow(
-        "Audio profile",
-        "Standard safety, Audiophile headroom, DAW punch, or Expert direct float32 bus",
-        makeSeg<AudioProfileId>(
-          AUDIO_PROFILES.map((p) => [p.id, p.label]),
-          () => this.ioPrefs.audioProfile,
-          (v) => this.applyAudioProfile(v),
-        ),
-      );
 
       const audioOutSel = document.createElement("select");
       audioOutSel.className = "act-sel";
@@ -6840,7 +6804,7 @@ export class StudioTools {
         audioInSel,
       );
       addRow(
-        "Raw DAW / Audiophile input",
+        "Raw audio input",
         "Disable browser echo cancellation, noise suppression, and auto gain when recording samples",
         makeToggle(
           () => this.ioPrefs.audioInputRaw,

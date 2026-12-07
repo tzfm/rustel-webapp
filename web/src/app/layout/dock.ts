@@ -122,6 +122,7 @@ export class SplitDock {
   private tree: LayoutNode;
   private focusedLeafId: string;
   private lastPrimaryLeafId: string | null = null;
+  private suppressBarDblclickUntil = 0;
   private cleanups: (() => void)[] = [];
   private readonly rootEl: HTMLElement;
   private readonly sheet: LayoutStyleSheet;
@@ -651,19 +652,36 @@ export class SplitDock {
     const actions = document.createElement("div");
     actions.className = "pane-actions";
 
-    const addBtn = document.createElement("button");
-    addBtn.type = "button";
-    addBtn.className = "pane-act";
-    addBtn.textContent = "+";
-    addBtn.title = isVisualsLeaf ? "Add visuals tab to this pane" : "New scene (Alt+N)";
-    addBtn.setAttribute("aria-label", addBtn.title);
-    addBtn.addEventListener("click", () => {
+    const addTabHere = (): void => {
       this.focusedLeafId = leaf.id;
       if (isVisualsLeaf) {
         this.openNewVisualsTab("center", leaf.id);
       } else {
         this.host.onNewScene();
       }
+    };
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "pane-act";
+    addBtn.textContent = "+";
+    addBtn.title = isVisualsLeaf ? "Add visuals tab to this pane" : "New scene (Alt+N)";
+    addBtn.setAttribute("aria-label", addBtn.title);
+    addBtn.addEventListener("click", addTabHere);
+
+    // VS Code-style double-click in empty tab bar space opens a new tab in this pane.
+    bar.addEventListener("dblclick", (e) => {
+      if (e.button !== 0 || Date.now() < this.suppressBarDblclickUntil) return;
+      if (e.target !== bar && e.target !== tabList) return;
+      if (e.clientX > 0) {
+        const tabs = tabList.querySelectorAll<HTMLElement>(".pane-tab");
+        const lastRect = tabs[tabs.length - 1]?.getBoundingClientRect();
+        if (lastRect && lastRect.width > 0 && e.clientX < lastRect.right) return;
+        const actionsRect = actions.getBoundingClientRect();
+        if (actionsRect.width > 0 && e.clientX >= actionsRect.left) return;
+      }
+      e.preventDefault();
+      addTabHere();
     });
 
     const splitPane = (dir: "row" | "col"): void => {
@@ -788,6 +806,9 @@ export class SplitDock {
   }
 
   private closeTab(tab: LayoutTab): void {
+    // Prevent an accidental double-click on a tab's close button from firing
+    // dblclick on the newly exposed empty tab bar area immediately underneath.
+    this.suppressBarDblclickUntil = Date.now() + 500;
     if (tab.kind === "scene" && tab.sceneId !== undefined) {
       this.host.onCloseScene(tab.sceneId);
     } else if (tab.kind === "panel" && tab.panelId !== undefined) {
