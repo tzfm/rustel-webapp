@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   composeExamplePreview,
+  computePreviewProgress,
   hasLabelStatement,
   insertExampleIntoScore,
   lanedExample,
   playableStatementStart,
   stackedExample,
   stripTempoLines,
+  tokenizeExampleCode,
 } from "../../src/app/example-helpers.ts";
+import { wrapScoreLanguage } from "../../src/app/share.ts";
 
 describe("Rustel Studio example preview & non-destructive insert helpers", () => {
   it("layers example preview on top of a bare playing score without changing tempo", () => {
@@ -86,5 +89,81 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     const sample = 'setcps(0.5)\n// hi\nconst x = 1\nnote("c3")';
     assert.equal(playableStatementStart(sample), sample.indexOf('note("c3")'));
     assert.equal(stripTempoLines('setcps(0.5)\nsetcpm(120)\n$: s("bd")'), '$: s("bd")');
+  });
+
+  it("tokenizes example code with JS and mini-notation syntax classes", () => {
+    const code = '// beat\n$: s("bd*4, [~ cp]*2").bank("RolandTR909").gain(0.8)';
+    const spans = tokenizeExampleCode(code);
+    assert.equal(spans.map((s) => s.text).join(""), code);
+    assert.ok(spans.some((s) => s.kind === "comment" && s.text === "// beat"));
+    assert.ok(spans.some((s) => s.kind === "keyword" && s.text === "$"));
+    assert.ok(spans.some((s) => s.kind === "function" && s.text === "s"));
+    assert.ok(spans.some((s) => s.kind === "name" && s.text === "bd"));
+    assert.ok(spans.some((s) => s.kind === "structure" && s.text.includes("*")));
+    assert.ok(spans.some((s) => s.kind === "string" && s.text === '"RolandTR909"'));
+    assert.ok(spans.some((s) => s.kind === "number" && s.text === "0.8"));
+  });
+
+  it("computes live preview progress across loading, sample downloads, count-in, and playing", () => {
+    const base = {
+      kind: "music" as const,
+      layered: true,
+      audio: "running",
+      playing: true,
+      generation: 5,
+      startGen: 5,
+      frame: 48000,
+      startFrame: 48000,
+      cycle: 1.25,
+      elapsedMs: 100,
+      loadingSamples: [] as string[],
+      loadedCount: 0,
+      failedCount: 0,
+      landed: false,
+      countInTarget: null as number | null,
+    };
+    const loading = computePreviewProgress(base);
+    assert.equal(loading.phase, "loading");
+    assert.equal(loading.fraction, -1);
+
+    const samples = computePreviewProgress({
+      ...base,
+      loadingSamples: ["RolandTR909_hh:0", "RolandTR909_cp:0"],
+      loadedCount: 1,
+    });
+    assert.equal(samples.phase, "samples");
+    assert.ok(samples.label.includes("1/3"));
+    assert.ok(samples.fraction > 0.2 && samples.fraction < 0.5);
+
+    const countIn = computePreviewProgress({
+      ...base,
+      generation: 6,
+      cycle: 1.5,
+    });
+    assert.equal(countIn.phase, "countin");
+    assert.equal(countIn.btnText, "■ in 2");
+    assert.equal(countIn.nextCountInTarget, 2);
+
+    const playing = computePreviewProgress({
+      ...base,
+      generation: 6,
+      cycle: 2.25,
+      countInTarget: 2,
+    });
+    assert.equal(playing.phase, "playing");
+    assert.equal(playing.nextLanded, true);
+    assert.equal(playing.btnText, "■ stop");
+    assert.ok(Math.abs(playing.beatPos - 0.25) < 1e-6);
+
+    const locked = computePreviewProgress({ ...base, audio: "suspended" });
+    assert.equal(locked.phase, "audio-locked");
+  });
+
+  it("wraps whole-score languages (strudel, mondo, tidal, mini) matching Rustel Language::as_strudel", () => {
+    assert.equal(wrapScoreLanguage('s("bd")', "strudel"), 's("bd")');
+    assert.equal(wrapScoreLanguage('d1 $ s "bd*4"', "tidal"), 'tidal`\nd1 $ s "bd*4"\n`');
+    assert.equal(wrapScoreLanguage("s [bd sd]", "mondo"), "mondo`\ns [bd sd]\n`");
+    assert.equal(wrapScoreLanguage("bd*4, [~ cp]*2", "mini"), "s(`\nbd*4, [~ cp]*2\n`)");
+    assert.equal(wrapScoreLanguage(`a \`b\` \${c}`, "mondo"), "mondo`\na \\`b\\` \\$" + "{c}\n`");
   });
 });

@@ -26,12 +26,14 @@ import {
   loadStoredSet,
   playerFacingError,
   type SceneItem,
+  type ScoreLanguage,
   type StoredSet,
   sanitizeSceneName,
   savePrefs,
   saveStoredSet,
   type ThemeId,
   type UserPrefs,
+  wrapScoreLanguage,
 } from "./share.ts";
 import { effect, signal } from "./signals.ts";
 import type {
@@ -44,9 +46,6 @@ import type {
   LintCatalog,
   LintDiagnostic,
   MenuState,
-  MidiBridge,
-  MidiDeviceInfo,
-  MidiState,
   SheetId,
   SidePanelId,
   StudioMenuBar,
@@ -153,9 +152,6 @@ const audioState = signal<string>("idle");
 
 const logs: string[] = [];
 const localSounds: string[] = [];
-let midiState: MidiState = "idle";
-let midiOutputs: MidiDeviceInfo[] = [];
-let midiInputs: MidiDeviceInfo[] = [];
 const orbitGains = new Array<number>(16).fill(1.0);
 const orbitMuted = new Array<boolean>(16).fill(false);
 let orbitSolo = -1;
@@ -428,7 +424,6 @@ let stageHydra: HydraEngine | null = null;
 let stageHydraCanvas: HTMLCanvasElement | null = null;
 let activeWebcamVideo: HTMLVideoElement | null = null;
 let pendingWidgets: { widgets: WidgetInfo[]; text: string } | null = null;
-let midiInstance: MidiBridge | null = null;
 let menuBarInstance: StudioMenuBar | null = null;
 const pendingTraces: TraceEvent[] = [];
 let scoreHasHydra = false;
@@ -527,9 +522,10 @@ let createEditorFactory: typeof CreateEditorFn | null = null;
 function runLintNow(): void {
   if (editor === undefined || toolsMod === null) return;
   const mod = toolsMod;
+  const strudel = (activeScene().lang ?? "strudel") === "strudel";
   activeDiagnostics = mod.lintAndSyncChip(
-    editor.text(),
-    intelCatalog?.lint ?? null,
+    strudel ? editor.text() : "",
+    strudel ? (intelCatalog?.lint ?? null) : null,
     errorText.get(),
     errorPos.get(),
     problemsChip,
@@ -574,6 +570,7 @@ function buildMenuState(): MenuState {
     masterMuted: masterDock.isMuted(),
     sceneCount: set.scenes.length,
     sceneRewinds: Boolean(activeScene().rewind),
+    sceneLang: activeScene().lang ?? "strudel",
     hasError: errorText.get() !== "",
   };
 }
@@ -659,35 +656,6 @@ function ensureTools(): Promise<StudioTools> {
         pendingTraces.length = 0;
       }
 
-      midiInstance = new mod.MidiBridge({
-        onStateChange(state, outputs, inputs) {
-          midiState = state;
-          midiOutputs = outputs;
-          midiInputs = inputs;
-          if (state === "ready") {
-            midiChip.textContent = `⌁ ${outputs.length} out · ${inputs.length} in`;
-            midiChip.className =
-              outputs.length > 0 || inputs.length > 0 ? "chip-link is-accent" : "chip-link";
-            appendLog(`Web MIDI ready (${outputs.length} out, ${inputs.length} in)`);
-          } else {
-            midiChip.textContent = "⌁ no midi";
-            midiChip.className = "chip-link";
-          }
-          toolsInstance?.onMidiUpdated();
-        },
-        onCcInput(channel, cc, value) {
-          sendFireAndForget((id) => ({ type: "midiCc", id, channel, cc, value }));
-        },
-        onClockCps(cps) {
-          currentCps.set(cps);
-          sendFireAndForget((id) => ({ type: "cps", id, cps }));
-        },
-        onClockTransport(action) {
-          if (action === "start" && phase.get() !== "playing") sendScore(true);
-          else if (action === "stop" && phase.get() === "playing") void stopScore();
-        },
-      });
-
       menuBarInstance = new mod.StudioMenuBar(menuBarEl, buildMenuState, handleAction, (preview) =>
         applyThemeDom(preview ?? prefs.theme),
       );
@@ -711,12 +679,6 @@ function ensureTools(): Promise<StudioTools> {
           getTelemetry: () => latest.get(),
           getLogs: () => logs,
           getLocalSounds: () => localSounds,
-          getMidiInfo: () => ({
-            state: midiState,
-            outputs: midiOutputs,
-            inputs: midiInputs,
-            selectedOut: midiInstance?.getSelectedOutputId() ?? null,
-          }),
           getMixerState: () => ({
             master: masterDock.getGain(),
             orbits: orbitGains,
@@ -771,7 +733,8 @@ function ensureTools(): Promise<StudioTools> {
               return [];
             }
           },
-          playingText: () => lastEvalText,
+          playingText: () =>
+            wrapScoreLanguage(lastEvalText, sceneById(playingSceneId ?? set.activeId)?.lang),
           onPreview(code, isHydra) {
             if (isHydra) {
               previewHydra = code;
@@ -805,17 +768,11 @@ function ensureTools(): Promise<StudioTools> {
             logs.length = 0;
             warnCount.set(0);
           },
-          onEnableMidi() {
-            void midiInstance?.enable();
+          onMidiClockCps: (cps) => currentCps.set(cps),
+          onMidiClockTransport(action) {
+            if (action === "start" && phase.get() !== "playing") sendScore(true);
+            else if (action === "stop" && phase.get() === "playing") void stopScore();
           },
-          onSelectMidiOutput(id) {
-            midiInstance?.setSelectedOutput(id);
-          },
-          onMidiPanic() {
-            midiInstance?.panic();
-            appendLog("Sent MIDI All Notes Off.");
-          },
-          getMidiBridge: () => midiInstance,
           isPlaying: () => phase.get() === "playing",
           sendFrame: sendFireAndForget,
           uploadSample: uploadSampleToEngine,
@@ -1111,7 +1068,8 @@ const setSceneText = (s: SceneItem, text: string): boolean => {
 function renderSceneTabs(structural = false): void {
   const cur = activeScene();
   const dirty = cur.text !== cur.savedText;
-  hudScene.textContent = `${set.setName} ▸ ${cur.name}${dirty ? " ●" : ""}`;
+  const lg = cur.lang && cur.lang !== "strudel" ? ` [${cur.lang}]` : "";
+  hudScene.textContent = `${set.setName} ▸ ${cur.name}${lg}${dirty ? " ●" : ""}`;
   hudScene.classList.toggle("is-dirty", dirty);
   if (workstationInstance !== null) {
     if (structural) workstationInstance.syncScenes();
@@ -1173,12 +1131,18 @@ function switchScene(id: number, fromDock = false): void {
   toolsInstance?.onEditorChanged();
 }
 
-function createScene(name?: string, text = ""): void {
+function createScene(name?: string, text = "", lang?: ScoreLanguage): void {
   clearAutoEval();
   clearStaleHash();
   syncActiveText();
   const id = set.nextId++;
-  const scene: SceneItem = { id, name: name ?? `scene${id}`, text, savedText: text };
+  const scene: SceneItem = {
+    id,
+    name: name ?? `scene${id}`,
+    text,
+    savedText: text,
+    ...(lang && lang !== "strudel" ? { lang } : {}),
+  };
   set.scenes.push(scene);
   set.activeId = id;
   if (workstationInstance === null) loadSceneIntoEditor(scene);
@@ -1190,7 +1154,7 @@ function createScene(name?: string, text = ""): void {
 
 function duplicateScene(): void {
   const cur = activeScene();
-  createScene(`${cur.name}-copy`, activeEditor()?.text() ?? cur.text);
+  createScene(`${cur.name}-copy`, activeEditor()?.text() ?? cur.text, cur.lang);
 }
 
 function closeScene(id: number): void {
@@ -1383,7 +1347,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
         if (pendingTraces.length > 256) pendingTraces.splice(0, pendingTraces.length - 256);
       }
       const t = latest.get();
-      if (t !== null) midiInstance?.scheduleTraces(data.events, t.frame, t.sampleRate);
+      if (t !== null) toolsInstance?.scheduleMidiTraces(data.events, t.frame, t.sampleRate);
       for (const ev of data.events) {
         if (ev.log !== undefined) appendLog(ev.log, ev.log.includes("[query error]"));
         if (ev.ln !== undefined && prefs.laneControls && !document.hidden) {
@@ -1392,15 +1356,17 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       }
       break;
     }
-    case "sampleStatus":
-      if (data.state === "ready" || data.state === "failed" || data.state === "evicted") {
-        const extra = data.state === "failed" ? ` (${data.detail ?? "error"})` : "";
+    case "sampleStatus": {
+      const { sound, variant, state, detail } = data;
+      toolsInstance?.onSampleStatus(sound, variant, state);
+      if (state !== "loading") {
         appendLog(
-          `Sample ${data.state}: ${data.sound}:${data.variant}${extra}`,
-          data.state === "failed",
+          `Sample ${state}: ${sound}:${variant}${state === "failed" ? ` (${detail ?? "error"})` : ""}`,
+          state === "failed",
         );
       }
       break;
+    }
     case "sampleWaveform":
       toolsInstance?.onSampleWaveform(data.sound, data.variant, data.peaks, data.durationSecs);
       break;
@@ -1558,7 +1524,8 @@ async function runScore(
   const seq = ++evalSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
-  const reply = await ask((id) => ({ type, id, text }));
+  const code = wrapScoreLanguage(text, cur.lang);
+  const reply = await ask((id) => ({ type, id, text: code }));
   if (reply.type === "done" && type === "play" && phase.get() !== "broken") {
     playingSceneId = cur.id;
     phase.set("playing");
@@ -1575,6 +1542,7 @@ async function runScore(
   const editedDuringEval = liveText !== undefined && liveText !== text;
   if (
     !editedDuringEval &&
+    (!cur.lang || cur.lang === "strudel") &&
     prefs.formatMode === "always" &&
     workstationInstance?.formatActive(true, true)
   ) {
@@ -1637,7 +1605,7 @@ async function stop(): Promise<void> {
   forViz((v) => v.clear());
   toolsInstance?.clearDetachedVisuals();
   editor?.setHighlights([]);
-  midiInstance?.panic();
+  toolsInstance?.midiPanic();
   toolsInstance?.onPerfStop();
   lastDotClass = "";
   lastTempoText = formatTempoText(currentCps.get(), 0);
@@ -1720,7 +1688,14 @@ async function exportWav(
     await (await loadToolsMod()).runExportWav(
       seconds,
       filename,
-      () => ask((id) => ({ type: "exportWav", id, text: focusedText(), seconds, limiter })),
+      () =>
+        ask((id) => ({
+          type: "exportWav",
+          id,
+          text: wrapScoreLanguage(focusedText(), activeScene().lang),
+          seconds,
+          limiter,
+        })),
       (r) => {
         throw failureOf(r as FromFrame);
       },
@@ -1769,7 +1744,13 @@ async function ingestFiles(files: FileList): Promise<void> {
         setName,
         activeId: scenes[0].id,
         nextId: Math.max(...scenes.map((s) => s.id), 1) + 1,
-        scenes: scenes.map((s) => ({ id: s.id, name: s.name, text: s.text, savedText: s.text })),
+        scenes: scenes.map((s) => ({
+          id: s.id,
+          name: s.name,
+          text: s.text,
+          savedText: s.text,
+          ...(s.lang && s.lang !== "strudel" ? { lang: s.lang } : {}),
+        })),
       };
       sceneMiniLocations.clear();
       loadSceneIntoEditor(activeScene());
@@ -1918,8 +1899,9 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-set": () => pickSet.click(),
   "file:export-scene": () => {
     const cur = activeScene();
-    saveFile(`${cur.name}.strudel`, editor?.text() ?? cur.text, "text/plain");
-    showToast(`Exported ${cur.name}.strudel`);
+    const ext = cur.lang ?? "strudel";
+    saveFile(`${cur.name}.${ext}`, editor?.text() ?? cur.text, "text/plain");
+    showToast(`Exported ${cur.name}.${ext}`);
   },
   "file:export-set": () => {
     if (editor !== undefined) activeScene().text = editor.text();
@@ -1993,6 +1975,16 @@ function handleAction(action: string): void {
     else setVizMode(mode as VisualMode);
   } else if (action.startsWith("side:")) void setSide(action.slice(5) as SidePanelId);
   else if (action.startsWith("panel:")) void setBottom(action.slice(6) as BottomPanelId);
+  else if (action.startsWith("lang:")) {
+    const cur = activeScene();
+    const lang = action.slice(5) as ScoreLanguage;
+    cur.lang = lang === "strudel" ? undefined : lang;
+    saveStoredSet(set);
+    renderSceneTabs();
+    scheduleLint(0);
+    if (phase.get() === "playing" && cur.id === playingSceneId) sendScore(false);
+    showToast(`Language: ${lang}`);
+  }
 }
 
 // Lazy menu-bar hydration on first click/tap (0 first-load bytes; leaves touch swipe scrolling unblocked)
@@ -2233,7 +2225,7 @@ window.addEventListener("beforeunload", () => flushSet(false, true));
 window.addEventListener("blur", () => flushSet(true, true));
 window.addEventListener("pagehide", () => {
   flushSet(false, true);
-  midiInstance?.panic();
+  toolsInstance?.midiPanic();
 });
 let hiddenAt = 0;
 document.addEventListener("visibilitychange", () => {

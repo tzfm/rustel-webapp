@@ -474,3 +474,372 @@ export function insertExampleIntoScore(
     nextCaret,
   };
 }
+
+// ── Syntax Coloring for Example Code (Matches Editor & All 16 Studio Themes) ──
+
+export type ExampleTokenKind =
+  | "comment"
+  | "string"
+  | "number"
+  | "punctuation"
+  | "keyword"
+  | "function"
+  | "name"
+  | "structure";
+
+export interface ExampleCodeSpan {
+  text: string;
+  kind: ExampleTokenKind | null;
+}
+
+const JS_KEYWORDS = new Set(
+  "async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof let new null of return static switch this throw true try typeof undefined var void while yield".split(
+    " ",
+  ),
+);
+
+const PLAIN_STRING_CALLS = new Set(["bank", "scale", "color", "colour", "tune", "samples", "midi"]);
+
+const MINI_STRUCTURE = new Set([..."[]<>(){},|*/!?:@%"]);
+const MINI_NUM_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
+const MINI_MARK_RE = /^[~\-._]+$/;
+
+function pushSpan(out: ExampleCodeSpan[], text: string, kind: ExampleTokenKind | null): void {
+  if (text.length === 0) return;
+  const last = out[out.length - 1];
+  if (last !== undefined && last.kind === kind) {
+    last.text += text;
+  } else {
+    out.push({ text, kind });
+  }
+}
+
+function tokenizeMiniInner(out: ExampleCodeSpan[], inner: string): void {
+  let i = 0;
+  const n = inner.length;
+  while (i < n) {
+    const ch = inner[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      const s = i;
+      while (
+        i < n &&
+        (inner[i] === " " || inner[i] === "\t" || inner[i] === "\n" || inner[i] === "\r")
+      ) {
+        i += 1;
+      }
+      pushSpan(out, inner.slice(s, i), null);
+      continue;
+    }
+    if (MINI_STRUCTURE.has(ch)) {
+      pushSpan(out, ch, "structure");
+      i += 1;
+      continue;
+    }
+    const s = i;
+    while (
+      i < n &&
+      inner[i] !== " " &&
+      inner[i] !== "\t" &&
+      inner[i] !== "\n" &&
+      inner[i] !== "\r" &&
+      !MINI_STRUCTURE.has(inner[i])
+    ) {
+      i += 1;
+    }
+    const word = inner.slice(s, i);
+    const kind: ExampleTokenKind = MINI_NUM_RE.test(word)
+      ? "number"
+      : MINI_MARK_RE.test(word)
+        ? "punctuation"
+        : "name";
+    pushSpan(out, word, kind);
+  }
+}
+
+/**
+ * Tokenizes Strudel/Rustel example code (JS + mini-notation) into theme-aware spans
+ * matching `tokens.ts` without pulling a shared chunk into first-load bundles.
+ */
+export function tokenizeExampleCode(code: string): ExampleCodeSpan[] {
+  const out: ExampleCodeSpan[] = [];
+  const n = code.length;
+  let i = 0;
+  let lastCall = "";
+  let afterDot = false;
+
+  while (i < n) {
+    const c = code.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      const s = i;
+      while (
+        i < n &&
+        (code.charCodeAt(i) === 32 ||
+          code.charCodeAt(i) === 9 ||
+          code.charCodeAt(i) === 10 ||
+          code.charCodeAt(i) === 13)
+      ) {
+        i += 1;
+      }
+      pushSpan(out, code.slice(s, i), null);
+      continue;
+    }
+    // Line comment
+    if (c === 47 && code.charCodeAt(i + 1) === 47) {
+      const nl = code.indexOf("\n", i + 2);
+      const end = nl < 0 ? n : nl;
+      pushSpan(out, code.slice(i, end), "comment");
+      i = end;
+      continue;
+    }
+    // Block comment
+    if (c === 47 && code.charCodeAt(i + 1) === 42) {
+      const close = code.indexOf("*/", i + 2);
+      const end = close < 0 ? n : close + 2;
+      pushSpan(out, code.slice(i, end), "comment");
+      i = end;
+      continue;
+    }
+    // String / mini-notation literal
+    if (c === 34 || c === 39 || c === 96) {
+      const q = c;
+      let j = i + 1;
+      while (j < n) {
+        const cj = code.charCodeAt(j);
+        if (cj === 92) {
+          j += 2;
+          continue;
+        }
+        if (cj === q) {
+          j += 1;
+          break;
+        }
+        if (cj === 10 && q !== 96) break;
+        j += 1;
+      }
+      const raw = code.slice(i, j);
+      const isMini = q !== 39 && !PLAIN_STRING_CALLS.has(lastCall);
+      if (isMini && raw.length >= 2 && raw.charCodeAt(raw.length - 1) === q) {
+        pushSpan(out, raw[0], "string");
+        tokenizeMiniInner(out, raw.slice(1, -1));
+        pushSpan(out, raw[raw.length - 1], "string");
+      } else {
+        pushSpan(out, raw, "string");
+      }
+      i = j;
+      afterDot = false;
+      continue;
+    }
+    // Number
+    if (
+      (c >= 48 && c <= 57) ||
+      (c === 46 && code.charCodeAt(i + 1) >= 48 && code.charCodeAt(i + 1) <= 57)
+    ) {
+      let j = i + 1;
+      if (c === 48 && (code.charCodeAt(j) | 32) === 120) {
+        j += 1;
+        while (j < n && /[0-9a-fA-F]/.test(code[j])) j += 1;
+      } else {
+        while (j < n && code.charCodeAt(j) >= 48 && code.charCodeAt(j) <= 57) j += 1;
+        if (
+          code.charCodeAt(j) === 46 &&
+          code.charCodeAt(j + 1) >= 48 &&
+          code.charCodeAt(j + 1) <= 57
+        ) {
+          j += 2;
+          while (j < n && code.charCodeAt(j) >= 48 && code.charCodeAt(j) <= 57) j += 1;
+        }
+      }
+      pushSpan(out, code.slice(i, j), "number");
+      i = j;
+      afterDot = false;
+      continue;
+    }
+    // Identifier / keyword / function / label
+    if (isIdentChar(c) && !(c >= 48 && c <= 57)) {
+      let j = i + 1;
+      while (j < n && isIdentChar(code.charCodeAt(j))) j += 1;
+      const word = code.slice(i, j);
+      let k = j;
+      while (k < n && (code.charCodeAt(k) === 32 || code.charCodeAt(k) === 9)) k += 1;
+      const nextCh = code.charCodeAt(k);
+      let kind: ExampleTokenKind | null = null;
+      if (!afterDot && nextCh === 58) {
+        kind = "keyword";
+      } else if (!afterDot && JS_KEYWORDS.has(word)) {
+        kind = "keyword";
+      } else if (nextCh === 40) {
+        kind = "function";
+        lastCall = word;
+      } else if (afterDot) {
+        kind = "function";
+      }
+      pushSpan(out, word, kind);
+      i = j;
+      afterDot = false;
+      continue;
+    }
+    // Punctuation & operators
+    const ch = code[i];
+    if (ch === ".") {
+      afterDot = true;
+      pushSpan(out, ch, "punctuation");
+    } else if (".()[]{}<>*!@/:,=>+-".includes(ch)) {
+      if (ch === ")") lastCall = "";
+      afterDot = false;
+      pushSpan(out, ch, "punctuation");
+    } else {
+      afterDot = false;
+      pushSpan(out, ch, null);
+    }
+    i += 1;
+  }
+  return out;
+}
+
+// ── Live Example Preview Progress (Loading, Samples, Count-In, Cycle Bar) ─────
+
+export type PreviewPhase = "loading" | "audio-locked" | "samples" | "countin" | "playing" | "hydra";
+
+export interface PreviewProgressInput {
+  kind: "music" | "hydra";
+  layered: boolean;
+  audio: string | null;
+  playing: boolean;
+  generation: number;
+  startGen: number;
+  frame: number;
+  startFrame: number;
+  cycle: number | null;
+  elapsedMs: number;
+  loadingSamples: readonly string[];
+  loadedCount: number;
+  failedCount: number;
+  landed: boolean;
+  countInTarget: number | null;
+}
+
+export interface PreviewProgressState {
+  phase: PreviewPhase;
+  label: string;
+  btnText: string;
+  /** 0..1 determinate fill, or -1 for indeterminate shimmer animation. */
+  fraction: number;
+  /** 0..1 bar playhead once playing, or -1 otherwise. */
+  beatPos: number;
+  nextLanded: boolean;
+  nextCountInTarget: number | null;
+}
+
+export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgressState {
+  if (inp.kind === "hydra") {
+    return {
+      phase: "hydra",
+      label: "hydra backdrop",
+      btnText: "■ stop",
+      fraction: 1,
+      beatPos: -1,
+      nextLanded: true,
+      nextCountInTarget: null,
+    };
+  }
+  if (inp.audio !== null && inp.audio !== "running") {
+    return {
+      phase: "audio-locked",
+      label: "tap banner above to enable audio",
+      btnText: "◌ unlock…",
+      fraction: -1,
+      beatPos: -1,
+      nextLanded: false,
+      nextCountInTarget: null,
+    };
+  }
+  const loadingCount = inp.loadingSamples.length;
+  if (loadingCount > 0) {
+    const total = inp.loadedCount + loadingCount;
+    const rawName = inp.loadingSamples[0] ?? "";
+    const shortName = rawName.split(":")[0] || rawName;
+    const label =
+      total > 1
+        ? `loading ${inp.loadedCount}/${total} (${shortName})…`
+        : `loading ${shortName || "sample"}…`;
+    const btnText =
+      total > 1 && inp.loadedCount > 0 ? `◌ ${inp.loadedCount}/${total}` : "◌ loading…";
+    const fraction =
+      inp.loadedCount > 0 ? Math.max(0.12, Math.min(0.95, inp.loadedCount / total)) : -1;
+    return {
+      phase: "samples",
+      label,
+      btnText,
+      fraction,
+      beatPos: -1,
+      nextLanded: inp.landed,
+      nextCountInTarget: inp.countInTarget,
+    };
+  }
+
+  const cutOver = inp.layered
+    ? inp.generation > inp.startGen || inp.elapsedMs >= 1800
+    : inp.playing &&
+      (inp.generation > inp.startGen || inp.frame > inp.startFrame || inp.elapsedMs >= 1800);
+
+  if (!cutOver) {
+    return {
+      phase: "loading",
+      label: inp.layered ? "queuing over score…" : "starting preview…",
+      btnText: "◌ loading…",
+      fraction: -1,
+      beatPos: -1,
+      nextLanded: false,
+      nextCountInTarget: null,
+    };
+  }
+
+  let landed = inp.landed;
+  let target = inp.countInTarget;
+  if (!landed && inp.playing && inp.cycle !== null && Number.isFinite(inp.cycle)) {
+    const cyc = inp.cycle;
+    const frac = ((cyc % 1) + 1) % 1;
+    if (target === null) {
+      if (frac <= 0.03 || frac >= 0.98) {
+        landed = true;
+      } else {
+        target = Math.ceil(cyc);
+      }
+    }
+    if (!landed && target !== null) {
+      if (cyc >= target) {
+        landed = true;
+      } else {
+        const rem = Math.max(0, target - cyc);
+        const beats = Math.max(1, Math.min(4, Math.ceil(rem * 4)));
+        return {
+          phase: "countin",
+          label: `joining in ${beats}…`,
+          btnText: `■ in ${beats}`,
+          fraction: Math.max(0.06, Math.min(0.98, 1 - rem)),
+          beatPos: -1,
+          nextLanded: false,
+          nextCountInTarget: target,
+        };
+      }
+    }
+  } else if (!landed) {
+    landed = true;
+  }
+
+  const beatPos =
+    inp.playing && inp.cycle !== null && Number.isFinite(inp.cycle)
+      ? ((inp.cycle % 1) + 1) % 1
+      : -1;
+  const failPrefix = inp.failedCount > 0 ? `${inp.failedCount} sound failed · ` : "";
+  const mode = inp.layered ? "playing over score" : "standalone";
+  return {
+    phase: "playing",
+    label: `${failPrefix}${mode}`,
+    btnText: "■ stop",
+    fraction: 1,
+    beatPos,
+    nextLanded: true,
+    nextCountInTarget: target,
+  };
+}

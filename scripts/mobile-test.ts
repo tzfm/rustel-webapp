@@ -1611,19 +1611,27 @@ async function runMobileProfile(
       scroller.scrollTop = 0;
       ta.focus();
       const at = ta.value.indexOf("note");
-      ta.setSelectionRange(at, at + 4);
-      document.dispatchEvent(new Event("selectionchange"));
       const r = ta.getBoundingClientRect();
       const mkTouch = (type: string, x: number, y: number) => {
         const ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
         Object.defineProperty(ev, "touches", { value: [{ clientX: x, clientY: y }] });
         return ev;
       };
+      // First verify collapsed caret (press-and-slide selection initiation on iOS Brave/Safari) is NOT blocked
+      ta.setSelectionRange(at, at);
+      document.dispatchEvent(new Event("selectionchange"));
+      ta.dispatchEvent(mkTouch("touchstart", r.left + 30, r.top + 10));
+      const mvCollapsed = mkTouch("touchmove", r.left + 30, r.top + 90);
+      ta.dispatchEvent(mvCollapsed);
+      // Then verify active selection handle drag is also NOT blocked
+      ta.setSelectionRange(at, at + 4);
+      document.dispatchEvent(new Event("selectionchange"));
       ta.dispatchEvent(mkTouch("touchstart", r.left + 30, r.top + 10));
       const mv = mkTouch("touchmove", r.left + 30, r.top + 90);
       ta.dispatchEvent(mv);
       return {
         ok: true,
+        collapsedDragPrevented: mvCollapsed.defaultPrevented,
         dragPrevented: mv.defaultPrevented,
         tipOpen: Boolean(root?.querySelector(".ed-tip.ed-tip-open")),
         barOpen: Boolean(root?.querySelector(".ed-bar.ed-bar-open")),
@@ -1650,8 +1658,9 @@ async function runMobileProfile(
       () => document.getElementById("side-dock")?.hidden === true,
     );
     check(
-      "mobile selection drag is unblocked, floating function tooltips stay hidden, and mobile doc opens dedicated Docs panel",
+      "mobile press-and-slide & selection drag are unblocked, floating tooltips stay hidden, and mobile doc opens Docs panel",
       mobileSelAndTip.ok &&
+        !mobileSelAndTip.collapsedDragPrevented &&
         !mobileSelAndTip.dragPrevented &&
         !mobileSelAndTip.tipOpen &&
         !mobileSelAndTip.barOpen &&
@@ -2568,19 +2577,29 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.waitForTimeout(400);
     const exLoaded = await page.evaluate(() => ({
       cards: document.querySelectorAll(".ex-card").length,
+      coloredTokens: document.querySelectorAll('.ex-card .ex-code [class^="tok-"]').length,
+      fnTokens: document.querySelectorAll(".ex-card .ex-code .tok-function").length,
       inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
     }));
     await page.locator("[data-ex-preview]").first().click();
     await page.waitForTimeout(300);
-    const exPreviewing = await page.evaluate(() => ({
-      barVisible: !(document.querySelector<HTMLElement>(".ex-preview-bar")?.hidden ?? true),
-      barText: document.querySelector(".ex-pv-label")?.textContent ?? "",
-      edVal:
-        document
-          .getElementById("editor")
-          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
-      playing: window.__rustelBench.telemetry()?.playing ?? false,
-    }));
+    const exPreviewing = await page.evaluate(() => {
+      const barCv = document.querySelector<HTMLCanvasElement>(".ex-preview-bar .ex-prog-cv");
+      const cardCv = document.querySelector<HTMLCanvasElement>(
+        ".ex-card.is-previewing .ex-prog-cv",
+      );
+      return {
+        barVisible: !(document.querySelector<HTMLElement>(".ex-preview-bar")?.hidden ?? true),
+        barText: document.querySelector(".ex-pv-label")?.textContent ?? "",
+        barProgW: barCv?.width ?? 0,
+        cardProgW: cardCv?.width ?? 0,
+        edVal:
+          document
+            .getElementById("editor")
+            ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+        playing: window.__rustelBench.telemetry()?.playing ?? false,
+      };
+    });
     await page.locator('[data-ex-stop="1"]').click();
     await page.waitForTimeout(250);
     const exStopped = await page.evaluate(() => ({
@@ -2615,11 +2634,15 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     await page.locator('[data-rail="examples"]').click();
     await page.waitForTimeout(150);
     check(
-      "Examples previews layered over playing score without replacing code and + insert appends non-destructively (1-step Undo)",
+      "Examples show syntax-colored code, live progress bar on layered preview without replacing code, and non-destructive + insert (1-step Undo)",
       exLoaded.cards >= 200 &&
+        exLoaded.coloredTokens > 50 &&
+        exLoaded.fnTokens > 5 &&
         exLoaded.inlineStyles === 0 &&
         exPreviewing.barVisible &&
-        exPreviewing.barText.includes("playing over score") &&
+        /(queuing over score|loading |joining in |playing over score)/.test(exPreviewing.barText) &&
+        exPreviewing.barProgW > 0 &&
+        exPreviewing.cardProgW > 0 &&
         exPreviewing.edVal === scoreBeforeEx &&
         exPreviewing.playing &&
         exStopped.barHidden &&
@@ -2633,6 +2656,8 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         exPreviewing: {
           barVisible: exPreviewing.barVisible,
           barText: exPreviewing.barText,
+          barProgW: exPreviewing.barProgW,
+          cardProgW: exPreviewing.cardProgW,
           unchanged: exPreviewing.edVal === scoreBeforeEx,
           playing: exPreviewing.playing,
         },
@@ -2645,6 +2670,50 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         addedLen: exInserted.length - scoreBeforeEx.length,
         undoRestored: exUndone === scoreBeforeEx,
       }),
+    );
+
+    // Whole-score language switching: Tidal, Mondo, Mini, and back to Strudel
+    const langResults: Record<string, { badge: string; err: string; playing: boolean }> = {};
+    for (const [lang, sample] of [
+      ["tidal", 'd1 $ n "0 2 4 7" # s "sine" # gain "0.0001"'],
+      ["mondo", "s sine : note [c3 e3 g3] : gain 0.0001"],
+      ["mini", "sine*4"],
+    ] as const) {
+      await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
+      await page.waitForTimeout(120);
+      await page.locator(`.menu-item[data-action="lang:${lang}"]`).click();
+      await page.waitForTimeout(120);
+      await setEditorText(page, sample);
+      await clickCenter(page, page.locator("#play"));
+      await page.waitForTimeout(300);
+      langResults[lang] = await page.evaluate(() => ({
+        badge: document.getElementById("hud-scene")?.textContent ?? "",
+        err: document.getElementById("error")?.hidden
+          ? ""
+          : (document.getElementById("error")?.textContent ?? ""),
+        playing: window.__rustelBench.telemetry()?.playing ?? false,
+      }));
+    }
+    await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
+    await page.waitForTimeout(120);
+    await page.locator('.menu-item[data-action="lang:strudel"]').click();
+    await page.waitForTimeout(120);
+    const strudelBadge = await page.evaluate(
+      () => document.getElementById("hud-scene")?.textContent ?? "",
+    );
+    check(
+      "Whole-score Scene Language supports Tidal, Mondo, Mini, and Strudel cleanly",
+      langResults.tidal.badge.includes("[tidal]") &&
+        langResults.tidal.err === "" &&
+        langResults.tidal.playing &&
+        langResults.mondo.badge.includes("[mondo]") &&
+        langResults.mondo.err === "" &&
+        langResults.mondo.playing &&
+        langResults.mini.badge.includes("[mini]") &&
+        langResults.mini.err === "" &&
+        langResults.mini.playing &&
+        !strudelBadge.includes("["),
+      JSON.stringify({ langResults, strudelBadge }),
     );
 
     // Open Audio Dock and verify 1-tap [reset audio] button exists and resets cleanly

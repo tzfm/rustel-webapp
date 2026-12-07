@@ -37,10 +37,13 @@ import {
 import type { EditorHoverTip } from "./editor.ts";
 import {
   composeExamplePreview,
+  computePreviewProgress,
   type ExampleEntry,
   insertExampleIntoScore,
   lanedExample,
+  type PreviewProgressState,
   stackedExample,
+  tokenizeExampleCode,
 } from "./example-helpers.ts";
 import {
   findPlainStringsFromBytes,
@@ -72,6 +75,7 @@ import type {
   FormatMode,
   LimiterCharacter,
   SceneItem,
+  ScoreLanguage,
   SpectrumStyle,
   StoredSet,
   ThemeId,
@@ -271,12 +275,6 @@ export interface ToolsHost {
   getTelemetry(): Telemetry | null;
   getLogs(): readonly string[];
   getLocalSounds(): readonly string[];
-  getMidiInfo(): {
-    state: MidiState;
-    outputs: MidiDeviceInfo[];
-    inputs: MidiDeviceInfo[];
-    selectedOut: string | null;
-  };
   getMixerState(): { master: number; orbits: number[]; muted: boolean[]; solo: number };
   getPrefs(): UserPrefs;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
@@ -298,10 +296,8 @@ export interface ToolsHost {
   onUploadFiles(files: FileList): void;
   onClearSamples(): void;
   onClearLogs(): void;
-  onEnableMidi(): void;
-  onSelectMidiOutput(id: string): void;
-  onMidiPanic(): void;
-  getMidiBridge(): MidiBridge | null;
+  onMidiClockCps(cps: number): void;
+  onMidiClockTransport(action: "start" | "stop"): void;
   isPlaying(): boolean;
   sendFrame(build: (id: number) => ToFrame): void;
   uploadSample(sound: string, variant: number, name: string, bytes: ArrayBuffer): Promise<void>;
@@ -1911,6 +1907,18 @@ export class StudioTools {
   private exPreviewBase: string | null = null;
   private exPreviewTitle = "";
   private exPreviewKind: "music" | "hydra" = "music";
+  private exPreviewStartGen = 0;
+  private exPreviewStartFrame = 0;
+  private exPreviewStartedAt = 0;
+  private exPreviewLanded = false;
+  private exCountInTarget: number | null = null;
+  private readonly exLoadingSamples = new Set<string>();
+  private readonly exLoadedSamples = new Set<string>();
+  private readonly exFailedSamples = new Set<string>();
+  private exProgRaf = 0;
+  private exProgBarLabelEl: HTMLElement | null = null;
+  private exProgBarCanvas: HTMLCanvasElement | null = null;
+  private exLastProg: PreviewProgressState | null = null;
   private exExpandedId: string | null = null;
   private exPreviewBarEl: HTMLElement | null = null;
   private exListEl: HTMLElement | null = null;
@@ -2049,6 +2057,10 @@ export class StudioTools {
   private readonly browser: StudioBrowser;
   private readonly metrics: MetricsHud;
   private ioPrefs: IoPrefs;
+  private readonly midi: MidiBridge;
+  private midiState: MidiState = "idle";
+  private midiOutputs: MidiDeviceInfo[] = [];
+  private midiInputs: MidiDeviceInfo[] = [];
   private readonly recorder: StudioRecorder;
   private readonly perfRecorder: PerformanceRecorder;
   private readonly replayer: PerformanceReplayer;
@@ -2107,12 +2119,36 @@ export class StudioTools {
     // Never auto-open camera on cold page boot without explicit toggle in this session.
     this.ioPrefs.hydraWebcam = false;
 
-    const midi = host.getMidiBridge();
-    if (midi !== null) {
-      midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
-      midi.setClockIn(this.ioPrefs.midiClockIn);
-      midi.setClockOut(this.ioPrefs.midiClockOut);
-    }
+    this.midi = new MidiBridge({
+      onStateChange: (state, outputs, inputs) => {
+        this.midiState = state;
+        this.midiOutputs = outputs;
+        this.midiInputs = inputs;
+        const chip = document.getElementById("midi-chip");
+        if (chip) {
+          if (state === "ready") {
+            chip.textContent = `⌁ ${outputs.length} out · ${inputs.length} in`;
+            chip.className =
+              outputs.length > 0 || inputs.length > 0 ? "chip-link is-accent" : "chip-link";
+            host.onLog(`Web MIDI ready (${outputs.length} out, ${inputs.length} in)`);
+          } else {
+            chip.textContent = "⌁ no midi";
+            chip.className = "chip-link";
+          }
+        }
+        this.onMidiUpdated();
+      },
+      onCcInput: (channel, cc, value) =>
+        host.sendFrame((id) => ({ type: "midiCc", id, channel, cc, value })),
+      onClockCps: (cps) => {
+        host.onMidiClockCps(cps);
+        host.sendFrame((id) => ({ type: "cps", id, cps }));
+      },
+      onClockTransport: (action) => host.onMidiClockTransport(action),
+    });
+    this.midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+    this.midi.setClockIn(this.ioPrefs.midiClockIn);
+    this.midi.setClockOut(this.ioPrefs.midiClockOut);
     if (this.ioPrefs.audioOutputId !== "") {
       host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
     }
@@ -2181,10 +2217,10 @@ export class StudioTools {
       getUserPrefs: () => host.getPrefs(),
       onUpdateUserPrefs: (patch) => host.onUpdatePrefs(patch),
       getTelemetry: () => host.getTelemetry(),
-      getMidiBridge: () => host.getMidiBridge(),
-      getMidiInfo: () => host.getMidiInfo(),
-      onEnableMidi: () => host.onEnableMidi(),
-      onMidiPanic: () => host.onMidiPanic(),
+      getMidiBridge: () => this.midi,
+      getMidiInfo: () => this.getMidiInfo(),
+      onEnableMidi: () => void this.midi.enable(),
+      onMidiPanic: () => this.midiPanic(true),
       onRefreshMidiUi: () => this.onMidiUpdated(),
       getRecorder: () => this.recorder,
       getPerfRecorder: () => this.perfRecorder,
@@ -2382,14 +2418,14 @@ export class StudioTools {
     const prevCamDev = this.ioPrefs.webcamDeviceId;
     Object.assign(this.ioPrefs, patch);
     saveIoPrefs(this.ioPrefs);
-    const midi = this.host.getMidiBridge();
-    if (patch.midiClockIn !== undefined) midi?.setClockIn(this.ioPrefs.midiClockIn);
+    const midi = this.midi;
+    if (patch.midiClockIn !== undefined) midi.setClockIn(this.ioPrefs.midiClockIn);
     if (patch.midiClockOut !== undefined) {
-      midi?.setClockOut(this.ioPrefs.midiClockOut);
-      midi?.setTransportClock(this.host.isPlaying(), this.host.getCps());
+      midi.setClockOut(this.ioPrefs.midiClockOut);
+      midi.setTransportClock(this.host.isPlaying(), this.host.getCps());
     }
     if (patch.midiInDisabled !== undefined || patch.midiOutDisabled !== undefined) {
-      midi?.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+      midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
     }
     if (patch.audioOutputId !== undefined && patch.audioOutputId !== prevSink) {
       this.host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
@@ -2580,7 +2616,7 @@ export class StudioTools {
   }
 
   onTransportChange(playing: boolean, cps: number): void {
-    this.host.getMidiBridge()?.setTransportClock(playing, cps);
+    this.midi.setTransportClock(playing, cps);
   }
 
   onLanesUpdated(): void {
@@ -3579,6 +3615,9 @@ export class StudioTools {
     if (this.isPanelActive("reference")) {
       this.browser.onTelemetry(t.auditionPeak ?? 0);
     }
+    if (this.exPreviewId !== null) {
+      this.syncExampleProgress(t);
+    }
     if (this.isPanelActive("mixer")) {
       const now = performance.now();
       this.mixerPeaks[0] = Math.min(2, Math.max(0, t.peak));
@@ -3653,6 +3692,24 @@ export class StudioTools {
       this.logListEl.firstElementChild?.remove();
     }
     this.logListEl.scrollTop = this.logListEl.scrollHeight;
+  }
+
+  private getMidiInfo() {
+    return {
+      state: this.midiState,
+      outputs: this.midiOutputs,
+      inputs: this.midiInputs,
+      selectedOut: this.midi.getSelectedOutputId(),
+    };
+  }
+
+  midiPanic(log = false): void {
+    this.midi.panic();
+    if (log) this.host.onLog("Sent MIDI All Notes Off.");
+  }
+
+  scheduleMidiTraces(events: readonly TraceEvent[], frame: number, sampleRate: number): void {
+    this.midi.scheduleTraces(events, frame, sampleRate);
   }
 
   onMidiUpdated(): void {
@@ -5012,11 +5069,180 @@ export class StudioTools {
     if (t !== null) this.onTelemetry(t);
   }
 
+  onSampleStatus(
+    sound: string,
+    variant: number,
+    state: "loading" | "ready" | "failed" | "evicted",
+  ): void {
+    if (this.exPreviewId === null || this.exPreviewKind !== "music") return;
+    const key = `${sound}:${variant}`;
+    if (state === "loading") {
+      this.exLoadingSamples.add(key);
+      this.exFailedSamples.delete(key);
+    } else if (state === "ready") {
+      this.exLoadingSamples.delete(key);
+      this.exLoadedSamples.add(key);
+    } else if (state === "failed") {
+      this.exLoadingSamples.delete(key);
+      this.exFailedSamples.add(key);
+    }
+    this.syncExampleProgress(this.host.getTelemetry());
+  }
+
+  private resetExampleProgressTracking(): void {
+    cancelAnimationFrame(this.exProgRaf);
+    this.exProgRaf = 0;
+    const t = this.host.getTelemetry();
+    this.exPreviewStartGen = t?.generation ?? 0;
+    this.exPreviewStartFrame = t?.frame ?? 0;
+    this.exPreviewStartedAt = performance.now();
+    this.exPreviewLanded = false;
+    this.exCountInTarget = null;
+    this.exLoadingSamples.clear();
+    this.exLoadedSamples.clear();
+    this.exFailedSamples.clear();
+    this.exLastProg = null;
+  }
+
+  private paintProgressCanvas(
+    cv: HTMLCanvasElement | null,
+    prog: PreviewProgressState,
+    nowMs: number,
+  ): void {
+    if (cv === null || cv.offsetWidth <= 0) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(cv.offsetWidth * dpr));
+    const h = Math.max(1, Math.round(cv.offsetHeight * dpr));
+    if (cv.width !== w || cv.height !== h) {
+      cv.width = w;
+      cv.height = h;
+    }
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const cs = getComputedStyle(document.documentElement);
+    const track = cs.getPropertyValue("--rule").trim() || "#2b303b";
+    const accent = cs.getPropertyValue("--accent").trim() || "#58a6ff";
+    const warn = cs.getPropertyValue("--warn").trim() || "#d29922";
+    const ok = cs.getPropertyValue("--ok").trim() || "#3fb950";
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = track;
+    ctx.fillRect(0, 0, w, h);
+
+    if (prog.fraction < 0) {
+      const segW = Math.max(24 * dpr, w * 0.34);
+      const t = (nowMs % 950) / 950;
+      const x = -segW + (w + segW) * t;
+      ctx.fillStyle = prog.phase === "audio-locked" ? warn : accent;
+      ctx.fillRect(x, 0, segW, h);
+      return;
+    }
+
+    if (prog.phase === "samples" || prog.phase === "countin") {
+      ctx.fillStyle = prog.phase === "samples" ? warn : accent;
+      ctx.fillRect(0, 0, Math.round(w * prog.fraction), h);
+    } else if (prog.phase === "playing" && prog.beatPos >= 0) {
+      const px = Math.round(w * prog.beatPos);
+      ctx.fillStyle = ok;
+      ctx.globalAlpha = 0.35;
+      ctx.fillRect(0, 0, px, h);
+      ctx.globalAlpha = 1;
+      ctx.fillRect(Math.max(0, px - Math.round(2 * dpr)), 0, Math.round(4 * dpr), h);
+    } else {
+      ctx.fillStyle = ok;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    if (prog.phase === "countin" || prog.phase === "playing") {
+      ctx.fillStyle = cs.getPropertyValue("--bg").trim() || "#0d1117";
+      for (let b = 1; b < 4; b += 1) {
+        ctx.fillRect(Math.round((w * b) / 4), 0, Math.max(1, Math.round(dpr)), h);
+      }
+    }
+  }
+
+  private scheduleExampleProgressAnim(): void {
+    if (this.exProgRaf !== 0 || this.exPreviewId === null) return;
+    const step = (now: number) => {
+      this.exProgRaf = 0;
+      if (this.exPreviewId === null) return;
+      this.syncExampleProgress(this.host.getTelemetry(), now);
+      if (
+        this.exLastProg !== null &&
+        (this.exLastProg.fraction < 0 || this.exLastProg.phase === "loading")
+      ) {
+        this.exProgRaf = requestAnimationFrame(step);
+      }
+    };
+    this.exProgRaf = requestAnimationFrame(step);
+  }
+
+  private syncExampleProgress(t: Telemetry | null, nowMs = performance.now()): void {
+    if (this.exPreviewId === null) return;
+    const prog = computePreviewProgress({
+      kind: this.exPreviewKind,
+      layered: this.exPreviewBase !== null,
+      audio: t?.audio ?? null,
+      playing: t?.playing === true,
+      generation: t?.generation ?? 0,
+      startGen: this.exPreviewStartGen,
+      frame: t?.frame ?? 0,
+      startFrame: this.exPreviewStartFrame,
+      cycle: t?.cycle ?? null,
+      elapsedMs: nowMs - this.exPreviewStartedAt,
+      loadingSamples: [...this.exLoadingSamples],
+      loadedCount: this.exLoadedSamples.size,
+      failedCount: this.exFailedSamples.size,
+      landed: this.exPreviewLanded,
+      countInTarget: this.exCountInTarget,
+    });
+    this.exPreviewLanded = prog.nextLanded;
+    this.exCountInTarget = prog.nextCountInTarget;
+    this.exLastProg = prog;
+
+    if (this.exProgBarLabelEl !== null) {
+      const icon = prog.phase === "playing" || prog.phase === "hydra" ? "▶" : "◌";
+      this.exProgBarLabelEl.textContent = `${icon} ${this.exPreviewTitle} · ${prog.label}`;
+    }
+    this.paintProgressCanvas(this.exProgBarCanvas, prog, nowMs);
+
+    const list = this.exListEl;
+    if (list !== null) {
+      const activeCard = list.querySelector<HTMLElement>(".ex-card.is-previewing");
+      if (activeCard !== null) {
+        const btn = activeCard.querySelector<HTMLButtonElement>("[data-ex-preview]");
+        if (btn && btn.textContent !== prog.btnText) btn.textContent = prog.btnText;
+        const cardCv = activeCard.querySelector<HTMLCanvasElement>(".ex-prog-cv");
+        this.paintProgressCanvas(cardCv, prog, nowMs);
+      }
+    }
+    if (prog.fraction < 0 || prog.phase === "loading") {
+      this.scheduleExampleProgressAnim();
+    }
+  }
+
+  private renderColoredExampleCode(pre: HTMLElement, code: string): void {
+    pre.replaceChildren();
+    const frag = document.createDocumentFragment();
+    for (const span of tokenizeExampleCode(code)) {
+      if (span.kind === null) {
+        frag.append(document.createTextNode(span.text));
+      } else {
+        const el = document.createElement("span");
+        el.className = `tok-${span.kind}`;
+        el.textContent = span.text;
+        frag.append(el);
+      }
+    }
+    pre.append(frag);
+  }
+
   clearExamplePreview(): void {
     if (this.exPreviewId === null) return;
     this.exPreviewId = null;
     this.exPreviewBase = null;
     this.exPreviewTitle = "";
+    this.resetExampleProgressTracking();
     this.syncExamplePreviewUi();
   }
 
@@ -5027,6 +5253,7 @@ export class StudioTools {
     this.exPreviewId = null;
     this.exPreviewBase = null;
     this.exPreviewTitle = "";
+    this.resetExampleProgressTracking();
     if (restoreHost) {
       if (wasHydra) {
         this.host.onPreview(null, true);
@@ -5051,6 +5278,7 @@ export class StudioTools {
       if (this.exPreviewId !== null && this.exPreviewKind !== "hydra") {
         this.stopExamplePreview(true);
       }
+      this.resetExampleProgressTracking();
       this.exPreviewId = ex.id;
       this.exPreviewTitle = ex.title;
       this.exPreviewKind = "hydra";
@@ -5067,6 +5295,7 @@ export class StudioTools {
         this.host.onToast("Nothing to preview");
         return;
       }
+      this.resetExampleProgressTracking();
       this.exPreviewId = ex.id;
       this.exPreviewTitle = ex.title;
       this.exPreviewKind = "music";
@@ -5096,6 +5325,8 @@ export class StudioTools {
 
   private syncExamplePreviewUi(): void {
     const bar = this.exPreviewBarEl;
+    this.exProgBarLabelEl = null;
+    this.exProgBarCanvas = null;
     if (bar !== null) {
       const active =
         this.exPreviewId !== null && this.examples !== null
@@ -5104,15 +5335,11 @@ export class StudioTools {
       bar.hidden = active === null;
       if (active !== null) {
         bar.replaceChildren();
+        const row = document.createElement("div");
+        row.className = "ex-pv-row";
         const label = document.createElement("span");
         label.className = "ex-pv-label";
-        const mode =
-          this.exPreviewKind === "hydra"
-            ? "hydra backdrop"
-            : this.exPreviewBase !== null
-              ? "playing over score"
-              : "standalone";
-        label.textContent = `▶ ${this.exPreviewTitle} · ${mode}`;
+        this.exProgBarLabelEl = label;
         const stopBtn = document.createElement("button");
         stopBtn.type = "button";
         stopBtn.className = "ex-act is-stop";
@@ -5125,7 +5352,12 @@ export class StudioTools {
         insBtn.dataset.exBarInsert = "1";
         insBtn.textContent = "+ insert";
         insBtn.addEventListener("click", () => this.insertExample(active));
-        bar.append(label, stopBtn, insBtn);
+        row.append(label, stopBtn, insBtn);
+        const cv = document.createElement("canvas");
+        cv.className = "ex-prog-cv";
+        cv.setAttribute("aria-hidden", "true");
+        this.exProgBarCanvas = cv;
+        bar.append(row, cv);
       }
     }
     const list = this.exListEl;
@@ -5135,10 +5367,22 @@ export class StudioTools {
         card.classList.toggle("is-previewing", isActive);
         const btn = card.querySelector<HTMLButtonElement>("[data-ex-preview]");
         if (btn) {
-          btn.textContent = isActive ? "■ stop" : "▶ preview";
+          btn.textContent = isActive ? (this.exLastProg?.btnText ?? "◌ loading…") : "▶ preview";
           btn.setAttribute("aria-pressed", String(isActive));
         }
+        const existingCv = card.querySelector<HTMLCanvasElement>(".ex-prog-cv");
+        if (isActive && existingCv === null) {
+          const cv = document.createElement("canvas");
+          cv.className = "ex-prog-cv is-card-prog";
+          cv.setAttribute("aria-hidden", "true");
+          card.append(cv);
+        } else if (!isActive && existingCv !== null) {
+          existingCv.remove();
+        }
       }
+    }
+    if (this.exPreviewId !== null) {
+      this.syncExampleProgress(this.host.getTelemetry());
     }
   }
 
@@ -5191,6 +5435,19 @@ export class StudioTools {
       bodyHit.append(head, desc);
       bodyHit.addEventListener("click", () => this.toggleExamplePreview(ex));
 
+      const shaped =
+        ex.kind === "music"
+          ? this.exAsStack
+            ? stackedExample(ex.code)
+            : lanedExample(ex.code)
+          : ex.code;
+      const lineCount = shaped.split("\n").length;
+      const expanded = this.exExpandedId === ex.id;
+
+      const pre = document.createElement("pre");
+      pre.className = expanded || lineCount <= 3 ? "ex-code" : "ex-code is-compact";
+      this.renderColoredExampleCode(pre, shaped);
+
       const acts = document.createElement("div");
       acts.className = "ex-acts";
 
@@ -5199,7 +5456,7 @@ export class StudioTools {
       pvBtn.className = "ex-act is-play";
       pvBtn.dataset.exPreview = ex.id;
       pvBtn.setAttribute("aria-pressed", String(isActive));
-      pvBtn.textContent = isActive ? "■ stop" : "▶ preview";
+      pvBtn.textContent = isActive ? (this.exLastProg?.btnText ?? "◌ loading…") : "▶ preview";
       pvBtn.title = "Layer example on top of playing music (toggle)";
       pvBtn.addEventListener("click", () => this.toggleExamplePreview(ex));
 
@@ -5211,51 +5468,47 @@ export class StudioTools {
       insBtn.title = "Insert into current score without replacing your code";
       insBtn.addEventListener("click", () => this.insertExample(ex));
 
-      const codeBtn = document.createElement("button");
-      codeBtn.type = "button";
-      codeBtn.className = "ex-act";
-      codeBtn.textContent = this.exExpandedId === ex.id ? "hide" : "code";
-      codeBtn.addEventListener("click", () => {
-        this.exExpandedId = this.exExpandedId === ex.id ? null : ex.id;
-        this.renderExamplesList();
-      });
+      acts.append(pvBtn, insBtn);
+
+      if (lineCount > 3) {
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "ex-act";
+        moreBtn.textContent = expanded ? "less" : "more";
+        moreBtn.addEventListener("click", () => {
+          this.exExpandedId = expanded ? null : ex.id;
+          this.renderExamplesList();
+        });
+        acts.append(moreBtn);
+      }
 
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "ex-act";
       copyBtn.textContent = "copy";
       copyBtn.addEventListener("click", () => {
-        const shaped =
-          ex.kind === "music"
-            ? this.exAsStack
-              ? stackedExample(ex.code)
-              : lanedExample(ex.code)
-            : ex.code;
         void navigator.clipboard?.writeText(shaped).then(
           () => this.host.onToast(`Copied "${ex.title}"`),
           () => this.host.onToast("Copy failed"),
         );
       });
+      acts.append(copyBtn);
 
-      acts.append(pvBtn, insBtn, codeBtn, copyBtn);
-      card.append(bodyHit, acts);
-
-      if (this.exExpandedId === ex.id) {
-        const pre = document.createElement("pre");
-        pre.className = "ex-code";
-        pre.textContent =
-          ex.kind === "music"
-            ? this.exAsStack
-              ? stackedExample(ex.code)
-              : lanedExample(ex.code)
-            : ex.code;
-        card.append(pre);
+      card.append(bodyHit, pre, acts);
+      if (isActive) {
+        const cv = document.createElement("canvas");
+        cv.className = "ex-prog-cv is-card-prog";
+        cv.setAttribute("aria-hidden", "true");
+        card.append(cv);
       }
 
       frag.append(card);
     }
     grid.append(frag);
     list.append(grid);
+    if (this.exPreviewId !== null) {
+      this.syncExampleProgress(this.host.getTelemetry());
+    }
   }
 
   private async renderExamples(): Promise<void> {
@@ -5323,7 +5576,7 @@ export class StudioTools {
       this.host.onToast(
         this.exAsStack ? "Examples insert as $: stack(...)" : "Examples insert as $: lanes",
       );
-      if (this.exExpandedId !== null) this.renderExamplesList();
+      this.renderExamplesList();
     });
 
     bar.append(search, stackBtn);
@@ -5365,8 +5618,8 @@ export class StudioTools {
   private renderMidi(): void {
     const body = this.hostForBottom("midi");
     body.replaceChildren();
-    const info = this.host.getMidiInfo();
-    const bridge = this.host.getMidiBridge();
+    const info = this.getMidiInfo();
+    const bridge = this.midi;
     const row = document.createElement("div");
     row.className = "panel-row";
 
@@ -5383,7 +5636,7 @@ export class StudioTools {
       btn.type = "button";
       btn.className = "tui-act is-accent";
       btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
-      btn.addEventListener("click", () => this.host.onEnableMidi());
+      btn.addEventListener("click", () => void this.midi.enable());
       row.append(btn);
       body.append(row);
       return;
@@ -5407,7 +5660,7 @@ export class StudioTools {
         if (out.id === info.selectedOut) opt.selected = true;
         sel.append(opt);
       }
-      sel.addEventListener("change", () => this.host.onSelectMidiOutput(sel.value));
+      sel.addEventListener("change", () => this.midi.setSelectedOutput(sel.value));
     }
     outLabel.append(span, sel);
 
@@ -5446,7 +5699,7 @@ export class StudioTools {
     panicBtn.type = "button";
     panicBtn.className = "tui-act";
     panicBtn.textContent = "[all notes off]";
-    panicBtn.addEventListener("click", () => this.host.onMidiPanic());
+    panicBtn.addEventListener("click", () => this.midiPanic(true));
 
     const dockBtn = document.createElement("button");
     dockBtn.type = "button";
@@ -6552,7 +6805,7 @@ export class StudioTools {
         ),
       );
 
-      const midiInfo = this.host.getMidiInfo();
+      const midiInfo = this.getMidiInfo();
       const midiCtrl = document.createElement("div");
       midiCtrl.className = "dd-inline-row";
       if (midiInfo.state === "unsupported") {
@@ -6565,7 +6818,7 @@ export class StudioTools {
         enBtn.type = "button";
         enBtn.className = "settings-toggle";
         enBtn.textContent = midiInfo.state === "denied" ? "retry midi" : "enable midi";
-        enBtn.addEventListener("click", () => this.host.onEnableMidi());
+        enBtn.addEventListener("click", () => void this.midi.enable());
         midiCtrl.append(enBtn);
       } else {
         const summary = document.createElement("span");
@@ -6881,8 +7134,11 @@ export async function copyTextReliable(payload: string): Promise<boolean> {
 }
 
 export interface FileIngestHost {
-  onCreateScene(name: string, text: string): void;
-  onLoadSet(setName: string, scenes: { id: number; name: string; text: string }[]): void;
+  onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
+  onLoadSet(
+    setName: string,
+    scenes: { id: number; name: string; text: string; lang?: ScoreLanguage }[],
+  ): void;
   onUploadSample(sound: string, variant: number, name: string, bytes: ArrayBuffer): Promise<void>;
   onLog(line: string): void;
   onToast(text: string): void;
@@ -6893,11 +7149,20 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
   const counts = new Map<string, number>();
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "strudel" || ext === "js" || ext === "txt") {
+    if (
+      ext === "strudel" ||
+      ext === "mondo" ||
+      ext === "tidal" ||
+      ext === "mini" ||
+      ext === "js" ||
+      ext === "txt"
+    ) {
       try {
         const text = await file.text();
         const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
-        host.onCreateScene(baseName, text);
+        const lang: ScoreLanguage =
+          ext === "mondo" || ext === "tidal" || ext === "mini" ? ext : "strudel";
+        host.onCreateScene(baseName, text, lang);
         host.onToast(`Imported ${file.name}`);
       } catch (err) {
         host.onError(err instanceof Error ? err.message : String(err));

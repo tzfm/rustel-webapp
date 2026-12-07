@@ -2,7 +2,7 @@
 // Zero inline styles; supports click, hover-switch while open, keyboard nav, checkmarks,
 // right-aligned shortcuts, and live theme preview on hover.
 
-import type { ThemeId } from "./share.ts";
+import type { ScoreLanguage, ThemeId } from "./share.ts";
 
 export interface MenuState {
   playing: boolean;
@@ -32,6 +32,7 @@ export interface MenuState {
   limiterOn: boolean;
   sceneCount: number;
   sceneRewinds: boolean;
+  sceneLang?: ScoreLanguage;
   hasError: boolean;
 }
 
@@ -61,11 +62,15 @@ const MENUS: MenuGroup[] = [
     rest: "ile",
     items: [
       { id: "scene:new", label: "New Scene", key: "Alt+N" },
-      { id: "file:import-score", label: "Import Score (.strudel/.js)...", key: "Ctrl+O" },
+      {
+        id: "file:import-score",
+        label: "Import Score (.strudel/.mondo/.tidal/.mini)...",
+        key: "Ctrl+O",
+      },
       { id: "file:import-midi", label: "Import MIDI (.mid)..." },
       { id: "file:import-samples", label: "Import Audio Samples..." },
       { sep: true },
-      { id: "file:export-scene", label: "Export Scene (.strudel)" },
+      { id: "file:export-scene", label: "Export Scene" },
       { id: "file:export-set", label: "Export Set (.json)" },
       { id: "file:import-set", label: "Import Set (.json)...", key: "Ctrl+Shift+O" },
       { sep: true },
@@ -120,6 +125,27 @@ const MENUS: MenuGroup[] = [
         label: "Rewind on Play",
         key: "Ctrl+Shift+U",
         checked: (s) => s.sceneRewinds,
+      },
+      { sep: true },
+      {
+        id: "lang:strudel",
+        label: "Language: Strudel (.strudel)",
+        checked: (s) => (s.sceneLang ?? "strudel") === "strudel",
+      },
+      {
+        id: "lang:mondo",
+        label: "Language: Mondo (.mondo)",
+        checked: (s) => s.sceneLang === "mondo",
+      },
+      {
+        id: "lang:tidal",
+        label: "Language: Tidal (.tidal)",
+        checked: (s) => s.sceneLang === "tidal",
+      },
+      {
+        id: "lang:mini",
+        label: "Language: Mini (.mini)",
+        checked: (s) => s.sceneLang === "mini",
       },
       { sep: true },
       {

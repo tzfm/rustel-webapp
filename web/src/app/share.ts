@@ -28,6 +28,7 @@ export type SpectrumStyle = "spectrogram" | "bars";
 export type LimiterCharacter = "clean" | "punch" | "warm" | "hard";
 export type EvalAnim = "flash" | "sweep" | "pulse" | "bar" | "off";
 export type FormatMode = "off" | "manual" | "always";
+export type ScoreLanguage = "strudel" | "mondo" | "tidal" | "mini";
 
 export interface UserPrefs {
   theme: ThemeId;
@@ -69,6 +70,13 @@ export interface SceneItem {
   text: string;
   savedText: string;
   rewind?: boolean;
+  lang?: ScoreLanguage;
+}
+
+export function wrapScoreLanguage(text: string, lang?: ScoreLanguage): string {
+  if (!lang || lang === "strudel") return text;
+  const body = text.replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+  return lang === "mini" ? `s(\`\n${body}\n\`)` : `${lang}\`\n${body}\n\``;
 }
 
 export interface StoredSet {
@@ -116,59 +124,22 @@ const DEFAULT_PREFS: UserPrefs = {
 
 /** Reads leading `//` and `/* ... *\/` comments (allowing blank lines between them) and returns `@title`. */
 export function extractScoreTitle(text: string): string | null {
-  let end = 0;
-  const len = text.length;
-  while (end < len) {
-    while (end < len && /\s/.test(text[end])) end += 1;
-    if (text.startsWith("//", end)) {
-      const nl = text.indexOf("\n", end + 2);
-      if (nl < 0) {
-        end = len;
-        break;
-      }
-      end = nl + 1;
-    } else if (text.startsWith("/*", end)) {
-      const close = text.indexOf("*/", end + 2);
-      if (close < 0) {
-        end = len;
-        break;
-      }
-      end = close + 2;
-    } else {
-      break;
-    }
-  }
-  const head = text.slice(0, end);
+  const head = /^(?:\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/))*/.exec(text)?.[0] ?? "";
   for (const rawLine of head.split("\n")) {
-    let line = rawLine.trim();
-    if (line.startsWith("/*")) line = line.slice(2).trimStart();
-    if (line.startsWith("//")) line = line.slice(2).trimStart();
-    if (line.startsWith("*")) line = line.slice(1).trimStart();
-    if (line.endsWith("*/")) line = line.slice(0, -2).trimEnd();
-    if (!line.startsWith("@")) continue;
-    const rest = line.slice(1);
-    const sp = rest.search(/\s/);
-    const key = sp < 0 ? rest : rest.slice(0, sp);
-    const val = sp < 0 ? "" : rest.slice(sp).trim();
-    if (key === "title" && val !== "") return val;
+    const line = rawLine
+      .trim()
+      .replace(/^(?:\/\*|\/\/|\*)\s*/, "")
+      .replace(/\*\/$/, "")
+      .trim();
+    const m = /^@title\s+(.+)$/.exec(line);
+    if (m) return m[1];
   }
   return null;
 }
 
 /** Sanitizes a `@title` into a scene name identically to `rustel-studio/src/scenes.rs:sanitize_name`. */
 export function sanitizeSceneName(title: string): string | null {
-  let out = "";
-  let dash = false;
-  for (const ch of title.trim()) {
-    if (/[\p{L}\p{N} _]/u.test(ch)) {
-      out += ch;
-      dash = false;
-    } else if (!dash) {
-      out += "-";
-      dash = true;
-    }
-  }
-  out = Array.from(out)
+  const out = Array.from(title.trim().replace(/[^\p{L}\p{N} _]+/gu, "-"))
     .slice(0, 40)
     .join("")
     .replace(/^[-\s]+|[-\s]+$/g, "");
@@ -259,6 +230,7 @@ export function loadStoredSet(fallbackText: string): StoredSet {
             text: s.text,
             savedText: typeof s.savedText === "string" ? s.savedText : s.text,
             ...(s.rewind ? { rewind: true } : {}),
+            ...(s.lang && s.lang !== "strudel" ? { lang: s.lang } : {}),
           }));
         if (scenes.length > 0) {
           const activeId = scenes.some((s) => s.id === parsed.activeId)

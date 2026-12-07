@@ -41,7 +41,7 @@ import {
   removeTab,
   sceneTab,
 } from "./layout/tree.ts";
-import type { FormatMode } from "./share.ts";
+import type { FormatMode, ScoreLanguage } from "./share.ts";
 
 export type { LayoutPresetId, PanelTabId };
 
@@ -87,6 +87,7 @@ export interface WorkstationHost {
     text: string;
     savedText: string;
     rewind?: boolean;
+    lang?: ScoreLanguage;
   }[];
   getActiveSceneId(): number;
   getPlayingSceneId(): number | null;
@@ -286,8 +287,9 @@ export class Workstation {
       const playing = this.host.isPlaying() && this.host.getPlayingSceneId() === tab.sceneId;
       const dirty = scene !== undefined && scene.text !== scene.savedText;
       const rw = scene?.rewind ? " ⟲" : "";
+      const lg = scene?.lang && scene.lang !== "strudel" ? ` [${scene.lang}]` : "";
       return {
-        label: scene ? `${idx + 1} ${scene.name}${rw}` : `scene ${tab.sceneId}`,
+        label: scene ? `${idx + 1} ${scene.name}${lg}${rw}` : `scene ${tab.sceneId}`,
         playing,
         dirty,
         closable: scenes.length > 1,
@@ -1225,7 +1227,7 @@ export class Workstation {
             if (
               node instanceof HTMLInputElement ||
               node instanceof HTMLSelectElement ||
-              (node instanceof HTMLTextAreaElement && node.selectionStart !== node.selectionEnd) ||
+              node instanceof HTMLTextAreaElement ||
               node.classList.contains("ed-inline-slot") ||
               node.classList.contains("ed-minimap") ||
               node.classList.contains("splitter") ||

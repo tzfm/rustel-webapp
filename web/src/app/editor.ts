@@ -211,7 +211,7 @@ const SHEET_CSS =
   ".ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}" +
   ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;overscroll-behavior:contain;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
   ".ed-scroller::-webkit-scrollbar{width:8px;height:8px}" +
-  ".ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:transparent}" +
+  ".ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:none}" +
   ".ed-scroller::-webkit-scrollbar-thumb{background:var(--rule);border:2px solid transparent;background-clip:content-box}" +
   ".ed-scroller::-webkit-scrollbar-thumb:hover{background:var(--muted)}" +
   ".ed-inner{display:flex;align-items:stretch;min-width:100%;width:max-content;min-height:100%}" +
@@ -238,17 +238,17 @@ const SHEET_CSS =
   ".is-spiral,.is-pitchwheel{height:96px}" +
   ".is-wordfall{height:44px}" +
   ".ed-viz-canvas{display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}" +
-  ".ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:none;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
+  ".ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:0;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
   ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
   ".ed-slider-cv{display:block;width:100%;height:100%}" +
-  ".ed-input{width:1px;height:1px;margin:0;padding:0;border:0;outline:none;resize:none;overflow:hidden;opacity:0;font-size:16px}" +
+  ".ed-input{width:1px;height:1px;margin:0;padding:0;border:0;outline:0;resize:none;overflow:hidden;opacity:0;font-size:16px}" +
   ".ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto;isolation:isolate}" +
   ".ed-touch .ed-hl{z-index:-1}.ed-touch .ed-code{z-index:auto}" +
   ".ed-touch .ed-inline-slot{position:relative;z-index:5;width:7ch;height:1.22em;margin:0}" +
   '.ed-touch .ed-inline-slot::after{content:"";position:absolute;inset:-6px -4px}' +
   ".ed-touch .ed-caret{display:none}" +
   ".ed-touch .ed-code,.ed-touch .ed-input{font-kerning:none;font-variant-ligatures:none;letter-spacing:0;word-spacing:0}" +
-  ".ed-touch .ed-input{inset:0;width:100%;height:100%;padding:6px 10px 26px;font:inherit;line-height:1.45em;tab-size:2;white-space:pre;overflow-wrap:normal;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:transparent;opacity:1;pointer-events:auto;z-index:2;-webkit-user-select:text;user-select:text}" +
+  ".ed-touch .ed-input{width:100%;height:100%;padding:6px 10px 26px;font:inherit;line-height:1.45em;white-space:pre;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:none;opacity:1;pointer-events:auto;z-index:2;-webkit-user-select:text;user-select:text}" +
   ".ed-touch.ed-wrap .ed-input{white-space:pre-wrap;overflow-wrap:anywhere}" +
   ".ed-touch .ed-input::selection{background:color-mix(in srgb,var(--editor-selection) 65%,transparent);color:transparent;-webkit-text-fill-color:transparent}" +
   ".tok-comment{color:var(--tok-comment)}.tok-string{color:var(--tok-string)}.tok-number{color:var(--tok-number)}.tok-punctuation,.tok-structure{color:var(--tok-punctuation)}.tok-keyword{color:var(--tok-keyword)}.tok-function{color:var(--tok-function)}.tok-name{color:var(--tok-name)}" +
@@ -530,8 +530,8 @@ export function createEditor(options: EditorOptions): Editor {
 
   const touchNative =
     typeof matchMedia === "function" &&
-    (matchMedia("(pointer: coarse)").matches ||
-      (navigator.maxTouchPoints > 0 && matchMedia("(hover: none)").matches));
+    (matchMedia("(pointer:coarse)").matches ||
+      (navigator.maxTouchPoints > 0 && matchMedia("(hover:none)").matches));
   const frame = mk("div", touchNative ? "ed-root ed-wrap ed-touch" : "ed-root ed-wrap");
   const viewport = mk("div", "ed-viewport");
   const scroller = mk("div", "ed-scroller");
@@ -2326,8 +2326,7 @@ export function createEditor(options: EditorOptions): Editor {
   on(input, "beforeinput", (e) => {
     if (e.inputType === "historyUndo" || e.inputType === "historyRedo") {
       e.preventDefault();
-      if (e.inputType === "historyUndo") doUndo();
-      else doRedo();
+      (e.inputType === "historyUndo" ? doUndo : doRedo)();
       return;
     }
     if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
@@ -2481,21 +2480,22 @@ export function createEditor(options: EditorOptions): Editor {
     if (vim?.handleKeyDown(event, vimBuf)) return;
 
     const low = key.toLowerCase();
-    if (mod && !alt && (low === "z" || code === "KeyZ")) {
-      event.preventDefault();
-      if (shift) doRedo();
-      else doUndo();
-      return;
-    }
-    if (mod && !shift && !alt && (low === "y" || code === "KeyY")) {
-      event.preventDefault();
-      doRedo();
-      return;
-    }
-    if (mod && !alt && (key === "/" || code === "Slash" || (!shift && code === "Digit7"))) {
-      event.preventDefault();
-      toggleLineComment();
-      return;
+    if (mod && !alt) {
+      if (low === "z" || code === "KeyZ") {
+        event.preventDefault();
+        (shift ? doRedo : doUndo)();
+        return;
+      }
+      if (!shift && (low === "y" || code === "KeyY")) {
+        event.preventDefault();
+        doRedo();
+        return;
+      }
+      if (key === "/" || code === "Slash" || (!shift && code === "Digit7")) {
+        event.preventDefault();
+        toggleLineComment();
+        return;
+      }
     }
     if ((event.ctrlKey && key === "m") || (alt && shift && code === "KeyM")) {
       event.preventDefault();
@@ -2729,7 +2729,7 @@ export function createEditor(options: EditorOptions): Editor {
   }
   const onSelChange = () => {
     if (!destroyed && isFocused()) {
-      syncCursorIfMoved(!(touchNative && input.selectionStart !== input.selectionEnd));
+      syncCursorIfMoved(!touchNative);
     }
   };
   on(input, "selectionchange", onSelChange);
@@ -2877,27 +2877,20 @@ export function createEditor(options: EditorOptions): Editor {
         lo = lineStarts[findLineIndex(lineTops, tileY)] ?? 0;
         hi = lineStarts[findLineIndex(lineTops, tileY + tileH) + 1] ?? hi;
       }
-      let i = 0;
-      let j = 0;
+      const nextVis = (arr: readonly HighlightSpan[], cur: { i: number }) => {
+        while (cur.i < arr.length) {
+          const s = arr[cur.i++];
+          if (s.to > s.from && s.to > lo && s.from < hi) return s;
+        }
+        return undefined;
+      };
+      const ci = { i: 0 };
+      const cj = { i: 0 };
       let same = true;
       for (;;) {
-        let a: HighlightSpan | undefined;
-        let b: HighlightSpan | undefined;
-        while (i < spans.length) {
-          const s = spans[i++];
-          if (s.to > s.from && s.to > lo && s.from < hi) {
-            a = s;
-            break;
-          }
-        }
-        while (j < highlights.length) {
-          const s = highlights[j++];
-          if (s.to > s.from && s.to > lo && s.from < hi) {
-            b = s;
-            break;
-          }
-        }
-        if (a === undefined || b === undefined) {
+        const a = nextVis(spans, ci);
+        const b = nextVis(highlights, cj);
+        if (!a || !b) {
           same = a === b;
           break;
         }
