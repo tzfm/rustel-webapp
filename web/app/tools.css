@@ -1157,6 +1157,16 @@
   background: var(--rule);
 }
 
+.menu-group {
+  padding: 4px 10px 2px 30px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  user-select: none;
+}
+
 .find-lbl,
 .find-count {
   color: var(--muted);

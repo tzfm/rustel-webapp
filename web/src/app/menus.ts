@@ -38,6 +38,7 @@ export interface MenuState {
 
 type MenuEntry =
   | { sep: true }
+  | { group: string }
   | {
       id: string;
       label: string;
@@ -127,19 +128,23 @@ const MENUS: MenuGroup[] = [
         checked: (s) => s.sceneRewinds,
       },
       { sep: true },
+      { group: "Language" },
       {
         id: "lang:strudel",
-        label: "Language: Strudel (.strudel)",
+        label: "Strudel",
+        key: ".strudel",
         checked: (s) => (s.sceneLang ?? "strudel") === "strudel",
       },
       {
         id: "lang:mondo",
-        label: "Language: Mondo (.mondo)",
+        label: "Mondo",
+        key: ".mondo",
         checked: (s) => s.sceneLang === "mondo",
       },
       {
         id: "lang:tidal",
-        label: "Language: Tidal (.tidal)",
+        label: "Tidal",
+        key: ".tidal",
         checked: (s) => s.sceneLang === "tidal",
       },
       { sep: true },
@@ -294,33 +299,34 @@ const MENUS: MenuGroup[] = [
       },
       { id: "opt:limiter", label: "Master Limiter", checked: (s) => s.limiterOn },
       { sep: true },
+      { group: "Theme" },
       {
         id: "theme:dark",
-        label: "Theme: Rustel Dark",
+        label: "Rustel Dark",
         checked: (s) => s.theme === "dark" || s.theme === "system",
         previewTheme: "dark",
       },
       {
         id: "theme:catppuccin-mocha",
-        label: "Theme: Catppuccin Mocha",
+        label: "Catppuccin Mocha",
         checked: (s) => s.theme === "catppuccin-mocha",
         previewTheme: "catppuccin-mocha",
       },
       {
         id: "theme:tokyo",
-        label: "Theme: Tokyo Night",
+        label: "Tokyo Night",
         checked: (s) => s.theme === "tokyo",
         previewTheme: "tokyo",
       },
       {
         id: "theme:dracula",
-        label: "Theme: Dracula",
+        label: "Dracula",
         checked: (s) => s.theme === "dracula",
         previewTheme: "dracula",
       },
       {
         id: "theme:light",
-        label: "Theme: Light",
+        label: "Light",
         checked: (s) => s.theme === "light",
         previewTheme: "light",
       },
@@ -528,6 +534,14 @@ export class StudioMenuBar {
         const hr = document.createElement("div");
         hr.className = "menu-sep";
         menu.append(hr);
+        continue;
+      }
+      if ("group" in entry) {
+        const hdr = document.createElement("div");
+        hdr.className = "menu-group";
+        hdr.setAttribute("role", "presentation");
+        hdr.textContent = entry.group;
+        menu.append(hdr);
         continue;
       }
       if (entry.hidden?.(state)) continue;

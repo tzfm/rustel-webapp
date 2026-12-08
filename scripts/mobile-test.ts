@@ -2789,7 +2789,13 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     }
     await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
     await page.waitForTimeout(120);
-    const hasMiniLangMenu = (await page.locator('.menu-item[data-action="lang:mini"]').count()) > 0;
+    const langMenuInfo = await page.evaluate(() => ({
+      hasMini: document.querySelectorAll('.menu-item[data-action="lang:mini"]').length > 0,
+      groupText: document.querySelector(".menu-popup .menu-group")?.textContent?.trim() ?? "",
+      labels: [
+        ...document.querySelectorAll<HTMLElement>('.menu-item[data-action^="lang:"] .menu-label'),
+      ].map((el) => el.textContent ?? ""),
+    }));
     await page.locator('.menu-item[data-action="lang:strudel"]').click();
     await page.waitForTimeout(120);
     await setEditorText(page, 'note("c3").s("sine").gain(0.0001)');
@@ -2798,16 +2804,18 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       () => document.getElementById("hud-scene")?.textContent ?? "",
     );
     check(
-      "Whole-score Scene Language supports Tidal, Mondo, and Strudel cleanly (omits Mini)",
+      "Whole-score Scene Language supports Tidal, Mondo, and Strudel cleanly under a Language group (omits Mini)",
       langResults.tidal.badge.includes("[tidal]") &&
         langResults.tidal.err === "" &&
         langResults.tidal.playing &&
         langResults.mondo.badge.includes("[mondo]") &&
         langResults.mondo.err === "" &&
         langResults.mondo.playing &&
-        !hasMiniLangMenu &&
+        !langMenuInfo.hasMini &&
+        langMenuInfo.groupText === "Language" &&
+        langMenuInfo.labels.join(",") === "Strudel,Mondo,Tidal" &&
         !strudelBadge.includes("["),
-      JSON.stringify({ langResults, hasMiniLangMenu, strudelBadge }),
+      JSON.stringify({ langResults, langMenuInfo, strudelBadge }),
     );
 
     // Multi-orbit strip stays rock-steady across rests/staccato gaps (never appearing/disappearing mid-song)
