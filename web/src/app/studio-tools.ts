@@ -183,7 +183,7 @@ export function applySmartInsert(
   }
 }
 
-export const LANG_IDS: Record<ScoreLanguage, number> = { strudel: 0, mondo: 1, tidal: 2, mini: 3 };
+export const LANG_IDS: Record<ScoreLanguage, number> = { strudel: 0, mondo: 1, tidal: 2 };
 
 export function lintAndSyncChip(
   text: string,
@@ -7156,19 +7156,11 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
   const counts = new Map<string, number>();
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (
-      ext === "strudel" ||
-      ext === "mondo" ||
-      ext === "tidal" ||
-      ext === "mini" ||
-      ext === "js" ||
-      ext === "txt"
-    ) {
+    if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
       try {
         const text = await file.text();
         const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
-        const lang: ScoreLanguage =
-          ext === "mondo" || ext === "tidal" || ext === "mini" ? ext : "strudel";
+        const lang: ScoreLanguage = ext === "mondo" || ext === "tidal" ? ext : "strudel";
         host.onCreateScene(baseName, text, lang);
         host.onToast(`Imported ${file.name}`);
       } catch (err) {

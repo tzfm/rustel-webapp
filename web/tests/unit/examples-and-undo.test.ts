@@ -160,11 +160,10 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     assert.equal(locked.phase, "audio-locked");
   });
 
-  it("wraps whole-score languages (strudel, mondo, tidal, mini) matching Rustel Language::as_strudel", () => {
+  it("wraps whole-score languages (strudel, mondo, tidal) matching Rustel Language::as_strudel", () => {
     assert.equal(wrapScoreLanguage('s("bd")', "strudel"), 's("bd")');
     assert.equal(wrapScoreLanguage('d1 $ s "bd*4"', "tidal"), 'tidal`\nd1 $ s "bd*4"\n`');
     assert.equal(wrapScoreLanguage("s [bd sd]", "mondo"), "mondo`\ns [bd sd]\n`");
-    assert.equal(wrapScoreLanguage("bd*4, [~ cp]*2", "mini"), "s(`\nbd*4, [~ cp]*2\n`)");
     assert.equal(wrapScoreLanguage(`a \`b\` \${c}`, "mondo"), "mondo`\na \\`b\\` \\$" + "{c}\n`");
   });
 

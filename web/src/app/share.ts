@@ -28,7 +28,7 @@ export type SpectrumStyle = "spectrogram" | "bars";
 export type LimiterCharacter = "clean" | "punch" | "warm" | "hard";
 export type EvalAnim = "flash" | "sweep" | "pulse" | "bar" | "off";
 export type FormatMode = "off" | "manual" | "always";
-export type ScoreLanguage = "strudel" | "mondo" | "tidal" | "mini";
+export type ScoreLanguage = "strudel" | "mondo" | "tidal";
 
 export interface UserPrefs {
   theme: ThemeId;
@@ -76,7 +76,7 @@ export interface SceneItem {
 export function wrapScoreLanguage(text: string, lang?: ScoreLanguage): string {
   if (!lang || lang === "strudel") return text;
   const body = text.replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
-  return lang === "mini" ? `s(\`\n${body}\n\`)` : `${lang}\`\n${body}\n\``;
+  return `${lang}\`\n${body}\n\``;
 }
 
 export interface StoredSet {
@@ -230,7 +230,7 @@ export function loadStoredSet(fallbackText: string): StoredSet {
             text: s.text,
             savedText: typeof s.savedText === "string" ? s.savedText : s.text,
             ...(s.rewind ? { rewind: true } : {}),
-            ...(s.lang && s.lang !== "strudel" ? { lang: s.lang } : {}),
+            ...(s.lang === "mondo" || s.lang === "tidal" ? { lang: s.lang } : {}),
           }));
         if (scenes.length > 0) {
           const activeId = scenes.some((s) => s.id === parsed.activeId)

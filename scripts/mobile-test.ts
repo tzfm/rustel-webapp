@@ -2771,7 +2771,6 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     for (const [lang, sample] of [
       ["tidal", 'd1 $ n "0 2 4 7" # s "sine" # gain "0.0001"'],
       ["mondo", "s sine : note [c3 e3 g3] : gain 0.0001"],
-      ["mini", "sine*4"],
     ] as const) {
       await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
       await page.waitForTimeout(120);
@@ -2790,6 +2789,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     }
     await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
     await page.waitForTimeout(120);
+    const hasMiniLangMenu = (await page.locator('.menu-item[data-action="lang:mini"]').count()) > 0;
     await page.locator('.menu-item[data-action="lang:strudel"]').click();
     await page.waitForTimeout(120);
     await setEditorText(page, 'note("c3").s("sine").gain(0.0001)');
@@ -2798,18 +2798,16 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       () => document.getElementById("hud-scene")?.textContent ?? "",
     );
     check(
-      "Whole-score Scene Language supports Tidal, Mondo, Mini, and Strudel cleanly",
+      "Whole-score Scene Language supports Tidal, Mondo, and Strudel cleanly (omits Mini)",
       langResults.tidal.badge.includes("[tidal]") &&
         langResults.tidal.err === "" &&
         langResults.tidal.playing &&
         langResults.mondo.badge.includes("[mondo]") &&
         langResults.mondo.err === "" &&
         langResults.mondo.playing &&
-        langResults.mini.badge.includes("[mini]") &&
-        langResults.mini.err === "" &&
-        langResults.mini.playing &&
+        !hasMiniLangMenu &&
         !strudelBadge.includes("["),
-      JSON.stringify({ langResults, strudelBadge }),
+      JSON.stringify({ langResults, hasMiniLangMenu, strudelBadge }),
     );
 
     // Multi-orbit strip stays rock-steady across rests/staccato gaps (never appearing/disappearing mid-song)
