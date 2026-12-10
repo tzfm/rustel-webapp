@@ -3574,6 +3574,21 @@ html.is-kbd .lane-bar,
     display: none;
   }
 
+  .menu-end {
+    position: sticky;
+    right: 0;
+    z-index: 2;
+    background: var(--surface);
+    padding-left: 4px;
+  }
+
+  .share-btn {
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 12px;
+    touch-action: manipulation;
+  }
+
   .menu-trigger {
     min-height: 28px;
     padding: 4px 7px;

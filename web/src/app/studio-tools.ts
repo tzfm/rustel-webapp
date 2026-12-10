@@ -7120,7 +7120,7 @@ export async function shareScore(text: string): Promise<string> {
     if (!(await copyTextReliable(short ?? `${location.origin}${full}`))) {
       return "Share URL updated in address bar";
     }
-    return short ? "Share link copied" : "Short link failed, full link copied";
+    return short ? "Short link copied" : "Short link failed, full link copied";
   } catch {
     return "Could not build share URL";
   }

@@ -511,11 +511,33 @@ input:focus-visible {
   display: flex;
 }
 
+.menu-end {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
 .preset-bar {
   display: flex;
   align-items: center;
   gap: 2px;
   flex: 0 0 auto;
+}
+
+.share-btn {
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  border: 1px solid var(--rule);
+  background: var(--bg);
+}
+
+.share-btn:hover {
+  background: var(--accent);
+  color: var(--accent-fg);
 }
 
 .activity-rail {

@@ -72,6 +72,7 @@ const appRoot = el("app");
 const menuRow = el("menu-row");
 const menuBarEl = el("menu-bar");
 const presetBar = el("preset-bar");
+const shareBtn = el<HTMLButtonElement>("share-btn");
 const headerRow = el("header-row");
 const footerEl = el("studio-footer");
 
@@ -2025,6 +2026,7 @@ menuBarEl.addEventListener("click", (e) => {
 // ── UI Wire-Up & Global Shortcuts ────────────────────────────────────────────
 
 for (const [node, fn] of [
+  [shareBtn, () => void copyShareLink()],
   [playBtn, () => sendScore(false)],
   [rewindBtn, () => sendScore(true)],
   [recBtn, withTools((t) => t.onRecBtnClick())],
