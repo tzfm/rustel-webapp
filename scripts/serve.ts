@@ -2,14 +2,20 @@
 // are two sites. Both servers send the headers of headers.json. The answer
 // which carries the Worker script of the engine site sends the `engineWorker`
 // headers: the policy of the Worker lives there. The app site also answers
-// short links from a store in memory. Used by scripts/dev.ts and
-// scripts/browser-test.ts.
+// short links from a store in memory. Set RUSTEL_SHORT_LINKS=0 to leave that
+// store off. Used by scripts/dev.ts and scripts/browser-test.ts.
 
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, sep } from "node:path";
-import { handleShortLink, ID_RE, memoryStore, type Store } from "../web/src/server/short-link.ts";
+import {
+  handleShortLink,
+  ID_RE,
+  memoryStore,
+  type Store,
+  shortLinksOff,
+} from "../web/src/server/short-link.ts";
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -136,6 +142,12 @@ export async function serve(
           return;
         }
         if (kind === "app" && (path === "/s" || ID_RE.test(path.slice(1)))) {
+          const off = shortLinksOff();
+          if (off !== null) {
+            reply.writeHead(off.status, Object.fromEntries(off.headers));
+            reply.end(await off.text());
+            return;
+          }
           await answerShortLink(request, reply, origins.app, links);
           return;
         }

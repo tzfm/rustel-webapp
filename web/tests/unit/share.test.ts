@@ -12,7 +12,14 @@ import {
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
 import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/studio-tools.ts";
-import { handleShortLink, memoryStore } from "../../src/server/short-link.ts";
+import edgeShortLink, {
+  handleShortLink,
+  IP_HOURLY_LIMIT,
+  memoryStore,
+  READ_HOURLY_LIMIT,
+  SITE_HOURLY_LIMIT,
+  shortLinksOff,
+} from "../../src/server/short-link.ts";
 
 test("extractScoreTitle parses leading line, block, and starred comments identically to rustel-studio", () => {
   assert.equal(
@@ -353,6 +360,78 @@ test("short link keeps a share hash under one id and redirects to it", async () 
   assert.equal((await post(hash, { "sec-fetch-site": "cross-site" })).status, 403);
   assert.equal((await post("r=AAAA")).status, 400);
   assert.equal((await handleShortLink(new Request("http://a.test/zzzzzzz"), store)).status, 404);
-  for (let i = 0; i < 30; i += 1) await post(hash);
-  assert.equal((await post(hash)).status, 429);
+
+  const limits = memoryStore();
+  const send = (headers: Record<string, string>) =>
+    handleShortLink(
+      new Request("http://a.test/s", { method: "POST", body: hash, headers }),
+      limits,
+    );
+  const ip = (address: string) => send({ "x-real-ip": address });
+
+  assert.equal(
+    (await send({ "content-length": "20000", "x-real-ip": "203.0.113.10" })).status,
+    413,
+  );
+  for (let i = 0; i < IP_HOURLY_LIMIT; i += 1) assert.equal((await ip("203.0.113.10")).status, 201);
+  const again = await ip("203.0.113.10");
+  assert.equal(again.status, 429);
+  assert.equal(again.headers.get("retry-after"), "3600");
+  for (let i = 0; i < 40; i += 1) assert.equal((await ip("203.0.113.10")).status, 429);
+  assert.equal(
+    (await send({ "x-vercel-forwarded-for": "203.0.113.10", "x-real-ip": "198.51.100.20" })).status,
+    429,
+  );
+  assert.equal((await send({ "x-forwarded-for": "203.0.113.10, 198.51.100.21" })).status, 429);
+
+  for (let i = 0; i < IP_HOURLY_LIMIT; i += 1) {
+    assert.equal((await ip(i % 2 === 0 ? "not-an-ip" : "also-not")).status, 201);
+  }
+  assert.equal((await ip("third-label")).status, 429);
+  assert.equal((await send({})).status, 429);
+  assert.equal((await ip("203.0.113.10:443")).status, 429);
+
+  assert.equal((await ip("203.0.113.11")).status, 201);
+  assert.equal((await ip("2001:db8::1")).status, 201);
+  assert.equal((await ip("::1")).status, 201);
+  const used = IP_HOURLY_LIMIT * 2 + 3;
+  for (let i = 0; i < SITE_HOURLY_LIMIT - used; i += 1) {
+    assert.equal((await ip(`198.51.100.${i + 1}`)).status, 201);
+  }
+  const capped = await ip("192.0.2.1");
+  assert.equal(capped.status, 429);
+  assert.equal(capped.headers.get("retry-after"), "3600");
+
+  const read = (address: string) =>
+    handleShortLink(
+      new Request("http://a.test/zzzzzzz", { headers: { "x-real-ip": address } }),
+      limits,
+    );
+  for (let i = 0; i < READ_HOURLY_LIMIT; i += 1)
+    assert.equal((await read("203.0.113.10")).status, 404);
+  assert.equal((await read("203.0.113.10")).status, 429);
+  assert.equal((await read("192.0.2.2")).status, 404);
+
+  const prevFlag = process.env.RUSTEL_SHORT_LINKS;
+  const prevUrl = process.env.KV_REST_API_URL;
+  const prevToken = process.env.KV_REST_API_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.RUSTEL_SHORT_LINKS = "0";
+  process.env.KV_REST_API_URL = "https://store.invalid";
+  process.env.KV_REST_API_TOKEN = "not-a-token";
+  globalThis.fetch = () => Promise.reject(new Error("store must not be called"));
+  try {
+    const off = await edgeShortLink(new Request("http://a.test/s", { method: "POST", body: hash }));
+    assert.equal(off.status, 503);
+    assert.equal(await off.text(), "short links are off");
+    assert.equal(shortLinksOff()?.status, 503);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevFlag === undefined) delete process.env.RUSTEL_SHORT_LINKS;
+    else process.env.RUSTEL_SHORT_LINKS = prevFlag;
+    if (prevUrl === undefined) delete process.env.KV_REST_API_URL;
+    else process.env.KV_REST_API_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.KV_REST_API_TOKEN;
+    else process.env.KV_REST_API_TOKEN = prevToken;
+  }
 });

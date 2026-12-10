@@ -26,7 +26,8 @@ npm ci --ignore-scripts
 node scripts/dev.ts
 ```
 
-Open `http://127.0.0.1:8080/` in Firefox or Chrome.
+Open `http://127.0.0.1:8080/` in Firefox or Chrome. Set `RUSTEL_SHORT_LINKS=0`
+to run with no short-link store. Share then copies the full `#r=` URL.
 
 ## Keys
 
