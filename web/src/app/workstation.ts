@@ -1423,7 +1423,6 @@ export class Workstation {
       "file:import-score": "M+o",
       "file:import-set": "MS+o",
       "file:share": "A+s",
-      "file:share-md": "AS+s",
       "opt:settings": "M+,",
     })) {
       for (const ch of keys.split(" ")) chords.set(ch, act);

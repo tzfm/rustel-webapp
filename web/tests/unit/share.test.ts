@@ -12,6 +12,7 @@ import {
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
 import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/studio-tools.ts";
+import { handleShortLink, memoryStore } from "../../src/server/short-link.ts";
 
 test("extractScoreTitle parses leading line, block, and starred comments identically to rustel-studio", () => {
   assert.equal(
@@ -327,4 +328,31 @@ $: chord("<Cm9 Fm9 AbM7 G7alt>").voicing().s("supersaw").unison(7).detune(0.28).
     null,
   );
   assert.equal(await decodeScoreHash(`#z=${b64u(deflateRawSync(Uint8Array.from([0xff])))}`), null);
+});
+
+test("short link keeps a share hash under one id and redirects to it", async () => {
+  const store = memoryStore();
+  const post = (body: string, headers: Record<string, string> = {}) =>
+    handleShortLink(new Request("http://a.test/s", { method: "POST", body, headers }), store);
+  const hash = (await encodeScoreHash('$: s("bd sd")')).slice(1);
+
+  const made = await post(hash, { "sec-fetch-site": "same-origin" });
+  assert.equal(made.status, 201);
+  const id = await made.text();
+  assert.match(id, /^[0-9A-Za-z]{7}$/);
+  assert.equal(await (await post(hash)).text(), id);
+  const plain = "note c3 e3 g3";
+  const stored = `r=${deflateRawSync(Buffer.from(plain), { level: 0 }).toString("base64url")}`;
+  const packed = (await encodeScoreHash(plain)).slice(1);
+  assert.notEqual(stored, packed);
+  assert.equal(await (await post(stored)).text(), await (await post(packed)).text());
+  const opened = await handleShortLink(new Request(`http://a.test/${id}`), store);
+  assert.equal(opened.status, 302);
+  assert.equal(opened.headers.get("location"), `/#${hash}`);
+
+  assert.equal((await post(hash, { "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await post("r=AAAA")).status, 400);
+  assert.equal((await handleShortLink(new Request("http://a.test/zzzzzzz"), store)).status, 404);
+  for (let i = 0; i < 30; i += 1) await post(hash);
+  assert.equal((await post(hash)).status, 429);
 });

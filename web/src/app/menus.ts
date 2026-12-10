@@ -63,21 +63,20 @@ const MENUS: MenuGroup[] = [
     rest: "ile",
     items: [
       { id: "scene:new", label: "New Scene", key: "Alt+N" },
+      { sep: true },
       {
         id: "file:import-score",
         label: "Import Score (.strudel/.mondo/.tidal)...",
         key: "Ctrl+O",
       },
+      { id: "file:import-set", label: "Import Set (.json)...", key: "Ctrl+Shift+O" },
       { id: "file:import-midi", label: "Import MIDI (.mid)..." },
       { id: "file:import-samples", label: "Import Audio Samples..." },
       { sep: true },
       { id: "file:export-scene", label: "Export Scene" },
       { id: "file:export-set", label: "Export Set (.json)" },
-      { id: "file:import-set", label: "Import Set (.json)...", key: "Ctrl+Shift+O" },
       { sep: true },
       { id: "file:share", label: "Copy Share Link", key: "Alt+S" },
-      { id: "file:share-md", label: "Copy Markdown Link", key: "Alt+Shift+S" },
-      { id: "file:clear-samples", label: "Clear Sample Cache" },
     ],
   },
   {

@@ -2765,7 +2765,7 @@ export class StudioTools {
       setViz: (v: VisualMode) => void;
       toggleZen: () => void;
       saveScene: () => string;
-      share: (md: boolean) => void;
+      share: () => void;
       exportWav: (secs: number) => void;
     },
   ): string | null {
@@ -2793,7 +2793,7 @@ export class StudioTools {
     }
     if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
     if (verb === "share") {
-      ctx.share(arg === "md" || arg === "discord");
+      ctx.share();
       return "sharing...";
     }
     if (verb === "export" || verb === "wav") {
@@ -6124,7 +6124,7 @@ export class StudioTools {
         ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
         ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
-        ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],
+        ["Alt+S / :share", "Copy short share link (stores the score on the server)"],
         ["Ctrl+,", "Open Settings"],
         ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
         ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
@@ -7091,26 +7091,36 @@ export function syncScoreUrl(text: string, getCurrentText: () => string): void {
   }, 1500);
 }
 
-export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
+/** Keeps the hash on the app site and returns `<origin>/<id>`, or null when the site refuses. */
+async function shortLink(hash: string): Promise<string | null> {
+  try {
+    const res = await fetch(new URL("/s", location.origin), {
+      method: "POST",
+      body: hash.slice(1),
+    });
+    return res.ok ? `${location.origin}/${await res.text()}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Copies the short link. Offline, rate-limited or with no link store, copies the full `#r=` URL. */
+export async function shareScore(text: string): Promise<string> {
   try {
     cancelScoreUrlSync();
     const hash =
       text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
     lastHashText = text;
     lastHashVal = hash;
-    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
-    const payload = asMarkdown
-      ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
-      : url;
+    const full = `${location.pathname}${location.search}${hash}`;
     try {
-      history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+      history.replaceState(null, "", full);
     } catch {}
-    const copied = await copyTextReliable(payload);
-    return copied
-      ? asMarkdown
-        ? "Markdown link copied"
-        : "Share URL copied"
-      : "Share URL updated in address bar";
+    const short = await shortLink(hash);
+    if (!(await copyTextReliable(short ?? `${location.origin}${full}`))) {
+      return "Share URL updated in address bar";
+    }
+    return short ? "Share link copied" : "Short link failed, full link copied";
   } catch {
     return "Could not build share URL";
   }
