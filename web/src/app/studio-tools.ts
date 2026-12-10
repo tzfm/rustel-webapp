@@ -58,11 +58,15 @@ import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
 import {
+  BASE_BANKS,
+  BASE_SOUNDS,
   convertRawLintDiags,
   type LintCatalog,
   type LintDiagnostic,
   lintScore,
   paintDiagnosticSquiggles,
+  refusalOf,
+  refusedUpdate,
 } from "./lint.ts";
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
@@ -118,6 +122,8 @@ export {
   MidiBridge,
   paintDiagnosticSquiggles,
   refreshHighlightTheme,
+  refusalOf,
+  refusedUpdate,
   resolveDocTarget,
   resolveHoverTarget,
   StudioMenuBar,
@@ -2072,6 +2078,10 @@ export class StudioTools {
   private knobSelfMutating = false;
   private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
   private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
+  /** Sample names that stay known after a local file is cleared. */
+  private keepSoundNames = new Set<string>();
+  /** Local files added on top of the shipped library. */
+  private lintLocalSounds = new Set<string>();
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
   private readonly onWinKeyDown = (e: KeyboardEvent): void => {
@@ -2825,6 +2835,19 @@ export class StudioTools {
     return this.detachedHosts.get(id) ?? this.bottomBody;
   }
 
+  async refuse(text: string, stale: () => boolean): Promise<void> {
+    try {
+      const found = refusalOf(text, (await this.ensureIntelligenceCatalogAsync()).lint);
+      if (stale()) throw new Error("superseded");
+      if (found === null) return;
+      const refused = refusedUpdate(found);
+      throw Object.assign(new Error(refused.message), refused);
+    } catch (err) {
+      if (stale()) throw new Error("superseded");
+      if (err instanceof Error && (err.message === "superseded" || "position" in err)) throw err;
+    }
+  }
+
   /** Lazily loads `reference.json`, `theory.json`, and sample catalog for lint & completion without blocking docs on sample discovery. */
   ensureIntelligenceCatalog(
     onReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void,
@@ -2911,51 +2934,8 @@ export class StudioTools {
           for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
-      const soundSet = new Set<string>([
-        "sine",
-        "sawtooth",
-        "saw",
-        "square",
-        "sqr",
-        "triangle",
-        "tri",
-        "supersaw",
-        "pulse",
-        "sbd",
-        "white",
-        "pink",
-        "brown",
-        "crackle",
-        "z_sine",
-        "z_sawtooth",
-        "z_square",
-        "z_triangle",
-        "z_noise",
-        "z_tan",
-        "zzfx",
-        "bytebeat",
-        "bd",
-        "sd",
-        "hh",
-        "cp",
-        "oh",
-        "cb",
-        "cr",
-        "lt",
-        "mt",
-        "ht",
-        "rim",
-        "perc",
-        "piano",
-        "casio",
-        "arpy",
-        "pluck",
-        "bass",
-        "gtr",
-        "talkit",
-        "speak",
-        "user",
-      ]);
+      const soundSet = new Set<string>(BASE_SOUNDS);
+      for (const name of soundSet) this.keepSoundNames.add(name);
       const soundList = [...soundSet];
       const soundEntries: { name: string; kind: string }[] = [];
       const seenSound = new Set<string>();
@@ -2970,25 +2950,17 @@ export class StudioTools {
           soundEntries.push({ name, kind });
         }
       };
-      for (const local of this.host.getLocalSounds()) pushSound(local, "local");
+      for (const local of this.host.getLocalSounds()) {
+        pushSound(local, "local");
+        this.lintLocalSounds.add(local.toLowerCase());
+      }
       for (const base of soundList) pushSound(base, "synth");
-      for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
+      for (const gm of GM_PROGRAM_MAP) {
+        pushSound(gm, "gm");
+        this.keepSoundNames.add(gm.toLowerCase());
+      }
 
-      const bankList = [
-        "RolandTR909",
-        "RolandTR808",
-        "RolandTR707",
-        "AkaiLinn",
-        "RhythmAce",
-        "KorgDDM110",
-        "ViscoSpaceDrum",
-        "BossDR110",
-        "BossDR55",
-        "LinnDrum",
-        "OberheimDMX",
-        "YamahaRX5",
-        "CasioRZ1",
-      ];
+      const bankList = [...BASE_BANKS];
       const bankSet = new Set<string>(bankList.map((b) => b.toLowerCase()));
       const scales = theory.scales ?? [];
       const chords = theory.chords ?? [];
@@ -3021,6 +2993,7 @@ export class StudioTools {
           scaleList,
           chords: chordSet,
           chordList,
+          soundsSettled: false,
         },
         complete: {
           refs,
@@ -3036,14 +3009,21 @@ export class StudioTools {
       onReady?.(catalog);
 
       void samplePromise.then((samples) => {
-        if (samples.length === 0) return;
-        let added = 0;
+        const banks = catalog.lint.banks as Set<string>;
+        const bankList = catalog.lint.bankList as string[];
         for (const s of samples) {
-          const prev = seenSound.size;
           pushSound(s.name, s.kind);
-          if (seenSound.size > prev) added += 1;
+          const low = s.name.toLowerCase();
+          this.keepSoundNames.add(low);
+          const split = low.indexOf("_");
+          if (split > 0 && !banks.has(low.slice(0, split))) {
+            const bank = low.slice(0, split);
+            banks.add(bank);
+            bankList.push(bank);
+          }
         }
-        if (added > 0) onReady?.(catalog);
+        catalog.lint.soundsSettled = true;
+        onReady?.(catalog);
       });
       return catalog;
     });
@@ -3734,6 +3714,24 @@ export class StudioTools {
 
   onSoundsUpdated(): void {
     this.browser.onSoundsUpdated();
+    const lint = this.intelCatalog?.lint;
+    if (lint === undefined) return;
+    const sounds = lint.sounds as Set<string>;
+    const list = lint.soundList as string[];
+    const live = new Set<string>();
+    for (const name of this.host.getLocalSounds()) live.add(name.toLowerCase());
+    for (const name of this.lintLocalSounds) {
+      if (live.has(name) || this.keepSoundNames.has(name)) continue;
+      sounds.delete(name);
+      const at = list.indexOf(name);
+      if (at >= 0) list.splice(at, 1);
+    }
+    this.lintLocalSounds = live;
+    for (const name of live) {
+      if (sounds.has(name)) continue;
+      sounds.add(name);
+      list.push(name);
+    }
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {

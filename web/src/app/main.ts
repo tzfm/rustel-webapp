@@ -1553,6 +1553,9 @@ async function runScore(
   const seq = ++evalSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
+  if ((!cur.lang || cur.lang === "strudel") && (toolsMod || toolsPromise)) {
+    await ensureTools().then((tools) => tools.refuse(text, () => seq !== evalSeq));
+  }
   const code = wrapScoreLanguage(text, cur.lang);
   const reply = await ask((id) => ({ type, id, text: code }));
   if (reply.type === "done" && type === "play" && phase.get() !== "broken") {

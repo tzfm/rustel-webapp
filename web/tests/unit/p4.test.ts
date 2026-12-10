@@ -25,6 +25,7 @@ import {
   type LintCatalog,
   lintScore,
   paintDiagnosticSquiggles,
+  refusalOf,
   suggestClosest,
 } from "../../src/app/lint.ts";
 import { type MenuState, StudioMenuBar } from "../../src/app/menus.ts";
@@ -421,6 +422,30 @@ describe("P4 background linter", () => {
     assert.equal(validScaleDiags.length, 0);
     const badScaleDiags = lintScore('n("0 2 4").scale("a:minor:pentatonix")', pentCatalog);
     assert.ok(badScaleDiags.some((d) => d.message.includes("minor:pentatonic")));
+  });
+
+  test("a bad scale, sound, chord, or bank refuses the update", () => {
+    const scale = refusalOf('n("0 2 4").scale("c:nope")', catalog);
+    assert.ok(scale?.message.includes('unknown scale "nope"'));
+    const sound = refusalOf('s("notasample")', catalog);
+    assert.ok(sound?.message.includes('unknown sound "notasample"'));
+    const chord = refusalOf('chord("Cmj7")', catalog);
+    assert.ok(chord?.message.includes('unknown chord "Cmj7"'));
+    const bank = refusalOf('s("bd").bank("rolandtr908")', catalog);
+    assert.ok(bank?.message.includes('unknown bank "rolandtr908"'));
+    assert.equal(refusalOf('n("0 2 4").scale("c:major")', catalog), null);
+    assert.equal(refusalOf('n("0 2 4").scale("C major")', catalog), null);
+    assert.equal(refusalOf('n("0 2 4").scale("e2:phrygian")', catalog), null);
+    assert.equal(refusalOf('s("bd")', catalog), null);
+    assert.equal(refusalOf('chord("Cmaj7")', catalog), null);
+    assert.equal(refusalOf('n("0 2").gain(slider(0.5, 1, 0, 0))', catalog), null);
+    assert.equal(refusalOf('n("0 1").scale("<c:major d:nope>")', catalog), null);
+    assert.equal(refusalOf('samples("github:user/kit")\ns("notasample")', catalog), null);
+    assert.equal(refusalOf('chord("G:7b9")', catalog), null);
+    const pending = { ...catalog, soundsSettled: false };
+    assert.equal(refusalOf('s("notasample")', pending), null);
+    assert.equal(refusalOf('s("bd").bank("rolandtr908")', pending), null);
+    assert.ok(refusalOf('n("0").scale("nope")', pending)?.message.includes("unknown scale"));
   });
 
   test("paintDiagnosticSquiggles draws across wrapped row sub-rects when spanRects is provided", () => {

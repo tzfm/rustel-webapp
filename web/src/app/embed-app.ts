@@ -6,6 +6,7 @@ import type { FromFrame, Refusal, ToFrame, WidgetInfo } from "../protocol.ts";
 import { createEditor, type Editor } from "./editor.ts";
 import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
+import { type LintCatalog, lintCatalogOf, refusalOf, refusedUpdate } from "./lint.ts";
 import { playerFacingError } from "./share.ts";
 import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
 
@@ -401,6 +402,48 @@ function scheduleResize(): void {
 let evalSeq = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let lastGoodCode = "";
+let installCatalog: LintCatalog | null = null;
+let soundsStarted = false;
+let theoryTask: Promise<{
+  scales?: { name: string; aliases?: string[] }[];
+  chords?: { symbol: string }[];
+}> | null = null;
+
+function theoryTables() {
+  theoryTask ??= fetch("theory.json")
+    .then((response) =>
+      response.ok
+        ? (response.json() as Promise<{
+            scales?: { name: string; aliases?: string[] }[];
+            chords?: { symbol: string }[];
+          }>)
+        : {},
+    )
+    .catch(() => ({}));
+  return theoryTask;
+}
+
+async function catalogForInstall(): Promise<LintCatalog | null> {
+  if (currentLang !== "strudel") return null;
+  if (installCatalog?.soundsSettled === true) return installCatalog;
+  const theory = await theoryTables();
+  const scales = theory.scales ?? [];
+  const chords = theory.chords ?? [];
+  installCatalog ??= lintCatalogOf(scales, chords, [], false);
+  if (installCatalog.soundsSettled === true) return installCatalog;
+  if (!soundsStarted) {
+    soundsStarted = true;
+    void askEngine((id) => ({ type: "getSampleCatalog", id }))
+      .then((reply) => {
+        const names = reply.type === "sampleCatalog" ? reply.items.map((item) => item.name) : [];
+        installCatalog = lintCatalogOf(scales, chords, names, true);
+      })
+      .catch(() => {
+        installCatalog = lintCatalogOf(scales, chords, [], true);
+      });
+  }
+  return installCatalog;
+}
 
 function clearAutoEval(): void {
   clearTimeout(autoEvalTimer);
@@ -432,6 +475,14 @@ async function runEval(isAuto = false): Promise<void> {
     setStatus("loading", engineLoaded === null ? "loading engine…" : "evaluating…");
   }
   try {
+    if (currentLang === "strudel") {
+      const found = refusalOf(code, await catalogForInstall());
+      if (seq !== evalSeq) return;
+      if (found !== null) {
+        const refused = refusedUpdate(found);
+        throw Object.assign(new Error(refused.message), { position: refused.position });
+      }
+    }
     const reply = await askEngine((id) => ({ type: mode, id, text: evalText }));
     if (seq !== evalSeq) return;
     if (reply.type !== "done") throw failureOf(reply);
