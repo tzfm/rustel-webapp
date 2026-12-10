@@ -2765,7 +2765,7 @@ export class StudioTools {
       setViz: (v: VisualMode) => void;
       toggleZen: () => void;
       saveScene: () => string;
-      share: (kind: ShareKind) => void;
+      share: () => void;
       exportWav: (secs: number) => void;
     },
   ): string | null {
@@ -2793,7 +2793,7 @@ export class StudioTools {
     }
     if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
     if (verb === "share") {
-      ctx.share(arg === "md" || arg === "discord" ? "md" : arg === "short" ? "short" : "url");
+      ctx.share();
       return "sharing...";
     }
     if (verb === "export" || verb === "wav") {
@@ -6124,8 +6124,7 @@ export class StudioTools {
         ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
         ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
-        ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],
-        [":share short", "Copy short link (stores the score on the server)"],
+        ["Alt+S / :share", "Copy short share link (stores the score on the server)"],
         ["Ctrl+,", "Open Settings"],
         ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
         ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
@@ -7092,45 +7091,36 @@ export function syncScoreUrl(text: string, getCurrentText: () => string): void {
   }, 1500);
 }
 
-/** `short` stores the score hash on the app site and copies `<origin>/<id>`. */
-export type ShareKind = "url" | "md" | "short";
-
-/** Returns the short URL, or the message to show when the site refuses. */
-async function shortLink(hash: string): Promise<{ url: string } | { error: string }> {
-  const res = await fetch(new URL("/s", location.origin), { method: "POST", body: hash.slice(1) });
-  if (res.ok) return { url: `${location.origin}/${await res.text()}` };
-  return {
-    error:
-      res.status === 429
-        ? "Too many short links, try again in an hour"
-        : "Short link failed, Copy Share Link still works",
-  };
+/** Keeps the hash on the app site and returns `<origin>/<id>`, or null when the site refuses. */
+async function shortLink(hash: string): Promise<string | null> {
+  try {
+    const res = await fetch(new URL("/s", location.origin), {
+      method: "POST",
+      body: hash.slice(1),
+    });
+    return res.ok ? `${location.origin}/${await res.text()}` : null;
+  } catch {
+    return null;
+  }
 }
 
-export async function shareScore(text: string, label: string, kind: ShareKind): Promise<string> {
+/** Copies the short link. Offline, rate-limited or with no link store, copies the full `#r=` URL. */
+export async function shareScore(text: string): Promise<string> {
   try {
     cancelScoreUrlSync();
     const hash =
       text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
     lastHashText = text;
     lastHashVal = hash;
+    const full = `${location.pathname}${location.search}${hash}`;
     try {
-      history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+      history.replaceState(null, "", full);
     } catch {}
-    if (kind === "short") {
-      const link = await shortLink(hash);
-      if ("error" in link) return link.error;
-      return (await copyTextReliable(link.url)) ? "Short link copied" : `Short link: ${link.url}`;
+    const short = await shortLink(hash);
+    if (!(await copyTextReliable(short ?? `${location.origin}${full}`))) {
+      return "Share URL updated in address bar";
     }
-    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
-    const payload =
-      kind === "md" ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})` : url;
-    const copied = await copyTextReliable(payload);
-    return copied
-      ? kind === "md"
-        ? "Markdown link copied"
-        : "Share URL copied"
-      : "Share URL updated in address bar";
+    return short ? "Share link copied" : "Short link failed, full link copied";
   } catch {
     return "Could not build share URL";
   }
