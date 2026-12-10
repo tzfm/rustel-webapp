@@ -1,40 +1,43 @@
-/* Lean embeddable Rustel player stylesheet: exact rustel-dark / light palette,
+/* Lean embeddable Rustel player stylesheet: exact rustel.cc dark / light palette,
  * sharp 0px corners, zero shadows, zero inline styles (`style-src 'self'`). */
 :root {
   color-scheme: dark;
-  --bg: #121419;
-  --surface: #181b22;
-  --overlay: #1f2430;
-  --rule: #303640;
+  --bg: #1a1e26;
+  --surface: #1a1e26;
+  --overlay: #222733;
+  --rule: #3a414d;
   --border: var(--rule);
-  --fg: #e2e7ef;
-  --muted: #7b8495;
-  --accent: #55d6e8;
-  --accent-fg: #121419;
-  --ok: #70d98b;
-  --warn: #ffca28;
-  --error: #ff6b6b;
-  --focus: #55d6e8;
-  --meter-track: #242833;
-  --meter-fader: #e2e7ef;
-  --editor-bg: #121419;
-  --editor-fg: #e2e7ef;
-  --editor-gutter-bg: #121419;
-  --editor-gutter-fg: #5b6371;
-  --editor-match: #2a3140;
+  --fg: #c8ced9;
+  --white: #d8dde6;
+  --muted: #8a929e;
+  --accent: #6eb8c2;
+  --accent-fg: #14171d;
+  --magenta: #c45ec8;
+  --play-bg: #4a3550;
+  --ok: #7fbf94;
+  --warn: #d9a76a;
+  --error: #e06c75;
+  --focus: #6eb8c2;
+  --meter-track: #14171d;
+  --meter-fader: #d8dde6;
+  --editor-bg: #222733;
+  --editor-fg: #c8ced9;
+  --editor-gutter-bg: #222733;
+  --editor-gutter-fg: #6b7382;
+  --editor-match: #303747;
   --editor-mismatch: #4c232d;
-  --editor-error: #ff6b6b;
-  --editor-error-bg: rgba(255, 107, 107, 0.18);
-  --editor-selection: #37465e;
-  --editor-hl: #ffca28;
-  --tok-comment: #5b6371;
-  --tok-string: #70d98b;
-  --tok-number: #ffca28;
-  --tok-punctuation: #d986ff;
-  --tok-keyword: #d986ff;
-  --tok-function: #7491d2;
-  --tok-name: #70d98b;
-  --editor-font-size: 13px;
+  --editor-error: #e06c75;
+  --editor-error-bg: rgba(224, 108, 117, 0.2);
+  --editor-selection: #354656;
+  --editor-hl: #d9a76a;
+  --tok-comment: #8a929e;
+  --tok-string: #7fbf94;
+  --tok-number: #d9a76a;
+  --tok-punctuation: #c49ad6;
+  --tok-keyword: #c45ec8;
+  --tok-function: #6eb8c2;
+  --tok-name: #7fbf94;
+  --editor-font-size: 14px;
 }
 
 :root[data-theme="light"] {
@@ -44,9 +47,12 @@
   --overlay: #eef1f5;
   --rule: #d0d7de;
   --fg: #1f2328;
+  --white: #ffffff;
   --muted: #656d76;
   --accent: #0969da;
   --accent-fg: #ffffff;
+  --magenta: #8250df;
+  --play-bg: #8250df;
   --ok: #1a7f37;
   --warn: #9a6700;
   --error: #cf222e;
@@ -86,10 +92,13 @@ body {
   background: var(--bg);
   color: var(--fg);
   font:
-    12.5px / 1.35 ui-monospace,
+    13.5px / 1.5 ui-monospace,
+    "SF Mono",
     SFMono-Regular,
     Menlo,
     Consolas,
+    "DejaVu Sans Mono",
+    "Liberation Mono",
     monospace;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
@@ -105,13 +114,13 @@ body {
 }
 
 .embed-bar {
-  flex: 0 0 34px;
-  height: 34px;
+  flex: 0 0 42px;
+  height: 42px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 8px;
+  gap: 10px;
+  padding: 0 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--rule);
   min-width: 0;
@@ -121,7 +130,7 @@ body {
 .embed-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
@@ -139,12 +148,12 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  padding: 0 8px;
+  height: 28px;
+  padding: 0 11px;
   font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--bg);
+  font-size: 13px;
+  font-weight: 700;
+  background: var(--overlay);
   color: var(--fg);
   border: 1px solid var(--rule);
   cursor: pointer;
@@ -153,35 +162,43 @@ body {
 }
 
 .embed-btn:hover:not(:disabled) {
+  background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-fg);
 }
 
 .embed-btn:focus-visible {
-  outline: 1px solid var(--focus);
-  outline-offset: -1px;
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .embed-btn:disabled {
-  opacity: 0.42;
+  opacity: 0.4;
   cursor: default;
 }
 
 .embed-btn.is-eval {
-  border-color: var(--ok);
-  color: var(--ok);
+  background: var(--play-bg);
+  border-color: var(--magenta);
+  color: var(--white);
 }
 
 .embed-btn.is-eval:hover:not(:disabled) {
-  background: var(--ok);
+  background: var(--accent);
   color: var(--accent-fg);
-  border-color: var(--ok);
+  border-color: var(--accent);
 }
 
 .embed-btn.is-eval.is-playing {
   background: var(--ok);
   color: var(--accent-fg);
   border-color: var(--ok);
+}
+
+.embed-btn.is-eval.is-playing:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
 }
 
 .embed-btn.is-stop:not(:disabled) {
@@ -198,9 +215,9 @@ body {
 .embed-check {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   cursor: pointer;
   white-space: nowrap;
   flex: 0 0 auto;
@@ -213,8 +230,8 @@ body {
 
 .embed-check input {
   margin: 0;
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -222,10 +239,10 @@ body {
 .embed-status {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted);
   overflow: hidden;
 }
@@ -269,17 +286,17 @@ body {
 
 .embed-open {
   flex: 0 0 auto;
-  font-size: 11.5px;
-  color: var(--muted);
+  font-size: 12.5px;
+  color: var(--accent);
   text-decoration: none;
   white-space: nowrap;
-  padding: 2px 4px;
+  padding: 3px 6px;
   border: 1px solid transparent;
 }
 
 .embed-open:hover {
-  color: var(--accent);
-  border-color: var(--rule);
+  color: var(--accent-fg);
+  background: var(--accent);
 }
 
 .embed-open:focus-visible {
@@ -293,6 +310,7 @@ body {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  padding: 10px 4px 12px;
   background: var(--editor-bg);
 }
 
@@ -348,10 +366,10 @@ body {
 
 .engine-banner {
   position: fixed;
-  top: 34px;
+  top: 42px;
   left: 0;
   right: 0;
-  height: 28px;
+  height: 30px;
   width: 100%;
   border: 0;
   border-bottom: 1px solid var(--warn);
@@ -471,16 +489,16 @@ body {
     --editor-font-size: 16px;
   }
   .embed-bar {
-    flex: 0 0 40px;
-    height: 40px;
+    flex: 0 0 44px;
+    height: 44px;
   }
   .embed-btn {
-    height: 30px;
-    padding: 0 10px;
+    height: 32px;
+    padding: 0 11px;
   }
   .embed-check,
   .embed-open {
-    min-height: 30px;
+    min-height: 32px;
     display: inline-flex;
     align-items: center;
   }
@@ -489,7 +507,7 @@ body {
     height: 15px;
   }
   .engine-banner {
-    top: 40px;
+    top: 44px;
     height: 36px;
   }
 }

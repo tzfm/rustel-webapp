@@ -16,7 +16,7 @@
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Embedder-Policy": "require-corp",
     "Cross-Origin-Resource-Policy": "cross-origin",
-    "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self' https:; frame-ancestors {appOrigin}; base-uri 'none'; form-action 'none'",
+    "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self' https:; frame-ancestors {appOrigin} https://rustel.cc https://docs.rustel.cc http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'",
     "X-Content-Type-Options": "nosniff"
   },
   "engineWorker": {

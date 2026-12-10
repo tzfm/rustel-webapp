@@ -48,12 +48,17 @@ export function buildEmbedUrl(opts: {
   id: string;
   autoeval: boolean;
   theme: string;
+  lang?: string;
   code: string;
 }): { url: string; inlineInHash: boolean } {
   const base = opts.origin.replace(/\/+$/, "");
   const q = new URLSearchParams();
   q.set("autoeval", opts.autoeval ? "1" : "0");
   if (opts.theme === "light") q.set("theme", "light");
+  const normLang = opts.lang?.trim().toLowerCase();
+  if (normLang === "tidal" || normLang === "mondo" || normLang === "mini") {
+    q.set("lang", normLang);
+  }
   q.set("id", opts.id);
   const encoded = opts.code ? encodeURIComponent(opts.code) : "";
   const inlineInHash = encoded.length > 0 && encoded.length <= MAX_HASH_CHARS;
@@ -104,12 +109,12 @@ function syncGlobalListener(): void {
   }
 }
 
-const SHADOW_CSS = `:host{display:block;width:100%;border:1px solid #303640;background:#121419;box-sizing:border-box}
+const SHADOW_CSS = `:host{display:block;width:100%;border:1px solid #3a414d;background:#1a1e26;box-sizing:border-box}
 :host([theme="light"]){border-color:#d0d7de;background:#ffffff}
-iframe{display:block;width:100%;height:var(--rustel-embed-h,120px);border:0;background:transparent}`;
+iframe{display:block;width:100%;height:var(--rustel-embed-h,148px);border:0;background:transparent}`;
 
 export class RustelEmbedElement extends BaseElement {
-  static observedAttributes = ["code", "autoeval", "height", "theme"];
+  static observedAttributes = ["code", "autoeval", "height", "theme", "lang"];
 
   private readonly shadow: ShadowRoot;
   private readonly sizeSheet: CSSStyleSheet | null;
@@ -118,7 +123,7 @@ export class RustelEmbedElement extends BaseElement {
   private embedOrigin = SCRIPT_ORIGIN;
   private frameReady = false;
   private isPlaying = false;
-  private lastHeight = 120;
+  private lastHeight = 148;
   private initialCode = "";
   private pendingCode: string | null = null;
   private queue: Record<string, unknown>[] = [];
@@ -177,6 +182,8 @@ export class RustelEmbedElement extends BaseElement {
     } else if (name === "height") {
       const fixed = normalizeHeightAttr(newVal);
       if (fixed !== null) this.applyHeight(fixed);
+    } else if (name === "lang" && newVal !== null) {
+      this.setLang(newVal);
     }
   }
 
@@ -206,6 +213,11 @@ export class RustelEmbedElement extends BaseElement {
   setCode(code: string): void {
     this.initialCode = code;
     this.postCommand({ type: "rustel-embed:set-code", code });
+  }
+
+  /** Switches score language mode (`strudel`, `tidal`, `mondo`, or `mini`). */
+  setLang(lang: string): void {
+    this.postCommand({ type: "rustel-embed:set-lang", lang });
   }
 
   /** Toggles live debounced auto-evaluation while playing. */
@@ -276,6 +288,7 @@ export class RustelEmbedElement extends BaseElement {
     this.initialCode = codeAttr !== null ? codeAttr : dedentEmbedCode(this.textContent ?? "");
     const autoeval = parseAutoEvalAttr(this.getAttribute("autoeval"));
     const theme = this.getAttribute("theme") === "light" ? "light" : "dark";
+    const lang = this.getAttribute("lang") ?? undefined;
     const fixedH = normalizeHeightAttr(this.getAttribute("height"));
 
     const { url, inlineInHash } = buildEmbedUrl({
@@ -283,6 +296,7 @@ export class RustelEmbedElement extends BaseElement {
       id: this.embedId,
       autoeval,
       theme,
+      lang,
       code: this.initialCode,
     });
     if (!inlineInHash && this.initialCode !== "") {
