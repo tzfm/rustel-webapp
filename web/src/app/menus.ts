@@ -77,6 +77,7 @@ const MENUS: MenuGroup[] = [
       { sep: true },
       { id: "file:share", label: "Copy Share Link", key: "Alt+S" },
       { id: "file:share-md", label: "Copy Markdown Link", key: "Alt+Shift+S" },
+      { id: "file:share-short", label: "Copy Short Link" },
       { id: "file:clear-samples", label: "Clear Sample Cache" },
     ],
   },

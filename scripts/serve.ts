@@ -1,13 +1,15 @@
 // Serves the built files on two origins, so the app page and the engine frame
 // are two sites. Both servers send the headers of headers.json. The answer
 // which carries the Worker script of the engine site sends the `engineWorker`
-// headers: the policy of the Worker lives there. Used by scripts/dev.ts and
+// headers: the policy of the Worker lives there. The app site also answers
+// short links from a store in memory. Used by scripts/dev.ts and
 // scripts/browser-test.ts.
 
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, sep } from "node:path";
+import { handleShortLink, ID_RE, memoryStore, type Store } from "../web/src/server/short-link.ts";
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -72,6 +74,31 @@ export interface Running {
 const EMBED_APP_PATH_RE =
   /^\/(?:embed(?:\/|\.html|\.js|\.css|-app\.js|-widgets\.js)?|editor\.js|chunk-[^/]+\.js|style\.css|icon\.svg)$/;
 
+/** Answers a short link request of the app site from `store`. */
+async function answerShortLink(
+  request: IncomingMessage,
+  reply: ServerResponse,
+  origin: string,
+  store: Store,
+): Promise<void> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (typeof value === "string") headers.set(name, value);
+  }
+  const res = await handleShortLink(
+    new Request(new URL(request.url ?? "/", origin), {
+      method: request.method,
+      headers,
+      body: request.method === "POST" ? Buffer.concat(chunks) : undefined,
+    }),
+    store,
+  );
+  reply.writeHead(res.status, Object.fromEntries(res.headers));
+  reply.end(await res.text());
+}
+
 /** Starts both servers. */
 export async function serve(
   sites: { app: Site; engine: Site },
@@ -80,6 +107,7 @@ export async function serve(
   const headers: { app: Headers; embed: Headers; engine: Headers; engineWorker: Headers } =
     JSON.parse(readFileSync(join(import.meta.dirname, "..", "headers.json"), "utf8"));
   const origins = { app: "", engine: "" };
+  const links = memoryStore();
 
   // A header value holds {appOrigin} and {engineOrigin} as placeholders.
   const fill = (value: string) =>
@@ -105,6 +133,10 @@ export async function serve(
       };
       try {
         if (hooks.intercept && (await hooks.intercept(kind, request, send))) {
+          return;
+        }
+        if (kind === "app" && (path === "/s" || ID_RE.test(path.slice(1)))) {
+          await answerShortLink(request, reply, origins.app, links);
           return;
         }
         const rel =

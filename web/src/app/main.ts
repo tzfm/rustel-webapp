@@ -47,6 +47,7 @@ import type {
   LintCatalog,
   LintDiagnostic,
   MenuState,
+  ShareKind,
   SheetId,
   SidePanelId,
   StudioMenuBar,
@@ -1736,11 +1737,11 @@ async function exportWav(
   }
 }
 
-async function copyShareLink(asMarkdown = false): Promise<void> {
+async function copyShareLink(kind: ShareKind): Promise<void> {
   const text = focusedText();
   const label = extractScoreTitle(text) ?? activeScene().name;
   const msg = await loadToolsMod()
-    .then((m) => m.shareScore(text, label, asMarkdown))
+    .then((m) => m.shareScore(text, label, kind))
     .catch(() => "Could not build share URL");
   showToast(msg);
 }
@@ -1936,8 +1937,9 @@ const ACTIONS: Record<string, () => void> = {
     saveFile(`${set.setName}.rustel-set.json`, JSON.stringify(set, null, 2), "application/json");
     showToast(`Exported set "${set.setName}"`);
   },
-  "file:share": () => void copyShareLink(false),
-  "file:share-md": () => void copyShareLink(true),
+  "file:share": () => void copyShareLink("url"),
+  "file:share-md": () => void copyShareLink("md"),
+  "file:share-short": () => void copyShareLink("short"),
   "file:clear-samples": clearSampleCache,
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
@@ -2189,7 +2191,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
           renderSceneTabs();
           return cur.name;
         },
-        share: (md) => void copyShareLink(md),
+        share: (kind) => void copyShareLink(kind),
         exportWav: (secs) => void exportWav(secs),
       }) ?? null,
   });

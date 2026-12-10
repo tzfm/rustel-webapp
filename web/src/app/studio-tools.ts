@@ -2765,7 +2765,7 @@ export class StudioTools {
       setViz: (v: VisualMode) => void;
       toggleZen: () => void;
       saveScene: () => string;
-      share: (md: boolean) => void;
+      share: (kind: ShareKind) => void;
       exportWav: (secs: number) => void;
     },
   ): string | null {
@@ -2793,7 +2793,7 @@ export class StudioTools {
     }
     if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
     if (verb === "share") {
-      ctx.share(arg === "md" || arg === "discord");
+      ctx.share(arg === "md" || arg === "discord" ? "md" : arg === "short" ? "short" : "url");
       return "sharing...";
     }
     if (verb === "export" || verb === "wav") {
@@ -6125,6 +6125,7 @@ export class StudioTools {
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
         ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
         ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],
+        [":share short", "Copy short link (stores the score on the server)"],
         ["Ctrl+,", "Open Settings"],
         ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
         ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
@@ -7091,23 +7092,42 @@ export function syncScoreUrl(text: string, getCurrentText: () => string): void {
   }, 1500);
 }
 
-export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
+/** `short` stores the score hash on the app site and copies `<origin>/<id>`. */
+export type ShareKind = "url" | "md" | "short";
+
+/** Returns the short URL, or the message to show when the site refuses. */
+async function shortLink(hash: string): Promise<{ url: string } | { error: string }> {
+  const res = await fetch(new URL("/s", location.origin), { method: "POST", body: hash.slice(1) });
+  if (res.ok) return { url: `${location.origin}/${await res.text()}` };
+  return {
+    error:
+      res.status === 429
+        ? "Too many short links, try again in an hour"
+        : "Short link failed, Copy Share Link still works",
+  };
+}
+
+export async function shareScore(text: string, label: string, kind: ShareKind): Promise<string> {
   try {
     cancelScoreUrlSync();
     const hash =
       text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
     lastHashText = text;
     lastHashVal = hash;
-    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
-    const payload = asMarkdown
-      ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
-      : url;
     try {
       history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
     } catch {}
+    if (kind === "short") {
+      const link = await shortLink(hash);
+      if ("error" in link) return link.error;
+      return (await copyTextReliable(link.url)) ? "Short link copied" : `Short link: ${link.url}`;
+    }
+    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
+    const payload =
+      kind === "md" ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})` : url;
     const copied = await copyTextReliable(payload);
     return copied
-      ? asMarkdown
+      ? kind === "md"
         ? "Markdown link copied"
         : "Share URL copied"
       : "Share URL updated in address bar";
