@@ -4,8 +4,9 @@
 //     POST /s          body r=<base64url>    201  aZ3kQ9p
 //     GET  /aZ3kQ9p                          302  Location: /#r=<base64url>
 //
-// The id is the shortest free prefix of the base62 SHA-256 of the hash, from 7
-// to 12 digits. One score always gets the same id, and a second share costs no
+// The id is the shortest free prefix of the base62 SHA-256 of the score text,
+// from 7 to 12 digits. One score always gets the same id, also when two
+// browsers compress the text to different bytes, and a second share costs no
 // storage. 7 digits give 62^7 (3.5e12) ids, so a random guess almost never hits.
 
 import { decodeScoreHash } from "../app/share-codec.ts";
@@ -41,8 +42,8 @@ const reply = (status: number, body: string, cache = "no-store"): Response =>
     },
   });
 
-async function idDigits(hash: string): Promise<string> {
-  const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(hash)));
+async function idDigits(text: string): Promise<string> {
+  const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   // 9 bytes hold 72 bits, more than the 71.5 bits of 12 base62 digits.
   let n = 0n;
   for (const byte of sum.subarray(0, 9)) n = (n << 8n) | BigInt(byte);
@@ -60,16 +61,16 @@ async function create(request: Request, store: Store): Promise<Response> {
   if (site !== null && site !== "same-origin") return reply(403, "same-origin only");
   const hash = await request.text();
   if (hash.length > MAX_HASH) return reply(413, "score too long");
-  if (!HASH_RE.test(hash) || (await decodeScoreHash(`#${hash}`)) === null) {
-    return reply(400, "not a share hash");
-  }
+  const text = HASH_RE.test(hash) ? await decodeScoreHash(`#${hash}`) : null;
+  if (text === null) return reply(400, "not a share hash");
   if ((await store.hit(request.headers.get("x-real-ip") ?? "local")) > HOURLY_LIMIT) {
     return reply(429, "too many links, try again in an hour");
   }
-  const digits = await idDigits(hash);
+  const digits = await idDigits(text);
   for (let len = ID_MIN; len <= ID_MAX; len += 1) {
     const id = digits.slice(0, len);
-    if ((await store.claim(id, hash)) === hash) return reply(201, id);
+    const held = await store.claim(id, hash);
+    if (held === hash || (await decodeScoreHash(`#${held}`)) === text) return reply(201, id);
   }
   return reply(409, "no free id");
 }

@@ -341,6 +341,11 @@ test("short link keeps a share hash under one id and redirects to it", async () 
   const id = await made.text();
   assert.match(id, /^[0-9A-Za-z]{7}$/);
   assert.equal(await (await post(hash)).text(), id);
+  const plain = "note c3 e3 g3";
+  const stored = `r=${deflateRawSync(Buffer.from(plain), { level: 0 }).toString("base64url")}`;
+  const packed = (await encodeScoreHash(plain)).slice(1);
+  assert.notEqual(stored, packed);
+  assert.equal(await (await post(stored)).text(), await (await post(packed)).text());
   const opened = await handleShortLink(new Request(`http://a.test/${id}`), store);
   assert.equal(opened.status, 302);
   assert.equal(opened.headers.get("location"), `/#${hash}`);
