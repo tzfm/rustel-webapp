@@ -3,7 +3,7 @@
 // The Dirt slice is inline. The full Dirt-Samples repo is not a default.
 // A score loads it with samples().
 
-export interface DefaultSource {
+interface DefaultSource {
   url: string;
   /** null marks an alias map. It names banks. It does not add files. */
   base: string | null;
@@ -12,7 +12,7 @@ export interface DefaultSource {
 
 const CDN = "https://strudel.b-cdn.net/";
 
-export const DEFAULT_SOURCES: readonly DefaultSource[] = [
+const DEFAULT_SOURCES: readonly DefaultSource[] = [
   {
     url: `${CDN}piano.json`,
     base: `${CDN}piano/`,
@@ -60,10 +60,10 @@ export const DEFAULT_SOURCES: readonly DefaultSource[] = [
   },
 ];
 
-export const DIRT_BASE = `${CDN}Dirt-Samples/`;
+const DIRT_BASE = `${CDN}Dirt-Samples/`;
 
 /** Relative file paths, joined onto DIRT_BASE. Same banks, same order. */
-export const DIRT_BANKS: Readonly<Record<string, readonly string[]>> = {
+const DIRT_BANKS: Readonly<Record<string, readonly string[]>> = {
   casio: ["casio/high.wav", "casio/low.wav", "casio/noise.wav"],
   crow: ["crow/000_crow.wav", "crow/001_crow2.wav", "crow/002_crow3.wav", "crow/003_crow4.wav"],
   insect: [
@@ -171,3 +171,231 @@ export const DIRT_BANKS: Readonly<Record<string, readonly string[]>> = {
     "num/20.wav",
   ],
 };
+
+const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+  const copy = new Uint8Array(bytes);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
+  let hex = "";
+  for (const byte of digest) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+};
+
+const readAliases = (json: Record<string, unknown>): [string, string][] => {
+  const aliases: [string, string][] = [];
+  for (const [canonical, value] of Object.entries(json)) {
+    if (canonical.startsWith("_")) continue;
+    if (typeof value === "string") aliases.push([canonical, value]);
+    else if (Array.isArray(value)) {
+      for (const alias of value) {
+        if (typeof alias === "string") aliases.push([canonical, alias]);
+      }
+    }
+  }
+  return aliases;
+};
+
+const copyBank = (
+  catalog: Map<string, string[]>,
+  notes: Map<string, string>,
+  key: string,
+  from: string,
+  batch: Map<string, number>,
+): void => {
+  if (catalog.has(key)) return;
+  const urls = catalog.get(from);
+  if (urls === undefined) return;
+  catalog.set(key, urls);
+  const note = notes.get(from);
+  if (note !== undefined) notes.set(key, note);
+  batch.set(key, urls.length);
+};
+
+// `RolandTR909_bd` also answers to `tr909_bd`. An existing name stays.
+const expandAliases = (
+  aliases: readonly [string, string][],
+  catalog: Map<string, string[]>,
+  notes: Map<string, string>,
+  batch: Map<string, number>,
+): void => {
+  const lookup = new Map<string, string[]>();
+  for (const [canonical, alias] of aliases) {
+    const list = lookup.get(canonical.toLowerCase()) ?? [];
+    list.push(alias);
+    lookup.set(canonical.toLowerCase(), list);
+  }
+  const copies: [string, string][] = [];
+  for (const key of catalog.keys()) {
+    const split = key.indexOf("_");
+    if (split <= 0) continue;
+    const names = lookup.get(key.slice(0, split).toLowerCase());
+    if (names === undefined) continue;
+    const suffix = key.slice(split + 1);
+    for (const alias of names) copies.push([`${alias}_${suffix}`.toLowerCase(), key]);
+  }
+  for (const [key, from] of copies) copyBank(catalog, notes, key, from, batch);
+};
+
+// `RolandTR909_bd` also answers to `rolandtr909_bd`. The first spelling keeps the key.
+const expandCase = (
+  catalog: Map<string, string[]>,
+  notes: Map<string, string>,
+  batch: Map<string, number>,
+): void => {
+  const copies: [string, string][] = [];
+  for (const key of catalog.keys()) {
+    const low = key.toLowerCase();
+    if (low !== key) copies.push([low, key]);
+  }
+  for (const [key, from] of copies) copyBank(catalog, notes, key, from, batch);
+};
+
+/** File count studio shows for one note, not the whole bank. */
+const count = (notes: string | undefined, fallback: number): number => {
+  if (notes === undefined) return fallback;
+  let max = 0;
+  let run = 0;
+  let prev = "";
+  for (const note of notes.split(",")) {
+    run = note === prev ? run + 1 : 1;
+    prev = note;
+    if (run > max) max = run;
+  }
+  return max > 0 ? max : fallback;
+};
+
+/** Lowercase copies of a mixed-case bank. Studio leaves them out of the sample list. */
+const hide = (catalog: ReadonlyMap<string, readonly string[]>): Set<string> => {
+  const hidden = new Set<string>();
+  for (const [name, urls] of catalog) {
+    const low = name.toLowerCase();
+    if (low !== name && catalog.get(low) === urls) hidden.add(low);
+  }
+  return hidden;
+};
+
+function joinUrl(base: string, rel: string): string {
+  if (rel.startsWith("https://") || !base) return rel;
+  try {
+    return new URL(rel, base.endsWith("/") ? base : `${base}/`).toString();
+  } catch {
+    return "";
+  }
+}
+
+// Score maps and shipped packs share this. One note may name several files.
+const ingest = (
+  map: Record<string, unknown>,
+  fallbackBase: string,
+  catalog: Map<string, string[]>,
+  noteKeys: Map<string, string>,
+  allow: (url: string) => boolean,
+  outBatch?: Map<string, number>,
+  pinnedBase?: string,
+): Map<string, number> => {
+  // A shipped pack uses the pin's base. A score map may name its own `_base`.
+  const base = pinnedBase ?? (typeof map._base === "string" ? map._base : fallbackBase);
+  const target = outBatch ?? new Map<string, number>();
+  for (const [key, value] of Object.entries(map)) {
+    if (key.startsWith("_")) continue;
+    const list: string[] = [];
+    const add = (item: unknown): boolean => {
+      const u = typeof item === "string" ? joinUrl(base, item) : "";
+      return Boolean(u && allow(u) && list.push(u));
+    };
+    if (typeof value === "string") add(value);
+    else if (Array.isArray(value)) for (const item of value) add(item);
+    else if (value && typeof value === "object") {
+      const played: string[] = [];
+      let ok = true;
+      for (const [nk, item] of Object.entries(value as Record<string, unknown>)) {
+        if (!ok || nk.startsWith("_")) continue;
+        const files = typeof item === "string" ? [item] : Array.isArray(item) ? item : null;
+        const mark = list.length;
+        const noteMark = played.length;
+        ok =
+          files !== null && files.length > 0 && files.every((file) => add(file) && played.push(nk));
+        if (!ok) {
+          list.length = mark;
+          played.length = noteMark;
+        }
+      }
+      if (ok && list.length > 0) {
+        catalog.set(key, list);
+        noteKeys.set(key, played.join(","));
+        target.set(key, list.length);
+      }
+      continue;
+    }
+    if (list.length > 0) {
+      catalog.set(key, list);
+      noteKeys.delete(key);
+      target.set(key, list.length);
+    }
+  }
+  return target;
+};
+
+export interface Packs {
+  load: (
+    take: (url: string) => Promise<Uint8Array | null>,
+    seen: Set<string>,
+    decode: TextDecoder,
+  ) => Promise<void>;
+  add: (map: Record<string, unknown>, base: string) => void;
+  hide: () => Set<string>;
+  count: (name: string, fallback: number) => number;
+}
+
+/** Binds the frame's maps. Loaded for a score `samples()` map, or on the first sample miss. */
+export const open = (
+  catalog: Map<string, string[]>,
+  noteKeys: Map<string, string>,
+  allow: (url: string) => boolean,
+  emit: (batch: Map<string, number>) => void,
+): Packs => ({
+  async load(take, seen, decode) {
+    const maps = await Promise.all(
+      DEFAULT_SOURCES.map(async (source) => {
+        const bytes = await take(source.url);
+        if (bytes === null) return null;
+        if ((await sha256Hex(bytes)) !== source.sha256) {
+          seen.delete(source.url);
+          console.warn(`sample manifest pin mismatch: ${source.url}`);
+          return null;
+        }
+        try {
+          const json = JSON.parse(decode.decode(bytes)) as unknown;
+          return json && typeof json === "object" ? (json as Record<string, unknown>) : null;
+        } catch {
+          seen.delete(source.url);
+          return null;
+        }
+      }),
+    );
+    const merged = new Map<string, number>();
+    ingest(
+      DIRT_BANKS as Record<string, unknown>,
+      DIRT_BASE,
+      catalog,
+      noteKeys,
+      allow,
+      merged,
+      DIRT_BASE,
+    );
+    const aliases: [string, string][] = [];
+    maps.forEach((json, index) => {
+      const source = DEFAULT_SOURCES[index];
+      if (json === null || source === undefined) return;
+      if (source.base === null) aliases.push(...readAliases(json));
+      else ingest(json, source.base, catalog, noteKeys, allow, merged, source.base);
+    });
+    expandAliases(aliases, catalog, noteKeys, merged);
+    expandCase(catalog, noteKeys, merged);
+    emit(merged);
+  },
+  add(map, base) {
+    emit(ingest(map, base, catalog, noteKeys, allow));
+  },
+  hide: () => hide(catalog),
+  count: (name, fallback) => count(noteKeys.get(name), fallback),
+});

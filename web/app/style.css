@@ -511,33 +511,11 @@ input:focus-visible {
   display: flex;
 }
 
-.menu-end {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  margin-left: auto;
-}
-
 .preset-bar {
   display: flex;
   align-items: center;
   gap: 2px;
   flex: 0 0 auto;
-}
-
-.share-btn {
-  padding: 1px 6px;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--accent);
-  border: 1px solid var(--rule);
-  background: var(--bg);
-}
-
-.share-btn:hover {
-  background: var(--accent);
-  color: var(--accent-fg);
 }
 
 .activity-rail {
@@ -818,10 +796,9 @@ input:focus-visible {
 }
 
 .master-db {
-  flex: 0 0 7ch;
   width: 7ch;
-  min-width: 7ch;
-  max-width: 7ch;
+  flex: none;
+  min-width: 0;
   text-align: right;
   color: var(--fg);
   font-weight: 600;
@@ -834,24 +811,19 @@ input:focus-visible {
 }
 
 .md-num {
-  flex: 0 0 auto;
+  flex: none;
+  min-width: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 #master-pk {
-  flex-basis: 8ch;
   width: 8ch;
-  min-width: 8ch;
-  max-width: 8ch;
 }
 
 #master-lufs {
-  flex-basis: 10ch;
   width: 10ch;
-  min-width: 10ch;
-  max-width: 10ch;
 }
 
 .md-num.is-clip {

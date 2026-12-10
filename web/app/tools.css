@@ -2005,7 +2005,7 @@
 }
 
 @media (max-width: 760px) {
-  .preset-bar {
+  .preset-btn {
     display: none;
   }
   .activity-rail {
@@ -3574,7 +3574,7 @@ html.is-kbd .lane-bar,
     display: none;
   }
 
-  .menu-end {
+  .preset-bar {
     position: sticky;
     right: 0;
     z-index: 2;

@@ -589,6 +589,23 @@ export async function bundle(options: Options): Promise<void> {
       join(root, `web/src/engine/${name}.ts`),
     ),
     outdir: engine,
+    plugins: [
+      {
+        name: "shipped-packs",
+        setup(b) {
+          // The pack list loads on the first sample miss. It is not part of first paint.
+          b.onResolve({ filter: /^\.\/default-samples\.ts$/ }, () => ({
+            path: "./default-samples.js",
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+  await build({
+    ...common,
+    entryPoints: [join(root, "web/src/engine/default-samples.ts")],
+    outfile: join(engine, "default-samples.js"),
   });
 
   // Compact inter-tag HTML indentation outside `<pre>` while preserving exact DOM & default score text.
