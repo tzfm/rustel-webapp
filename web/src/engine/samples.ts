@@ -6,6 +6,7 @@
 
 import type { SampleCatalogEntry } from "../protocol.ts";
 import { errText } from "./bridge.ts";
+import { DEFAULT_SOURCES, DIRT_BANKS, DIRT_BASE } from "./default-samples.ts";
 import type { SampleSpec } from "./score/names.ts";
 
 /** Hard resident PCM memory ceiling across all loaded samples and soundfonts (64 MiB). */
@@ -119,14 +120,6 @@ interface RawFontZone {
 }
 
 const GH = "https://raw.githubusercontent.com/";
-const DOUGH = `${GH}felixroos/dough-samples/main/`;
-const DEFAULT_PACKS: readonly string[] = [
-  `${GH}tidalcycles/Dirt-Samples/master/strudel.json`,
-  `${DOUGH}tidal-drum-machines.json`,
-  `${GH}tidalcycles/uzu-drumkit/main/strudel.json`,
-  `${DOUGH}piano.json`,
-  `${DOUGH}vcsl.json`,
-];
 export const decoder = new TextDecoder();
 
 /** Rejects non-HTTPS, credentials, localhost, and raw IP literals. */
@@ -168,6 +161,15 @@ async function fetchCapped(url: string, maxBytes: number): Promise<Uint8Array> {
   for (let o = 0, i = 0; i < chunks.length; o += chunks[i++].byteLength) out.set(chunks[i], o);
   return out;
 }
+
+const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+  const body = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(body).set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", body);
+  let hex = "";
+  for (const byte of new Uint8Array(digest)) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+};
 
 /** Expands Strudel `github:owner/repo[/branch]` shorthands into raw GitHub HTTPS URLs. */
 export function resolvePackShorthand(spec: string): string {
@@ -288,13 +290,21 @@ export class SampleManager {
       if (out.length > 0) cb.notifyWorkersVariantsBatch?.(out);
     };
 
-    const fetchManifest = async (url: string): Promise<Record<string, unknown> | null> => {
+    const fetchManifest = async (
+      url: string,
+      sha256?: string,
+    ): Promise<Record<string, unknown> | null> => {
       if (!isAllowedSampleUrl(url) || fetchedManifests.has(url)) return null;
       fetchedManifests.add(url);
       try {
-        const json = JSON.parse(
-          decoder.decode(await fetchCapped(url, MAX_MANIFEST_BYTES)),
-        ) as Record<string, unknown>;
+        const bytes = await fetchCapped(url, MAX_MANIFEST_BYTES);
+        // A shipped pack must match its pin. A score map has no pin.
+        if (sha256 !== undefined && (await sha256Hex(bytes)) !== sha256) {
+          fetchedManifests.delete(url);
+          console.warn(`sample manifest pin mismatch: ${url}`);
+          return null;
+        }
+        const json = JSON.parse(decoder.decode(bytes)) as Record<string, unknown>;
         if (!json || typeof json !== "object") throw 0;
         return json;
       } catch {
@@ -307,8 +317,10 @@ export class SampleManager {
       map: Record<string, unknown>,
       fallbackBase: string,
       outBatch?: Map<string, number>,
+      pinnedBase?: string,
     ): void => {
-      const base = typeof map._base === "string" ? map._base : fallbackBase;
+      // A shipped pack uses the pin's base. A score map may name its own `_base`.
+      const base = pinnedBase ?? (typeof map._base === "string" ? map._base : fallbackBase);
       const target = outBatch ?? new Map<string, number>();
       for (const [key, value] of Object.entries(map)) {
         if (key.startsWith("_")) continue;
@@ -317,18 +329,45 @@ export class SampleManager {
           const u = typeof item === "string" ? joinUrl(base, item) : "";
           return Boolean(u && isAllowedSampleUrl(u) && list.push(u));
         };
-        const ks: string[] = [];
         if (typeof value === "string") add(value);
         else if (Array.isArray(value)) for (const item of value) add(item);
         else if (value && typeof value === "object") {
+          // A note map. One note may name several files. `n` picks inside that note.
+          const noteList: string[] = [];
+          const noteUrls: string[] = [];
+          let ok = true;
           for (const [nk, item] of Object.entries(value as Record<string, unknown>)) {
-            if (add(item)) ks.push(nk);
+            if (nk.startsWith("_")) continue;
+            const files = typeof item === "string" ? [item] : Array.isArray(item) ? item : null;
+            if (files === null || files.length === 0) {
+              ok = false;
+              break;
+            }
+            for (const file of files) {
+              if (typeof file !== "string") {
+                ok = false;
+                break;
+              }
+              const u = joinUrl(base, file);
+              if (!u || !isAllowedSampleUrl(u)) {
+                ok = false;
+                break;
+              }
+              noteUrls.push(u);
+              noteList.push(nk);
+            }
+            if (!ok) break;
           }
+          if (ok && noteUrls.length > 0) {
+            catalog.set(key, noteUrls);
+            noteKeys.set(key, noteList.join(","));
+            target.set(key, noteUrls.length);
+          }
+          continue;
         }
         if (list.length > 0) {
           catalog.set(key, list);
-          if (ks.length > 0 && ks.length === list.length) noteKeys.set(key, ks.join(","));
-          else noteKeys.delete(key);
+          noteKeys.delete(key);
           target.set(key, list.length);
         }
       }
@@ -343,12 +382,78 @@ export class SampleManager {
       if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1), outBatch);
     };
 
+    const copyBank = (key: string, from: string, batch: Map<string, number>): void => {
+      if (catalog.has(key)) return;
+      const urls = catalog.get(from);
+      if (urls === undefined) return;
+      catalog.set(key, urls);
+      const notes = noteKeys.get(from);
+      if (notes !== undefined) noteKeys.set(key, notes);
+      batch.set(key, urls.length);
+    };
+
+    // `RolandTR909_bd` also answers to `tr909_bd`. An existing name stays.
+    const expandAliases = (
+      aliases: readonly [string, string][],
+      batch: Map<string, number>,
+    ): void => {
+      const lookup = new Map<string, string[]>();
+      for (const [canonical, alias] of aliases) {
+        const list = lookup.get(canonical.toLowerCase()) ?? [];
+        list.push(alias);
+        lookup.set(canonical.toLowerCase(), list);
+      }
+      const copies: [string, string][] = [];
+      for (const key of catalog.keys()) {
+        const split = key.indexOf("_");
+        if (split <= 0) continue;
+        const names = lookup.get(key.slice(0, split).toLowerCase());
+        if (names === undefined) continue;
+        const suffix = key.slice(split + 1);
+        for (const alias of names) copies.push([`${alias}_${suffix}`.toLowerCase(), key]);
+      }
+      for (const [key, from] of copies) copyBank(key, from, batch);
+    };
+
+    // `RolandTR909_bd` also answers to `rolandtr909_bd`. The first spelling keeps the key.
+    const expandCase = (batch: Map<string, number>): void => {
+      const copies: [string, string][] = [];
+      for (const key of catalog.keys()) {
+        const low = key.toLowerCase();
+        if (low !== key) copies.push([low, key]);
+      }
+      for (const [key, from] of copies) copyBank(key, from, batch);
+    };
+
+    const readAliases = (json: Record<string, unknown>): [string, string][] => {
+      const aliases: [string, string][] = [];
+      for (const [canonical, value] of Object.entries(json)) {
+        if (canonical.startsWith("_")) continue;
+        if (typeof value === "string") aliases.push([canonical, value]);
+        else if (Array.isArray(value)) {
+          for (const alias of value) {
+            if (typeof alias === "string") aliases.push([canonical, alias]);
+          }
+        }
+      }
+      return aliases;
+    };
+
     const ensureDefaults = (): Promise<void> =>
-      (defaultsPromise ??= Promise.all(DEFAULT_PACKS.map(fetchManifest)).then((maps) => {
+      (defaultsPromise ??= Promise.all(
+        DEFAULT_SOURCES.map((source) => fetchManifest(source.url, source.sha256)),
+      ).then((maps) => {
         const merged = new Map<string, number>();
-        maps.forEach((m, i) => {
-          ingestFetched(DEFAULT_PACKS[i], m, merged);
+        ingestMap(DIRT_BANKS, DIRT_BASE, merged, DIRT_BASE);
+        const aliases: [string, string][] = [];
+        maps.forEach((json, index) => {
+          const source = DEFAULT_SOURCES[index];
+          if (json === null) return;
+          if (source.base === null) aliases.push(...readAliases(json));
+          else ingestMap(json, source.base, merged, source.base);
         });
+        expandAliases(aliases, merged);
+        expandCase(merged);
         emitVariantsBatch(merged);
         if (fetchedManifests.size === 0) defaultsPromise = null;
       }));
@@ -501,10 +606,16 @@ export class SampleManager {
           return [true, variant, `${gmBase}/${files[variant]}.js`];
         }
       }
-      let urls = catalog.get(sound);
+      const urlsFor = (name: string): string[] | undefined => {
+        const found = catalog.get(name);
+        if (found !== undefined) return found;
+        const low = name.toLowerCase();
+        return low === name ? undefined : catalog.get(low);
+      };
+      let urls = urlsFor(sound);
       if (urls === undefined) {
         await ensureDefaults();
-        urls = catalog.get(sound);
+        urls = urlsFor(sound);
       }
       if (!urls || urls.length === 0) return null;
       const variant = wrap(rawVariant, urls.length);
@@ -724,14 +835,37 @@ export class SampleManager {
       };
     };
 
+    // Studio counts the files of one note, not every note in the bank.
+    const shownVariantCount = (name: string, urls: readonly string[]): number => {
+      const notes = noteKeys.get(name);
+      if (notes === undefined) return urls.length;
+      let max = 0;
+      let run = 0;
+      let prev = "";
+      for (const note of notes.split(",")) {
+        run = note === prev ? run + 1 : 1;
+        prev = note;
+        if (run > max) max = run;
+      }
+      return max > 0 ? max : urls.length;
+    };
+
     this.getCatalog = async (): Promise<SampleCatalogEntry[]> => {
       await Promise.all([ensureDefaults(), ensureGmFonts()]);
       const entries: SampleCatalogEntry[] = [];
       const push = (name: string, count: number, kind: SampleCatalogEntry["kind"]) =>
         entries.push({ name, count, kind });
+      // A lowercase copy of a mixed-case bank is only a lookup spelling.
+      // Studio leaves it out of the sample list.
+      const lookupCopies = new Set<string>();
+      for (const [name, urls] of catalog) {
+        const low = name.toLowerCase();
+        if (low !== name && catalog.get(low) === urls) lookupCopies.add(low);
+      }
       for (const [name, count] of localNames) push(name, count, "local");
       for (const [name, urls] of catalog)
-        if (!localNames.has(name)) push(name, urls.length, "sample");
+        if (!localNames.has(name) && !lookupCopies.has(name))
+          push(name, shownVariantCount(name, urls), "sample");
       for (const [name, files] of gmFonts) push(name, files.length, "gm");
       return entries.sort((a, b) => +(a.name > b.name) - +(a.name < b.name));
     };

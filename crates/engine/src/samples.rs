@@ -44,8 +44,9 @@ pub enum SlotState {
 struct SoundEntry {
     variants: FnvMap<u32, SlotState>,
     variant_count: u32,
-    /// Non-empty for note-keyed multi-sample banks (`piano`, VCSL orchestra, etc.):
-    /// `note_keys[i]` is the root MIDI note of variant `i`.
+    /// Non-empty for note-keyed banks (`piano`, VCSL, wavetables).
+    /// `note_keys[i]` is the root MIDI note of file `i`. One note with
+    /// several files repeats that note, in order. `n` picks inside the run.
     note_keys: Vec<f64>,
 }
 
@@ -81,6 +82,27 @@ pub fn parse_note_key(key: &str) -> Option<f64> {
     };
     let oct: i32 = rest.parse().ok()?;
     Some(f64::from((oct + 1) * 12 + semi + acc))
+}
+
+/// The catalog spelling of `sound`. Exact wins. Any other ASCII case uses the
+/// lowercase key the loader registered, the same way Studio folds a miss.
+fn stored_name<'a>(
+    sounds: &FnvMap<String, SoundEntry>,
+    sound: &'a str,
+    lower: &'a mut String,
+) -> Option<&'a str> {
+    if sounds.contains_key(sound) {
+        return Some(sound);
+    }
+    if !sound.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+    lower.clear();
+    lower.push_str(sound);
+    lower.make_ascii_lowercase();
+    sounds
+        .contains_key(lower.as_str())
+        .then_some(lower.as_str())
 }
 
 /// Closest note key index to `midi` (strict `<` keeps first of ties, matching Rustel Studio).
@@ -228,12 +250,22 @@ impl SampleLookup for SampleCatalog {
         } else {
             0
         };
-        if let Some(entry) = self.sounds.get(sound) {
+        let mut lower = String::new();
+        if let Some(name) = stored_name(&self.sounds, sound, &mut lower)
+            && let Some(entry) = self.sounds.get(name)
+        {
             let (variant, base_transpose) = if !entry.note_keys.is_empty() {
                 let Some(idx) = closest_note_key(&entry.note_keys, midi) else {
                     return SampleResolution::Failed;
                 };
-                (idx as u32, midi - entry.note_keys[idx])
+                let key = entry.note_keys[idx];
+                let mut run = 1usize;
+                while idx + run < entry.note_keys.len() && entry.note_keys[idx + run] == key {
+                    run += 1;
+                }
+                // `n` selects a file of this note. A one-file note ignores `n`.
+                let variant = idx + sound_index(index, run) as usize;
+                (variant as u32, midi - key)
             } else {
                 let v = if entry.variant_count > 0 {
                     sound_index(index, entry.variant_count as usize)
@@ -274,7 +306,7 @@ impl SampleLookup for SampleCatalog {
                 };
             }
             if entry.variant_count > 0 {
-                self.note_missing(sound, variant);
+                self.note_missing(name, variant);
                 return SampleResolution::Loading;
             }
         }
@@ -402,6 +434,38 @@ mod tests {
             SampleResolution::Found { id, transpose, .. }
                 if id == SampleId(20) && (transpose - 1.0).abs() < 1e-6
         ));
+
+        // Several files of one note: `n` stays inside that note and wraps there.
+        cat.set_note_keys("wt", vec![38.0, 38.0, 38.0, 50.0]);
+        cat.register_ready(
+            "wt",
+            2,
+            SampleMeta {
+                id: SampleId(8),
+                duration_secs: 1.0,
+                transpose: 0.0,
+                loop_secs: None,
+                envelope_peak: 1.0,
+                soundfont: false,
+            },
+        );
+        assert!(matches!(
+            cat.resolve("wt", 2.0, 40.0),
+            SampleResolution::Found { id, .. } if id == SampleId(8)
+        ));
+        assert!(matches!(
+            cat.resolve("wt", 3.0, 40.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"wt\",0]]");
+
+        // Any case of a registered name uses the lowercase spelling.
+        cat.set_variant_count("tr909_bd", 4);
+        assert!(matches!(
+            cat.resolve("TR909_bd", 1.0, 36.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"tr909_bd\",1]]");
 
         // Array bank transposes relative to C3 = 36 and rounds/wraps index like Rustel Studio
         cat.set_variant_count("bd", 4);
