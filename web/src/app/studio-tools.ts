@@ -2528,14 +2528,11 @@ export class StudioTools {
     this.deviceDock.refresh();
     if (saved !== null) downloadBlob(saved.name, saved.wav, "audio/wav");
     if (tape !== null) {
-      this.downloadTape(tape, false);
       this.host.onLog(
         `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
       );
-      const files = saved !== null ? "the session and the wav" : "the session file";
-      this.host.onToast(
-        `Saved performance "${tape.name}" (${tape.cues.length} cues). Downloading ${files}.`,
-      );
+      const tail = saved !== null ? " Downloading the wav." : "";
+      this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues).${tail}`);
       this.replayer.open(tape, false);
     } else if (saved !== null) {
       this.host.onToast("Performance recording ended with no cues. Downloading the wav.");
