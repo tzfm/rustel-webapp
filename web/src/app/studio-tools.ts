@@ -2516,29 +2516,38 @@ export class StudioTools {
   }
 
   private async finishPerfRecording(): Promise<void> {
-    let audioTake: { sound: string; variant: number } | null = null;
+    let saved: RecordedTake | null = null;
     if (this.recorder.getState().mode === "take") {
-      const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
-      if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
+      saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
     }
-    const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
+    const tape = this.perfRecorder.stop(
+      this.host.getActiveSceneName(),
+      saved ? { sound: saved.sound, variant: saved.variant } : null,
+    );
     this.syncHeaderIndicators();
     this.deviceDock.refresh();
+    if (saved !== null) downloadBlob(saved.name, saved.wav, "audio/wav");
     if (tape !== null) {
+      this.downloadTape(tape, false);
       this.host.onLog(
         `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
       );
-      this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues)`);
+      const files = saved !== null ? "the session and the wav" : "the session file";
+      this.host.onToast(
+        `Saved performance "${tape.name}" (${tape.cues.length} cues). Downloading ${files}.`,
+      );
       this.replayer.open(tape, false);
+    } else if (saved !== null) {
+      this.host.onToast("Performance recording ended with no cues. Downloading the wav.");
     } else {
       this.host.onToast("Performance recording ended with no cues.");
     }
   }
 
-  private downloadTape(tape: PerformanceTape): void {
+  private downloadTape(tape: PerformanceTape, announce = true): void {
     const payload = JSON.stringify({ version: 1, ...tape }, null, 2);
     downloadBlob(`${tape.name}.rustel-session.json`, payload, "application/json");
-    this.host.onToast(`Exported ${tape.name}.rustel-session.json`);
+    if (announce) this.host.onToast(`Exported ${tape.name}.rustel-session.json`);
   }
 
   private pickImportTape(): void {
