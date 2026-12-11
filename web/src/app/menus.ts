@@ -76,7 +76,7 @@ const MENUS: MenuGroup[] = [
       { id: "file:export-scene", label: "Export Scene" },
       { id: "file:export-set", label: "Export Set (.json)" },
       { sep: true },
-      { id: "file:share", label: "Copy Short Link", key: "Alt+S" },
+      { id: "file:share", label: "Create Share Link", key: "Alt+S" },
     ],
   },
   {

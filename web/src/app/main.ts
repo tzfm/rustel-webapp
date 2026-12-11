@@ -883,7 +883,7 @@ function ensureTools(): Promise<StudioTools> {
   return toolsPromise;
 }
 
-if (prefs.showMetrics) void ensureTools();
+void ensureTools();
 
 function clearSampleCache(): void {
   sendFireAndForget((id) => ({ type: "clearSamples", id }));
@@ -1742,10 +1742,9 @@ async function exportWav(
 
 async function copyShareLink(): Promise<void> {
   const text = focusedText();
-  const msg = await loadToolsMod()
-    .then((m) => m.shareScore(text))
-    .catch(() => "Could not build share URL");
-  showToast(msg);
+  await ensureTools()
+    .then((t) => t.share(text))
+    .catch(() => showToast("Could not build share URL"));
 }
 
 async function uploadSampleToEngine(

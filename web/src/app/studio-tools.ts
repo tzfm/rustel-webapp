@@ -73,6 +73,18 @@ import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import {
+  filesFromList,
+  folderTitle,
+  forgetBankAbove,
+  forgetSamples,
+  type PlannedSample,
+  planFolderBanks,
+  rememberSample,
+  restoreSamples,
+  type StagedFile,
+  takeStagedDrops,
+} from "./sample-import.ts";
+import {
   PerformanceRecorder,
   PerformanceReplayer,
   type PerformanceTape,
@@ -308,7 +320,7 @@ export type BottomPanelId =
   | "midi"
   | "problems"
   | "log";
-export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
+export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about" | "share";
 
 export interface ToolsHost {
   getText(): string;
@@ -2085,6 +2097,7 @@ export class StudioTools {
   private lintLocalSounds = new Set<string>();
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private shareLink: { url: string; short: boolean } | null = null;
   private readonly onWinKeyDown = (e: KeyboardEvent): void => {
     if (e.key === "Shift" || e.key === "Alt") this.setFineHeld(true);
   };
@@ -2162,7 +2175,7 @@ export class StudioTools {
         })),
       onInsertItem: (item, keep) => host.onInsertItem(item, keep),
       onUploadFiles: (files) => host.onUploadFiles(files),
-      onClearSamples: () => host.onClearSamples(),
+      onClearSamples: () => this.clearSamples(),
     });
     this.loadToolPrefs();
     this.ioPrefs = loadIoPrefs();
@@ -2329,6 +2342,23 @@ export class StudioTools {
       window.addEventListener("keyup", this.onWinKeyUp);
       window.addEventListener("blur", this.onWinBlur);
     }
+    void restoreSamples((sound, variant, name, bytes) =>
+      host.uploadSample(sound, variant, name, bytes),
+    ).catch(() => host.onLog("Saved samples could not be restored", true));
+  }
+
+  private clearSamples(): void {
+    void forgetSamples().finally(() => this.host.onClearSamples());
+  }
+
+  async share(text: string): Promise<void> {
+    const ready = await buildShareUrl(text);
+    if (ready === null) {
+      this.host.onToast("Could not build share URL");
+      return;
+    }
+    this.shareLink = ready;
+    this.openSheet("share");
   }
 
   destroy(): void {
@@ -5080,7 +5110,7 @@ export class StudioTools {
     clearBtn.type = "button";
     clearBtn.className = "tui-act";
     clearBtn.textContent = "[clear sample cache]";
-    clearBtn.addEventListener("click", () => this.host.onClearSamples());
+    clearBtn.addEventListener("click", () => this.clearSamples());
     actions.append(clearBtn);
 
     body.append(grid, actions);
@@ -6129,7 +6159,7 @@ export class StudioTools {
         ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
         ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
-        ["Alt+S / :share", "Copy short share link (stores the score on the server)"],
+        ["Alt+S / :share", "Create a share link you can copy"],
         ["Ctrl+,", "Open Settings"],
         ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
         ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
@@ -6172,6 +6202,38 @@ export class StudioTools {
         tbl.append(kEl, dEl);
       }
       body.append(tbl);
+    } else if (sheet === "share") {
+      title.textContent = "share link";
+      const ready = this.shareLink;
+      const url = ready?.url ?? "";
+      const form = document.createElement("div");
+      form.className = "sheet-form";
+      const note = document.createElement("p");
+      note.className = "sheet-msg";
+      note.textContent = ready?.short
+        ? "Anyone with this link can open the score."
+        : "Short link failed. This is the full link.";
+      const field = document.createElement("input");
+      field.type = "text";
+      field.readOnly = true;
+      field.className = "sheet-input share-link";
+      field.value = url;
+      field.setAttribute("aria-label", "Share link");
+      field.addEventListener("focus", () => field.select());
+      const actions = document.createElement("div");
+      actions.className = "sheet-actions";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "tui-act is-accent";
+      copyBtn.textContent = "copy";
+      copyBtn.addEventListener("click", () => {
+        void copyTextReliable(url).then((ok) => {
+          copyBtn.textContent = ok ? "copied" : "copy failed";
+        });
+      });
+      actions.append(copyBtn);
+      form.append(note, field, actions);
+      body.append(form);
     } else if (sheet === "export") {
       title.textContent = "export wav (offline render)";
       const cps = this.host.getCps();
@@ -7058,7 +7120,13 @@ export class StudioTools {
     else box.append(head, body);
     backdrop.append(box);
     this.modalHost.append(backdrop);
-    if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
+    if (sheet === "share") {
+      const field = box.querySelector<HTMLInputElement>(".share-link");
+      field?.focus();
+      field?.select();
+    } else if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) {
+      closeBtn.focus();
+    }
   }
 }
 
@@ -7109,8 +7177,8 @@ async function shortLink(hash: string): Promise<string | null> {
   }
 }
 
-/** Copies the short link. Offline, rate-limited or with no link store, copies the full `#r=` URL. */
-export async function shareScore(text: string): Promise<string> {
+/** The short link, or the full `#r=` URL when the store refuses. */
+async function buildShareUrl(text: string): Promise<{ url: string; short: boolean } | null> {
   try {
     cancelScoreUrlSync();
     const hash =
@@ -7122,16 +7190,13 @@ export async function shareScore(text: string): Promise<string> {
       history.replaceState(null, "", full);
     } catch {}
     const short = await shortLink(hash);
-    if (!(await copyTextReliable(short ?? `${location.origin}${full}`))) {
-      return "Share URL updated in address bar";
-    }
-    return short ? "Short link copied" : "Short link failed, full link copied";
+    return short ? { url: short, short: true } : { url: `${location.origin}${full}`, short: false };
   } catch {
-    return "Could not build share URL";
+    return null;
   }
 }
 
-export async function copyTextReliable(payload: string): Promise<boolean> {
+async function copyTextReliable(payload: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(payload);
@@ -7167,9 +7232,24 @@ export interface FileIngestHost {
   onError(text: string): void;
 }
 
-export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+async function uploadKept(
+  host: FileIngestHost,
+  sound: string,
+  variant: number,
+  name: string,
+  bytes: ArrayBuffer,
+): Promise<boolean> {
+  // uploadSample transfers the buffer, so the store keeps its own copy.
+  const kept = bytes.slice(0);
+  await host.onUploadSample(sound, variant, name, bytes);
+  return rememberSample(sound, variant, name, kept);
+}
+
+async function ingestLoose(items: readonly StagedFile[], host: FileIngestHost): Promise<void> {
   const counts = new Map<string, number>();
-  for (const file of files) {
+  let saved = true;
+  for (const item of items) {
+    const file = item.file;
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
     if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
       try {
@@ -7220,14 +7300,80 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
     const variant = counts.get(base) ?? 0;
     counts.set(base, variant + 1);
     try {
-      const bytes = await file.arrayBuffer();
-      await host.onUploadSample(base, variant, file.name, bytes);
+      if (!(await uploadKept(host, base, variant, file.name, await file.arrayBuffer()))) {
+        saved = false;
+      }
       host.onLog(`Loaded local sample "${base}" from ${file.name}. Use s("${base}").`);
       host.onToast(`Sample loaded: s("${base}")`);
     } catch (error) {
       host.onError(error instanceof Error ? error.message : String(error));
     }
   }
+  if (!saved) host.onToast("Some samples will not survive reload");
+}
+
+async function ingestFolder(
+  planned: readonly PlannedSample[],
+  host: FileIngestHost,
+): Promise<void> {
+  let saved = true;
+  let loaded = 0;
+  let failed = false;
+  const banks = new Map<string, number>();
+  for (const item of planned) {
+    try {
+      if (
+        !(await uploadKept(
+          host,
+          item.sound,
+          item.variant,
+          item.file.name,
+          await item.file.arrayBuffer(),
+        ))
+      ) {
+        saved = false;
+      }
+      loaded += 1;
+      banks.set(item.sound, (banks.get(item.sound) ?? 0) + 1);
+    } catch (error) {
+      failed = true;
+      host.onError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (!failed) {
+    for (const [sound, count] of banks) await forgetBankAbove(sound, count);
+  }
+  for (const [sound, count] of banks) {
+    host.onLog(
+      count > 1
+        ? `Loaded sample bank "${sound}" (${count}). Use s("${sound}").`
+        : `Loaded local sample "${sound}". Use s("${sound}").`,
+    );
+  }
+  if (loaded === 0) return;
+  const noun = loaded === 1 ? "sample" : "samples";
+  host.onToast(
+    saved ? `Added ${loaded} ${noun}` : `Added ${loaded} ${noun}. Some will not survive reload`,
+  );
+}
+
+export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+  const items = takeStagedDrops() ?? filesFromList(files);
+  const planned = planFolderBanks(items);
+  const loose = items.filter((item) => !item.relative.includes("/"));
+  if (planned.length > 0) {
+    const title = folderTitle(items);
+    const noun = planned.length === 1 ? "sample" : "samples";
+    const ok = window.confirm(`Add ${planned.length} ${noun} from "${title}"?`);
+    if (!ok) {
+      if (loose.length > 0) await ingestLoose(loose, host);
+      return;
+    }
+    await ingestFolder(planned, host);
+    if (loose.length > 0) await ingestLoose(loose, host);
+    return;
+  }
+  await ingestLoose(items, host);
 }
 
 export function downloadBlob(filename: string, data: BlobPart, mime: string): void {

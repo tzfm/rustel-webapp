@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add samples from files or a folder, keep them in the Sounds list, and show a share link you can copy.
 - Allow rustel.cc and docs.rustel.cc to embed the player.
 - Copy a short link from the share control.
 - Upgrade the engine crates to rustel v0.1.10 with heap-free POD `WireEvent` transfer and 2 MiB Worker stack.
