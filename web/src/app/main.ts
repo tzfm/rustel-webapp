@@ -716,14 +716,14 @@ function ensureTools(): Promise<StudioTools> {
           }),
           getPrefs: () => prefs,
           onUpdatePrefs: updatePrefs,
-          onReplaceSlice(from, to, insert, liveEval, coalesceKey) {
+          onReplaceSlice(from, to, insert, liveEval, coalesceKey, flash = true) {
             const ed = activeEditor();
             if (ed === undefined) return;
             if (!liveEval) {
               ed.replaceSlice(from, to, insert, coalesceKey);
             } else if (phase.get() === "playing" && set.activeId === playingSceneId) {
               const text = ed.text();
-              show(evaluate(text), text);
+              show(evaluate(text, set.activeId, flash), text);
             }
           },
           hasLiveSlider(from, to) {

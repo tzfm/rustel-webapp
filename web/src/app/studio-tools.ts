@@ -330,6 +330,7 @@ export interface ToolsHost {
     insert: string,
     liveEval: boolean,
     coalesceKey?: string,
+    flash?: boolean,
   ): void;
   onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
   hasLiveSlider?(from: number, to: number): boolean;
@@ -4025,10 +4026,10 @@ export class StudioTools {
         }
         clearTimeout(this.knobsDebounce);
         if (immediateEval) {
-          this.host.onReplaceSlice(st.from, st.to, formatted, true);
+          this.host.onReplaceSlice(st.from, st.to, formatted, true, undefined, false);
         } else {
           this.knobsDebounce = setTimeout(() => {
-            this.host.onReplaceSlice(st.from, st.to, formatted, true);
+            this.host.onReplaceSlice(st.from, st.to, formatted, true, undefined, false);
           }, 50);
         }
       };
