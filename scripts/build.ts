@@ -652,7 +652,7 @@ export async function bundle(options: Options): Promise<void> {
     .update(readFileSync(join(root, "web/app/index.html")))
     .update(readFileSync(join(root, "web/engine/frame.html")))
     .digest("hex")
-    .slice(0, 12);
+    .slice(0, 11);
   const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8")
     .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
     .replaceAll("__BUILD_ID__", buildId)
