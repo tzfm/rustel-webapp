@@ -119,14 +119,6 @@ interface RawFontZone {
 }
 
 const GH = "https://raw.githubusercontent.com/";
-const DOUGH = `${GH}felixroos/dough-samples/main/`;
-const DEFAULT_PACKS: readonly string[] = [
-  `${GH}tidalcycles/Dirt-Samples/master/strudel.json`,
-  `${DOUGH}tidal-drum-machines.json`,
-  `${GH}tidalcycles/uzu-drumkit/main/strudel.json`,
-  `${DOUGH}piano.json`,
-  `${DOUGH}vcsl.json`,
-];
 export const decoder = new TextDecoder();
 
 /** Rejects non-HTTPS, credentials, localhost, and raw IP literals. */
@@ -176,15 +168,6 @@ export function resolvePackShorthand(spec: string): string {
   return owner && repo
     ? `${GH}${owner}/${repo}/${branch}/${tail.join("/") || "strudel.json"}`
     : spec;
-}
-
-function joinUrl(base: string, rel: string): string {
-  if (rel.startsWith("https://") || !base) return rel;
-  try {
-    return new URL(rel, base.endsWith("/") ? base : `${base}/`).toString();
-  } catch {
-    return "";
-  }
 }
 
 function extractInterleaved(buffer: AudioBuffer): { pcm: Float32Array; channels: number } {
@@ -288,13 +271,22 @@ export class SampleManager {
       if (out.length > 0) cb.notifyWorkersVariantsBatch?.(out);
     };
 
-    const fetchManifest = async (url: string): Promise<Record<string, unknown> | null> => {
+    const takeBytes = async (url: string): Promise<Uint8Array | null> => {
       if (!isAllowedSampleUrl(url) || fetchedManifests.has(url)) return null;
       fetchedManifests.add(url);
       try {
-        const json = JSON.parse(
-          decoder.decode(await fetchCapped(url, MAX_MANIFEST_BYTES)),
-        ) as Record<string, unknown>;
+        return await fetchCapped(url, MAX_MANIFEST_BYTES);
+      } catch {
+        fetchedManifests.delete(url);
+        return null;
+      }
+    };
+
+    const fetchManifest = async (url: string): Promise<Record<string, unknown> | null> => {
+      const bytes = await takeBytes(url);
+      if (bytes === null) return null;
+      try {
+        const json = JSON.parse(decoder.decode(bytes)) as Record<string, unknown>;
         if (!json || typeof json !== "object") throw 0;
         return json;
       } catch {
@@ -303,55 +295,26 @@ export class SampleManager {
       }
     };
 
-    const ingestMap = (
-      map: Record<string, unknown>,
-      fallbackBase: string,
-      outBatch?: Map<string, number>,
-    ): void => {
-      const base = typeof map._base === "string" ? map._base : fallbackBase;
-      const target = outBatch ?? new Map<string, number>();
-      for (const [key, value] of Object.entries(map)) {
-        if (key.startsWith("_")) continue;
-        const list: string[] = [];
-        const add = (item: unknown): boolean => {
-          const u = typeof item === "string" ? joinUrl(base, item) : "";
-          return Boolean(u && isAllowedSampleUrl(u) && list.push(u));
-        };
-        const ks: string[] = [];
-        if (typeof value === "string") add(value);
-        else if (Array.isArray(value)) for (const item of value) add(item);
-        else if (value && typeof value === "object") {
-          for (const [nk, item] of Object.entries(value as Record<string, unknown>)) {
-            if (add(item)) ks.push(nk);
-          }
-        }
-        if (list.length > 0) {
-          catalog.set(key, list);
-          if (ks.length > 0 && ks.length === list.length) noteKeys.set(key, ks.join(","));
-          else noteKeys.delete(key);
-          target.set(key, list.length);
-        }
-      }
-      if (outBatch === undefined) emitVariantsBatch(target);
-    };
-
-    const ingestFetched = (
-      url: string,
-      json: Record<string, unknown> | null,
-      outBatch?: Map<string, number>,
-    ): void => {
-      if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1), outBatch);
-    };
+    type Packs = import("./default-samples.ts").Packs;
+    let packs: Packs | null = null;
+    let opening: Promise<Packs> | null = null;
+    const openPacks = (): Promise<Packs> =>
+      (opening ??= import("./default-samples.ts")
+        .then((mod) => (packs = mod.open(catalog, noteKeys, isAllowedSampleUrl, emitVariantsBatch)))
+        .catch((err: unknown) => {
+          opening = null;
+          throw err;
+        }));
 
     const ensureDefaults = (): Promise<void> =>
-      (defaultsPromise ??= Promise.all(DEFAULT_PACKS.map(fetchManifest)).then((maps) => {
-        const merged = new Map<string, number>();
-        maps.forEach((m, i) => {
-          ingestFetched(DEFAULT_PACKS[i], m, merged);
-        });
-        emitVariantsBatch(merged);
-        if (fetchedManifests.size === 0) defaultsPromise = null;
-      }));
+      (defaultsPromise ??= openPacks()
+        .then(async (api) => {
+          await api.load(takeBytes, fetchedManifests, decoder);
+          if (fetchedManifests.size === 0) throw 0;
+        })
+        .catch(() => {
+          defaultsPromise = null;
+        }));
 
     const ensureGmFonts = (): Promise<void> =>
       (gmFontsPromise ??= (async () => {
@@ -501,10 +464,12 @@ export class SampleManager {
           return [true, variant, `${gmBase}/${files[variant]}.js`];
         }
       }
-      let urls = catalog.get(sound);
+      const urlsFor = (name: string): string[] | undefined =>
+        catalog.get(name) ?? catalog.get(name.toLowerCase());
+      let urls = urlsFor(sound);
       if (urls === undefined) {
         await ensureDefaults();
-        urls = catalog.get(sound);
+        urls = urlsFor(sound);
       }
       if (!urls || urls.length === 0) return null;
       const variant = wrap(rawVariant, urls.length);
@@ -660,12 +625,15 @@ export class SampleManager {
     };
 
     this.registerSpecs = async (specs: readonly SampleSpec[]): Promise<void> => {
+      if (specs.length === 0) return;
+      const api = packs ?? (await openPacks());
       for (const spec of specs) {
         if (typeof spec.source === "string") {
           const url = resolvePackShorthand(spec.source);
-          ingestFetched(url, await fetchManifest(url));
+          const json = await fetchManifest(url);
+          if (json !== null) api.add(json, url.slice(0, url.lastIndexOf("/") + 1));
         } else if (spec.source !== null && typeof spec.source === "object") {
-          ingestMap(spec.source as Record<string, unknown>, spec.baseUrl ?? "");
+          api.add(spec.source as Record<string, unknown>, spec.baseUrl ?? "");
         }
       }
     };
@@ -729,9 +697,11 @@ export class SampleManager {
       const entries: SampleCatalogEntry[] = [];
       const push = (name: string, count: number, kind: SampleCatalogEntry["kind"]) =>
         entries.push({ name, count, kind });
+      const hidden = packs?.hide() ?? new Set<string>();
       for (const [name, count] of localNames) push(name, count, "local");
       for (const [name, urls] of catalog)
-        if (!localNames.has(name)) push(name, urls.length, "sample");
+        if (!localNames.has(name) && !hidden.has(name))
+          push(name, packs?.count(name, urls.length) ?? urls.length, "sample");
       for (const [name, files] of gmFonts) push(name, files.length, "gm");
       return entries.sort((a, b) => +(a.name > b.name) - +(a.name < b.name));
     };

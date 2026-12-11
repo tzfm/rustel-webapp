@@ -6,6 +6,7 @@ import type { FromFrame, Refusal, ToFrame, WidgetInfo } from "../protocol.ts";
 import { createEditor, type Editor } from "./editor.ts";
 import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
+import { type LintCatalog, lintCatalogOf, refusalOf, refusedUpdate } from "./lint.ts";
 import { playerFacingError } from "./share.ts";
 import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
 
@@ -46,8 +47,22 @@ window.addEventListener("pointerdown", primeAudioSession, { passive: true });
 
 // ── Init params (query + hash) ───────────────────────────────────────────────
 
+type EmbedLang = "strudel" | "tidal" | "mondo" | "mini";
+function parseLang(raw: string | null): EmbedLang {
+  const low = raw?.trim().toLowerCase();
+  return low === "tidal" || low === "mondo" || low === "mini" ? low : "strudel";
+}
+function wrapForEngine(code: string, lang: EmbedLang): string {
+  if (lang === "strudel") return code;
+  const esc = code.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+  if (lang === "tidal") return `tidal\`\n${esc}\n\``;
+  if (lang === "mondo") return `mondo\`\n${esc}\n\``;
+  return `s(${JSON.stringify(code.trim())})`;
+}
+
 const params = new URLSearchParams(location.search);
 const embedId = params.get("id") ?? "";
+let currentLang: EmbedLang = parseLang(params.get("lang"));
 const themeParam = params.get("theme");
 if (themeParam === "light") {
   document.documentElement.dataset.theme = "light";
@@ -91,6 +106,7 @@ function setStatus(kind: EmbedPhase, text: string, fullTitle?: string): void {
   if (fullTitle) statusEl.title = fullTitle;
   else statusEl.removeAttribute("title");
   evalBtn.classList.toggle("is-playing", playing);
+  evalBtn.textContent = playing ? "▶ Eval" : "▶ Play";
   stopBtn.disabled = !playing && kind !== "loading";
 }
 
@@ -319,19 +335,20 @@ let openSyncTimer: ReturnType<typeof setTimeout> | undefined;
 function updateOpenLink(code: string, immediate = false): void {
   clearTimeout(openSyncTimer);
   const seq = ++openSyncSeq;
+  const target = wrapForEngine(code, currentLang);
   const run = () => {
-    void encodeScoreZHash(code)
+    void encodeScoreZHash(target)
       .then((hash) => {
         if (seq !== openSyncSeq) return;
         openLink.href = `${APP_ORIGIN}/${hash}`;
       })
       .catch(() => {
         if (seq !== openSyncSeq) return;
-        openLink.href = `${APP_ORIGIN}/#code=${encodeURIComponent(code)}`;
+        openLink.href = `${APP_ORIGIN}/#code=${encodeURIComponent(target)}`;
       });
   };
   if (immediate) {
-    openLink.href = `${APP_ORIGIN}/#code=${encodeURIComponent(code)}`;
+    openLink.href = `${APP_ORIGIN}/#code=${encodeURIComponent(target)}`;
     run();
   } else {
     openSyncTimer = setTimeout(run, 250);
@@ -345,21 +362,26 @@ let resizeRaf = 0;
 let cachedStagePadY: number | null = null;
 
 function measureDesiredHeight(): number {
-  const barH = document.querySelector<HTMLElement>(".embed-bar")?.offsetHeight || 34;
+  const barH = document.querySelector<HTMLElement>(".embed-bar")?.offsetHeight || 42;
   const slidersH = slidersBarEl.hidden ? 0 : slidersBarEl.offsetHeight;
   const touchVizH = touchVizEl.hidden ? 0 : touchVizEl.offsetHeight;
   const root = editorHost.shadowRoot;
-  if (root === null) return 120;
+  if (root === null) return 152;
   const stage = root.querySelector<HTMLElement>(".ed-stage");
   const codeEl = root.querySelector<HTMLElement>(".ed-code");
-  if (stage === null || codeEl === null) return 120;
+  if (stage === null || codeEl === null) return 152;
+  const contentH = Math.max(codeEl.scrollHeight, codeEl.offsetHeight);
+  if (contentH <= 0) return 152;
   // Measure actual code + block widget slots cleanly without nested scrollbars.
   if (cachedStagePadY === null) {
     const cs = getComputedStyle(stage);
+    const bcs = getComputedStyle(bodyEl);
     cachedStagePadY =
-      (Number.parseFloat(cs.paddingTop) || 6) + (Number.parseFloat(cs.paddingBottom) || 10);
+      (Number.parseFloat(cs.paddingTop) || 6) +
+      (Number.parseFloat(cs.paddingBottom) || 24) +
+      (Number.parseFloat(bcs.paddingTop) || 10) +
+      (Number.parseFloat(bcs.paddingBottom) || 12);
   }
-  const contentH = Math.max(codeEl.scrollHeight, codeEl.offsetHeight);
   return Math.max(88, Math.ceil(barH + slidersH + touchVizH + cachedStagePadY + contentH + 2));
 }
 
@@ -380,6 +402,48 @@ function scheduleResize(): void {
 let evalSeq = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let lastGoodCode = "";
+let installCatalog: LintCatalog | null = null;
+let soundsStarted = false;
+let theoryTask: Promise<{
+  scales?: { name: string; aliases?: string[] }[];
+  chords?: { symbol: string }[];
+}> | null = null;
+
+function theoryTables() {
+  theoryTask ??= fetch("theory.json")
+    .then((response) =>
+      response.ok
+        ? (response.json() as Promise<{
+            scales?: { name: string; aliases?: string[] }[];
+            chords?: { symbol: string }[];
+          }>)
+        : {},
+    )
+    .catch(() => ({}));
+  return theoryTask;
+}
+
+async function catalogForInstall(): Promise<LintCatalog | null> {
+  if (currentLang !== "strudel") return null;
+  if (installCatalog?.soundsSettled === true) return installCatalog;
+  const theory = await theoryTables();
+  const scales = theory.scales ?? [];
+  const chords = theory.chords ?? [];
+  installCatalog ??= lintCatalogOf(scales, chords, [], false);
+  if (installCatalog.soundsSettled === true) return installCatalog;
+  if (!soundsStarted) {
+    soundsStarted = true;
+    void askEngine((id) => ({ type: "getSampleCatalog", id }))
+      .then((reply) => {
+        const names = reply.type === "sampleCatalog" ? reply.items.map((item) => item.name) : [];
+        installCatalog = lintCatalogOf(scales, chords, names, true);
+      })
+      .catch(() => {
+        installCatalog = lintCatalogOf(scales, chords, [], true);
+      });
+  }
+  return installCatalog;
+}
 
 function clearAutoEval(): void {
   clearTimeout(autoEvalTimer);
@@ -403,29 +467,44 @@ async function runEval(isAuto = false): Promise<void> {
   if (!isAuto) primeAudioSession();
   clearAutoEval();
   const code = editor.text();
-  if (isAuto && code === lastGoodCode) return;
+  const evalText = wrapForEngine(code, currentLang);
+  if (isAuto && evalText === lastGoodCode) return;
   const seq = ++evalSeq;
   const mode: "play" | "set" = playing ? "set" : "play";
   if (!playing) {
     setStatus("loading", engineLoaded === null ? "loading engine…" : "evaluating…");
   }
   try {
-    const reply = await askEngine((id) => ({ type: mode, id, text: code }));
+    if (currentLang === "strudel") {
+      const found = refusalOf(code, await catalogForInstall());
+      if (seq !== evalSeq) return;
+      if (found !== null) {
+        const refused = refusedUpdate(found);
+        throw Object.assign(new Error(refused.message), { position: refused.position });
+      }
+    }
+    const reply = await askEngine((id) => ({ type: mode, id, text: evalText }));
     if (seq !== evalSeq) return;
     if (reply.type !== "done") throw failureOf(reply);
     playing = true;
-    lastGoodCode = code;
+    lastGoodCode = evalText;
     editor.clearMark();
     if (reply.cps !== undefined) {
       currentCps = reply.cps;
       inlineViz?.setCps(reply.cps);
     }
-    highlights.setGeneration(reply.generation, code);
-    editor.setMiniLocations(
-      reply.miniLocations !== undefined
-        ? findPlainStringsFromBytes(code, reply.miniLocations)
-        : null,
-    );
+    if (currentLang === "strudel") {
+      highlights.setGeneration(reply.generation, code);
+      editor.setMiniLocations(
+        reply.miniLocations !== undefined
+          ? findPlainStringsFromBytes(code, reply.miniLocations)
+          : null,
+      );
+    } else {
+      highlights.clear();
+      editor.setHighlights([]);
+      editor.setMiniLocations(null);
+    }
     if (reply.widgets !== undefined) {
       if (sliders !== null && inlineViz !== null) {
         sliders.setWidgets(reply.widgets, code);
@@ -457,7 +536,11 @@ async function runEval(isAuto = false): Promise<void> {
     const ref = err as Refusal;
     const msg = formatError(ref);
     if (ref.position !== undefined) {
-      editor.mark(ref.position.line, ref.position.column);
+      const line =
+        currentLang === "tidal" || currentLang === "mondo"
+          ? Math.max(1, ref.position.line - 1)
+          : ref.position.line;
+      editor.mark(line, ref.position.column);
     }
     // Keep last good score playing on syntax/eval error when already playing.
     setStatus("error", msg, ref.message);
@@ -578,6 +661,13 @@ addEventListener("message", (event: MessageEvent) => {
     case "rustel-embed:stop":
       void stopPlayback();
       break;
+    case "rustel-embed:set-lang":
+      if (typeof msg.lang === "string") {
+        currentLang = parseLang(msg.lang);
+        lastGoodCode = "";
+        if (editor !== null) updateOpenLink(editor.text(), true);
+      }
+      break;
     case "rustel-embed:set-autoeval":
       if (typeof msg.enabled === "boolean") {
         autoEvalEnabled = msg.enabled;
@@ -658,11 +748,11 @@ async function boot(): Promise<void> {
   ed.setWordWrap(true);
   ed.setAutoSuggest(false);
 
-  // Tighten embed editor min-height via adoptedStyleSheets (zero inline styles, 0 bytes in editor.js).
+  // Comfortable embed editor sizing matching rustel.cc (zero inline styles, 0 bytes in editor.js).
   const shadow = editorHost.shadowRoot;
   if (shadow !== null && typeof CSSStyleSheet === "function") {
     const compact = new CSSStyleSheet();
-    compact.replaceSync(".ed-code{min-height:2.9em}.ed-stage{padding:6px 10px 10px}");
+    compact.replaceSync(".ed-code{min-height:calc(2.8 * 1.45em)}.ed-stage{padding:6px 10px 24px}");
     shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, compact];
     const stageEl = shadow.querySelector<HTMLElement>(".ed-stage");
     if (stageEl !== null && typeof ResizeObserver !== "undefined") {

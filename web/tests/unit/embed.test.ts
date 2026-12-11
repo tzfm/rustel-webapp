@@ -60,6 +60,19 @@ describe("embed loader helpers and share #z= codec", () => {
     });
     assert.equal(huge.inlineInHash, false);
     assert.equal(huge.url, "https://app.rustel.cc/embed?autoeval=0&theme=light&id=ex2");
+
+    const tidal = buildEmbedUrl({
+      origin: "https://app.rustel.cc",
+      id: "ex3",
+      autoeval: true,
+      theme: "dark",
+      lang: "tidal",
+      code: 'd1 $ s "bd*2 ~ bd ~"',
+    });
+    assert.equal(
+      tidal.url,
+      "https://app.rustel.cc/embed?autoeval=1&lang=tidal&id=ex3#code=d1%20%24%20s%20%22bd*2%20~%20bd%20~%22",
+    );
   });
 
   test("encodeScoreZHash produces #z= hashes that decodeScoreHash round-trips, alongside #code=", async () => {
@@ -87,6 +100,11 @@ describe("embed loader helpers and share #z= codec", () => {
     assert.ok(
       embedCsp.includes(
         "frame-ancestors https://rustel.cc https://docs.rustel.cc http://127.0.0.1:* http://localhost:*",
+      ),
+    );
+    assert.ok(
+      headers.engine["Content-Security-Policy"].includes(
+        "frame-ancestors {appOrigin} https://rustel.cc https://docs.rustel.cc http://127.0.0.1:* http://localhost:*",
       ),
     );
   });

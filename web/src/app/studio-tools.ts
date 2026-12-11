@@ -58,16 +58,32 @@ import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
 import {
+  BASE_BANKS,
+  BASE_SOUNDS,
   convertRawLintDiags,
   type LintCatalog,
   type LintDiagnostic,
   lintScore,
   paintDiagnosticSquiggles,
+  refusalOf,
+  refusedUpdate,
 } from "./lint.ts";
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
+import {
+  filesFromList,
+  folderTitle,
+  forgetBankAbove,
+  forgetSamples,
+  type PlannedSample,
+  planFolderBanks,
+  rememberSample,
+  restoreSamples,
+  type StagedFile,
+  takeStagedDrops,
+} from "./sample-import.ts";
 import {
   PerformanceRecorder,
   PerformanceReplayer,
@@ -118,6 +134,8 @@ export {
   MidiBridge,
   paintDiagnosticSquiggles,
   refreshHighlightTheme,
+  refusalOf,
+  refusedUpdate,
   resolveDocTarget,
   resolveHoverTarget,
   StudioMenuBar,
@@ -302,7 +320,7 @@ export type BottomPanelId =
   | "midi"
   | "problems"
   | "log";
-export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
+export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about" | "share";
 
 export interface ToolsHost {
   getText(): string;
@@ -324,6 +342,7 @@ export interface ToolsHost {
     insert: string,
     liveEval: boolean,
     coalesceKey?: string,
+    flash?: boolean,
   ): void;
   onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
   hasLiveSlider?(from: number, to: number): boolean;
@@ -2072,8 +2091,13 @@ export class StudioTools {
   private knobSelfMutating = false;
   private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
   private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
+  /** Sample names that stay known after a local file is cleared. */
+  private keepSoundNames = new Set<string>();
+  /** Local files added on top of the shipped library. */
+  private lintLocalSounds = new Set<string>();
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private shareLink: { url: string; short: boolean } | null = null;
   private readonly onWinKeyDown = (e: KeyboardEvent): void => {
     if (e.key === "Shift" || e.key === "Alt") this.setFineHeld(true);
   };
@@ -2151,7 +2175,7 @@ export class StudioTools {
         })),
       onInsertItem: (item, keep) => host.onInsertItem(item, keep),
       onUploadFiles: (files) => host.onUploadFiles(files),
-      onClearSamples: () => host.onClearSamples(),
+      onClearSamples: () => this.clearSamples(),
     });
     this.loadToolPrefs();
     this.ioPrefs = loadIoPrefs();
@@ -2318,6 +2342,23 @@ export class StudioTools {
       window.addEventListener("keyup", this.onWinKeyUp);
       window.addEventListener("blur", this.onWinBlur);
     }
+    void restoreSamples((sound, variant, name, bytes) =>
+      host.uploadSample(sound, variant, name, bytes),
+    ).catch(() => host.onLog("Saved samples could not be restored", true));
+  }
+
+  private clearSamples(): void {
+    void forgetSamples().finally(() => this.host.onClearSamples());
+  }
+
+  async share(text: string): Promise<void> {
+    const ready = await buildShareUrl(text);
+    if (ready === null) {
+      this.host.onToast("Could not build share URL");
+      return;
+    }
+    this.shareLink = ready;
+    this.openSheet("share");
   }
 
   destroy(): void {
@@ -2506,29 +2547,35 @@ export class StudioTools {
   }
 
   private async finishPerfRecording(): Promise<void> {
-    let audioTake: { sound: string; variant: number } | null = null;
+    let saved: RecordedTake | null = null;
     if (this.recorder.getState().mode === "take") {
-      const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
-      if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
+      saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
     }
-    const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
+    const tape = this.perfRecorder.stop(
+      this.host.getActiveSceneName(),
+      saved ? { sound: saved.sound, variant: saved.variant } : null,
+    );
     this.syncHeaderIndicators();
     this.deviceDock.refresh();
+    if (saved !== null) downloadBlob(saved.name, saved.wav, "audio/wav");
     if (tape !== null) {
       this.host.onLog(
         `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
       );
-      this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues)`);
+      const tail = saved !== null ? " Downloading the wav." : "";
+      this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues).${tail}`);
       this.replayer.open(tape, false);
+    } else if (saved !== null) {
+      this.host.onToast("Performance recording ended with no cues. Downloading the wav.");
     } else {
       this.host.onToast("Performance recording ended with no cues.");
     }
   }
 
-  private downloadTape(tape: PerformanceTape): void {
+  private downloadTape(tape: PerformanceTape, announce = true): void {
     const payload = JSON.stringify({ version: 1, ...tape }, null, 2);
     downloadBlob(`${tape.name}.rustel-session.json`, payload, "application/json");
-    this.host.onToast(`Exported ${tape.name}.rustel-session.json`);
+    if (announce) this.host.onToast(`Exported ${tape.name}.rustel-session.json`);
   }
 
   private pickImportTape(): void {
@@ -2765,7 +2812,7 @@ export class StudioTools {
       setViz: (v: VisualMode) => void;
       toggleZen: () => void;
       saveScene: () => string;
-      share: (md: boolean) => void;
+      share: () => void;
       exportWav: (secs: number) => void;
     },
   ): string | null {
@@ -2793,7 +2840,7 @@ export class StudioTools {
     }
     if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
     if (verb === "share") {
-      ctx.share(arg === "md" || arg === "discord");
+      ctx.share();
       return "sharing...";
     }
     if (verb === "export" || verb === "wav") {
@@ -2823,6 +2870,19 @@ export class StudioTools {
     id: "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
   ): HTMLElement {
     return this.detachedHosts.get(id) ?? this.bottomBody;
+  }
+
+  async refuse(text: string, stale: () => boolean): Promise<void> {
+    try {
+      const found = refusalOf(text, (await this.ensureIntelligenceCatalogAsync()).lint);
+      if (stale()) throw new Error("superseded");
+      if (found === null) return;
+      const refused = refusedUpdate(found);
+      throw Object.assign(new Error(refused.message), refused);
+    } catch (err) {
+      if (stale()) throw new Error("superseded");
+      if (err instanceof Error && (err.message === "superseded" || "position" in err)) throw err;
+    }
   }
 
   /** Lazily loads `reference.json`, `theory.json`, and sample catalog for lint & completion without blocking docs on sample discovery. */
@@ -2911,51 +2971,8 @@ export class StudioTools {
           for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
-      const soundSet = new Set<string>([
-        "sine",
-        "sawtooth",
-        "saw",
-        "square",
-        "sqr",
-        "triangle",
-        "tri",
-        "supersaw",
-        "pulse",
-        "sbd",
-        "white",
-        "pink",
-        "brown",
-        "crackle",
-        "z_sine",
-        "z_sawtooth",
-        "z_square",
-        "z_triangle",
-        "z_noise",
-        "z_tan",
-        "zzfx",
-        "bytebeat",
-        "bd",
-        "sd",
-        "hh",
-        "cp",
-        "oh",
-        "cb",
-        "cr",
-        "lt",
-        "mt",
-        "ht",
-        "rim",
-        "perc",
-        "piano",
-        "casio",
-        "arpy",
-        "pluck",
-        "bass",
-        "gtr",
-        "talkit",
-        "speak",
-        "user",
-      ]);
+      const soundSet = new Set<string>(BASE_SOUNDS);
+      for (const name of soundSet) this.keepSoundNames.add(name);
       const soundList = [...soundSet];
       const soundEntries: { name: string; kind: string }[] = [];
       const seenSound = new Set<string>();
@@ -2970,25 +2987,17 @@ export class StudioTools {
           soundEntries.push({ name, kind });
         }
       };
-      for (const local of this.host.getLocalSounds()) pushSound(local, "local");
+      for (const local of this.host.getLocalSounds()) {
+        pushSound(local, "local");
+        this.lintLocalSounds.add(local.toLowerCase());
+      }
       for (const base of soundList) pushSound(base, "synth");
-      for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
+      for (const gm of GM_PROGRAM_MAP) {
+        pushSound(gm, "gm");
+        this.keepSoundNames.add(gm.toLowerCase());
+      }
 
-      const bankList = [
-        "RolandTR909",
-        "RolandTR808",
-        "RolandTR707",
-        "AkaiLinn",
-        "RhythmAce",
-        "KorgDDM110",
-        "ViscoSpaceDrum",
-        "BossDR110",
-        "BossDR55",
-        "LinnDrum",
-        "OberheimDMX",
-        "YamahaRX5",
-        "CasioRZ1",
-      ];
+      const bankList = [...BASE_BANKS];
       const bankSet = new Set<string>(bankList.map((b) => b.toLowerCase()));
       const scales = theory.scales ?? [];
       const chords = theory.chords ?? [];
@@ -3021,6 +3030,7 @@ export class StudioTools {
           scaleList,
           chords: chordSet,
           chordList,
+          soundsSettled: false,
         },
         complete: {
           refs,
@@ -3036,14 +3046,21 @@ export class StudioTools {
       onReady?.(catalog);
 
       void samplePromise.then((samples) => {
-        if (samples.length === 0) return;
-        let added = 0;
+        const banks = catalog.lint.banks as Set<string>;
+        const bankList = catalog.lint.bankList as string[];
         for (const s of samples) {
-          const prev = seenSound.size;
           pushSound(s.name, s.kind);
-          if (seenSound.size > prev) added += 1;
+          const low = s.name.toLowerCase();
+          this.keepSoundNames.add(low);
+          const split = low.indexOf("_");
+          if (split > 0 && !banks.has(low.slice(0, split))) {
+            const bank = low.slice(0, split);
+            banks.add(bank);
+            bankList.push(bank);
+          }
         }
-        if (added > 0) onReady?.(catalog);
+        catalog.lint.soundsSettled = true;
+        onReady?.(catalog);
       });
       return catalog;
     });
@@ -3734,6 +3751,24 @@ export class StudioTools {
 
   onSoundsUpdated(): void {
     this.browser.onSoundsUpdated();
+    const lint = this.intelCatalog?.lint;
+    if (lint === undefined) return;
+    const sounds = lint.sounds as Set<string>;
+    const list = lint.soundList as string[];
+    const live = new Set<string>();
+    for (const name of this.host.getLocalSounds()) live.add(name.toLowerCase());
+    for (const name of this.lintLocalSounds) {
+      if (live.has(name) || this.keepSoundNames.has(name)) continue;
+      sounds.delete(name);
+      const at = list.indexOf(name);
+      if (at >= 0) list.splice(at, 1);
+    }
+    this.lintLocalSounds = live;
+    for (const name of live) {
+      if (sounds.has(name)) continue;
+      sounds.add(name);
+      list.push(name);
+    }
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -4021,10 +4056,10 @@ export class StudioTools {
         }
         clearTimeout(this.knobsDebounce);
         if (immediateEval) {
-          this.host.onReplaceSlice(st.from, st.to, formatted, true);
+          this.host.onReplaceSlice(st.from, st.to, formatted, true, undefined, false);
         } else {
           this.knobsDebounce = setTimeout(() => {
-            this.host.onReplaceSlice(st.from, st.to, formatted, true);
+            this.host.onReplaceSlice(st.from, st.to, formatted, true, undefined, false);
           }, 50);
         }
       };
@@ -5075,7 +5110,7 @@ export class StudioTools {
     clearBtn.type = "button";
     clearBtn.className = "tui-act";
     clearBtn.textContent = "[clear sample cache]";
-    clearBtn.addEventListener("click", () => this.host.onClearSamples());
+    clearBtn.addEventListener("click", () => this.clearSamples());
     actions.append(clearBtn);
 
     body.append(grid, actions);
@@ -6124,7 +6159,7 @@ export class StudioTools {
         ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
         ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
-        ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],
+        ["Alt+S / :share", "Create a share link you can copy"],
         ["Ctrl+,", "Open Settings"],
         ["Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"],
         ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
@@ -6167,6 +6202,38 @@ export class StudioTools {
         tbl.append(kEl, dEl);
       }
       body.append(tbl);
+    } else if (sheet === "share") {
+      title.textContent = "share link";
+      const ready = this.shareLink;
+      const url = ready?.url ?? "";
+      const form = document.createElement("div");
+      form.className = "sheet-form";
+      const note = document.createElement("p");
+      note.className = "sheet-msg";
+      note.textContent = ready?.short
+        ? "Anyone with this link can open the score."
+        : "Short link failed. This is the full link.";
+      const field = document.createElement("input");
+      field.type = "text";
+      field.readOnly = true;
+      field.className = "sheet-input share-link";
+      field.value = url;
+      field.setAttribute("aria-label", "Share link");
+      field.addEventListener("focus", () => field.select());
+      const actions = document.createElement("div");
+      actions.className = "sheet-actions";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "tui-act is-accent";
+      copyBtn.textContent = "copy";
+      copyBtn.addEventListener("click", () => {
+        void copyTextReliable(url).then((ok) => {
+          copyBtn.textContent = ok ? "copied" : "copy failed";
+        });
+      });
+      actions.append(copyBtn);
+      form.append(note, field, actions);
+      body.append(form);
     } else if (sheet === "export") {
       title.textContent = "export wav (offline render)";
       const cps = this.host.getCps();
@@ -7053,7 +7120,13 @@ export class StudioTools {
     else box.append(head, body);
     backdrop.append(box);
     this.modalHost.append(backdrop);
-    if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
+    if (sheet === "share") {
+      const field = box.querySelector<HTMLInputElement>(".share-link");
+      field?.focus();
+      field?.select();
+    } else if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) {
+      closeBtn.focus();
+    }
   }
 }
 
@@ -7091,32 +7164,39 @@ export function syncScoreUrl(text: string, getCurrentText: () => string): void {
   }, 1500);
 }
 
-export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
+/** Keeps the hash on the app site and returns `<origin>/<id>`, or null when the site refuses. */
+async function shortLink(hash: string): Promise<string | null> {
+  try {
+    const res = await fetch(new URL("/s", location.origin), {
+      method: "POST",
+      body: hash.slice(1),
+    });
+    return res.ok ? `${location.origin}/${await res.text()}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The short link, or the full `#r=` URL when the store refuses. */
+async function buildShareUrl(text: string): Promise<{ url: string; short: boolean } | null> {
   try {
     cancelScoreUrlSync();
     const hash =
       text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
     lastHashText = text;
     lastHashVal = hash;
-    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
-    const payload = asMarkdown
-      ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
-      : url;
+    const full = `${location.pathname}${location.search}${hash}`;
     try {
-      history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+      history.replaceState(null, "", full);
     } catch {}
-    const copied = await copyTextReliable(payload);
-    return copied
-      ? asMarkdown
-        ? "Markdown link copied"
-        : "Share URL copied"
-      : "Share URL updated in address bar";
+    const short = await shortLink(hash);
+    return short ? { url: short, short: true } : { url: `${location.origin}${full}`, short: false };
   } catch {
-    return "Could not build share URL";
+    return null;
   }
 }
 
-export async function copyTextReliable(payload: string): Promise<boolean> {
+async function copyTextReliable(payload: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(payload);
@@ -7152,9 +7232,24 @@ export interface FileIngestHost {
   onError(text: string): void;
 }
 
-export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+async function uploadKept(
+  host: FileIngestHost,
+  sound: string,
+  variant: number,
+  name: string,
+  bytes: ArrayBuffer,
+): Promise<boolean> {
+  // uploadSample transfers the buffer, so the store keeps its own copy.
+  const kept = bytes.slice(0);
+  await host.onUploadSample(sound, variant, name, bytes);
+  return rememberSample(sound, variant, name, kept);
+}
+
+async function ingestLoose(items: readonly StagedFile[], host: FileIngestHost): Promise<void> {
   const counts = new Map<string, number>();
-  for (const file of files) {
+  let saved = true;
+  for (const item of items) {
+    const file = item.file;
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
     if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
       try {
@@ -7205,14 +7300,80 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
     const variant = counts.get(base) ?? 0;
     counts.set(base, variant + 1);
     try {
-      const bytes = await file.arrayBuffer();
-      await host.onUploadSample(base, variant, file.name, bytes);
+      if (!(await uploadKept(host, base, variant, file.name, await file.arrayBuffer()))) {
+        saved = false;
+      }
       host.onLog(`Loaded local sample "${base}" from ${file.name}. Use s("${base}").`);
       host.onToast(`Sample loaded: s("${base}")`);
     } catch (error) {
       host.onError(error instanceof Error ? error.message : String(error));
     }
   }
+  if (!saved) host.onToast("Some samples will not survive reload");
+}
+
+async function ingestFolder(
+  planned: readonly PlannedSample[],
+  host: FileIngestHost,
+): Promise<void> {
+  let saved = true;
+  let loaded = 0;
+  let failed = false;
+  const banks = new Map<string, number>();
+  for (const item of planned) {
+    try {
+      if (
+        !(await uploadKept(
+          host,
+          item.sound,
+          item.variant,
+          item.file.name,
+          await item.file.arrayBuffer(),
+        ))
+      ) {
+        saved = false;
+      }
+      loaded += 1;
+      banks.set(item.sound, (banks.get(item.sound) ?? 0) + 1);
+    } catch (error) {
+      failed = true;
+      host.onError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (!failed) {
+    for (const [sound, count] of banks) await forgetBankAbove(sound, count);
+  }
+  for (const [sound, count] of banks) {
+    host.onLog(
+      count > 1
+        ? `Loaded sample bank "${sound}" (${count}). Use s("${sound}").`
+        : `Loaded local sample "${sound}". Use s("${sound}").`,
+    );
+  }
+  if (loaded === 0) return;
+  const noun = loaded === 1 ? "sample" : "samples";
+  host.onToast(
+    saved ? `Added ${loaded} ${noun}` : `Added ${loaded} ${noun}. Some will not survive reload`,
+  );
+}
+
+export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+  const items = takeStagedDrops() ?? filesFromList(files);
+  const planned = planFolderBanks(items);
+  const loose = items.filter((item) => !item.relative.includes("/"));
+  if (planned.length > 0) {
+    const title = folderTitle(items);
+    const noun = planned.length === 1 ? "sample" : "samples";
+    const ok = window.confirm(`Add ${planned.length} ${noun} from "${title}"?`);
+    if (!ok) {
+      if (loose.length > 0) await ingestLoose(loose, host);
+      return;
+    }
+    await ingestFolder(planned, host);
+    if (loose.length > 0) await ingestLoose(loose, host);
+    return;
+  }
+  await ingestLoose(items, host);
 }
 
 export function downloadBlob(filename: string, data: BlobPart, mime: string): void {

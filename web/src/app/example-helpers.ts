@@ -1,5 +1,5 @@
 // Pure helpers for Rustel Studio-parity Examples previewing & non-destructive insertion.
-// Imported only by lazy studio-tools.ts (0 first-load bytes).
+// Pulled in by lazy studio-tools only (0 first-load bytes). The docs browser uses the tokenizer.
 
 export interface ExampleEntry {
   id: string;

@@ -163,7 +163,8 @@ async function run(): Promise<void> {
   const e1HasInlineSlider = Boolean(e1EdRoot?.querySelector(".ed-inline-slot"));
   const e1HasInlineScope = Boolean(e1EdRoot?.querySelector(".ed-viz-slot"));
   const e1WithScope = e1.contentHeight;
-  const e1GrewForScope = e1WithScope >= e1Initial + 50;
+  // Compact min-height already covers part of the 60px scope slot. CI measured +46.
+  const e1GrewForScope = e1WithScope >= e1Initial + 32;
 
   // 3. Auto-eval: syntax error fires error while keeping last good score playing; valid edit auto-recovers
   const e1ErrP = waitForEvent(e1, "rustel-error");

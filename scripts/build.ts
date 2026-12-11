@@ -268,6 +268,168 @@ function readRustString(src: string, i: number): { value: string; end: number } 
   return null;
 }
 
+function extractParenBlock(src: string, openIdx: number): { body: string; end: number } | null {
+  let depth = 0;
+  let i = openIdx;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end < 0 ? src.length : end + 2;
+      continue;
+    }
+    if (c === '"' || (c === "r" && (src[i + 1] === '"' || src[i + 1] === "#"))) {
+      const s = readRustString(src, i);
+      if (s !== null) {
+        i = s.end;
+        continue;
+      }
+    }
+    if (c === "(") depth += 1;
+    else if (c === ")") {
+      depth -= 1;
+      if (depth === 0) return { body: src.slice(openIdx + 1, i), end: i + 1 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipRustGap(src: string, i: number): number {
+  while (i < src.length) {
+    if (src[i] === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (src[i] === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end < 0 ? src.length : end + 2;
+      continue;
+    }
+    if (!/\s/.test(src[i])) break;
+    i += 1;
+  }
+  return i;
+}
+
+function readRustBracket(src: string, openIdx: number): { text: string; end: number } | null {
+  if (src[openIdx] !== "[") return null;
+  let depth = 0;
+  let i = openIdx;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (c === '"' || (c === "r" && (src[i + 1] === '"' || src[i + 1] === "#"))) {
+      const s = readRustString(src, i);
+      if (s !== null) {
+        i = s.end;
+        continue;
+      }
+    }
+    if (c === "[") depth += 1;
+    else if (c === "]") {
+      depth -= 1;
+      if (depth === 0) return { text: src.slice(openIdx, i + 1), end: i + 1 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+/** `simple_reference!(...)` is a macro. Rewrite it so the ReferenceEntry scan can read it. */
+function expandSimpleReferences(src: string): string {
+  const needle = "simple_reference!";
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const at = src.indexOf(needle, i);
+    if (at < 0) {
+      out += src.slice(i);
+      break;
+    }
+    let p = at + needle.length;
+    while (p < src.length && /\s/.test(src[p])) p += 1;
+    if (src[p] !== "(") {
+      out += src.slice(i, at + needle.length);
+      i = at + needle.length;
+      continue;
+    }
+    const call = extractParenBlock(src, p);
+    const entry = call === null ? null : simpleReferenceEntry(call.body);
+    if (call === null || entry === null) {
+      out += src.slice(i, at + 1);
+      i = at + 1;
+      continue;
+    }
+    out += src.slice(i, at);
+    out += entry;
+    i = call.end;
+  }
+  return out;
+}
+
+function simpleReferenceEntry(body: string): string | null {
+  let i = skipRustGap(body, 0);
+  const nameAt = i;
+  const name = readRustString(body, i);
+  if (name === null) return null;
+  i = skipRustGap(body, name.end);
+  if (body[i] !== ",") return null;
+  i = skipRustGap(body, i + 1);
+  const summaryAt = i;
+  const summary = readRustString(body, i);
+  if (summary === null) return null;
+  i = skipRustGap(body, summary.end);
+  if (body[i] !== ",") return null;
+  i = skipRustGap(body, i + 1);
+  const descriptionAt = i;
+  const description = readRustString(body, i);
+  if (description === null) return null;
+  i = skipRustGap(body, description.end);
+  if (body[i] !== ",") return null;
+  i = skipRustGap(body, i + 1);
+  if (!body.startsWith("params:", i)) return null;
+  i = skipRustGap(body, i + "params:".length);
+  const params = readRustBracket(body, i);
+  if (params === null) return null;
+  i = skipRustGap(body, params.end);
+  if (body[i] !== ",") return null;
+  i = skipRustGap(body, i + 1);
+  if (!body.startsWith("examples:", i)) return null;
+  i = skipRustGap(body, i + "examples:".length);
+  const examples = readRustBracket(body, i);
+  if (examples === null) return null;
+  i = skipRustGap(body, examples.end);
+  if (body[i] === ",") i = skipRustGap(body, i + 1);
+  const tags = ['"switch angel"'];
+  while (i < body.length && body[i] !== ")") {
+    const tag = readRustString(body, i);
+    if (tag === null) break;
+    tags.push(body.slice(i, tag.end));
+    i = skipRustGap(body, tag.end);
+    if (body[i] === ",") i = skipRustGap(body, i + 1);
+  }
+  const nameLit = body.slice(nameAt, name.end);
+  const summaryLit = body.slice(summaryAt, summary.end);
+  const descriptionLit = body.slice(descriptionAt, description.end);
+  const tagList = tags.join(", ");
+  return (
+    `ReferenceEntry { name: ${nameLit}, summary: ${summaryLit}, ` +
+    `description: ${descriptionLit}, params: ${params.text}, ` +
+    `examples: ${examples.text}, tags: [${tagList}] }`
+  );
+}
+
 function extractBraceBlock(src: string, openIdx: number): { body: string; end: number } | null {
   let depth = 0;
   let i = openIdx;
@@ -451,7 +613,7 @@ function buildReferenceJson(coreDir: string): RefItem[] {
 
   const entryRe = /ReferenceEntry\s*\{/g;
   for (const { path: file, isVisuals } of files) {
-    const src = readFileSync(file, "utf8");
+    const src = expandSimpleReferences(readFileSync(file, "utf8"));
     entryRe.lastIndex = 0;
     let m = entryRe.exec(src);
     while (m !== null) {
@@ -589,6 +751,23 @@ export async function bundle(options: Options): Promise<void> {
       join(root, `web/src/engine/${name}.ts`),
     ),
     outdir: engine,
+    plugins: [
+      {
+        name: "shipped-packs",
+        setup(b) {
+          // The pack list loads on the first sample miss. It is not part of first paint.
+          b.onResolve({ filter: /^\.\/default-samples\.ts$/ }, () => ({
+            path: "./default-samples.js",
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+  await build({
+    ...common,
+    entryPoints: [join(root, "web/src/engine/default-samples.ts")],
+    outfile: join(engine, "default-samples.js"),
   });
 
   // Compact inter-tag HTML indentation outside `<pre>` while preserving exact DOM & default score text.
@@ -635,7 +814,7 @@ export async function bundle(options: Options): Promise<void> {
     .update(readFileSync(join(root, "web/app/index.html")))
     .update(readFileSync(join(root, "web/engine/frame.html")))
     .digest("hex")
-    .slice(0, 12);
+    .slice(0, 11);
   const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8")
     .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
     .replaceAll("__BUILD_ID__", buildId)

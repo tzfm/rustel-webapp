@@ -1423,7 +1423,6 @@ export class Workstation {
       "file:import-score": "M+o",
       "file:import-set": "MS+o",
       "file:share": "A+s",
-      "file:share-md": "AS+s",
       "opt:settings": "M+,",
     })) {
       for (const ch of keys.split(" ")) chords.set(ch, act);
@@ -1520,13 +1519,87 @@ export class Workstation {
           if (depth === 0) banner.hidden = true;
         } else if (ev === "drop") {
           reset();
-          if (e.dataTransfer?.files?.length) this.host.onDropFiles?.(e.dataTransfer.files);
+          const dt = e.dataTransfer;
+          if (!dt) return;
+          const snap = snapshotDrop(dt);
+          void finishDrop(snap).then((count) => {
+            if (count > 0) this.host.onDropFiles?.(dt.files);
+          });
         }
       });
     }
     window.addEventListener("dragend", reset);
     window.addEventListener("blur", reset);
   }
+}
+
+interface DroppedFile {
+  file: File;
+  relative: string;
+}
+
+function stashDrops(items: DroppedFile[]): void {
+  (globalThis as { rustelDrops?: DroppedFile[] }).rustelDrops = items;
+}
+
+function snapshotDrop(dt: DataTransfer): { entries: FileSystemEntry[]; files: File[] } {
+  const entries: FileSystemEntry[] = [];
+  const list = dt.items;
+  if (list) {
+    for (let i = 0; i < list.length; i += 1) {
+      const entry = list[i].webkitGetAsEntry?.();
+      if (entry) entries.push(entry);
+    }
+  }
+  return { entries, files: [...dt.files] };
+}
+
+async function finishDrop(snap: { entries: FileSystemEntry[]; files: File[] }): Promise<number> {
+  try {
+    const items =
+      snap.entries.length === 0
+        ? snap.files.map((file) => ({ file, relative: file.name }))
+        : await walkDroppedEntries(snap.entries);
+    stashDrops(items);
+    return items.length;
+  } catch {
+    const items = snap.files.map((file) => ({ file, relative: file.name }));
+    stashDrops(items);
+    return items.length;
+  }
+}
+
+async function walkDroppedEntries(entries: readonly FileSystemEntry[]): Promise<DroppedFile[]> {
+  const out: DroppedFile[] = [];
+  for (const entry of entries) await walkDropped(entry, "", out);
+  return out;
+}
+
+async function walkDropped(
+  entry: FileSystemEntry,
+  parent: string,
+  out: DroppedFile[],
+): Promise<void> {
+  if (entry.name.startsWith(".")) return;
+  const path = parent ? `${parent}/${entry.name}` : entry.name;
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) =>
+      (entry as FileSystemFileEntry).file(resolve, reject),
+    );
+    out.push({ file, relative: path });
+    return;
+  }
+  if (!entry.isDirectory) return;
+  const reader = (entry as FileSystemDirectoryEntry).createReader();
+  const children: FileSystemEntry[] = [];
+  for (;;) {
+    const batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+      reader.readEntries(resolve, reject),
+    );
+    if (batch.length === 0) break;
+    for (const child of batch) children.push(child);
+  }
+  for (const child of children) await walkDropped(child, path, out);
 }
 
 export function createWorkstation(host: WorkstationHost): Workstation {

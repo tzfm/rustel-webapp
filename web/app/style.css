@@ -796,10 +796,13 @@ input:focus-visible {
 }
 
 .master-db {
-  min-width: 42px;
+  width: 7ch;
+  flex: none;
+  min-width: 0;
   text-align: right;
   color: var(--fg);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .master-lbl {
@@ -808,9 +811,19 @@ input:focus-visible {
 }
 
 .md-num {
-  min-width: 54px;
+  flex: none;
+  min-width: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#master-pk {
+  width: 8ch;
+}
+
+#master-lufs {
+  width: 10ch;
 }
 
 .md-num.is-clip {
@@ -917,12 +930,8 @@ input:focus-visible {
   .master-canvas {
     width: 82px;
   }
-  .master-db {
-    min-width: 36px;
-    font-size: 11px;
-  }
+  .master-db,
   .md-num {
-    min-width: 42px;
     font-size: 11px;
   }
   .master-lbl {

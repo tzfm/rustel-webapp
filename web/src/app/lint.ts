@@ -1,7 +1,8 @@
-// Fast client-side multi-diagnostic background linter for Strudel / Rustel scores
+// Fast client-side multi-diagnostic linter for Strudel / Rustel scores
 // plus HiDPI canvas wavy squiggle painter (zero first-load bytes, zero inline styles).
 //
-// Checks without interrupting playback:
+// An unknown scale, sound, chord, or bank refuses the update. The last good score stays.
+// A slider remark does not. Patterned scale arguments are not judged as names.
 // - Unclosed strings/templates and unmatched (), [], {} delimiters
 // - Unbalanced mini-notation brackets ([], <>, ()) inside pattern strings
 // - Unknown sound & bank names with closest-name suggestions (Levenshtein, #366 parity)
@@ -21,6 +22,8 @@ export interface LintDiagnostic {
   from: number; // UTF-16 offset
   to: number; // UTF-16 offset
   source: "lint" | "engine";
+  /** This finding keeps the score from being installed. */
+  refuse?: boolean;
 }
 
 export interface LintCatalog {
@@ -32,6 +35,138 @@ export interface LintCatalog {
   scaleList: readonly string[];
   chords: ReadonlySet<string>;
   chordList: readonly string[];
+  /**
+   * False until sample names have been merged.
+   * An unknown sound is not judged before that, so a name still arriving is not refused.
+   */
+  soundsSettled?: boolean;
+}
+
+/** Synth and drum names the engine plays without a sample file. */
+export const BASE_SOUNDS: readonly string[] = [
+  "sine",
+  "sawtooth",
+  "saw",
+  "square",
+  "sqr",
+  "triangle",
+  "tri",
+  "supersaw",
+  "pulse",
+  "sbd",
+  "white",
+  "pink",
+  "brown",
+  "crackle",
+  "z_sine",
+  "z_sawtooth",
+  "z_square",
+  "z_triangle",
+  "z_noise",
+  "z_tan",
+  "zzfx",
+  "bytebeat",
+  "bd",
+  "sd",
+  "hh",
+  "cp",
+  "oh",
+  "cb",
+  "cr",
+  "lt",
+  "mt",
+  "ht",
+  "rim",
+  "perc",
+  "piano",
+  "casio",
+  "arpy",
+  "pluck",
+  "bass",
+  "gtr",
+  "talkit",
+  "speak",
+  "user",
+];
+
+/** Drum-machine banks shipped with the default library. Aliases come from sample names. */
+export const BASE_BANKS: readonly string[] = [
+  "RolandTR909",
+  "RolandTR808",
+  "RolandTR707",
+  "AkaiLinn",
+  "RhythmAce",
+  "KorgDDM110",
+  "ViscoSpaceDrum",
+  "BossDR110",
+  "BossDR55",
+  "LinnDrum",
+  "OberheimDMX",
+  "YamahaRX5",
+  "CasioRZ1",
+];
+
+export function lintCatalogOf(
+  scales: readonly { name: string; aliases?: readonly string[] }[],
+  chords: readonly { symbol: string }[],
+  sampleNames: readonly string[],
+  soundsSettled: boolean,
+): LintCatalog {
+  const sounds = new Set<string>();
+  const soundList: string[] = [];
+  const addSound = (name: string) => {
+    const low = name.toLowerCase();
+    if (sounds.has(low)) return;
+    sounds.add(low);
+    soundList.push(low);
+  };
+  const banks = new Set<string>();
+  const bankList: string[] = [];
+  for (const bank of BASE_BANKS) {
+    banks.add(bank.toLowerCase());
+    bankList.push(bank);
+  }
+  for (const name of BASE_SOUNDS) addSound(name);
+  for (const name of sampleNames) {
+    addSound(name);
+    const low = name.toLowerCase();
+    const split = low.indexOf("_");
+    if (split <= 0) continue;
+    const bank = low.slice(0, split);
+    if (banks.has(bank)) continue;
+    banks.add(bank);
+    bankList.push(bank);
+  }
+  const scaleSet = new Set<string>();
+  const scaleList: string[] = [];
+  for (const scale of scales) {
+    scaleSet.add(scale.name.toLowerCase());
+    scaleList.push(scale.name);
+    const aliases = scale.aliases;
+    if (aliases === undefined) continue;
+    for (const alias of aliases) {
+      scaleSet.add(alias.toLowerCase());
+      scaleList.push(alias);
+    }
+  }
+  const chordSet = new Set<string>();
+  const chordList: string[] = [];
+  for (const chord of chords) {
+    if (chordSet.has(chord.symbol)) continue;
+    chordSet.add(chord.symbol);
+    chordList.push(chord.symbol);
+  }
+  return {
+    sounds,
+    soundList,
+    banks,
+    bankList,
+    scales: scaleSet,
+    scaleList,
+    chords: chordSet,
+    chordList,
+    soundsSettled,
+  };
 }
 
 const MINI_CALLEES = new Set([
@@ -56,6 +191,26 @@ const MINI_CALLEES = new Set([
 ]);
 const CHORD_TOKEN_RE = /\b([A-Ga-g][#b]?)([^\s<>[\](),*@!/~-]*)/g;
 const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+
+/** A scale tonic, the same shape the engine accepts before the scale type. */
+function isTonic(word: string): boolean {
+  if (word.length === 0) return false;
+  const first = word.charCodeAt(0);
+  if (first < 97 || first > 103) return false;
+  let i = 1;
+  while (i < word.length) {
+    const c = word.charCodeAt(i);
+    if (c !== 35 && c !== 98 && c !== 115 && c !== 102) break;
+    i += 1;
+  }
+  if (i < word.length && word.charCodeAt(i) === 45) i += 1;
+  while (i < word.length) {
+    const c = word.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+    i += 1;
+  }
+  return true;
+}
 
 // Reusable DP scratch buffers for edit distance (avoids allocations per check)
 let dpPrev = new Uint16Array(64);
@@ -666,8 +821,9 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
     return hit;
   };
 
-  const checkSoundsBase = !hasCustomSamples && catalog.sounds.size > 0;
-  const checkBanks = !hasCustomSamples && catalog.banks.size > 0;
+  const judgeSounds = catalog.soundsSettled !== false;
+  const checkSoundsBase = judgeSounds && !hasCustomSamples && catalog.sounds.size > 0;
+  const checkBanks = judgeSounds && !hasCustomSamples && catalog.banks.size > 0;
   const checkScales = catalog.scales.size > 0;
   const checkChords = catalog.chords.size > 0;
 
@@ -692,6 +848,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
           from,
           to,
           source: "lint",
+          refuse: true,
         });
       });
     } else if (checkBanks && isMethod && callee === "bank") {
@@ -710,6 +867,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
           from,
           to,
           source: "lint",
+          refuse: true,
         });
       });
     } else if (checkScales && isMethod && callee === "scale") {
@@ -717,29 +875,35 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       const content = rawContent.trim();
       if (content.length === 0 || /[<>[\],]/.test(content)) continue;
       const openQuote = text[contentStart - 1];
-      const colon = content.indexOf(":");
-      const rawScale = (colon >= 0 ? content.slice(colon + 1) : content).trim();
-      const scaleName = rawScale.replaceAll(":", " ").replace(/\s+/g, " ").toLowerCase();
+      const spaced = content.replaceAll(":", " ").replace(/\s+/g, " ").trim().toLowerCase();
+      if (spaced.length === 0) continue;
+      const gap = spaced.indexOf(" ");
+      const head = gap > 0 ? spaced.slice(0, gap) : "";
+      const scaleName = gap > 0 && isTonic(head) ? spaced.slice(gap + 1) : spaced;
       if (scaleName.length === 0) continue;
-      if (openQuote !== "'" && /\s/.test(rawScale) && catalog.scales.has(scaleName)) {
-        const from = contentStart + (colon >= 0 ? colon + 1 : 0);
-        const lc = offsetToLineCol(starts, from);
-        diags.push({
-          severity: "warning",
-          message: `scale name "${rawScale}" cannot contain spaces — use "${rawScale.replace(/\s+/g, ":")}"`,
-          line: lc.line,
-          column: lc.col,
-          from,
-          to: contentEnd,
-          source: "lint",
-        });
+      const lead = rawContent.length - rawContent.trimStart().length;
+      const sep = gap > 0 && isTonic(head) ? content.search(/[\s:]/) : -1;
+      const from = contentStart + lead + (sep >= 0 ? sep + 1 : 0);
+      if (catalog.scales.has(scaleName)) {
+        // `scale("C major")` plays. The colon form is the spelling the engine documents.
+        if (openQuote !== "'" && /\s/.test(content)) {
+          const lc = offsetToLineCol(starts, from);
+          diags.push({
+            severity: "warning",
+            message: `scale name "${content}" cannot contain spaces — use "${content.replace(/\s+/g, ":")}"`,
+            line: lc.line,
+            column: lc.col,
+            from,
+            to: contentEnd,
+            source: "lint",
+          });
+        }
         continue;
       }
-      if (catalog.scales.has(scaleName)) continue;
       const hint = cachedSuggest("sc", scaleName, catalog.scaleList);
-      const from = contentStart + (colon >= 0 ? colon + 1 : 0);
       const to = contentEnd;
       const lc = offsetToLineCol(starts, from);
+      const rawScale = content.slice(sep >= 0 ? sep + 1 : 0).trim();
       diags.push({
         severity: "warning",
         message: hint
@@ -750,11 +914,14 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
         from,
         to,
         source: "lint",
+        refuse: true,
       });
     } else if (checkChords && callee === "chord") {
       const content = text.slice(contentStart, contentEnd);
       CHORD_TOKEN_RE.lastIndex = 0;
       for (const cm of content.matchAll(CHORD_TOKEN_RE)) {
+        // `G:7b9` is mini-notation, not a chord symbol. The score plays.
+        if (cm[0].includes(":")) continue;
         const quality = cm[2];
         if (quality === "" || catalog.chords.has(quality)) continue;
         const hint = cachedSuggest("ch", quality, catalog.chordList);
@@ -771,6 +938,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
           from,
           to,
           source: "lint",
+          refuse: true,
         });
       }
     }
@@ -778,6 +946,27 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
 
   diags.sort((a, b) => a.from - b.from || (a.severity === "error" ? -1 : 1));
   return diags.slice(0, 64);
+}
+
+/** The first finding that must keep this score from replacing the one that is playing. */
+export function refusalOf(text: string, catalog: LintCatalog | null): LintDiagnostic | null {
+  if (catalog === null) return null;
+  const diags = lintScore(text, catalog);
+  for (let i = 0; i < diags.length; i += 1) {
+    const diag = diags[i];
+    if (diag?.refuse === true) return diag;
+  }
+  return null;
+}
+
+export function refusedUpdate(diag: LintDiagnostic): {
+  message: string;
+  position: { line: number; column: number };
+} {
+  return {
+    message: `refused - ${diag.message} · the last good score keeps playing`,
+    position: { line: diag.line, column: diag.column },
+  };
 }
 
 function utf8ByteToUtf16(text: string, byteOffset: number): number {

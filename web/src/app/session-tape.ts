@@ -364,7 +364,9 @@ export class PerformanceReplayer {
   }
 
   close(): void {
-    this.stop(true);
+    // A live score must keep playing when the replay bar closes. Silence only
+    // a replay that is actually running.
+    this.stop(this.playing);
     this.tape = null;
     if (this.barEl !== null) this.barEl.hidden = true;
   }

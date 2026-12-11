@@ -72,6 +72,7 @@ const appRoot = el("app");
 const menuRow = el("menu-row");
 const menuBarEl = el("menu-bar");
 const presetBar = el("preset-bar");
+const shareBtn = el<HTMLButtonElement>("share-btn");
 const headerRow = el("header-row");
 const footerEl = el("studio-footer");
 
@@ -715,14 +716,14 @@ function ensureTools(): Promise<StudioTools> {
           }),
           getPrefs: () => prefs,
           onUpdatePrefs: updatePrefs,
-          onReplaceSlice(from, to, insert, liveEval, coalesceKey) {
+          onReplaceSlice(from, to, insert, liveEval, coalesceKey, flash = true) {
             const ed = activeEditor();
             if (ed === undefined) return;
             if (!liveEval) {
               ed.replaceSlice(from, to, insert, coalesceKey);
             } else if (phase.get() === "playing" && set.activeId === playingSceneId) {
               const text = ed.text();
-              show(evaluate(text), text);
+              show(evaluate(text, set.activeId, flash), text);
             }
           },
           hasLiveSlider(from, to) {
@@ -882,7 +883,7 @@ function ensureTools(): Promise<StudioTools> {
   return toolsPromise;
 }
 
-if (prefs.showMetrics) void ensureTools();
+void ensureTools();
 
 function clearSampleCache(): void {
   sendFireAndForget((id) => ({ type: "clearSamples", id }));
@@ -1552,6 +1553,9 @@ async function runScore(
   const seq = ++evalSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
+  if ((!cur.lang || cur.lang === "strudel") && (toolsMod || toolsPromise)) {
+    await ensureTools().then((tools) => tools.refuse(text, () => seq !== evalSeq));
+  }
   const code = wrapScoreLanguage(text, cur.lang);
   const reply = await ask((id) => ({ type, id, text: code }));
   if (reply.type === "done" && type === "play" && phase.get() !== "broken") {
@@ -1736,13 +1740,11 @@ async function exportWav(
   }
 }
 
-async function copyShareLink(asMarkdown = false): Promise<void> {
+async function copyShareLink(): Promise<void> {
   const text = focusedText();
-  const label = extractScoreTitle(text) ?? activeScene().name;
-  const msg = await loadToolsMod()
-    .then((m) => m.shareScore(text, label, asMarkdown))
-    .catch(() => "Could not build share URL");
-  showToast(msg);
+  await ensureTools()
+    .then((t) => t.share(text))
+    .catch(() => showToast("Could not build share URL"));
 }
 
 async function uploadSampleToEngine(
@@ -1936,9 +1938,7 @@ const ACTIONS: Record<string, () => void> = {
     saveFile(`${set.setName}.rustel-set.json`, JSON.stringify(set, null, 2), "application/json");
     showToast(`Exported set "${set.setName}"`);
   },
-  "file:share": () => void copyShareLink(false),
-  "file:share-md": () => void copyShareLink(true),
-  "file:clear-samples": clearSampleCache,
+  "file:share": () => void copyShareLink(),
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),
@@ -2028,6 +2028,7 @@ menuBarEl.addEventListener("click", (e) => {
 // ── UI Wire-Up & Global Shortcuts ────────────────────────────────────────────
 
 for (const [node, fn] of [
+  [shareBtn, () => void copyShareLink()],
   [playBtn, () => sendScore(false)],
   [rewindBtn, () => sendScore(true)],
   [recBtn, withTools((t) => t.onRecBtnClick())],
@@ -2189,7 +2190,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
           renderSceneTabs();
           return cur.name;
         },
-        share: (md) => void copyShareLink(md),
+        share: () => void copyShareLink(),
         exportWav: (secs) => void exportWav(secs),
       }) ?? null,
   });

@@ -38,6 +38,7 @@ const LAZY = new Set([
   "app/icon-512.png",
   "engine/scales.json.gz",
   "engine/gm-fonts.json",
+  "engine/default-samples.js",
 ]);
 const OTHER = "other";
 

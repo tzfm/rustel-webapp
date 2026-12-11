@@ -6,6 +6,7 @@
 // - Full keyboard navigation (Up/Down/Left/Right/Space/Enter/Shift+Enter) + Exact-Caret Drag-and-Drop
 
 import type { SampleCatalogEntry } from "../protocol.ts";
+import { tokenizeExampleCode } from "./example-helpers.ts";
 import { INSERT_MIME, type InsertPayload } from "./insert.ts";
 
 export type BrowserTab = "sounds" | "scales" | "chords" | "docs";
@@ -159,6 +160,31 @@ function fmtDb(gain: number): string {
   return `${db > 0 ? "+" : ""}${db.toFixed(1)}dB`;
 }
 
+function docFoldButton(open: boolean): HTMLButtonElement {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = open ? "tui-act doc-fold is-open" : "tui-act doc-fold";
+  btn.setAttribute("aria-expanded", String(open));
+  btn.setAttribute("aria-label", open ? "See less" : "See more");
+  btn.title = open ? "See less (Backspace)" : "See more (Right Arrow)";
+  return btn;
+}
+
+function paintDocExample(pre: HTMLElement, code: string): void {
+  const frag = document.createDocumentFragment();
+  for (const span of tokenizeExampleCode(code)) {
+    if (span.kind === null) {
+      frag.append(document.createTextNode(span.text));
+      continue;
+    }
+    const el = document.createElement("span");
+    el.className = `tok-${span.kind}`;
+    el.textContent = span.text;
+    frag.append(el);
+  }
+  pre.append(frag);
+}
+
 export class StudioBrowser {
   private readonly host: BrowserHost;
   private container: HTMLElement | null = null;
@@ -170,8 +196,12 @@ export class StudioBrowser {
   private previewSynth = "triangle";
 
   private soundRows: SoundRow[] = [];
+  private lastCatalog: SampleCatalogEntry[] | null = null;
   private catalogLoaded = false;
   private catalogLoading = false;
+  private catalogPending = false;
+  private mineEl: HTMLElement | null = null;
+  private chooserCloser: (() => void) | null = null;
   private scales: readonly TheoryScale[] = [];
   private scaleSearch: string[] = [];
   private scaleNormNames: string[] = [];
@@ -188,6 +218,7 @@ export class StudioBrowser {
 
   private selectedIdx = 0;
   private selectedVariant = 0;
+  private openBanks = new Set<string>();
   private currentRows: {
     key: string;
     payload: InsertPayload;
@@ -195,6 +226,8 @@ export class StudioBrowser {
     variantCount?: number;
     semis?: number[];
     doc?: RefItem;
+    /** Set on a collapsed bank header. Click opens the sounds inside it. */
+    bank?: string;
   }[] = [];
 
   // Live visual refs
@@ -342,8 +375,10 @@ export class StudioBrowser {
   }
 
   onSoundsUpdated(): void {
-    this.rebuildSoundRows(null);
+    this.rebuildSoundRows(this.lastCatalog);
     if (this.container && this.tab === "sounds") this.renderList();
+    this.catalogPending = true;
+    this.pumpCatalog();
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -460,14 +495,9 @@ export class StudioBrowser {
   mount(container: HTMLElement): void {
     this.container = container;
     this.render();
-    if (!this.catalogLoaded && !this.catalogLoading) {
-      this.catalogLoading = true;
-      void this.host.onFetchSampleCatalog().then((entries) => {
-        this.catalogLoaded = true;
-        this.catalogLoading = false;
-        this.rebuildSoundRows(entries);
-        if (this.container && this.tab === "sounds") this.renderList();
-      });
+    if (!this.catalogLoaded) {
+      this.catalogPending = true;
+      this.pumpCatalog();
     }
     if ((!this.theoryLoaded || !this.docsLoaded) && this.host.onLoadCatalog !== undefined) {
       if (!this.catalogDataLoading) {
@@ -510,17 +540,41 @@ export class StudioBrowser {
     }
   }
 
+  private pumpCatalog(): void {
+    if (!this.catalogPending || this.catalogLoading) return;
+    this.catalogPending = false;
+    this.catalogLoading = true;
+    void this.host
+      .onFetchSampleCatalog()
+      .then((entries) => {
+        this.catalogLoading = false;
+        this.catalogLoaded = true;
+        this.rebuildSoundRows(entries);
+        if (this.container && this.tab === "sounds") this.renderList();
+        this.pumpCatalog();
+      })
+      .catch(() => {
+        this.catalogLoading = false;
+      });
+  }
+
   private rebuildSoundRows(catalog: SampleCatalogEntry[] | null): void {
+    if (catalog !== null) this.lastCatalog = catalog;
+    const counts = new Map<string, number>();
+    if (this.lastCatalog !== null) {
+      for (const item of this.lastCatalog) counts.set(item.name, Math.max(1, item.count));
+    }
     const rows: SoundRow[] = [];
     const seen = new Set<string>();
     for (const local of this.host.getLocalSounds()) {
       if (seen.has(local)) continue;
       seen.add(local);
+      const count = counts.get(local) ?? 1;
       rows.push({
         name: local,
-        search: `${local.toLowerCase()}\0local`,
-        detail: "local",
-        count: 1,
+        search: `${local.toLowerCase()}\0imported`,
+        detail: count > 1 ? `×${count}` : "imported",
+        count,
         kind: "local",
         pitched: false,
       });
@@ -570,9 +624,12 @@ export class StudioBrowser {
   }
 
   render(): void {
+    this.chooserCloser?.();
+    this.chooserCloser = null;
     const root = this.container;
     if (!root) return;
     root.replaceChildren();
+    this.mineEl = null;
 
     const wrap = document.createElement("div");
     wrap.className = "browser-wrap";
@@ -752,27 +809,83 @@ export class StudioBrowser {
       const topRow = document.createElement("div");
       topRow.className = "panel-row browser-tools";
 
-      const fileLabel = document.createElement("label");
-      fileLabel.className = "file-btn";
-      fileLabel.textContent = "+ Audio";
+      const addWrap = document.createElement("div");
+      addWrap.className = "sample-add";
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "file-btn";
+      addBtn.textContent = "add samples...";
+      addBtn.title = "Add audio files or a folder";
+      addBtn.setAttribute("aria-haspopup", "menu");
+      addBtn.setAttribute("aria-expanded", "false");
+      const chooser = document.createElement("div");
+      chooser.className = "sample-chooser";
+      chooser.hidden = true;
       const fileInput = document.createElement("input");
       fileInput.type = "file";
       fileInput.accept = "audio/*";
       fileInput.multiple = true;
       fileInput.hidden = true;
-      fileInput.addEventListener("change", () => {
-        if (fileInput.files && fileInput.files.length > 0) {
-          this.host.onUploadFiles(fileInput.files);
-          fileInput.value = "";
-        }
+      const folderInput = document.createElement("input");
+      folderInput.type = "file";
+      folderInput.multiple = true;
+      folderInput.webkitdirectory = true;
+      folderInput.hidden = true;
+      const take = (input: HTMLInputElement) => {
+        if (input.files && input.files.length > 0) this.host.onUploadFiles(input.files);
+        input.value = "";
+      };
+      fileInput.addEventListener("change", () => take(fileInput));
+      folderInput.addEventListener("change", () => take(folderInput));
+      const closeChooser = () => {
+        chooser.hidden = true;
+        addBtn.setAttribute("aria-expanded", "false");
+        document.removeEventListener("pointerdown", onDoc, true);
+        document.removeEventListener("keydown", onKey, true);
+      };
+      const onDoc = (e: PointerEvent) => {
+        const target = e.target;
+        if (target instanceof Node && (chooser.contains(target) || addBtn.contains(target))) return;
+        closeChooser();
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") closeChooser();
+      };
+      const openChooser = () => {
+        chooser.hidden = false;
+        addBtn.setAttribute("aria-expanded", "true");
+        document.addEventListener("pointerdown", onDoc, true);
+        document.addEventListener("keydown", onKey, true);
+      };
+      this.chooserCloser = closeChooser;
+      addBtn.addEventListener("click", () => {
+        if (chooser.hidden) openChooser();
+        else closeChooser();
       });
-      fileLabel.append(fileInput);
+      const filesBtn = document.createElement("button");
+      filesBtn.type = "button";
+      filesBtn.className = "tui-act";
+      filesBtn.textContent = "files";
+      filesBtn.addEventListener("click", () => {
+        closeChooser();
+        fileInput.click();
+      });
+      const folderBtn = document.createElement("button");
+      folderBtn.type = "button";
+      folderBtn.className = "tui-act";
+      folderBtn.textContent = "folder";
+      folderBtn.addEventListener("click", () => {
+        closeChooser();
+        folderInput.click();
+      });
+      chooser.append(filesBtn, folderBtn);
+      addWrap.append(addBtn, chooser, fileInput, folderInput);
 
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "tui-act";
       clearBtn.textContent = "clear";
-      clearBtn.title = "Clear loaded sample cache";
+      clearBtn.title = "Clear imported samples and the sample cache";
       clearBtn.addEventListener("click", () => this.host.onClearSamples());
 
       const varWrap = document.createElement("div");
@@ -797,7 +910,34 @@ export class StudioBrowser {
       nextV.addEventListener("click", () => this.stepVariant(1));
       varWrap.append(prevV, vLbl, nextV);
 
-      topRow.append(fileLabel, clearBtn, varWrap);
+      topRow.append(addWrap, clearBtn, varWrap);
+
+      const drop = document.createElement("div");
+      drop.className = "sample-drop";
+      drop.textContent = "Drop samples or a folder";
+      let dropDepth = 0;
+      drop.addEventListener("dragenter", (e) => {
+        if (!e.dataTransfer?.types.includes("Files")) return;
+        dropDepth += 1;
+        drop.classList.add("is-hot");
+      });
+      drop.addEventListener("dragover", (e) => {
+        if (!e.dataTransfer?.types.includes("Files")) return;
+        e.preventDefault();
+      });
+      drop.addEventListener("dragleave", () => {
+        dropDepth = Math.max(0, dropDepth - 1);
+        if (dropDepth === 0) drop.classList.remove("is-hot");
+      });
+      drop.addEventListener("drop", () => {
+        dropDepth = 0;
+        drop.classList.remove("is-hot");
+      });
+
+      const mine = document.createElement("div");
+      mine.className = "sample-mine";
+      mine.hidden = true;
+      this.mineEl = mine;
 
       const waveCv = document.createElement("canvas");
       waveCv.className = "wave-canvas";
@@ -812,7 +952,7 @@ export class StudioBrowser {
       waveLbl.className = "wave-meta";
       this.waveLabelEl = waveLbl;
 
-      previewBox.append(topRow, waveCv, waveLbl);
+      previewBox.append(topRow, drop, mine, waveCv, waveLbl);
     } else if (this.tab === "scales" || this.tab === "chords") {
       const rootRow = document.createElement("div");
       rootRow.className = "root-strip";
@@ -952,11 +1092,7 @@ export class StudioBrowser {
       docHead.className = "doc-card-head";
       const sigEl = document.createElement("code");
       sigEl.className = "doc-card-sig";
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.className = "tui-act";
-      openBtn.textContent = "full";
-      openBtn.title = "Open full documentation view (Right Arrow)";
+      const openBtn = docFoldButton(false);
       openBtn.addEventListener("click", () => {
         const doc = this.currentRows[this.selectedIdx]?.doc;
         if (doc) this.openDoc(doc);
@@ -1032,6 +1168,15 @@ export class StudioBrowser {
         this.selectedIdx = idx;
         this.highlightSelectedRow();
         this.insertSelected(e.shiftKey);
+        return;
+      }
+      const bank = this.currentRows[idx]?.bank;
+      if (bank !== undefined) {
+        if (this.openBanks.has(bank)) this.openBanks.delete(bank);
+        else this.openBanks.add(bank);
+        this.selectedIdx = idx;
+        this.renderList();
+        this.highlightSelectedRow();
         return;
       }
       this.selectedIdx = idx;
@@ -1183,11 +1328,7 @@ export class StudioBrowser {
     const head = document.createElement("div");
     head.className = "doc-detail-head";
 
-    const backBtn = document.createElement("button");
-    backBtn.type = "button";
-    backBtn.className = "tui-act";
-    backBtn.textContent = "← all";
-    backBtn.title = "Back to all docs (Backspace)";
+    const backBtn = docFoldButton(true);
     backBtn.addEventListener("click", () => {
       this.focusedDoc = null;
       this.render();
@@ -1204,7 +1345,7 @@ export class StudioBrowser {
     insBtn.title = "Insert into editor (Enter)";
     insBtn.addEventListener("click", () => this.insertDocItem(doc, false));
 
-    head.append(backBtn, sigEl, insBtn);
+    head.append(sigEl, backBtn, insBtn);
 
     const body = document.createElement("div");
     body.className = "doc-detail-body";
@@ -1285,7 +1426,7 @@ export class StudioBrowser {
         exRow.className = "doc-ex-row";
         const pre = document.createElement("pre");
         pre.className = "doc-ex-code";
-        pre.textContent = ex;
+        paintDocExample(pre, ex);
         const exBtn = document.createElement("button");
         exBtn.type = "button";
         exBtn.className = "tui-act doc-ex-ins";
@@ -1394,6 +1535,13 @@ export class StudioBrowser {
   private insertSelected(keepFocus: boolean): void {
     const row = this.currentRows[this.selectedIdx];
     if (!row) return;
+    if (row.bank !== undefined) {
+      this.host.onInsertItem(
+        { kind: "doc", name: row.bank, snippet: `bank("${row.bank}")` },
+        keepFocus,
+      );
+      return;
+    }
     const payload: InsertPayload = { ...row.payload };
     if (payload.kind === "sound") payload.variant = this.selectedVariant;
     this.host.onInsertItem(payload, keepFocus);
@@ -1499,7 +1647,7 @@ export class StudioBrowser {
     const rootName = ROOTS[this.rootIdx];
     const isDoc = this.tab === "docs";
     let appendFrag: DocumentFragment | null = null;
-    const putRow = (idx: number, title: string, detail: string) => {
+    const putRow = (idx: number, title: string, detail: string, child = false) => {
       let slot = this.rowPool[idx];
       if (slot === undefined) {
         slot = this.createRowSlot(idx, title, detail, isDoc);
@@ -1518,6 +1666,7 @@ export class StudioBrowser {
           slot.isDoc = isDoc;
         }
       }
+      slot.row.classList.toggle("is-child", child);
       if (idx >= this.visibleCount) slot.row.hidden = false;
       if (idx >= this.attachedCount) {
         appendFrag ??= document.createDocumentFragment();
@@ -1527,17 +1676,52 @@ export class StudioBrowser {
 
     if (this.tab === "sounds") {
       const rows = this.soundRows;
+      const cap = q ? 220 : 500;
       let idx = 0;
-      for (let i = 0; i < rows.length && idx < 220; i += 1) {
-        const s = rows[i];
-        if (q && !s.search.includes(q)) continue;
+      const pushSound = (s: SoundRow, title: string, child: boolean) => {
+        if (idx >= cap) return;
         this.currentRows.push({
           key: s.name,
           payload: { kind: "sound", name: s.name, variant: 0, pitched: s.pitched },
           sound: s,
           variantCount: s.count,
         });
-        putRow(idx++, s.name, s.detail);
+        putRow(idx++, title, s.detail, child);
+      };
+      const seen = new Set<string>();
+      for (let i = 0; i < rows.length && idx < cap; i += 1) {
+        const s = rows[i];
+        if (q && !s.search.includes(q)) continue;
+        const cut = s.kind === "synth" ? -1 : s.name.indexOf("_");
+        const family = cut > 0 ? s.name.slice(0, cut) : "";
+        if (q || family.length === 0) {
+          pushSound(s, s.name, false);
+          continue;
+        }
+        if (seen.has(family)) continue;
+        seen.add(family);
+        const members: SoundRow[] = [];
+        for (let j = i; j < rows.length; j += 1) {
+          const other = rows[j];
+          if (other.kind === "synth") continue;
+          if (other.name.startsWith(`${family}_`)) members.push(other);
+        }
+        if (members.length < 2) {
+          pushSound(s, s.name, false);
+          continue;
+        }
+        const open = this.openBanks.has(family);
+        this.currentRows.push({
+          key: `bank:${family}`,
+          payload: { kind: "doc", name: family, snippet: `bank("${family}")` },
+          bank: family,
+        });
+        putRow(idx++, `${open ? "▾" : "▸"} ${family}`, String(members.length));
+        if (!open) continue;
+        for (const member of members) {
+          if (idx >= cap) break;
+          pushSound(member, member.name.slice(family.length + 1), true);
+        }
       }
     } else if (this.tab === "scales") {
       const scales = this.scales;
@@ -1602,6 +1786,7 @@ export class StudioBrowser {
     }
 
     const count = this.currentRows.length;
+    if (this.tab === "sounds") this.refreshMine();
     if (appendFrag !== null) {
       list.append(appendFrag);
       this.attachedCount = Math.max(this.attachedCount, count);
@@ -1629,6 +1814,47 @@ export class StudioBrowser {
       this.listScrolled = false;
     }
     this.highlightSelectedRow(false);
+  }
+
+  private refreshMine(): void {
+    const mine = this.mineEl;
+    if (!mine) return;
+    mine.replaceChildren();
+    const locals: SoundRow[] = [];
+    for (const row of this.soundRows) {
+      if (row.kind === "local") locals.push(row);
+    }
+    if (locals.length === 0) {
+      mine.hidden = true;
+      return;
+    }
+    mine.hidden = false;
+    const label = document.createElement("span");
+    label.className = "sample-mine-lbl";
+    label.textContent = "imported";
+    mine.append(label);
+    for (const row of locals) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "sample-chip";
+      chip.textContent = row.count > 1 ? `${row.name} ×${row.count}` : row.name;
+      chip.title = `s("${row.name}")`;
+      chip.addEventListener("click", () => this.focusSound(row.name));
+      mine.append(chip);
+    }
+  }
+
+  private focusSound(name: string): void {
+    this.query = "";
+    const search = this.container?.querySelector("input.browser-search");
+    if (search instanceof HTMLInputElement) search.value = "";
+    this.renderList();
+    const at = this.currentRows.findIndex((row) => row.key === name);
+    if (at < 0) return;
+    this.selectedIdx = at;
+    this.selectedVariant = 0;
+    this.highlightSelectedRow(true);
+    if (this.autoPreview) this.auditionSelected();
   }
 
   private createRowSlot(idx: number, title: string, detail: string, isDoc: boolean) {
