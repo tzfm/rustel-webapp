@@ -542,7 +542,7 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 [[package]]
 name = "rustel-audio"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "rustel-kabel",
  "rustfft",
@@ -553,7 +553,7 @@ dependencies = [
 [[package]]
 name = "rustel-core"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "dragonbox_ecma",
  "rustel-fraction",
@@ -563,7 +563,7 @@ dependencies = [
 [[package]]
 name = "rustel-ext"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -573,7 +573,7 @@ dependencies = [
 [[package]]
 name = "rustel-fraction"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -582,7 +582,7 @@ dependencies = [
 [[package]]
 name = "rustel-kabel"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "serde",
  "serde_json",
@@ -591,7 +591,7 @@ dependencies = [
 [[package]]
 name = "rustel-mini"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -600,7 +600,7 @@ dependencies = [
 [[package]]
 name = "rustel-scheduler"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "rustel-score"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 
 [[package]]
 name = "rustel-talkit"
@@ -619,7 +619,7 @@ source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.1#6d6e5cd1bf81c
 [[package]]
 name = "rustel-transpiler"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -636,7 +636,7 @@ dependencies = [
 [[package]]
 name = "rustel-voice"
 version = "0.1.13"
-source = "git+https://github.com/tzfm/rustel?branch=main#a34928bdbc213696a47dd30de1a0f61a7e9f7553"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 dependencies = [
  "rustel-audio",
  "rustel-core",

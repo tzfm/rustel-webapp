@@ -181,6 +181,7 @@ function scoreChecks(result: Result): Check[] {
     ["the test server saw 0 canary requests", result.canary === 0],
     ["the sound goes on after the hostile score", num(result.peakAfterProbe) > 0],
     ["timeStretch keeps a 1 kHz tone sounding in an exported WAV", result.timeStretch === true],
+    ["a 250 ms region plays for 50 ms at its original pitch", result.timeStretchShort === true],
     [
       "timeStretch renders a live score through the stretcher worker",
       result.timeStretchLive === true,
