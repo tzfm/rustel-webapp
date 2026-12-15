@@ -212,6 +212,7 @@ export interface Result {
   editor?: EditorReport;
   /** A `timeStretch` score in an exported WAV: the stretched body sounds. */
   timeStretch?: boolean;
+  timeStretchShort?: boolean;
   /** A live `timeStretch` score sounds: the worker rendered and installed it. */
   timeStretchLive?: boolean;
   /** The peak of the same local sample played live without a stretch. */
@@ -260,6 +261,15 @@ function wavPcm(wav: ArrayBuffer): { view: DataView; rate: number; frames: numbe
     rate: view.getUint32(24, true),
     frames: (wav.byteLength - 44) / 4,
   };
+}
+
+/** The first audible frame of the reference tone, in seconds. */
+function wavOnset(wav: ArrayBuffer): number {
+  const { view, rate, frames } = wavPcm(wav);
+  for (let i = 0; i < frames; i += 1) {
+    if (Math.abs(view.getInt16(44 + i * 4, true)) > 327) return i / rate;
+  }
+  throw new Error("the reference tone is silent");
 }
 
 /** The RMS of one second of an exported WAV, over both channels. */
@@ -1166,6 +1176,7 @@ async function scores(result: Result): Promise<void> {
   // A local tone, stretched once to twice its length. The plain take is silent
   // in the second second; the stretched take still sounds there, at 1 kHz.
   let timeStretch = false;
+  let timeStretchShort = false;
   let timeStretchLive = false;
   let timeStretchPlainPeak = 0;
   try {
@@ -1186,6 +1197,12 @@ async function scores(result: Result): Promise<void> {
       wavRms(stretched, 1.2, 1.9) > 0.05 &&
       wavRms(plain, 1.2, 1.9) < 0.01 &&
       Math.abs(wavHz(stretched, 1.2, 1.8) - 1000) < 40;
+    const short = await exportTestWav('s("stretchtest").end(0.25).timeStretch(0.2)', 1);
+    const onset = wavOnset(plain);
+    timeStretchShort =
+      wavRms(short, onset + 0.025, onset + 0.045) > 0.05 &&
+      wavRms(short, onset + 0.06, onset + 0.1) < 0.01 &&
+      Math.abs(wavHz(short, onset + 0.01, onset + 0.04) - 1000) < 80;
     // The same score on the live engine: a silent voice would mean the worker
     // never rendered the derived body.
     await bench.play('setcps(1)\ns("stretchtest")');
@@ -1260,6 +1277,7 @@ async function scores(result: Result): Promise<void> {
     cmdSEvalsAndSaves,
   };
   result.timeStretch = timeStretch;
+  result.timeStretchShort = timeStretchShort;
   result.timeStretchLive = timeStretchLive;
   result.timeStretchPlainPeak = timeStretchPlainPeak;
 }
