@@ -27,7 +27,6 @@ export type ThemeId =
 export type SpectrumStyle = "spectrogram" | "bars";
 export type LimiterCharacter = "clean" | "punch" | "warm" | "hard";
 export type EvalAnim = "flash" | "sweep" | "pulse" | "bar" | "off";
-export type FormatMode = "off" | "manual" | "always";
 export type ScoreLanguage = "strudel" | "mondo" | "tidal";
 
 export interface UserPrefs {
@@ -60,7 +59,6 @@ export interface UserPrefs {
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
   evalAnim: EvalAnim;
-  formatMode: FormatMode;
   laneControls: boolean;
 }
 
@@ -116,7 +114,6 @@ const DEFAULT_PREFS: UserPrefs = {
   highlights: true,
   highlightFadeMs: 90,
   evalAnim: "flash",
-  formatMode: "manual",
   laneControls: false,
 };
 
@@ -286,7 +283,6 @@ export function loadPrefs(): UserPrefs {
     if (!["flash", "sweep", "pulse", "bar", "off"].includes(prefs.evalAnim)) {
       prefs.evalAnim = "flash";
     }
-    if (!["off", "manual", "always"].includes(prefs.formatMode)) prefs.formatMode = "manual";
     for (const k of [
       "autoSave",
       "autoEvaluate",

@@ -962,9 +962,30 @@ async function scores(result: Result): Promise<void> {
   );
   await sleep(80);
   const firstAc = root.querySelector(".ed-ac.ed-ac-open .ed-ac-item")?.textContent ?? "";
-  const p4ContextAutocomplete = firstAc.startsWith("phrygian");
+  const scaleSuggested = firstAc.startsWith("phrygian");
   inputP4.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await sleep(40);
+
+  const stack = 'stack(\n  s("bd"),\n  s("hh")\n)';
+  const completeMethod = (prefix: string, expected: string, second = false): boolean => {
+    inputP4.value = `${stack}.${prefix}`;
+    inputP4.dispatchEvent(
+      new InputEvent("input", { bubbles: true, inputType: "insertText", data: prefix }),
+    );
+    if (second) press(root, "ArrowDown", null);
+    press(root, "Tab", null);
+    return (
+      inputP4.value === `${stack}.${expected}()` &&
+      inputP4.selectionStart === inputP4.value.length - 1
+    );
+  };
+  const p4ContextAutocomplete =
+    scaleSuggested &&
+    completeMethod("o", "o") &&
+    completeMethod("o", "orbit", true) &&
+    completeMethod("or", "orbit") &&
+    completeMethod("fxr", "fxr") &&
+    completeMethod("ctf", "lpf", true);
 
   // Word wrap is enabled by default; toggle off to verify horizontal caret follow, then restore.
   const toggleWordWrap = async (): Promise<void> => {
@@ -1097,10 +1118,16 @@ async function scores(result: Result): Promise<void> {
   const genBeforeAuto = snapshot().generation;
   const autoScore = 'setcps(0.75)\nnote("c3 e3 g3").s("sawtooth")';
   setEd(autoScore);
+  press(root, "Enter", null);
+  press(root, "Enter", null);
   await sleep(520);
   const genAfterAuto = snapshot().generation;
   const autoEvalApplies =
-    genAfterAuto > genBeforeAuto && tempoText().includes("0.75 cps") && errText() === "";
+    genAfterAuto > genBeforeAuto &&
+    tempoText().includes("0.75 cps") &&
+    errText() === "" &&
+    inputP4.value === `${autoScore}\n\n` &&
+    inputP4.selectionStart === inputP4.value.length;
 
   // 3. Refused edit keeps last-good playing and savedText untouched (when autoSave is off), then fixes cleanly.
   await openSettingsAndApply(() => clickSettingsToggle("Auto-save scenes"));

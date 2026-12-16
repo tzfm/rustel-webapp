@@ -824,7 +824,7 @@ export function createEditor(options: EditorOptions): Editor {
     input.value = docText;
     const s = clamp(snap.start, 0, docText.length);
     setSel(s, clamp(snap.end, s, docText.length));
-    lastCoalesceKey = "\0";
+    lastCoalesceKey = "";
     emitDiffEdit(prev, docText, true);
   }
   const doUndo = () => stepHistory(undoStack, redoStack);
@@ -839,12 +839,7 @@ export function createEditor(options: EditorOptions): Editor {
     coalesceKey = "",
     scroll = true,
   ): void {
-    if (coalesceKey === "\0") {
-      if (lastCoalesceKey === "\0") return;
-      if (undoStack.length) lastCoalesceKey = "";
-      else coalesceKey = "";
-    }
-    if (coalesceKey !== "\0") pushUndo(snapNow(), coalesceKey);
+    pushUndo(snapNow(), coalesceKey);
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
     const a = clamp(nextA, 0, docText.length);
@@ -2309,17 +2304,15 @@ export function createEditor(options: EditorOptions): Editor {
   function insertNewline(): void {
     const s = input.selectionStart;
     const e = input.selectionEnd;
-    const ln = findLineIndex(lineStarts, s);
+    const head = activeCaret();
+    const ln = findLineIndex(lineStarts, head);
     const ls = lineStarts[ln] ?? 0;
     const row = cached[ln]?.text ?? "";
-    if (s === e && row.length > 0 && /^[ \t]+$/.test(row)) {
-      replaceRange(ls, ls + row.length, "", ls);
+    if (s === e && /^[ \t]+$/.test(row)) {
+      replaceRange(ls, ls + row.length, "\n", ls + 1);
       return;
     }
-    const head = s === e ? s : activeCaret();
-    const hLn = findLineIndex(lineStarts, head);
-    const hRow = cached[hLn]?.text ?? "";
-    const ins = `\n${/^[ \t]*/.exec(hRow.slice(0, Math.max(0, head - (lineStarts[hLn] ?? 0))))?.[0] ?? ""}`;
+    const ins = `\n${/^[ \t]*/.exec(row.slice(0, head - ls))?.[0] ?? ""}`;
     replaceRange(s, e, ins, s + ins.length);
   }
 
@@ -2364,7 +2357,7 @@ export function createEditor(options: EditorOptions): Editor {
     });
   }
 
-  on(input, "input", () => {
+  on(input, "input", (event) => {
     const prev = docText;
     const next = input.value;
     const p = input.selectionStart;
@@ -2385,11 +2378,12 @@ export function createEditor(options: EditorOptions): Editor {
     docText = next;
     resetCaretBlink();
     emitDiffEdit(prev, docText);
-    if (input.selectionStart === input.selectionEnd) {
-      if (acMatches.length > 0) openAutocomplete(acAuto);
-      else if (autoSuggest && docText.length > prev.length) openAutocomplete(true);
-    } else if (acMatches.length > 0) {
-      closeAutocomplete();
+    if (acMatches.length > 0) openAutocomplete(acAuto);
+    else if (
+      autoSuggest &&
+      (next.length > prev.length || (event instanceof InputEvent && event.data))
+    ) {
+      openAutocomplete(true);
     }
   });
 

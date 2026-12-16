@@ -346,6 +346,7 @@ const INLINE_VISUAL_METHODS = new Set([
   "_spiral",
   "_pitchwheel",
   "_scope",
+  "_fscope",
   "_tscope",
   "_spectrum",
 ]);
@@ -437,7 +438,7 @@ function buildReferenceJson(coreDir: string): RefItem[] {
   // Match Rustel Studio's exact ingestion order (catalogue.rs):
   // jsruntime host functions -> extensions -> core controls & combinators -> studio visualizers (+ inline `_` variants).
   // Scales (tonaljs_scales.rs) and chords (voicings.rs) live in theory.json and stay scoped to scale()/chord() strings.
-  const visualsFile = join(coreDir, "../studio/src/visuals.rs");
+  const visualsFile = join(coreDir, "../studio/src/visuals/painter.rs");
   const files: { path: string; isVisuals: boolean }[] = [
     ...walkRustFiles(join(coreDir, "../jsruntime/src"))
       .filter((f) => !/\/(hydra|kabelsalat)\/|\/(csound|unsupported)\.rs$/.test(f))

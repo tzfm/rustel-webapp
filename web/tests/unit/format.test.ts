@@ -48,6 +48,36 @@ describe("formatScore", () => {
     assert.equal(formatScore(formatted), expected);
   });
 
+  test("keeps group effects with their stack and preserves space for the next voice", () => {
+    const input =
+      'stack(\nstack(s("bd"), s("hh")).orbit(2),\ns("sd").gain(0.5),\n)\n  .orbit(3).room(0.2)\n\n';
+    const expected = [
+      "stack(",
+      '  stack(s("bd"), s("hh")).orbit(2),',
+      '  s("sd")',
+      "    .gain(0.5),",
+      ").orbit(3)",
+      ".room(0.2)",
+      "",
+      "",
+    ].join("\n");
+    assert.equal(formatScore(input), expected);
+    assert.equal(formatScore(expected), expected);
+  });
+
+  test("keeps separators outside comments and leaves embedded scores intact", () => {
+    const input = [
+      "stack(",
+      '  s("bd") // kick',
+      '  , s("hh")',
+      ").orbit(3)",
+      "scd`",
+      "a = 1; b = 2;",
+      "`",
+    ].join("\n");
+    assert.equal(formatScore(input), input);
+  });
+
   test("preserves strings, mini-notation dots, decimals, Math.sin, arrow bodies, and comments", () => {
     const input = [
       "// keep .dots() and stack(a, b) untouched in comments",
@@ -103,7 +133,6 @@ describe("mobile default prefs", () => {
       assert.equal(fresh.wordWrap, true);
       assert.equal(fresh.laneControls, true);
       assert.equal(fresh.autoEvaluate, true);
-      assert.equal(fresh.formatMode, "manual");
       assert.equal(fresh.minimap, false);
       assert.equal(fresh.vizBackdrop, false);
       assert.equal(fresh.vizMode, "pianoroll");
