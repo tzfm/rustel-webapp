@@ -37,7 +37,11 @@ import {
   packRgba32,
   VisualEngine,
 } from "../../src/app/visuals.ts";
-import { type ReadyStretchMeta, SampleManager } from "../../src/engine/samples.ts";
+import {
+  type ReadySampleMeta,
+  type ReadyStretchMeta,
+  SampleManager,
+} from "../../src/engine/samples.ts";
 import { BUNDLED_STRETCH_VARIANT, type WidgetInfo } from "../../src/protocol.ts";
 
 function makeWidget(
@@ -1153,6 +1157,91 @@ describe("SampleManager waveform preview", () => {
     } finally {
       (globalThis as unknown as { document: unknown }).document = origDoc;
       (globalThis as unknown as { window: unknown }).window = origWin;
+    }
+  });
+
+  test("SampleManager accepts a long local take over the old per-sample cap", async () => {
+    // 86.8 s of stereo 44.1 kHz PCM: 29.2 MiB (30.6 MB) decoded, over the old 16 MiB cap.
+    const frames = 3_830_000;
+    const channel = new Float32Array(frames).fill(0.1);
+    const ready = new Promise<ReadySampleMeta>((resolve, reject) => {
+      const mgr = new SampleManager({
+        decode: async () =>
+          ({
+            length: frames,
+            numberOfChannels: 2,
+            sampleRate: 44_100,
+            duration: frames / 44_100,
+            getChannelData: () => channel,
+          }) as unknown as AudioBuffer,
+        installToWorklet: () => true,
+        evictFromWorklet() {},
+        clearWorkletSamples() {},
+        notifyWorkersVariantsBatch() {},
+        notifyWorkersReady: resolve,
+        notifyWorkersFontReady() {},
+        notifyWorkersState() {},
+        onStatus() {},
+      });
+      void mgr
+        .installLocalFile("longtake", 0, new ArrayBuffer(64))
+        .catch((error: unknown) => reject(error));
+    });
+    const meta = await ready;
+    assert.equal(meta.sound, "longtake");
+    assert.equal(meta.ch, 2);
+    assert.ok(meta.bytes > 16 * 1024 * 1024, `${meta.bytes} bytes`);
+    assert.ok(meta.bytes < 64 * 1024 * 1024, `${meta.bytes} bytes`);
+  });
+
+  test("SampleManager refuses a downloaded take over 16 MiB and keeps local at 64 MiB", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })) as typeof fetch;
+    try {
+      // 2.3 M stereo 44.1 kHz frames: 17.5 MiB decoded, over the download limit.
+      const frames = 2_300_000;
+      const channel = new Float32Array(frames).fill(0.1);
+      let failure = "";
+      const done = new Promise<void>((resolve) => {
+        const mgr = new SampleManager({
+          decode: async () =>
+            ({
+              length: frames,
+              numberOfChannels: 2,
+              sampleRate: 44_100,
+              duration: frames / 44_100,
+              getChannelData: () => channel,
+            }) as unknown as AudioBuffer,
+          installToWorklet: () => true,
+          evictFromWorklet() {},
+          clearWorkletSamples() {},
+          notifyWorkersVariantsBatch() {},
+          notifyWorkersReady() {},
+          notifyWorkersFontReady() {},
+          notifyWorkersState() {},
+          onStatus(_sound, _variant, state, detail) {
+            if (state === "failed") {
+              failure = detail ?? "";
+              resolve();
+            }
+          },
+        });
+        void mgr
+          .registerSpecs([
+            {
+              source: {
+                _base: "https://example.com/kit/",
+                pad: ["pad.wav"],
+              },
+            },
+          ])
+          .then(() => mgr.requestBatch([["pad", 0]]));
+      });
+      await done;
+      assert.ok(failure.includes("download limit"), failure);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 

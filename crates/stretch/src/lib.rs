@@ -113,6 +113,14 @@ mod tests {
     }
 
     #[test]
+    fn a_long_source_stretches_its_region() {
+        let count = 5 * 1024 * 1024; // 20 MiB mono, over the old 4 M-float cap.
+        assert!(!stretch_input(count).is_null());
+        let output = stretch_sample(44_100, 1, 0.9, 1.0, 2.0, 44_100);
+        assert!(output > 0);
+    }
+
+    #[test]
     fn oversized_body_is_refused() {
         let source =
             DecodedSample::from_parts(48_000, 1, vec![0.0; MAX_SAMPLE_FLOATS / 8]).unwrap();

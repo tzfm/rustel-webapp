@@ -2047,6 +2047,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_local_take_fits_the_bank() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        // 86.9 s of stereo PCM at 44.1 kHz: 7,660,000 floats, 30.6 MB (29.2 MiB).
+        let frames = 3_830_000u32;
+        let ptr = dsp_sample_begin(1, 44_100, 2, frames * 2);
+        assert!(!ptr.is_null(), "the long take is accepted");
+        assert!(dsp_sample_commit(1) >= 0);
+        assert_eq!(dsp_sample_channels(1), 2);
+        assert!(dsp_sample_frames(1) >= frames, "resampled to 48 kHz");
+    }
+
+    #[test]
     fn ascending_samples_commit_cleanly_with_192_voice_pool() {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let layout = unsafe { dsp_init(48_000, 192).as_ref() }.expect("the renderer starts");

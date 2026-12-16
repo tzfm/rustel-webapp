@@ -186,6 +186,14 @@ function scoreChecks(result: Result): Check[] {
       "timeStretch renders a live score through the stretcher worker",
       result.timeStretchLive === true,
     ],
+    [
+      "a 60 s stereo local take loads past the old 16 MiB cap and plays",
+      result.largeLocalSample === true,
+    ],
+    [
+      "the same long take stretches whole without hitting the old cap",
+      result.largeLocalStretch === true,
+    ],
   ];
 }
 

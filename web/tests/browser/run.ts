@@ -217,6 +217,10 @@ export interface Result {
   timeStretchLive?: boolean;
   /** The peak of the same local sample played live without a stretch. */
   timeStretchPlainPeak?: number;
+  /** A 60 s stereo local take loads past the old per-sample cap and plays. */
+  largeLocalSample?: boolean;
+  /** The same take is stretched whole, as an 86 s horn would be. */
+  largeLocalStretch?: boolean;
 }
 
 const PLAY_MS = 2000;
@@ -249,6 +253,35 @@ function sineWav(seconds: number, hz: number, rate: number): ArrayBuffer {
   for (let i = 0; i < frames; i += 1) {
     const value = Math.sin((i * 2 * Math.PI * hz) / rate) * 0.5;
     view.setInt16(44 + i * 2, Math.round(value * 32767), true);
+  }
+  return bytes;
+}
+
+/** A stereo 16-bit WAV tone at `rate`, long enough to pass the old 16 MiB decoded cap. */
+function stereoWav(seconds: number, hz: number, rate: number): ArrayBuffer {
+  const frames = Math.round(seconds * rate);
+  const bytes = new ArrayBuffer(44 + frames * 4);
+  const view = new DataView(bytes);
+  const text = (offset: number, value: string): void => {
+    for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i));
+  };
+  text(0, "RIFF");
+  view.setUint32(4, 36 + frames * 4, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 2, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 4, true);
+  view.setUint16(32, 4, true);
+  view.setUint16(34, 16, true);
+  text(36, "data");
+  view.setUint32(40, frames * 4, true);
+  for (let i = 0; i < frames; i += 1) {
+    const value = Math.round(Math.sin((i * 2 * Math.PI * hz) / rate) * 0.5 * 32767);
+    view.setInt16(44 + i * 4, value, true);
+    view.setInt16(46 + i * 4, value, true);
   }
   return bytes;
 }
@@ -1222,6 +1255,40 @@ async function scores(result: Result): Promise<void> {
     timeStretchLive = false;
   }
 
+  // 60 s of stereo 44.1 kHz is 20.2 MiB (21.2 MB) decoded: over the old 16 MiB cap.
+  let largeLocalSample = false;
+  let largeLocalStretch = false;
+  try {
+    await requestSample({
+      type: "uploadSample",
+      id: --sampleRequestId,
+      sound: "longtake",
+      variant: 0,
+      name: "longtake.wav",
+      bytes: stereoWav(60, 220, 44_100),
+    });
+    await bench.play('s("longtake")');
+    await sleep(600);
+    largeLocalSample = (await peakOver(400)) > 0.02;
+    await bench.stop();
+    await sleep(150);
+    // The whole take stretched, the way the horn hook is rendered. The
+    // vocoder renders a long body before the first hap can use it, so wait
+    // for the peak instead of assuming a fixed render time.
+    await bench.play('setcps(1)\ns("longtake").timeStretch(0.657)');
+    let stretchPeak = 0;
+    for (let i = 0; i < 24 && stretchPeak <= 0.02; i += 1) {
+      await sleep(500);
+      stretchPeak = Math.max(stretchPeak, await peakOver(500));
+    }
+    largeLocalStretch = stretchPeak > 0.02;
+    await bench.stop();
+    await sleep(150);
+  } catch {
+    largeLocalSample = false;
+    largeLocalStretch = false;
+  }
+
   const content = getComputedStyle(root.querySelector(".ed-code") as Element);
   result.editor = {
     initial,
@@ -1280,6 +1347,8 @@ async function scores(result: Result): Promise<void> {
   result.timeStretchShort = timeStretchShort;
   result.timeStretchLive = timeStretchLive;
   result.timeStretchPlainPeak = timeStretchPlainPeak;
+  result.largeLocalSample = largeLocalSample;
+  result.largeLocalStretch = largeLocalStretch;
 }
 
 async function closed(result: Result): Promise<void> {
