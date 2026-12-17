@@ -2824,9 +2824,9 @@ export class StudioTools {
   }
 
   completions(text: string, caret: number, auto = false) {
-    if (!this.intelCatalog) return null;
+    if (!this.intelCatalog) return;
     const result = computeCompletions(text, caret, this.intelCatalog.complete, 14, auto);
-    if (!result) return null;
+    if (!result) return this.library.entries.length ? null : undefined;
     return {
       ...result,
       render: (menu: HTMLElement) => this.completionMenu.render(menu, result.items, this.browser),

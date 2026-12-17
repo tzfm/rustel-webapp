@@ -606,14 +606,9 @@ function buildMenuState(): MenuState {
   };
 }
 
-let pendingManualAc = false;
 const provideCompletions: CompletionProvider = (text, caret, auto) => {
-  if (intelCatalog && toolsInstance) return toolsInstance.completions(text, caret, auto);
-  if (!auto) {
-    pendingManualAc = true;
-    void ensureTools();
-  }
-  return null;
+  if (!toolsInstance) void ensureTools();
+  return toolsInstance?.completions(text, caret, auto);
 };
 
 function applyMiniLocations(
@@ -867,10 +862,7 @@ function ensureTools(): Promise<StudioTools> {
         intelCatalog = cat;
         scheduleLint();
         syncHoverAndDoc(null);
-        if (pendingManualAc) {
-          pendingManualAc = false;
-          activeEditor()?.openAutocomplete();
-        }
+        activeEditor()?.retryAutocomplete();
       });
       scheduleLint();
       syncVisualConfig();

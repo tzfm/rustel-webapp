@@ -49,16 +49,20 @@ export interface EditorCompletionItem {
   detail?: string;
 }
 
+// undefined waits for the catalog. null has no matches.
 export type CompletionProvider = (
   text: string,
   caret: number,
   auto?: boolean,
-) => {
-  replaceFrom: number;
-  replaceTo: number;
-  items: readonly EditorCompletionItem[];
-  render(menu: HTMLElement): void;
-} | null;
+) =>
+  | {
+      replaceFrom: number;
+      replaceTo: number;
+      items: readonly EditorCompletionItem[];
+      render(menu: HTMLElement): void;
+    }
+  | null
+  | undefined;
 
 export interface EditorOptions {
   parent: HTMLElement;
@@ -164,6 +168,7 @@ export interface Editor {
   jumpToLine(line: number, column?: number): void;
   toggleComment(): void;
   openAutocomplete(): void;
+  retryAutocomplete(): void;
   closeAutocomplete?(): void;
   setAutoSuggest(on: boolean): void;
   refreshTheme(): void;
@@ -619,6 +624,7 @@ export function createEditor(options: EditorOptions): Editor {
   let acPrefixStart = 0;
   let acPrefixEnd = 0;
   let acAuto = false;
+  let waitingForCatalog = false;
   let acPicked = false;
   let autoSuggest = true;
   let minimapEnabled = false;
@@ -2199,6 +2205,7 @@ export function createEditor(options: EditorOptions): Editor {
   });
 
   function closeAutocomplete(): void {
+    waitingForCatalog = false;
     acY = 0;
     if (acMatches.length === 0) return;
     acMatches = [];
@@ -2212,10 +2219,13 @@ export function createEditor(options: EditorOptions): Editor {
       caret === input.selectionEnd && completionProvider !== null
         ? completionProvider(docText, caret, auto)
         : null;
-    if (provided === null || provided.items.length === 0) {
+    if (!provided || provided.items.length === 0) {
       closeAutocomplete();
+      waitingForCatalog = provided === undefined;
+      acAuto = auto;
       return;
     }
+    waitingForCatalog = false;
     acPrefixStart = provided.replaceFrom;
     acPrefixEnd = provided.replaceTo;
     acMatches = provided.items;
@@ -3008,6 +3018,9 @@ export function createEditor(options: EditorOptions): Editor {
     },
     toggleComment: toggleLineComment,
     openAutocomplete,
+    retryAutocomplete() {
+      if (waitingForCatalog && (!acAuto || (isFocused() && autoSuggest))) openAutocomplete(acAuto);
+    },
     closeAutocomplete,
     setAutoSuggest(on) {
       autoSuggest = on;
