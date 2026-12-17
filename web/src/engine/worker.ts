@@ -189,6 +189,7 @@ interface EngineExports {
     loopEnd: number,
     hasLoop: number,
     soundfont: number,
+    previewBegin: number,
   ): void;
   engine_register_stretched_sample(
     nameLen: number,
@@ -641,7 +642,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
       if (id > 0) {
         installed.set(key, id);
         installedNow += 1;
-        await handle({ type: "sr", m: { ...s, id, bytes: 0 } });
+        await handle({ type: "sr", m: { ...s, id, bytes: 0, previewBegin: 0 } });
       }
     }
     for (const f of reply.fonts) {
@@ -852,7 +853,18 @@ async function handle(message: ToWorker): Promise<void> {
       break;
     case "sr": {
       const m = message.m;
-      engine.engine_register_sample(writeScratchStr(m.sound), m.variant, m.id, m.ds, 0, 0, 0, 0, 0);
+      engine.engine_register_sample(
+        writeScratchStr(m.sound),
+        m.variant,
+        m.id,
+        m.ds,
+        0,
+        0,
+        0,
+        0,
+        0,
+        m.previewBegin,
+      );
       retryAudition(m.sound);
       break;
     }

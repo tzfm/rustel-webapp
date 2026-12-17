@@ -1364,7 +1364,7 @@ export class StudioBrowser {
       sound: sound.name,
       variant: sound.kind === "synth" ? undefined : variant,
       notes: pitched ? [60] : undefined,
-      durationMs: pitched ? 480 : 650,
+      durationMs: sound.kind === "synth" ? 300 : sound.kind === "gm" ? 420 : 1500,
       gain: this.auditionGain,
       choke: true,
     });
@@ -1379,8 +1379,8 @@ export class StudioBrowser {
     this.host.onAudition({
       sound: this.previewSynth,
       notes,
-      stepMs: scale ? 140 : 22,
-      durationMs: scale ? 240 : 950,
+      stepMs: scale ? 110 : 22,
+      durationMs: scale ? 170 : 500,
       gain: this.auditionGain,
       choke: true,
     });

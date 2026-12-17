@@ -23,6 +23,7 @@ const MAX_TIME_STRETCH_VARIANTS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleMeta {
     pub id: SampleId,
+    pub preview_begin: f32,
     pub duration_secs: f64,
     pub transpose: f64,
     pub loop_secs: Option<(f64, f64)>,
@@ -218,6 +219,19 @@ impl SampleCatalog {
         self.clear_seen(sound, variant);
     }
 
+    // A note-keyed bank can resolve to a different variant than the requested index.
+    pub(crate) fn preview_begin(&self, sound: &str, id: SampleId) -> f32 {
+        self.sounds
+            .get(sound)
+            .and_then(|entry| {
+                entry.variants.values().find_map(|slot| match slot {
+                    SlotState::Ready(meta) if meta.id == id => Some(meta.preview_begin),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
+
     pub fn begin_font(&mut self) {
         self.font_staging.clear();
     }
@@ -334,6 +348,7 @@ impl SampleCatalog {
             key,
             StretchState::Ready(SampleMeta {
                 id,
+                preview_begin: 0.0,
                 duration_secs: duration_secs.max(0.01),
                 transpose: 0.0,
                 loop_secs: None,
@@ -584,6 +599,7 @@ mod tests {
             0,
             SampleMeta {
                 id: SampleId(7),
+                preview_begin: 0.0,
                 duration_secs: 0.4,
                 transpose: 0.0,
                 loop_secs: None,
@@ -625,6 +641,7 @@ mod tests {
             2,
             SampleMeta {
                 id: SampleId(20),
+                preview_begin: 0.0,
                 duration_secs: 2.0,
                 transpose: 0.0,
                 loop_secs: None,
@@ -646,6 +663,7 @@ mod tests {
             3,
             SampleMeta {
                 id: SampleId(33),
+                preview_begin: 0.0,
                 duration_secs: 0.4,
                 transpose: 0.0,
                 loop_secs: None,
@@ -695,6 +713,7 @@ mod tests {
     fn ready_meta(id: u32) -> SampleMeta {
         SampleMeta {
             id: SampleId(id),
+            preview_begin: 0.0,
             duration_secs: 1.0,
             transpose: 0.0,
             loop_secs: None,
@@ -711,6 +730,7 @@ mod tests {
             0,
             SampleMeta {
                 id: SampleId(5),
+                preview_begin: 0.0,
                 duration_secs: 2.0,
                 transpose: 0.0,
                 loop_secs: None,

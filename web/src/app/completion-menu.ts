@@ -121,6 +121,8 @@ export class CompletionMenu {
           tapped = false;
           event.preventDefault();
         };
+        // Do not let a follow-up click hit the row or editor when the keyboard moves.
+        button.ontouchend = (event) => event.preventDefault();
         button.onpointerup = (event) => {
           if (event.pointerType !== "touch" || !event.isPrimary) return;
           const { left, right, top, bottom } = button.getBoundingClientRect();

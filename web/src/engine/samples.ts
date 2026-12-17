@@ -37,6 +37,7 @@ export interface ReadySampleMeta {
   sr: number;
   ch: number;
   bytes: number;
+  previewBegin: number;
 }
 
 export interface FontZoneMeta {
@@ -190,6 +191,17 @@ interface RawFontZone {
   loopEnd?: number;
   file?: string;
   sample?: string;
+}
+
+// Skip leading silence below -60 dBFS. Keep 10 ms before the first audible frame.
+function previewBegin(pcm: Float32Array, channels: number, sampleRate: number): number {
+  for (let i = 0; i < pcm.length; i++) {
+    if (Math.abs(pcm[i]) >= 0.001) {
+      const frame = Math.floor(i / channels);
+      return Math.max(0, frame - Math.ceil(sampleRate / 100)) / (pcm.length / channels);
+    }
+  }
+  return 0;
 }
 
 function extractInterleaved(buffer: AudioBuffer): { pcm: Float32Array; channels: number } {
@@ -441,6 +453,7 @@ export class SampleManager {
       const { pcm, ch, sr, ds } = await decodeOne(raw, limit);
       if (myEpoch !== epoch || !current()) return;
       const bytes = pcm.byteLength;
+      const begin = previewBegin(pcm, ch, sr);
 
       // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
       const n = pcm.length;
@@ -468,7 +481,16 @@ export class SampleManager {
         (ids) => {
           onInstalled?.();
           discardStretches(sound, variant);
-          const meta: ReadySampleMeta = { sound, variant, id: ids[0], ds, sr, ch, bytes };
+          const meta: ReadySampleMeta = {
+            sound,
+            variant,
+            id: ids[0],
+            ds,
+            sr,
+            ch,
+            bytes,
+            previewBegin: begin,
+          };
           readyMeta.set(key, meta);
           cb.notifyWorkersReady(meta);
           cb.onStatus(sound, variant, "ready");

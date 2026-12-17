@@ -12,7 +12,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::ptr;
 use std::sync::Arc;
 
-use rustel_audio::{AudioEvent, ModTarget, OscillatorControls, SampleId};
+use rustel_audio::{AudioEvent, ModTarget, OscillatorControls, SampleHold, SampleId};
 use rustel_core::controls::{ControlSpec, default_control_registry};
 use rustel_core::{OrderedMap, Pattern, Value, pure, silence};
 use rustel_scheduler::{Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock};
@@ -966,6 +966,7 @@ pub extern "C" fn engine_register_sample(
     loop_end: f32,
     has_loop: u32,
     soundfont: u32,
+    preview_begin: f32,
 ) {
     let Some(engine) = engine() else { return };
     let Some(name) = scratch_str(&engine.scratch, name_len) else {
@@ -973,6 +974,11 @@ pub extern "C" fn engine_register_sample(
     };
     let meta = SampleMeta {
         id: SampleId(id),
+        preview_begin: if (0.0..1.0).contains(&preview_begin) {
+            preview_begin
+        } else {
+            0.0
+        },
         duration_secs: f64::from(duration_secs.max(0.01)),
         transpose: if transpose.is_finite() {
             f64::from(transpose)
@@ -1233,8 +1239,8 @@ pub extern "C" fn engine_audition(
     let Ok(notes_str) = std::str::from_utf8(&raw[s_end..n_end]) else {
         return FAILED;
     };
-    let sound_owned = sound.trim().to_owned();
-    if sound_owned.is_empty() {
+    let sound = sound.trim();
+    if sound.is_empty() {
         return 0;
     }
     let mut midi_notes: Vec<f64> = Vec::new();
@@ -1259,15 +1265,23 @@ pub extern "C" fn engine_audition(
     const AUDITION_LEAD_FRAMES: u64 = 128;
     let base_secs =
         (whole_frame(frame).saturating_add(AUDITION_LEAD_FRAMES)) as f64 / f64::from(sr);
-    let step_secs = f64::from(if step_ms.is_finite() {
-        step_ms.clamp(0.0, 2000.0)
-    } else {
-        0.0
-    }) / 1000.0;
-    let dur_secs = f64::from(if duration_ms.is_finite() {
-        duration_ms.clamp(40.0, 6000.0)
+    // Fit the full run, including the final release, in the preview window.
+    const PREVIEW_MS: f32 = 1500.0;
+    const RELEASE_MS: f32 = 20.0;
+    let count = midi_notes.len().max(1);
+    let gate_ms = if duration_ms.is_finite() {
+        duration_ms.clamp(40.0, PREVIEW_MS - RELEASE_MS)
     } else {
         500.0
+    };
+    let dur_secs = f64::from(gate_ms) / 1000.0;
+    let step_secs = f64::from(if count > 1 && step_ms.is_finite() {
+        step_ms.clamp(
+            0.0,
+            (PREVIEW_MS - RELEASE_MS - gate_ms) / (count - 1) as f32,
+        )
+    } else {
+        0.0
     }) / 1000.0;
     let g = f64::from(if gain.is_finite() {
         gain.clamp(0.0, 2.0)
@@ -1276,13 +1290,12 @@ pub extern "C" fn engine_audition(
     });
 
     let had_requests_before = engine.catalog.has_pending_requests();
-    let count = midi_notes.len().max(1);
     let mut queued = 0i32;
     let mut any_muted_sample = false;
 
     for idx in 0..count {
         let mut map = OrderedMap::new();
-        map.insert("s".to_owned(), Value::Str(sound_owned.as_str().into()));
+        map.insert("s".to_owned(), Value::Str(sound.into()));
         if variant != u32::MAX {
             map.insert("n".to_owned(), Value::F64(f64::from(variant)));
         }
@@ -1318,13 +1331,19 @@ pub extern "C" fn engine_audition(
             onset_lead: onset.onset_lead,
             freq_hz: onset.freq_hz,
             gain: onset.gain,
-            duration_secs: onset.duration_secs,
+            duration_secs: gate_ms / 1000.0,
             controls: onset.controls,
             sample: onset.sample,
             wavetable: onset.wavetable,
             synth: onset.synth,
             cut: onset.cut,
         };
+        if let Some(sample) = &mut record.sample {
+            sample.begin = engine.catalog.preview_begin(sound, sample.sample);
+            // Slice gates follow the entire file. Only the preview uses the note gate.
+            sample.hold = SampleHold::Hap;
+        }
+        record.controls.envelope.release_secs = RELEASE_MS / 1000.0;
         record.controls.piano = true;
         record.controls.preview_epoch = epoch;
         record.controls.live_controls[0] = AUDITION_GAIN_BINDING;

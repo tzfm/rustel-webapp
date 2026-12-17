@@ -530,7 +530,7 @@ fn long_overlapping_samples_never_starve_budget() {
     let ptr = engine_scratch(name.len() as u32);
     // SAFETY: scratch holds `name.len()` bytes.
     unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len()) };
-    engine_register_sample(name.len() as u32, 0, 1, 10.0, 0.0, 0.0, 0.0, 0, 0);
+    engine_register_sample(name.len() as u32, 0, 1, 10.0, 0.0, 0.0, 0.0, 0, 0, 0.0);
     engine_set_cps(2.0, 0.0);
     assert!(glue.set("piano*128", 1, 0, 0) >= 0);
     let play = 4_800;

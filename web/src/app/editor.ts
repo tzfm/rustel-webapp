@@ -2191,7 +2191,8 @@ export function createEditor(options: EditorOptions): Editor {
     acY = 0;
   });
   on(acEl, "click", (e) => {
-    acY = 0;
+    // A preview click runs inside pointerup. Keep the blur guard until touch ends.
+    if (!(e.target instanceof HTMLButtonElement)) acY = 0;
     pickAc(e);
   });
 
