@@ -2016,6 +2016,8 @@ menuBarEl.addEventListener("click", (e) => {
 
 // ── UI Wire-Up & Global Shortcuts ────────────────────────────────────────────
 
+// Keep the keyboard open so the error stays under the tap until click.
+errorBtn.addEventListener("mousedown", (event) => event.preventDefault());
 for (const [node, fn] of [
   [playBtn, () => sendScore(false)],
   [rewindBtn, () => sendScore(true)],

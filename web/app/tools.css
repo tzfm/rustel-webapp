@@ -3951,6 +3951,27 @@ button.metric-chip {
 }
 
 @media (max-width: 760px), (pointer: coarse) {
+  /* Keep the error above the action bar without bringing back the meters. */
+  html.is-kbd .mobile-bar {
+    order: 1;
+  }
+  html.is-kbd .studio-footer:not([hidden]):has(.err-btn:not([hidden])) {
+    display: flex;
+    padding-block: 0;
+  }
+  html.is-kbd .studio-footer :is(.f1-right, .footer-row2, .mini-scope, .master-dock),
+  html.is-kbd .f1-left > :not(.err-btn) {
+    display: none;
+  }
+  html.is-kbd .err-btn:not([hidden]) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: 32px;
+    line-height: 16px;
+  }
   html.is-kbd .doc-detail {
     display: block;
     overflow-y: auto;
