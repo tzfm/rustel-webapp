@@ -4577,15 +4577,6 @@ export class StudioTools {
       this.drawAllMixerStrips();
     };
 
-    const top = document.createElement("div");
-    top.className = "panel-row mixer-hint";
-
-    const hint = document.createElement("span");
-    hint.className = "panel-muted";
-    hint.textContent =
-      "master & limiter faders (dbl-click to reset) · orbit meters (set orbit levels with .gain())";
-    top.append(hint);
-
     const desk = document.createElement("div");
     desk.className = "mixer-desk";
     this.mixerDeskEl = desk;
@@ -4849,10 +4840,12 @@ export class StudioTools {
 
       const chars: readonly LimiterCharacter[] = ["clean", "punch", "warm", "hard"];
       const ms = document.createElement("div");
-      ms.className = "mixer-ms is-lim-ctrls";
+      ms.className = "mixer-ms";
+      const character = document.createElement("label");
+      character.className = "ms-btn mixer-character";
       const cSel = document.createElement("select");
       cSel.className = "mixer-sel";
-      cSel.title = "Limiter character (clean / punch / warm / hard)";
+      cSel.title = "Limiter character";
       cSel.setAttribute("aria-label", "Limiter character");
       for (const ch of chars) {
         const opt = document.createElement("option");
@@ -4861,9 +4854,12 @@ export class StudioTools {
         cSel.append(opt);
       }
       cSel.value = prefs.limiterChar;
+      character.dataset.value = cSel.value;
       cSel.addEventListener("change", () => {
+        character.dataset.value = cSel.value;
         this.host.onUpdatePrefs({ limiterChar: cSel.value as LimiterCharacter });
       });
+      character.append(cSel);
       const bBtn = document.createElement("button");
       bBtn.type = "button";
       bBtn.className = limActive ? "ms-btn is-on" : "ms-btn";
@@ -4880,7 +4876,7 @@ export class StudioTools {
         bBtn.setAttribute("aria-pressed", String(nextOn));
         this.drawAllMixerStrips();
       });
-      ms.append(cSel, bBtn);
+      ms.append(character, bBtn);
       col.append(lbl, cv, dbEl, ms);
       this.mixerStrips.push({
         el: col,
@@ -4901,7 +4897,7 @@ export class StudioTools {
       desk.append(col);
     }
 
-    body.append(top, desk);
+    body.append(desk);
     this.mixerPalette = null;
     for (const s of this.mixerStrips) {
       s.w = s.canvas.clientWidth || 36;
