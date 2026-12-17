@@ -2332,6 +2332,7 @@ export function createEditor(options: EditorOptions): Editor {
         if (i >= 0 && docText[s] === PAIR_ENDS[i]) {
           e.preventDefault();
           replaceRange(s - 1, s + 1, "");
+          if (autoSuggest) openAutocomplete(true);
         }
       }
       return;
@@ -2395,7 +2396,9 @@ export function createEditor(options: EditorOptions): Editor {
     if (acMatches.length > 0) openAutocomplete(acAuto);
     else if (
       autoSuggest &&
-      (next.length > prev.length || (event instanceof InputEvent && event.data))
+      (next.length > prev.length ||
+        (event instanceof InputEvent &&
+          (event.data || (event.inputType === "deleteContentBackward" && !event.isComposing))))
     ) {
       openAutocomplete(true);
     }

@@ -967,6 +967,17 @@ async function scores(result: Result): Promise<void> {
   await sleep(40);
 
   const stack = 'stack(\n  s("bd"),\n  s("hh")\n)';
+  inputP4.value = `${stack}.ox`;
+  inputP4.dispatchEvent(new Event("input", { bubbles: true }));
+  press(root, "Escape", null);
+  inputP4.value = `${stack}.o`;
+  inputP4.dispatchEvent(
+    new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }),
+  );
+  press(root, "ArrowDown", null);
+  press(root, "Tab", null);
+  const orbitAfterBackspace = inputP4.value === `${stack}.orbit()`;
+
   const completeMethod = (prefix: string, expected: string, second = false): boolean => {
     inputP4.value = `${stack}.${prefix}`;
     inputP4.dispatchEvent(
@@ -981,6 +992,7 @@ async function scores(result: Result): Promise<void> {
   };
   const p4ContextAutocomplete =
     scaleSuggested &&
+    orbitAfterBackspace &&
     completeMethod("o", "o") &&
     completeMethod("o", "orbit", true) &&
     completeMethod("or", "orbit") &&
