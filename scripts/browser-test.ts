@@ -24,7 +24,7 @@
 // as its own process group, and the group ends the run. The script touches no
 // other process.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
@@ -76,6 +76,13 @@ function writeProfile(profile: string): void {
 
 async function endGroup(child: ChildProcess, pid: number): Promise<void> {
   const alive = () => child.exitCode === null && child.signalCode === null;
+  if (process.platform === "win32") {
+    if (alive()) {
+      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+      await once(child, "exit", { signal: AbortSignal.timeout(EXIT_MS) }).catch(() => undefined);
+    }
+    return;
+  }
   const signal = (name: NodeJS.Signals) => {
     try {
       process.kill(-pid, name);
@@ -620,7 +627,11 @@ async function runSession(
     if (child?.pid !== undefined) {
       await endGroup(child, child.pid);
     }
-    rmSync(profile, { recursive: true, force: true });
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      // Windows may briefly hold a profile lock as GPU/utility subprocesses exit.
+    }
   }
   return { ...result, canary: canaries.length, icon: icons };
 }

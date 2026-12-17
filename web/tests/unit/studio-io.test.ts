@@ -412,8 +412,10 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       };
       replayer.open(timed, false);
       replayer.seek(2500);
-      assert.deepEqual(appliedEvals, ['s("bd sd")']);
+      assert.deepEqual(appliedEvals, []);
       assert.deepEqual(appliedLanes, ["clear:", "mute:0"]);
+      replayer.play();
+      assert.deepEqual(appliedEvals, ['s("bd sd")']);
       replayer.seek(3600);
       assert.ok(stopped >= 1);
       replayer.close();

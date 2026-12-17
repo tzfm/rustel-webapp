@@ -2,7 +2,13 @@
 // Renders the highlighted editor immediately and boots the cross-origin engine
 // iframe, Worker, and AudioContext lazily on first Eval.
 
-import type { FromFrame, Refusal, ToFrame, WidgetInfo } from "../protocol.ts";
+import {
+  type FromFrame,
+  type Refusal,
+  recoveryText,
+  type ToFrame,
+  type WidgetInfo,
+} from "../protocol.ts";
 import { createEditor, type Editor } from "./editor.ts";
 import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
@@ -120,6 +126,16 @@ function syncEngineFramePlacement(): void {
   engineFrame.className = "engine-parked";
 }
 
+function resetEngineFrame(): void {
+  if (engineFrame !== null) {
+    engineFrame.remove();
+    engineFrame = null;
+  }
+  engineLoaded = null;
+  engineFrameReady = false;
+  markEngineReady = null;
+}
+
 function ensureEngineFrame(): Promise<void> {
   if (engineLoaded !== null) return engineLoaded;
   const frame = document.createElement("iframe");
@@ -130,9 +146,12 @@ function ensureEngineFrame(): Promise<void> {
   frame.className = "engine-parked";
   engineFrame = frame;
   engineLoaded = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Engine frame timed out.")), ANSWER_MS);
+    const timer = setTimeout(() => {
+      if (engineFrame === frame) resetEngineFrame();
+      reject(new Error("Engine frame timed out."));
+    }, ANSWER_MS);
     const done = () => {
-      if (engineFrameReady) return;
+      if (engineFrameReady || engineFrame !== frame) return;
       clearTimeout(timer);
       engineFrameReady = true;
       syncEngineFramePlacement();
@@ -174,9 +193,11 @@ function askEngine(build: (id: number) => ToFrame): Promise<FromFrame> {
 function sendEngine(build: (id: number) => ToFrame): void {
   if (engineBroken !== null || engineLoaded === null) return;
   const id = nextReqId++;
-  void engineLoaded.then(() => {
-    engineFrame?.contentWindow?.postMessage(build(id), ENGINE_ORIGIN);
-  });
+  void engineLoaded
+    .then(() => {
+      engineFrame?.contentWindow?.postMessage(build(id), ENGINE_ORIGIN);
+    })
+    .catch(() => {});
 }
 
 // ── Highlights & Lazy Inline Sliders / Visualizers ───────────────────────────
@@ -400,7 +421,14 @@ function formatError(err: Refusal): string {
 
 async function runEval(isAuto = false): Promise<void> {
   if (editor === null) return;
-  if (!isAuto) primeAudioSession();
+  if (!isAuto) {
+    primeAudioSession();
+    if (engineBroken !== null) {
+      engineBroken = null;
+      lastGoodCode = "";
+      resetEngineFrame();
+    }
+  }
   clearAutoEval();
   const code = editor.text();
   if (isAuto && code === lastGoodCode) return;
@@ -470,9 +498,9 @@ async function stopPlayback(): Promise<void> {
   evalSeq += 1;
   clearTimeout(unlockBannerTimer);
   showUnlockBanner = false;
-  syncEngineFramePlacement();
   const wasPlaying = playing;
   playing = false;
+  syncEngineFramePlacement();
   lastGoodCode = "";
   highlights.clear();
   inlineViz?.clear();
@@ -504,8 +532,27 @@ addEventListener("message", (event: MessageEvent) => {
         break;
       case "audioGesture":
         audioState = data.state;
+        if (playing && data.state !== "running" && data.tapped !== true) {
+          showUnlockBanner = true;
+        }
         syncEngineFramePlacement();
-        if (data.tapped === true && !playing) void runEval(false);
+        if (data.tapped === true) {
+          if (!playing || engineBroken !== null || data.reset === true) {
+            if (data.reset === true) {
+              playing = false;
+              lastGoodCode = "";
+            }
+            void runEval(false);
+          }
+        } else if (data.reset === true && playing) {
+          playing = false;
+          lastGoodCode = "";
+          if (data.state === "running") void runEval(false);
+          else {
+            syncEngineFramePlacement();
+            setStatus("ready", "ready");
+          }
+        }
         break;
       case "generation":
         highlights.adoptGeneration(data.generation, data.frame);
@@ -533,15 +580,42 @@ addEventListener("message", (event: MessageEvent) => {
       case "fatal":
         engineBroken = data.error;
         playing = false;
+        lastGoodCode = "";
+        clearAutoEval();
+        clearTimeout(unlockBannerTimer);
+        showUnlockBanner = false;
+        syncEngineFramePlacement();
+        highlights.clear();
+        inlineViz?.clear();
+        editor?.setHighlights([]);
         setStatus("error", playerFacingError(data.error), data.error);
         postToParent({ type: "rustel-embed:error", message: playerFacingError(data.error) });
         for (const fn of waiting.values()) fn(data);
         waiting.clear();
         break;
+      case "recovered": {
+        if (!data.kept) {
+          playing = false;
+          lastGoodCode = "";
+          clearAutoEval();
+          clearTimeout(unlockBannerTimer);
+          showUnlockBanner = false;
+          syncEngineFramePlacement();
+          highlights.clear();
+          inlineViz?.clear();
+          editor?.setHighlights([]);
+          syncVisualSubscriptions();
+          postToParent({ type: "rustel-embed:stopped" });
+        }
+        const msg = recoveryText(data.reason, data.kept);
+        setStatus("error", msg, msg);
+        postToParent({ type: "rustel-embed:error", message: msg });
+        break;
+      }
+      case "catalogChanged":
       case "sampleStatus":
       case "sampleWaveform":
       case "scalesStatus":
-      case "recovered":
       case "recChunk":
         break;
       default:
@@ -584,6 +658,11 @@ addEventListener("message", (event: MessageEvent) => {
         autoEvalBox.checked = autoEvalEnabled;
         if (!autoEvalEnabled) clearAutoEval();
       }
+      break;
+    case "rustel-embed:set-theme":
+      if (msg.theme === "light") document.documentElement.dataset.theme = "light";
+      else delete document.documentElement.dataset.theme;
+      editor?.refreshTheme();
       break;
   }
 });
@@ -649,6 +728,7 @@ async function boot(): Promise<void> {
       }
       if (inlineViz?.onEdit(from, to, insertLen, nextText)) {
         widgetsChanged = true;
+        syncVisualSubscriptions();
       }
       if (widgetsChanged) syncEditorWidgets();
     },

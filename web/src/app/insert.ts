@@ -132,7 +132,12 @@ export function computeSmartInsertion(
       // Scales containing apostrophes (e.g. Messiaen's modes) require a JS single-quoted string
       // because double-quoted mini-notation rejects apostrophes.
       if (needsSingleQuote) {
-        return { from: ctx.openQuote, to: ctx.closeQuote + 1, text: quoted };
+        const hasClose = doc[ctx.closeQuote] === doc[ctx.openQuote];
+        return {
+          from: ctx.openQuote,
+          to: hasClose ? ctx.closeQuote + 1 : ctx.closeQuote,
+          text: quoted,
+        };
       }
       return { from: ctx.openQuote + 1, to: ctx.closeQuote, text: spec };
     }
@@ -159,7 +164,7 @@ export function computeSmartInsertion(
       return insertTokenInString(doc, offset, sym);
     }
     if (isAfterChain(doc, offset)) {
-      return { from: offset, to: offset, text: ` ${sym}` };
+      return { from: offset, to: offset, text: `\nchord("<${sym}>").voicing().s("piano")` };
     }
     return {
       from: offset,

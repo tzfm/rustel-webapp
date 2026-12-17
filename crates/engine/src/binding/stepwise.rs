@@ -23,7 +23,28 @@ use rustel_fraction::Fraction;
 ///
 /// Source: `native_tour`.
 fn tour_of(receiver: &Arg, many: &[Arg]) -> Result<Pattern, String> {
-    let mut expanded: Vec<Arg> = Vec::new();
+    let limit = u128::from(rustel_core::MAX_STEPWISE_ENTRIES);
+    let count = many.len() as u128;
+    let Some(mut entries) = count
+        .checked_add(1)
+        .and_then(|next| count.checked_mul(next))
+    else {
+        return Ok(refusal("tour"));
+    };
+    for value in std::iter::once(receiver).chain(many) {
+        let width = match value {
+            Arg::List(items) => items.len() as u128,
+            _ => 1,
+        };
+        let Some(next) = entries.checked_add(width) else {
+            return Ok(refusal("tour"));
+        };
+        entries = next;
+        if entries > limit {
+            return Ok(refusal("tour"));
+        }
+    }
+    let mut expanded: Vec<Arg> = Vec::with_capacity(entries as usize);
     for split in (1..=many.len()).rev() {
         expanded.extend(many[..split].iter().cloned());
         expanded.push(receiver.clone());
@@ -181,8 +202,14 @@ fn stepalt(call: &Call) -> Result<Pattern, String> {
             None => return Ok(refusal("stepalt")),
         }
     }
-    let cycles =
-        usize::try_from(cycles.numer().unsigned_abs()).map_err(|_| "stepalt is too large")?;
+    let cycle_count = cycles.numer().unsigned_abs();
+    let Some(entries) = cycle_count.checked_mul(groups.len() as u128) else {
+        return Ok(refusal("stepalt"));
+    };
+    if entries > u128::from(rustel_core::MAX_STEPWISE_ENTRIES) {
+        return Ok(refusal("stepalt"));
+    }
+    let cycles = cycle_count as usize;
     let mut total = Fraction::ZERO;
     let mut items: Vec<Pattern> = Vec::new();
     for cycle in 0..cycles {
@@ -253,3 +280,38 @@ pub const TABLE: &[Native] = &[
     native!("s_tour", METHOD, 0, Late, tour_method),
     native!("s_zip", GLOBAL, 0, Late, zip),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustel_core::{DEFAULT_HAP_BUDGET, State, TimeSpan, Value, pure};
+
+    fn assert_refused(pattern: Pattern) {
+        let state = State::new(TimeSpan::new(Fraction::ZERO, Fraction::ONE));
+        assert!(
+            pattern
+                .query_arc_outcome_with_budget(&state, DEFAULT_HAP_BUDGET)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stepalt_and_tour_refuse_expansions_past_limit() {
+        let unit = Arg::Pattern(pure(Value::F64(1.0)).with_steps(Some(Fraction::ONE)));
+        let primes = [2, 3, 5, 7, 11, 13, 17, 19];
+        let args: Vec<Arg> = primes
+            .iter()
+            .map(|&len| Arg::List(vec![unit.clone(); len]))
+            .collect();
+        let pat = stepalt(&Call {
+            this: None,
+            args: &args,
+        })
+        .expect("stepalt returns refusal pattern");
+        assert_refused(pat);
+
+        let many = vec![unit.clone(); 150];
+        let pat = tour_of(&unit, &many).expect("tour returns refusal pattern");
+        assert_refused(pat);
+    }
+}

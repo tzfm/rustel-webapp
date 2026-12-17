@@ -3,7 +3,6 @@
 // error metadata and Chrome V8 stack frames for source error locations.
 
 import type { Position, WidgetInfo } from "../protocol.ts";
-import type { PatternObject } from "./score/binding.ts";
 import type { SampleSpec } from "./score/names.ts";
 import { type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
 import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
@@ -23,6 +22,7 @@ export type Outcome =
       miniLocations: [number, number][];
       cps?: number;
       sampleSpecs: SampleSpec[];
+      bankAliases?: unknown[];
       transpiled: Transpiled;
     }
   | { ok: false; error: string; position?: Position };
@@ -176,27 +176,30 @@ export function createEvaluator(
       );
     }
 
-    let pattern: PatternObject;
     try {
-      pattern = await host.evaluate(transpiled.body, transpiled.awaits, transpiled.registrations);
+      const pattern = await host.evaluate(
+        transpiled.body,
+        transpiled.awaits,
+        transpiled.registrations,
+      );
+      const { cps, sampleSpecs, bankAliases } = host.names.effects;
+      if (cps !== undefined) player.setCps(cps, frame());
+      const failure = player.setScore(host.binding.handleOf(pattern), frame());
+      host.binding.endScore(failure === null);
+      if (failure !== null) return refused(failure);
+      return {
+        ok: true,
+        widgets: transpiled.widgets ?? [],
+        miniLocations: transpiled.mini_locations ?? [],
+        cps,
+        sampleSpecs: [...sampleSpecs],
+        bankAliases: bankAliases.length > 0 ? [...bankAliases] : undefined,
+        transpiled,
+      };
     } catch (error) {
       if (host.binding.poisoned()) throw error;
       host.binding.endScore(false);
       return refused(messageOf(error), pre ? undefined : errorPlace(error, transpiled, getTp()));
     }
-
-    const { cps, sampleSpecs } = host.names.effects;
-    if (cps !== undefined) player.setCps(cps, frame());
-    const failure = player.setScore(pattern.handle, frame());
-    host.binding.endScore(failure === null);
-    if (failure !== null) return refused(failure);
-    return {
-      ok: true,
-      widgets: transpiled.widgets ?? [],
-      miniLocations: transpiled.mini_locations ?? [],
-      cps,
-      sampleSpecs: [...sampleSpecs],
-      transpiled,
-    };
   };
 }

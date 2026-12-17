@@ -610,6 +610,7 @@ function rankMusic<T>(
   maxItems: number,
   itemFor: (entry: T) => CompletionItem,
   chord = false,
+  skip?: (entry: T) => boolean,
 ): TopEntry[] {
   const { lowered, masks } = getLowered(entries, nameOf);
   const low = query.toLowerCase();
@@ -620,6 +621,7 @@ function rankMusic<T>(
     for (let i = 0; i < entries.length; i += 1) {
       if (!checkSpelling && (masks[i] & mask) !== mask) continue;
       const entry = entries[i];
+      if (skip?.(entry)) continue;
       const name = nameOf(entry);
       const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
       let score = fuzzyScoreWithLower(low, first, lowered[i], name, cutoff);
@@ -651,18 +653,26 @@ export function computeCompletions(
 ): CompletionResult | null {
   const nextCc = caret < text.length ? text.charCodeAt(caret) : 0;
   const emptyCall = text[caret - 1] === "(" && text[caret] === ")";
+  let autoCode = true;
   if (auto && !emptyCall) {
     // Never auto-popup while editing in front of / inside an existing identifier (e.g. `.|fscope` -> `._|fscope`).
     if (nextCc !== 0 && isWordCode(nextCc)) return null;
     const before = text.slice(Math.max(0, caret - 48), caret);
-    if (
-      !/(?:^|[^0-9.])\._?[A-Za-z$][\w$]*$/.test(before) &&
-      !/(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`](?:[^"'`]*[A-Za-z0-9_#+: -])?$/.test(
+    autoCode =
+      /(?:^|[^0-9.])\._?[A-Za-z$][\w$]*$/.test(before) ||
+      /(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`](?:[^"'`]*[A-Za-z0-9_#+: -])?$/.test(
         before,
-      ) &&
-      !/(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]{2,}$/.test(before)
-    ) {
-      return null;
+      ) ||
+      /(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]{2,}$/.test(before);
+    if (!autoCode) {
+      const lineStart = text.lastIndexOf("\n", caret - 1) + 1;
+      const mayBeLongStr =
+        caret > 48 &&
+        /["'`A-Za-z0-9_#+: -]/.test(text[caret - 1] ?? "") &&
+        (text.lastIndexOf('"', caret - 1) >= lineStart ||
+          text.lastIndexOf("'", caret - 1) >= lineStart ||
+          text.lastIndexOf("`", caret - 1) >= 0);
+      if (!mayBeLongStr) return null;
     }
   }
   let lexCtx = detectCaretContext(text, caret);
@@ -683,7 +693,11 @@ export function computeCompletions(
     const raw = strCtx.strText;
     const finish = (from: number, top: TopEntry[]) => {
       if (needsQuotes) {
-        for (const { item } of top) item.insert = JSON.stringify(item.insert);
+        for (const { item } of top) {
+          item.insert = item.insert.includes("'")
+            ? `'${item.insert.replaceAll("'", "\\'")}'`
+            : JSON.stringify(item.insert);
+        }
       }
       return finishTopK(from, caret, top);
     };
@@ -731,6 +745,8 @@ export function computeCompletions(
             preview: { kind: "scale", root: tonicPrefix.slice(0, -1), semis: sc.semis },
           };
         },
+        false,
+        !needsQuotes && openQuote !== "'" ? (sc) => sc.name.includes("'") : undefined,
       );
       return finish(replaceFrom, top);
     }
@@ -826,6 +842,8 @@ export function computeCompletions(
     }
     return finishTopK(replaceFrom, caret, top);
   }
+
+  if (!autoCode) return null;
 
   // Code context: identifier / method name before caret
   let start = caret;

@@ -18,6 +18,8 @@ export interface Effects {
   samples: number;
   /** Recorded sample pack / map specs for the frame loader. */
   sampleSpecs: SampleSpec[];
+  /** Recorded `aliasBank(...)` arguments (URL string or alias map object). */
+  bankAliases: unknown[];
 }
 
 export interface ScoreNames {
@@ -43,7 +45,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const { scope, proto } = surface;
   const silence = scope.silence as PatternObject;
   const stack = scope.stack as (...patterns: unknown[]) => PatternObject;
-  const effects: Effects = { cps: undefined, samples: 0, sampleSpecs: [] };
+  const effects: Effects = { cps: undefined, samples: 0, sampleSpecs: [], bankAliases: [] };
   let lanes: Record<string, PatternObject> = Object.create(null);
   let anonymous = 0;
   const allTransforms: unknown[] = [];
@@ -65,8 +67,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     effects.cps = undefined;
     effects.samples = 0;
     effects.sampleSpecs = [];
+    effects.bankAliases = [];
   }
 
+  const FAILED = 0xffffffff;
   define(proto, "p", function (this: PatternObject, ...args: unknown[]) {
     let id = args[0];
     if (typeof id === "string") {
@@ -75,10 +79,21 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     }
     const ln = args[1];
     const ex = binding?.exports as unknown as HostExports | undefined;
-    lanes[id as string] =
-      binding && typeof ln === "number" && ln >= 0 && Number.isInteger(ln) && ex?.bind_with_lane
-        ? new binding.Pattern(ex.bind_with_lane(this.handle, ln))
-        : this;
+    if (
+      binding &&
+      typeof ln === "number" &&
+      ln >= 0 &&
+      Number.isInteger(ln) &&
+      ex?.bind_with_lane
+    ) {
+      if (!(this instanceof binding.Pattern)) throw new TypeError("expected a live pattern");
+      if (binding.tape.isWriting()) throw new RangeError("re-entrant");
+      const tagged = ex.bind_with_lane(binding.handleOf(this), ln) >>> 0;
+      if (tagged === FAILED) throw new TypeError(binding.lastError());
+      lanes[id as string] = new binding.Pattern(tagged);
+    } else {
+      lanes[id as string] = this;
+    }
     return this;
   });
 
@@ -141,6 +156,18 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     return Promise.resolve();
   };
 
+  scope.aliasBank = (source?: unknown, alias?: unknown) => {
+    if (typeof source === "string") {
+      if (typeof alias === "string") effects.bankAliases.push({ [source]: alias });
+      else effects.bankAliases.push(source);
+    } else if (source && typeof source === "object" && !Array.isArray(source)) {
+      try {
+        effects.bankAliases.push(JSON.parse(JSON.stringify(source)));
+      } catch {}
+    }
+    return Promise.resolve();
+  };
+
   // `midin`: resolves to a CC accessor function returning a native Rust pattern.
   scope.midin = (_selector?: unknown) => {
     const exports = binding?.exports as unknown as HostExports | undefined;
@@ -148,7 +175,9 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       const c = Math.trunc(Number(cc) || 0);
       const ch = Math.trunc(Number(chan) || 0);
       if (binding !== undefined && typeof exports?.bind_midi_cc === "function") {
-        const handle = exports.bind_midi_cc(c, ch);
+        if (binding.tape.isWriting()) throw new RangeError("re-entrant");
+        const handle = exports.bind_midi_cc(c, ch) >>> 0;
+        if (handle === FAILED) throw new TypeError(binding.lastError());
         return new binding.Pattern(handle);
       }
       return silence;

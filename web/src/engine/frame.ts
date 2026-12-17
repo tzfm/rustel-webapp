@@ -2,7 +2,13 @@
 // active/standby Workers, SampleManager, lazy Tune.js scale loader, and
 // sandboxed offline WAV export.
 
-import type { FromFrame, RawLintDiag, Telemetry, ToFrame } from "../protocol.ts";
+import type {
+  FromFrame,
+  RawLintDiag,
+  SampleSourceConfig,
+  Telemetry,
+  ToFrame,
+} from "../protocol.ts";
 import {
   AUDITION_GAIN_HI,
   AUDITION_GAIN_LO,
@@ -70,8 +76,13 @@ import {
   wordsValue,
 } from "./bridge.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
-import { createSampleCatalog, decoder } from "./sample-catalog.ts";
-import type { SampleManager, SampleManagerCallbacks, StretchPcm } from "./samples.ts";
+import type {
+  LocalSampleRaw,
+  SampleCatalog,
+  SampleManager,
+  SampleManagerCallbacks,
+  StretchPcm,
+} from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
 import type { StretchReply, ToStretch } from "./stretch-worker.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
@@ -96,6 +107,7 @@ let halted = false;
 let scoreOp = 0;
 let offlineSeq = 0;
 let stretchWorker: Worker | undefined;
+let stretchWorkerSeq = 0;
 let stretchSeq = 0;
 let pendingStretch: { id: number; finish: (pcm: StretchPcm | null) => void } | undefined;
 
@@ -107,7 +119,9 @@ function closeStretchWorker(): void {
 
 function openStretchWorker(module: WebAssembly.Module): Worker {
   if (stretchWorker !== undefined) return stretchWorker;
-  const worker = new Worker(engineUrl(`stretch-worker.js?${BOOT_NONCE}`), { type: "module" });
+  const worker = new Worker(engineUrl(`stretch-worker.js?${BOOT_NONCE}&st=${++stretchWorkerSeq}`), {
+    type: "module",
+  });
   worker.onmessage = ({ data }: MessageEvent<StretchReply>) => {
     if (pendingStretch?.id === data.id) pendingStretch.finish(data.body);
   };
@@ -123,15 +137,40 @@ const sReplays = new Map<string, Extract<ToWorker, { type: "sl" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
 let wakePump: (() => void) | undefined;
-const offlineCatalog = createSampleCatalog();
+const decoder = new TextDecoder();
+let samplesMod: Promise<typeof import("./samples.ts")> | undefined;
+let sharedCatalog: SampleCatalog | undefined;
+let activeNotify: (entries: [string, number][]) => void = noop;
+let pendingSources: SampleSourceConfig[] | undefined;
+let pendingLocalRaw: LocalSampleRaw[] = [];
 let catalogMgr: SampleManager | undefined;
+let sScalesInstalled = false;
+let silentSink = false;
+let lastMasterBits = floatBits(1);
 let hiddenAt = 0;
 let staleAudio = false;
 let ctxBornAt = 0;
+let ctxGestured = false;
+let ctxEverRan = false;
 let pendingReset = false;
 let workletSeq = 0;
 let lastQuanta = 0;
 let resumeWatch: ReturnType<typeof setTimeout> | undefined;
+
+const loadSamplesMod = () => (samplesMod ??= import("./samples.ts"));
+
+async function getCatalog(): Promise<SampleCatalog> {
+  if (sharedCatalog) return sharedCatalog;
+  const { createSampleCatalog } = await loadSamplesMod();
+  if (!sharedCatalog) {
+    sharedCatalog = createSampleCatalog(
+      (entries) => activeNotify(entries),
+      () => send({ type: "catalogChanged" }),
+    );
+    if (pendingSources) void sharedCatalog.setGlobalSources(pendingSources);
+  }
+  return sharedCatalog;
+}
 
 const WASMS = ["engine.wasm", "dsp.wasm", "transpiler.wasm"] as const;
 const modCache: Record<string, Promise<WebAssembly.Module> | undefined> = {};
@@ -205,17 +244,26 @@ function scoreNeedsNamedScales(text: string): boolean {
 // Only a sample request needs the bank and its decoders.
 function liveSampleBank(callbacks: SampleManagerCallbacks) {
   let current: SampleManager | undefined;
-  const catalog = createSampleCatalog(callbacks.notifyWorkersVariantsBatch);
+  let loading: Promise<SampleManager> | undefined;
   return {
-    catalog,
     get current() {
       return current;
     },
     async load() {
       if (current) return current;
-      const { SampleManager } = await import("./samples.ts");
-      current ??= new SampleManager(callbacks, catalog);
-      return current;
+      if (!loading) {
+        loading = (async () => {
+          const [{ SampleManager }, catalog] = await Promise.all([loadSamplesMod(), getCatalog()]);
+          if (!current) {
+            current = new SampleManager(callbacks, catalog);
+            if (pendingLocalRaw.length > 0) {
+              current.restoreLocalRaw(pendingLocalRaw);
+            }
+          }
+          return current;
+        })();
+      }
+      return loading;
     },
   };
 }
@@ -250,8 +298,8 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
         postW({ type: "sb", id, sr: sampleRate, ch: channels, n: pcm.length });
         const direct =
           pcm.length <= chunkSize && !pcm.byteOffset && pcm.byteLength === pcm.buffer.byteLength;
-        for (let o = 0; o < pcm.length; o += chunkSize) {
-          if (o > 0) await new Promise((r) => setTimeout(r, 4));
+        for (let o = 0, step = 0; o < pcm.length; o += chunkSize, step += 1) {
+          if (step > 0 && (step & 15) === 0) await new Promise((r) => setTimeout(r, 0));
           if (context !== startedCtx || generation !== bankGeneration) return false;
           const chunk = direct ? pcm : pcm.slice(o, o + chunkSize);
           nodeRef.port.postMessage({ type: "sc", id, o, d: chunk }, [chunk.buffer]);
@@ -263,7 +311,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
             commitWaiter = undefined;
             resolve(ok);
           };
-          const timer = setTimeout(() => finish(false), 8000);
+          const timer = setTimeout(() => finish(false), 15_000);
           commitWaiter = { sequence, finish };
           postW({ type: "sk", id, sequence });
         });
@@ -312,8 +360,8 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     notifyWorkersStretchState: (sound, variant, ratio, begin, end, state) =>
       bcast({ type: "xs2", sound, variant, ratio, begin, end, state }),
     notifyWorkersState: (sound, variant, state) => bcast({ type: "ss", sound, variant, state }),
-    onStatus: (sound, variant, state, detail) =>
-      send({ type: "sampleStatus", sound, variant, state, detail }),
+    onStatus: (sound, variant, state, detail, stretch) =>
+      send({ type: "sampleStatus", sound, variant, state, detail, stretch }),
     onWaveform: (sound, variant, peaks, durationSecs) =>
       send({ type: "sampleWaveform", sound, variant, peaks, durationSecs }),
   });
@@ -321,6 +369,8 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   const sampleError = (error: unknown) => {
     if (context === startedCtx) send({ type: "fatal", error: errText(error) });
   };
+  let hadScoreSpecs = false;
+  let scalesInstalled = false;
   const [pair, dspModule] = await Promise.all([
     openPair({
       e: engine,
@@ -328,7 +378,13 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       sr: context.sampleRate,
       first,
       send,
-      onSs: (specs) => void samples.catalog.registerSpecs(specs).catch(sampleError),
+      onSs: (specs, aliases) => {
+        if (!hadScoreSpecs && specs.length === 0 && !aliases?.length) return;
+        hadScoreSpecs = specs.length > 0 || Boolean(aliases?.length);
+        void getCatalog()
+          .then((cat) => cat.setScoreSpecs(specs, aliases))
+          .catch(sampleError);
+      },
       onSr: (items) =>
         void samples
           .load()
@@ -339,10 +395,13 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       },
       onWs(postToOne) {
         const scales = getLoadedScalesJson();
-        if (scales !== null) postToOne({ type: "is", json: scales });
+        if (scales !== null) {
+          postToOne({ type: "is", json: scales });
+          scalesInstalled = true;
+        }
         if (samples.current) samples.current.syncWorker();
-        else {
-          const counts = samples.catalog.variants();
+        else if (sharedCatalog) {
+          const counts = sharedCatalog.variants();
           if (counts.length) postToOne({ type: "vb", e: counts });
         }
         sReplays.forEach(postToOne);
@@ -357,49 +416,74 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     pair.close();
     return;
   }
-
-  const { buffer, bridge, mx, rb, cn } = pair;
-  const options: WorkletOptions = { module: dspModule, buffer, rb };
-  const node = new AudioWorkletNode(context, "renderer", {
-    numberOfInputs: 0,
-    numberOfOutputs: 1,
-    outputChannelCount: [2],
-    processorOptions: options,
-  });
-  nodeRef = node;
-  node.onprocessorerror = () => {
-    if (context !== startedCtx) return;
-    halted = true;
-    const err = new Error("The renderer stopped.");
-    abortPort?.(err);
-    send({ type: "fatal", error: err.message });
+  activeNotify = (e) => {
+    if (context === startedCtx) bcast({ type: "vb", e });
   };
-  node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
-    const data = event.data;
-    if (data?.type === "sm") {
-      if (data.sequence === commitWaiter?.sequence) commitWaiter.finish(data.ok);
-    } else if (data?.type === "rec") {
-      send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [data.pcm.buffer]);
+
+  let node: AudioWorkletNode;
+  let bridge: Bridge;
+  let mx: Int32Array;
+  try {
+    const opened = pair;
+    bridge = opened.bridge;
+    mx = opened.mx;
+    const options: WorkletOptions = {
+      module: dspModule,
+      buffer: opened.buffer,
+      rb: opened.rb,
+    };
+    node = new AudioWorkletNode(context, "renderer", {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      processorOptions: options,
+    });
+    nodeRef = node;
+    node.onprocessorerror = () => {
+      if (context !== startedCtx) return;
+      halted = true;
+      const err = new Error("The renderer stopped.");
+      abortPort?.(err);
+      send({ type: "fatal", error: err.message });
+    };
+    node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
+      const data = event.data;
+      if (data?.type === "sm") {
+        if (data.sequence === commitWaiter?.sequence) commitWaiter.finish(data.ok);
+      } else if (data?.type === "rec") {
+        send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [
+          data.pcm.buffer,
+        ]);
+      }
+    });
+    node.port.start();
+    if (!(await askWorklet(node, { type: "c", bytes: opened.cn }, "c")).ok) {
+      throw new Error("Event layout mismatch.");
     }
-  });
-  node.port.start();
-  if (!(await askWorklet(node, { type: "c", bytes: cn }, "c")).ok) {
-    throw new Error("Event layout mismatch.");
-  }
-  if (context !== startedCtx) {
+    if (context !== startedCtx) {
+      pair.close();
+      return;
+    }
+    node.connect(context.destination);
+  } catch (error) {
     pair.close();
-    return;
+    throw error;
   }
-  node.connect(context.destination);
 
   sPair = pair;
   sNode = node;
   sBridge = bridge;
   sSamples = samples;
+  sScalesInstalled = scalesInstalled;
   sSliders = {};
   sMixer = mx;
+  if (silentSink) {
+    mx[MX_MASTER] = 0;
+    lockWrite(bridge.words, MIXER_SEQ, MIXER, mx);
+  }
   sAudioTap = sStereoTap = false;
   ready = true;
+  if (pendingLocalRaw.length > 0) void samples.load().catch(sampleError);
   startPump(context);
   resumePreview();
   watchAudio(context, 1200);
@@ -443,9 +527,11 @@ function watchAudio(ctx: AudioContext, ms: number): void {
 
 function resetAudio(): void {
   blockedPreview = undefined;
-  staleAudio = ready = false;
+  if (sSamples?.current) pendingLocalRaw = sSamples.current.exportLocalRaw();
+  staleAudio = ready = sScalesInstalled = ctxGestured = ctxEverRan = false;
   pendingReset = true;
   ctxBornAt = lastQuanta = 0;
+  activeNotify = noop;
   clearTimeout(resumeWatch);
   wakePump = undefined;
   closeStretchWorker();
@@ -459,17 +545,21 @@ function resetAudio(): void {
 
 function start(fromGesture = false): { context: AudioContext; ready: Promise<void> } {
   if (!startedCtx || startedCtx.state === "closed") {
-    halted = staleAudio = false;
+    halted = staleAudio = ctxGestured = ctxEverRan = false;
     setPlaybackSession();
     const context = new AudioContext({ latencyHint: "interactive" });
     ctxBornAt = Date.now();
     startedCtx = context;
-    if (fromGesture) wakeAudio(context);
+    if (fromGesture) {
+      ctxGestured = true;
+      wakeAudio(context);
+    }
     const first = crossOriginIsolated ? spawnWorker("s=1") : undefined;
     context.addEventListener("statechange", () => {
       if (context !== startedCtx) return;
       if (context.state === "running") {
         staleAudio = false;
+        ctxEverRan = true;
         resumePreview();
       } else if (context.state === ("interrupted" as AudioContextState)) {
         staleAudio = true;
@@ -485,6 +575,7 @@ function start(fromGesture = false): { context: AudioContext; ready: Promise<voi
     });
     startedReady = p;
   } else if (fromGesture) {
+    ctxGestured = true;
     wakeAudio(startedCtx);
   }
   return { context: startedCtx, ready: startedReady as Promise<void> };
@@ -511,7 +602,9 @@ function unlockFromGesture(notifyTap: boolean): void {
   if (
     startedCtx &&
     Date.now() - ctxBornAt > 1200 &&
-    (staleAudio || (!preview && startedCtx.state !== "running"))
+    (staleAudio ||
+      startedCtx.state === ("interrupted" as AudioContextState) ||
+      (!preview && (ctxGestured || ctxEverRan) && startedCtx.state !== "running"))
   ) {
     resetAudio();
     blockedPreview = preview;
@@ -576,10 +669,14 @@ const doneMsg = (id: number) =>
   send({ type: "done", id, generation: ready ? controlGeneration(sBridge) : 0 });
 
 async function ensureScalesInstalled(): Promise<void> {
-  if (getLoadedScalesJson() !== null) return;
+  if (sScalesInstalled) return;
+  const pair = sPair;
   try {
-    const json = await loadScalesJson();
-    sPair.bc({ type: "is", json });
+    const json = getLoadedScalesJson() ?? (await loadScalesJson());
+    if (sPair === pair && ready) {
+      pair.bc({ type: "is", json });
+      sScalesInstalled = true;
+    }
   } catch (error) {
     send({ type: "scalesStatus", loaded: false, error: errText(error) });
   }
@@ -587,13 +684,24 @@ async function ensureScalesInstalled(): Promise<void> {
 
 async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<SampleManager> {
   if (sSamples) return sSamples.load();
-  const { SampleManager } = await import("./samples.ts");
-  catalogMgr ??= new SampleManager(
-    {
-      decode: (b) => new OfflineAudioContext(1, 1, sr).decodeAudioData(b),
-    } as ConstructorParameters<typeof SampleManager>[0],
-    offlineCatalog,
-  );
+  const [{ SampleManager }, catalog] = await Promise.all([loadSamplesMod(), getCatalog()]);
+  if (!catalogMgr) {
+    catalogMgr = new SampleManager(
+      {
+        decode: (b) => new OfflineAudioContext(1, 1, sr).decodeAudioData(b),
+        installToWorklet: () => true,
+        evictFromWorklet: noop,
+        clearWorkletSamples: noop,
+        notifyWorkersVariantsBatch: (e) => activeNotify(e),
+        notifyWorkersReady: noop,
+        notifyWorkersFontReady: noop,
+        notifyWorkersState: noop,
+        onStatus: noop,
+      },
+      catalog,
+    );
+    if (pendingLocalRaw.length > 0) catalogMgr.restoreLocalRaw(pendingLocalRaw);
+  }
   return catalogMgr;
 }
 
@@ -626,7 +734,7 @@ async function runOfflineExport(
         const data = event.data;
         if (data.type === "on") {
           void getSampleMgr(sr)
-            .then((bank) => bank.offline(data.items, data.ss))
+            .then((bank) => bank.offline(data.items, data.ss, data.ba))
             .catch(() => ({ samples: [], fonts: [], stretches: [], variants: [] }))
             .then(async (res) => {
               if (done) return;
@@ -644,7 +752,7 @@ async function runOfflineExport(
         finish(undefined, data);
       };
       worker.onerror = (event) => finish(new Error(event.message || "Offline worker failed."));
-      const variants = sSamples?.catalog.variants();
+      const variants = sharedCatalog?.variants();
       const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
       if (variants?.length) replays.push({ type: "vb", e: variants });
       const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
@@ -747,11 +855,64 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         send({
           type: "sampleCatalog",
           id: message.id,
-          items: await (sSamples?.catalog ?? offlineCatalog).entries(),
+          items: await (await getCatalog()).entries(),
         });
         return;
+      case "setSampleSources":
+        pendingSources = message.sources;
+        if (message.sources.length > 0 || sharedCatalog) {
+          await (await getCatalog()).setGlobalSources(message.sources);
+        }
+        doneMsg(message.id);
+        return;
+      case "refreshSampleSources":
+        await (await getCatalog()).refreshSources(message.spec);
+        doneMsg(message.id);
+        return;
+      case "removeLocalSample": {
+        const clean = message.sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local";
+        pendingLocalRaw = pendingLocalRaw.filter(
+          (item) => (item.sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local") !== clean,
+        );
+        if (sSamples?.current) sSamples.current.removeLocal(clean);
+        else if (catalogMgr) catalogMgr.removeLocal(clean);
+        else if (sharedCatalog) sharedCatalog.removeLocal(clean);
+        doneMsg(message.id);
+        return;
+      }
+      case "clearSampleCache": {
+        const mgr = await getSampleMgr();
+        await mgr.clearCache();
+        doneMsg(message.id);
+        return;
+      }
+      case "getSampleSources": {
+        const mgr = await getSampleMgr();
+        await Promise.race([
+          Promise.all([mgr.catalog.ensureDefaults(), mgr.catalog.ensureGmFonts()]),
+          new Promise<void>((r) => setTimeout(r, 1200)),
+        ]);
+        const [sources, stats] = await Promise.all([mgr.sourceReports(), mgr.cacheStats()]);
+        send({ type: "sampleSources", id: message.id, sources, stats });
+        return;
+      }
+      case "restoreLocalSamples": {
+        if (message.items.length > 0) {
+          const merged = new Map<string, LocalSampleRaw>();
+          for (const item of pendingLocalRaw) merged.set(`${item.sound}:${item.variant}`, item);
+          for (const item of message.items) merged.set(`${item.sound}:${item.variant}`, item);
+          pendingLocalRaw = [...merged.values()];
+          const mgr = await getSampleMgr();
+          mgr.restoreLocalRaw(message.items);
+        }
+        doneMsg(message.id);
+        return;
+      }
       case "clearSamples":
+        pendingLocalRaw = [];
         if (sSamples) (await sSamples.load()).clearAll();
+        else if (catalogMgr) catalogMgr.clearAll();
+        else if (sharedCatalog) sharedCatalog.clearLocal();
         doneMsg(message.id);
         return;
       case "resetAudio":
@@ -801,7 +962,8 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         return;
       case "mixer": {
         const mx = sMixer;
-        mx[MX_MASTER] = floatBits(fin(message.master));
+        lastMasterBits = floatBits(fin(message.master));
+        mx[MX_MASTER] = silentSink ? 0 : lastMasterBits;
         const orbits = Array.isArray(message.orbits) ? message.orbits : [];
         for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(orbits[i]));
         if (message.limitFlags !== undefined) mx[MX_LIMIT_FLAGS] = message.limitFlags | 0;
@@ -831,11 +993,23 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       case "rec":
         sNode.port.postMessage(message);
         break;
-      case "sink":
-        void (startedCtx as AudioContext & { setSinkId?: (id: string) => Promise<void> })
-          ?.setSinkId?.(message.sinkId)
-          .catch(noop);
+      case "sink": {
+        const ctx = startedCtx as
+          | (AudioContext & { setSinkId?: (id: string | { type: "none" }) => Promise<void> })
+          | undefined;
+        if (message.sinkId === "__silent__") {
+          silentSink = true;
+          sMixer[MX_MASTER] = 0;
+          lockWrite(sBridge.words, MIXER_SEQ, MIXER, sMixer);
+          void ctx?.setSinkId?.({ type: "none" }).catch(noop);
+        } else {
+          silentSink = false;
+          sMixer[MX_MASTER] = lastMasterBits;
+          lockWrite(sBridge.words, MIXER_SEQ, MIXER, sMixer);
+          if (ctx?.setSinkId) await ctx.setSinkId(message.sinkId);
+        }
         break;
+      }
       case "uploadSample":
         await (await getSampleMgr()).installLocalFile(
           message.sound,

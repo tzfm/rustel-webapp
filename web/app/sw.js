@@ -8,6 +8,7 @@ const SHELL = [
   `./style.css${VER_Q}`,
   "./tools.css",
   `./main.js${VER_Q}`,
+  /* __APP_CHUNKS__ */
   "./editor.js",
   "./workstation.js",
   "./studio-tools.js",

@@ -4468,3 +4468,105 @@ button.metric-chip {
     touch-action: manipulation;
   }
 }
+
+.b-sec,
+.b-fam {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border: 0;
+  border-top: 1px solid var(--rule);
+  cursor: pointer;
+}
+
+.b-sec:first-child {
+  border-top: 0;
+}
+
+.b-sec:hover,
+.b-fam:hover {
+  color: var(--fg);
+  background: var(--overlay);
+}
+
+.b-fam {
+  padding-left: 14px;
+  background: var(--bg);
+}
+
+.b-row.is-child {
+  padding-left: 22px;
+}
+
+.b-del {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  color: var(--muted);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.b-row:hover .b-del,
+.b-row.is-selected .b-del {
+  color: var(--muted);
+  border-color: var(--rule);
+}
+
+.b-del:hover {
+  color: var(--editor-error, #ff6b6b);
+  border-color: var(--editor-error, #ff6b6b);
+}
+
+.samples-add-form {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.samples-add-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--rule);
+}
+
+.samples-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.samples-stats {
+  flex: 1 1 auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.samples-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.samples-shipped-mark {
+  color: var(--accent);
+  margin-right: 4px;
+}
+
+.samples-status-failed {
+  color: var(--editor-error, #ff6b6b);
+}

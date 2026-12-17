@@ -110,6 +110,13 @@ fn device_checks(name: &str, args: &[Arg]) -> Result<(), String> {
 ///
 /// Source: the free closure of `install_combinator`.
 pub fn combinator_free(registration: &Callable, args: &[Arg]) -> Result<Pattern, String> {
+    if args.len() < registration.arity() {
+        return Err(format!(
+            "expected at least {} inputs but got {}.",
+            registration.arity(),
+            args.len()
+        ));
+    }
     let mut patterns = args
         .iter()
         .map(reify_bridged)
@@ -209,4 +216,28 @@ pub fn composer(
         op,
         alignment.unwrap_or_else(compose::default_alignment),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn combinator_free_and_body_guard_short_argument_lists() {
+        let body = Callable::Body {
+            arity: 3,
+            body: Arc::new(|p| p[2].clone()),
+        };
+        assert!(combinator_free(&body, &[Arg::Num(1.0)]).is_err());
+        // Direct short call returns silence instead of indexing past the slice.
+        let out = body.call(&[], silence());
+        assert!(
+            out.query_arc(
+                rustel_fraction::Fraction::ZERO,
+                rustel_fraction::Fraction::ONE
+            )
+            .is_empty()
+        );
+    }
 }

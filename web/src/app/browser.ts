@@ -5,7 +5,7 @@
 // - Interactive 2-Octave Clickable Piano (Scales/Chords) & 96-Bin Sample Waveform (Sounds)
 // - Full keyboard navigation (Up/Down/Left/Right/Space/Enter/Shift+Enter) + Exact-Caret Drag-and-Drop
 
-import type { SampleCatalogEntry } from "../protocol.ts";
+import type { SampleCatalogEntry, SampleCategory } from "../protocol.ts";
 import { INSERT_MIME, type InsertPayload } from "./insert.ts";
 
 export type BrowserTab = "sounds" | "scales" | "chords" | "docs";
@@ -64,6 +64,8 @@ export interface BrowserHost {
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
   onUploadFiles(files: FileList): void;
   onClearSamples(): void;
+  onRemoveLocalSample?(sound: string): void;
+  onOpenSampleSources?(): void;
 }
 
 const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const;
@@ -84,6 +86,7 @@ export const BUILTIN_SYNTHS: readonly string[] = [
   "white",
   "pink",
   "brown",
+  "blue",
   "crackle",
   "z_sine",
   "z_sawtooth",
@@ -131,12 +134,30 @@ const PREVIEW_SYNTHS: readonly [string, string][] = [
   ["gm_epiano1", "epiano"],
 ];
 
+const UNPITCHED_SYNTHS = new Set(["white", "pink", "brown", "blue", "crackle", "sbd"]);
+
+const CATEGORY_ORDER: readonly SampleCategory[] = [
+  "mine",
+  "score",
+  "synth",
+  "drums",
+  "percussion",
+  "piano",
+  "orchestra",
+  "wavetable",
+  "dirt",
+  "gm",
+  "other",
+];
+
 interface SoundRow {
   name: string;
+  low: string;
   search: string;
   detail: string;
   count: number;
   kind: "local" | "synth" | "sample" | "gm";
+  category: SampleCategory;
   pitched: boolean;
 }
 
@@ -171,8 +192,13 @@ export class StudioBrowser {
   private previewSynth = "triangle";
 
   private soundRows: SoundRow[] = [];
+  private lastCatalog: SampleCatalogEntry[] = [];
   private catalogLoaded = false;
   private catalogLoading = false;
+  private collapsedCats = new Set<string>(["orchestra", "wavetable", "gm", "other"]);
+  private expandedFamilies = new Set<string>();
+  private renderedSoundRows: HTMLDivElement[] = [];
+  private groupedSoundDom = false;
   private scales: readonly TheoryScale[] = [];
   private scaleSearch: string[] = [];
   private scaleNormNames: string[] = [];
@@ -355,9 +381,32 @@ export class StudioBrowser {
     this.drawAuditionMeter();
   }
 
-  onSoundsUpdated(): void {
-    this.rebuildSoundRows(null);
+  onSoundsUpdated(catalog?: SampleCatalogEntry[]): void {
+    if (catalog !== undefined && catalog.length > 0) {
+      this.lastCatalog = catalog;
+      this.catalogLoaded = true;
+    }
+    this.rebuildSoundRows(this.lastCatalog);
     if (this.container && this.tab === "sounds") this.renderList();
+  }
+
+  refreshCatalog(): void {
+    if (this.catalogLoading) return;
+    this.catalogLoading = true;
+    void this.host
+      .onFetchSampleCatalog()
+      .then((entries) => {
+        this.catalogLoading = false;
+        if (entries.length > 0) {
+          this.lastCatalog = entries;
+          this.catalogLoaded = true;
+        }
+        this.rebuildSoundRows(this.lastCatalog);
+        if (this.container && this.tab === "sounds") this.renderList();
+      })
+      .catch(() => {
+        this.catalogLoading = false;
+      });
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -475,13 +524,7 @@ export class StudioBrowser {
     this.container = container;
     this.render();
     if (!this.catalogLoaded && !this.catalogLoading) {
-      this.catalogLoading = true;
-      void this.host.onFetchSampleCatalog().then((entries) => {
-        this.catalogLoaded = true;
-        this.catalogLoading = false;
-        this.rebuildSoundRows(entries);
-        if (this.container && this.tab === "sounds") this.renderList();
-      });
+      this.refreshCatalog();
     }
     if ((!this.theoryLoaded || !this.docsLoaded) && this.host.onLoadCatalog !== undefined) {
       if (!this.catalogDataLoading) {
@@ -524,58 +567,83 @@ export class StudioBrowser {
     }
   }
 
-  private rebuildSoundRows(catalog: SampleCatalogEntry[] | null): void {
+  private rebuildSoundRows(catalog: readonly SampleCatalogEntry[] | null): void {
     const rows: SoundRow[] = [];
     const seen = new Set<string>();
+    const localCounts = new Map<string, number>();
+    if (catalog) {
+      for (const item of catalog) {
+        if (item.kind === "local" || item.origin === "local") {
+          localCounts.set(item.name.toLowerCase(), Math.max(1, item.shownCount ?? item.count));
+        }
+      }
+    }
     for (const local of this.host.getLocalSounds()) {
-      if (seen.has(local)) continue;
-      seen.add(local);
+      const low = local.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      const count = localCounts.get(low) ?? 1;
       rows.push({
         name: local,
-        search: `${local.toLowerCase()}\0local`,
-        detail: "local",
-        count: 1,
+        low,
+        search: `${low}\0local\0mine`,
+        detail: count > 1 ? `×${count}` : "local",
+        count,
         kind: "local",
+        category: "mine",
         pitched: false,
-      });
-    }
-    for (const synth of BUILTIN_SYNTHS) {
-      if (seen.has(synth)) continue;
-      seen.add(synth);
-      rows.push({
-        name: synth,
-        search: `${synth.toLowerCase()}\0synth`,
-        detail: "synth",
-        count: 1,
-        kind: "synth",
-        pitched: !["white", "pink", "brown", "crackle", "sbd"].includes(synth),
       });
     }
     if (catalog !== null && catalog.length > 0) {
       for (const item of catalog) {
-        if (seen.has(item.name)) continue;
-        seen.add(item.name);
+        const low = item.name.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
         const kind = item.kind === "local" ? "local" : item.kind === "gm" ? "gm" : "sample";
-        const count = Math.max(1, item.count);
+        const count = Math.max(1, item.shownCount ?? item.count);
+        const category: SampleCategory =
+          item.category ?? (kind === "local" ? "mine" : kind === "gm" ? "gm" : "other");
         rows.push({
           name: item.name,
-          search: `${item.name.toLowerCase()}\0${kind}`,
-          detail: count > 1 ? `×${count}` : kind,
+          low,
+          search: `${low}\0${kind}\0${category}${item.import ? `\0${item.import.toLowerCase()}` : ""}`,
+          detail: count > 1 ? `×${count}` : kind === "local" ? "local" : category,
           count,
           kind,
-          pitched: item.kind === "gm" || item.name === "piano" || item.name === "arpy",
+          category,
+          pitched:
+            item.pitched ?? (item.kind === "gm" || item.name === "piano" || item.name === "arpy"),
         });
       }
-    } else {
+    }
+    for (const synth of BUILTIN_SYNTHS) {
+      const low = synth.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      rows.push({
+        name: synth,
+        low,
+        search: `${low}\0synth`,
+        detail: "synth",
+        count: 1,
+        kind: "synth",
+        category: "synth",
+        pitched: !UNPITCHED_SYNTHS.has(synth),
+      });
+    }
+    if (!catalog || catalog.length === 0) {
       for (const d of FALLBACK_DRUMS) {
-        if (seen.has(d)) continue;
-        seen.add(d);
+        const low = d.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
         rows.push({
           name: d,
-          search: `${d.toLowerCase()}\0sample`,
+          low,
+          search: `${low}\0sample`,
           detail: "sample",
           count: 1,
           kind: "sample",
+          category: d === "piano" ? "piano" : d === "casio" ? "dirt" : "drums",
           pitched: d === "piano" || d === "arpy" || d === "pluck" || d === "gtr" || d === "bass",
         });
       }
@@ -768,11 +836,35 @@ export class StudioBrowser {
       });
       fileLabel.append(fileInput);
 
+      const folderLabel = document.createElement("label");
+      folderLabel.className = "file-btn";
+      folderLabel.textContent = "+ Folder";
+      folderLabel.title = "Import a folder of audio samples";
+      const folderInput = document.createElement("input");
+      folderInput.type = "file";
+      folderInput.multiple = true;
+      folderInput.hidden = true;
+      folderInput.setAttribute("webkitdirectory", "");
+      folderInput.addEventListener("change", () => {
+        if (folderInput.files && folderInput.files.length > 0) {
+          this.host.onUploadFiles(folderInput.files);
+          folderInput.value = "";
+        }
+      });
+      folderLabel.append(folderInput);
+
+      const srcBtn = document.createElement("button");
+      srcBtn.type = "button";
+      srcBtn.className = "tui-act";
+      srcBtn.textContent = "sources";
+      srcBtn.title = "Manage sample lists and cache";
+      srcBtn.addEventListener("click", () => this.host.onOpenSampleSources?.());
+
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "tui-act";
       clearBtn.textContent = "clear";
-      clearBtn.title = "Clear loaded sample cache";
+      clearBtn.title = "Clear cached remote samples";
       clearBtn.addEventListener("click", () => this.host.onClearSamples());
 
       const varWrap = document.createElement("div");
@@ -797,7 +889,7 @@ export class StudioBrowser {
       nextV.addEventListener("click", () => this.stepVariant(1));
       varWrap.append(prevV, vLbl, nextV);
 
-      topRow.append(fileLabel, clearBtn, varWrap);
+      topRow.append(fileLabel, folderLabel, srcBtn, clearBtn, varWrap);
 
       const waveCv = document.createElement("canvas");
       waveCv.className = "wave-canvas";
@@ -1023,10 +1115,32 @@ export class StudioBrowser {
     list.setAttribute("role", "listbox");
     list.addEventListener("click", (e) => {
       const target = e.target as HTMLElement | null;
+      const secBtn = target?.closest<HTMLElement>(".b-sec");
+      if (secBtn?.dataset.cat) {
+        const cat = secBtn.dataset.cat;
+        if (this.collapsedCats.has(cat)) this.collapsedCats.delete(cat);
+        else this.collapsedCats.add(cat);
+        this.renderList();
+        return;
+      }
+      const famBtn = target?.closest<HTMLElement>(".b-fam");
+      if (famBtn?.dataset.fam) {
+        const fam = famBtn.dataset.fam;
+        if (this.expandedFamilies.has(fam)) this.expandedFamilies.delete(fam);
+        else this.expandedFamilies.add(fam);
+        this.renderList();
+        return;
+      }
       const rowEl = target?.closest<HTMLElement>(".b-row");
       if (!rowEl) return;
       const idx = Number(rowEl.dataset.idx);
       if (!Number.isInteger(idx) || idx < 0 || idx >= this.currentRows.length) return;
+      if (target?.closest(".b-del")) {
+        e.stopPropagation();
+        const sound = this.currentRows[idx]?.sound?.name;
+        if (sound) this.host.onRemoveLocalSample?.(sound);
+        return;
+      }
       if (target?.closest(".b-ins")) {
         e.stopPropagation();
         this.selectedIdx = idx;
@@ -1089,6 +1203,8 @@ export class StudioBrowser {
     }
     this.attachedCount = 0;
     this.visibleCount = 0;
+    this.groupedSoundDom = false;
+    this.renderedSoundRows = [];
     this.listScrolled = false;
     this.docScrolled = false;
     this.lastPreviewDoc = undefined;
@@ -1402,8 +1518,9 @@ export class StudioBrowser {
   private highlightSelectedRow(scroll = false): void {
     if (!this.listEl) return;
     const prev = this.selectedRowEl;
-    const next =
-      this.selectedIdx >= 0 && this.selectedIdx < this.visibleCount
+    const next = this.groupedSoundDom
+      ? (this.renderedSoundRows[this.selectedIdx] ?? null)
+      : this.selectedIdx >= 0 && this.selectedIdx < this.visibleCount
         ? (this.rowPool[this.selectedIdx]?.row ?? null)
         : null;
     if (prev !== null && prev !== next) {
@@ -1526,20 +1643,18 @@ export class StudioBrowser {
     };
 
     if (this.tab === "sounds") {
-      const rows = this.soundRows;
-      let idx = 0;
-      for (let i = 0; i < rows.length && idx < 220; i += 1) {
-        const s = rows[i];
-        if (q && !s.search.includes(q)) continue;
-        this.currentRows.push({
-          key: s.name,
-          payload: { kind: "sound", name: s.name, variant: 0, pitched: s.pitched },
-          sound: s,
-          variantCount: s.count,
-        });
-        putRow(idx++, s.name, s.detail);
-      }
-    } else if (this.tab === "scales") {
+      this.renderSoundsList(list, q);
+      return;
+    }
+    if (this.groupedSoundDom) {
+      list.replaceChildren();
+      this.groupedSoundDom = false;
+      this.renderedSoundRows = [];
+      this.attachedCount = 0;
+      this.visibleCount = 0;
+      this.emptyEl = null;
+    }
+    if (this.tab === "scales") {
       const scales = this.scales;
       const search = this.scaleSearch;
       const normNames = this.scaleNormNames;
@@ -1625,6 +1740,152 @@ export class StudioBrowser {
     if (this.emptyEl !== null) this.emptyEl.hidden = true;
     if (this.selectedIdx >= count) this.selectedIdx = 0;
     if (this.selectedIdx === 0 && this.listScrolled) {
+      list.scrollTop = 0;
+      this.listScrolled = false;
+    }
+    this.highlightSelectedRow(false);
+  }
+
+  private renderSoundsList(list: HTMLElement, q: string): void {
+    this.groupedSoundDom = true;
+    this.renderedSoundRows = [];
+    this.attachedCount = 0;
+    this.visibleCount = 0;
+    this.emptyEl = null;
+    const frag = document.createDocumentFragment();
+    const canRemove = this.host.onRemoveLocalSample !== undefined;
+
+    const addSoundRow = (s: SoundRow, indented = false) => {
+      const idx = this.currentRows.length;
+      this.currentRows.push({
+        key: s.name,
+        payload: { kind: "sound", name: s.name, variant: 0, pitched: s.pitched },
+        sound: s,
+        variantCount: s.count,
+      });
+      const row = document.createElement("div");
+      row.className = indented ? "b-row is-child" : "b-row";
+      row.dataset.idx = String(idx);
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", "false");
+      row.draggable = true;
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "b-name";
+      nameEl.textContent = s.name;
+
+      const detEl = document.createElement("span");
+      detEl.className = "b-det";
+      detEl.textContent = s.detail;
+
+      row.append(nameEl, detEl);
+      if (s.kind === "local" && canRemove) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "b-del";
+        delBtn.textContent = "×";
+        delBtn.title = `Remove local bank ${s.name}`;
+        delBtn.setAttribute("aria-label", `Remove ${s.name}`);
+        row.append(delBtn);
+      }
+      const insBtn = document.createElement("button");
+      insBtn.type = "button";
+      insBtn.className = "b-ins";
+      insBtn.textContent = "+";
+      insBtn.setAttribute("aria-label", `Insert ${s.name}`);
+      row.append(insBtn);
+      this.renderedSoundRows.push(row);
+      frag.append(row);
+    };
+
+    if (q) {
+      const matches: { s: SoundRow; rank: number }[] = [];
+      for (const s of this.soundRows) {
+        if (!s.search.includes(q)) continue;
+        const rank = s.low === q ? 0 : s.low.startsWith(q) ? 1 : s.low.includes(q) ? 2 : 3;
+        matches.push({ s, rank });
+      }
+      matches.sort(
+        (a, b) => a.rank - b.rank || (a.s.low < b.s.low ? -1 : a.s.low > b.s.low ? 1 : 0),
+      );
+      for (const { s } of matches) addSoundRow(s);
+    } else {
+      const byCat = new Map<SampleCategory, SoundRow[]>();
+      for (const s of this.soundRows) {
+        const arr = byCat.get(s.category) ?? [];
+        arr.push(s);
+        byCat.set(s.category, arr);
+      }
+      for (const cat of CATEGORY_ORDER) {
+        const items = byCat.get(cat);
+        if (!items || items.length === 0) continue;
+        const collapsed = this.collapsedCats.has(cat);
+        const sec = document.createElement("button");
+        sec.type = "button";
+        sec.className = "b-sec";
+        sec.dataset.cat = cat;
+        sec.setAttribute("aria-expanded", String(!collapsed));
+        sec.textContent = `${collapsed ? "▸" : "▾"} ${cat} (${items.length})`;
+        frag.append(sec);
+        if (collapsed) continue;
+
+        if (cat === "gm" || cat === "synth") {
+          for (const s of items) addSoundRow(s);
+          continue;
+        }
+        const famCounts = new Map<string, number>();
+        for (const s of items) {
+          const sep = s.name.indexOf("_");
+          if (sep > 0) {
+            const p = s.low.slice(0, sep);
+            if (p !== "gm") famCounts.set(p, (famCounts.get(p) ?? 0) + 1);
+          }
+        }
+        const famGroups = new Map<string, { label: string; rows: SoundRow[] }>();
+        const singles: SoundRow[] = [];
+        for (const s of items) {
+          const sep = s.name.indexOf("_");
+          const p = sep > 0 ? s.low.slice(0, sep) : "";
+          if (p && (famCounts.get(p) ?? 0) > 1) {
+            let g = famGroups.get(p);
+            if (!g) {
+              g = { label: s.name.slice(0, sep), rows: [] };
+              famGroups.set(p, g);
+            }
+            g.rows.push(s);
+          } else {
+            singles.push(s);
+          }
+        }
+        for (const s of singles) addSoundRow(s);
+        for (const [p, g] of famGroups) {
+          const famKey = `${cat}:${p}`;
+          const open = this.expandedFamilies.has(famKey);
+          const fam = document.createElement("button");
+          fam.type = "button";
+          fam.className = "b-fam";
+          fam.dataset.fam = famKey;
+          fam.setAttribute("aria-expanded", String(open));
+          fam.textContent = `${open ? "▾" : "▸"} ${g.label} (${g.rows.length})`;
+          frag.append(fam);
+          if (open) {
+            for (const s of g.rows) addSoundRow(s, true);
+          }
+        }
+      }
+    }
+
+    list.replaceChildren(frag);
+    const count = this.currentRows.length;
+    if (count === 0 && q) {
+      const empty = document.createElement("p");
+      empty.className = "panel-muted";
+      empty.textContent = "No matching sounds.";
+      list.append(empty);
+      return;
+    }
+    if (this.selectedIdx >= count) this.selectedIdx = 0;
+    if (this.selectedIdx === 0 && this.listScrolled && q) {
       list.scrollTop = 0;
       this.listScrolled = false;
     }

@@ -7,8 +7,12 @@
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
 import type {
+  FromFrame,
   RawLintDiag,
+  SampleCacheStats,
   SampleCatalogEntry,
+  SampleSourceConfig,
+  SampleSourceReport,
   Telemetry,
   ToFrame,
   TraceEvent,
@@ -39,7 +43,7 @@ import {
   saveIoPrefs,
   WebcamManager,
 } from "./device-dock.ts";
-import type { EditorHoverTip } from "./editor.ts";
+import type { EditorHoverTip, OverlayMetrics } from "./editor.ts";
 import {
   composeExamplePreview,
   computePreviewProgress,
@@ -70,6 +74,16 @@ import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
+import {
+  cleanBankName,
+  deleteLocalSampleBank,
+  formatBytes,
+  loadAllLocalSamples,
+  loadSampleSources,
+  planLocalAudioUploads,
+  saveLocalSample,
+  saveSampleSources,
+} from "./sample-store.ts";
 import {
   PerformanceRecorder,
   PerformanceReplayer,
@@ -186,6 +200,47 @@ export function applySmartInsert(
 
 export const LANG_IDS: Record<ScoreLanguage, number> = { strudel: 0, mondo: 1, tidal: 2 };
 
+let activeLintSeq = 0;
+
+export function runLintForEditor(
+  getText: () => string | undefined,
+  getLang: () => ScoreLanguage,
+  catalog: LintCatalog | null,
+  err: string,
+  pos: { line: number; column: number } | null,
+  chip: HTMLElement,
+  askFrame: AskFrameFn,
+  onResult: (
+    diags: LintDiagnostic[],
+    painter: ((m: OverlayMetrics) => void) | null,
+    summary: { count: number; msg: string; pos: { line: number; column: number } } | null,
+  ) => void,
+): void {
+  const text = getText();
+  if (text === undefined) return;
+  const lang = getLang();
+  const seq = ++activeLintSeq;
+  const apply = (wasm?: readonly RawLintDiag[]) => {
+    if (getText() === undefined) return;
+    const res = lintAndSyncChip(text, catalog, err, pos, chip, lang, wasm);
+    onResult(
+      res.diags,
+      res.diags.length > 0 ? (m) => paintDiagnosticSquiggles(m, res.diags) : null,
+      res.summary,
+    );
+  };
+  apply();
+  void askFrame((id) => ({ type: "lint", id, text, lang: LANG_IDS[lang] }))
+    .then((r) => {
+      if (seq !== activeLintSeq || getText() !== text || getLang() !== lang) return;
+      if (r.type === "linted") apply(r.diags);
+      else if (lang !== "strudel") apply([]);
+    })
+    .catch(() => {
+      if (seq === activeLintSeq && lang !== "strudel") apply([]);
+    });
+}
+
 export function lintAndSyncChip(
   text: string,
   catalog: LintCatalog | null,
@@ -205,9 +260,13 @@ export function lintAndSyncChip(
   } else {
     diags = lintScore(text, catalog);
     if (fromWasm.length > 0) {
-      const errLines = new Set(diags.filter((d) => d.severity === "error").map((d) => d.line));
+      const seen = new Set(diags.map((d) => `${d.from}:${d.message}`));
       for (const d of fromWasm) {
-        if (!errLines.has(d.line)) diags.push(d);
+        const key = `${d.from}:${d.message}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          diags.push(d);
+        }
       }
       diags.sort((a, b) => a.from - b.from || (a.severity === "error" ? -1 : 1));
     }
@@ -316,8 +375,14 @@ export interface ToolsHost {
   getActiveSceneName(): string;
   getTelemetry(): Telemetry | null;
   getLogs(): readonly string[];
-  getLocalSounds(): readonly string[];
-  getMixerState(): { master: number; orbits: number[]; muted: boolean[]; solo: number };
+  getLocalSounds(): string[];
+  getMixerState(): {
+    master: number;
+    savedMaster?: number;
+    orbits: number[];
+    muted: boolean[];
+    solo: number;
+  };
   getPrefs(): UserPrefs;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
   onReplaceSlice(
@@ -341,8 +406,13 @@ export interface ToolsHost {
   onMidiClockCps(cps: number): void;
   onMidiClockTransport(action: "start" | "stop"): void;
   isPlaying(): boolean;
+  isPlayingActiveScene?(): boolean;
   sendFrame(build: (id: number) => ToFrame): void;
-  uploadSample(sound: string, variant: number, name: string, bytes: ArrayBuffer): Promise<void>;
+  askFrame(
+    build: (id: number) => ToFrame,
+    transfer?: Transferable[],
+    timeoutMs?: number,
+  ): Promise<FromFrame>;
   setRecChunkSink(fn: ((pcm: Float32Array, sr: number) => void) | null): void;
   onToast(msg: string): void;
   onLog(line: string, warn?: boolean): void;
@@ -615,14 +685,17 @@ const ORBIT_SCAN_RE = /\/\/|\/\*|["'`]|\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
 
 function skipQuotedEnd(src: string, open: number, quote: string): number {
   const len = src.length;
+  const multiline = quote === "`";
   let p = open + 1;
   while (p < len) {
-    const close = src.indexOf(quote, p);
-    if (close < 0) return len;
-    let bs = close - 1;
-    while (bs > open && src.charCodeAt(bs) === 92) bs -= 1;
-    if (((close - 1 - bs) & 1) === 0) return close + 1;
-    p = close + 1;
+    const ch = src[p];
+    if (ch === "\\") {
+      p += 2;
+      continue;
+    }
+    if (!multiline && (ch === "\n" || ch === "\r")) return p;
+    if (ch === quote) return p + 1;
+    p += 1;
   }
   return len;
 }
@@ -717,9 +790,11 @@ function statementRangeAt(text: string, caret: number): [number, number] {
 }
 
 function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number): ParsedKnob[] {
-  const rawSlice =
-    rangeStart === 0 && rangeEnd === text.length ? text : text.slice(rangeStart, rangeEnd);
-  const masked = maskCommentsAndStrings(rawSlice);
+  const maskedAll = maskCommentsAndStrings(text);
+  const masked =
+    rangeStart === 0 && rangeEnd === text.length
+      ? maskedAll
+      : maskedAll.slice(rangeStart, rangeEnd);
   const out: ParsedKnob[] = [];
   let lineOff = 0;
   let lineNum = 1;
@@ -756,7 +831,7 @@ function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number)
         const val = Number(nums[0][0]);
         if (!Number.isFinite(val)) continue;
         const min = nums[1] ? Number(nums[1][0]) : 0;
-        const max = nums[2] ? Number(nums[2][0]) : Math.max(1, val * 2);
+        const max = nums[2] ? Number(nums[2][0]) : nums[1] ? 1 : Math.max(1, val * 2);
         const span = Math.abs(max - min) || 1;
         const step = nums[3] ? Number(nums[3][0]) : span / 100;
         const innerOffset = masked.indexOf(argStr, parenIdx + 1);
@@ -846,7 +921,7 @@ export interface OutlineRow {
   endOffset: number;
 }
 
-const OUTLINE_LABEL_RE = /^(\$|\w+)\s*:/;
+const OUTLINE_LABEL_RE = /^([_$][\w$]*|\w+)\s*:(?!:)/;
 const OUTLINE_DECL_RE = /^(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/;
 const OUTLINE_CALL_RE = /^(setcps|setcpm|samples|register|all|stack|note|s|sound|chord)\s*\(/;
 
@@ -1060,17 +1135,18 @@ export function importMidiBytes(buffer: ArrayBuffer, filename: string): string {
 
     const readVlq = () => {
       let val = 0;
-      while (pos < endPos) {
+      for (let i = 0; i < 4 && pos < endPos; i += 1) {
         const b = bytes[pos++];
-        val = (val << 7) | (b & 0x7f);
-        if ((b & 0x80) === 0) break;
+        val = val * 128 + (b & 0x7f);
+        if ((b & 0x80) === 0) return val;
       }
-      return val;
+      return -1;
     };
 
     while (pos < endPos) {
-      tick += readVlq();
-      if (pos >= endPos) break;
+      const delta = readVlq();
+      if (delta < 0 || pos >= endPos) break;
+      tick += delta;
       let status = bytes[pos];
       if (status & 0x80) {
         pos += 1;
@@ -1082,6 +1158,7 @@ export function importMidiBytes(buffer: ArrayBuffer, filename: string): string {
       if (status === 0xff) {
         const metaType = bytes[pos++] ?? 0;
         const metaLen = readVlq();
+        if (metaLen < 0) break;
         if (metaType === 0x51 && metaLen === 3 && pos + 3 <= endPos) {
           tempoUs = (bytes[pos] << 16) | (bytes[pos + 1] << 8) | bytes[pos + 2];
         }
@@ -1090,6 +1167,7 @@ export function importMidiBytes(buffer: ArrayBuffer, filename: string): string {
       }
       if (status === 0xf0 || status === 0xf7) {
         const sysLen = readVlq();
+        if (sysLen < 0) break;
         pos = Math.min(endPos, pos + sysLen);
         continue;
       }
@@ -1290,8 +1368,14 @@ class PianoSynth {
   private readonly onBlur = (): void => {
     if (this.enabled) this.releaseAll(false);
   };
+  private isFormControl(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+  }
+
   private readonly onPaste = (e: ClipboardEvent): void => {
-    if (!this.enabled) return;
+    if (!this.enabled || this.isFormControl(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
   };
@@ -1480,7 +1564,7 @@ class PianoSynth {
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (!this.enabled) return;
+    if (!this.enabled || this.isFormControl(e.target)) return;
     // Let modifier chords (Ctrl+Enter, Ctrl+., Alt+P, etc.) work normally
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "Escape") {
@@ -1489,7 +1573,7 @@ class PianoSynth {
       this.setEnabled(false);
       return;
     }
-    const low = e.key.toLowerCase();
+    const low = e.code ? "" : e.key.toLowerCase();
     if (e.code === "KeyZ" || low === "z") {
       e.preventDefault();
       e.stopPropagation();
@@ -1534,7 +1618,7 @@ class PianoSynth {
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
-    if (!this.enabled) return;
+    if (!this.enabled || this.isFormControl(e.target)) return;
     const slot = pianoSlotOf(e);
     if (slot < 0) return;
     e.preventDefault();
@@ -1560,7 +1644,7 @@ export class MetricsHud {
   private readonly hudStats: HTMLElement | null;
   private readonly statusEl: HTMLElement | null;
   private readonly audioChip: HTMLElement | null;
-  private readonly metricsStatus: HTMLSpanElement | null = null;
+  private metricsStatus: HTMLSpanElement | null = null;
   private readonly dspChip: HTMLButtonElement | null = null;
   private readonly memChip: HTMLButtonElement | null = null;
   private readonly fpsChip: HTMLButtonElement | null = null;
@@ -1794,6 +1878,9 @@ export class MetricsHud {
       document.body.append(el);
       this.tipEl = el;
     }
+    if (this.tipTarget !== null && this.tipTarget !== target) {
+      this.tipTarget.removeAttribute("aria-describedby");
+    }
     this.tipTarget = target;
     this.tipPinned = pinned;
     this.tipEl.textContent = text;
@@ -1849,6 +1936,8 @@ export class MetricsHud {
     }
     this.tipEl?.remove();
     this.tipEl = null;
+    this.metricsStatus?.remove();
+    this.metricsStatus = null;
   }
 
   private readonly hideTip = (): void => {
@@ -2007,7 +2096,8 @@ export class StudioTools {
     audio: "",
     playing: false,
     frame: 0,
-    at: 0,
+    frameAt: 0,
+    dspPeakAt: 0,
     late: 0,
     smp: 0,
     rev: 0,
@@ -2047,7 +2137,14 @@ export class StudioTools {
   } | null = null;
   private logListEl: HTMLElement | null = null;
   private diagnostics: readonly LintDiagnostic[] = [];
-  private knobsDebounce: ReturnType<typeof setTimeout> | undefined;
+  private knobsCursorTimer: ReturnType<typeof setTimeout> | undefined;
+  private knobsEvalTimer: ReturnType<typeof setTimeout> | undefined;
+  private finishingPerf = false;
+  private examplesPromise: Promise<ExampleEntry[]> | null = null;
+  private lastSampleCatalog: SampleCatalogEntry[] = [];
+  private intelOnReady: ((cat: { lint: LintCatalog; complete: CompletionCatalog }) => void) | null =
+    null;
+  private samplesTabRefresh: (() => void) | null = null;
   private editorChangeTimer: ReturnType<typeof setTimeout> | undefined;
   private lastEditorChangeMs = 0;
   private lastKnobSig = "";
@@ -2073,7 +2170,15 @@ export class StudioTools {
   private knobEditing = false;
   private knobSelfMutating = false;
   private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
+  private intelSounds: {
+    soundSet: Set<string>;
+    soundList: string[];
+    soundEntries: { name: string; kind: string }[];
+    bankSet: Set<string>;
+    bankList: string[];
+  } | null = null;
   private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
+  private sinkSeq = 0;
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
   private readonly onWinKeyDown = (e: KeyboardEvent): void => {
@@ -2155,6 +2260,11 @@ export class StudioTools {
       onInsertItem: (item, keep) => host.onInsertItem(item, keep),
       onUploadFiles: (files) => host.onUploadFiles(files),
       onClearSamples: () => host.onClearSamples(),
+      onRemoveLocalSample: (sound) => void this.removeLocalSample(sound),
+      onOpenSampleSources: () => {
+        this.settingsTab = "samples";
+        this.openSheet("settings");
+      },
     });
     this.loadToolPrefs();
     this.ioPrefs = loadIoPrefs();
@@ -2197,11 +2307,12 @@ export class StudioTools {
 
     this.recorder = new StudioRecorder({
       setEngineRec: async (on) => {
-        host.setRecChunkSink(on ? (pcm, sr) => this.recorder.pushMixChunk(pcm, sr) : null);
+        if (on) host.setRecChunkSink((pcm, sr) => this.recorder.pushMixChunk(pcm, sr));
         host.sendFrame((id) => ({ type: "rec", id, on }));
       },
-      uploadTake: (sound, variant, name, wav) => host.uploadSample(sound, variant, name, wav),
+      uploadTake: (sound, variant, name, wav) => this.uploadSample(sound, variant, name, wav),
       onStateChange: () => {
+        if (this.recorder.getState().mode !== "take") host.setRecChunkSink(null);
         this.syncHeaderIndicators();
         this.deviceDock.refresh();
       },
@@ -2294,7 +2405,8 @@ export class StudioTools {
           host.onToast("Hydra initCam() is already in this score");
           return;
         }
-        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n", true);
+        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n", false);
+        if (host.isPlaying()) host.onReplaceSlice(0, 0, "", true);
         host.onToast("Inserted Hydra webcam snippet at top of score");
       },
       onOpenMemory: () => this.setBottomPanel("memory"),
@@ -2324,16 +2436,21 @@ export class StudioTools {
   }
 
   destroy(): void {
-    clearTimeout(this.knobsDebounce);
+    clearTimeout(this.knobsCursorTimer);
+    clearTimeout(this.knobsEvalTimer);
     clearTimeout(this.editorChangeTimer);
     clearInterval(this.recTickTimer);
+    cancelAnimationFrame(this.exProgRaf);
+    this.exProgRaf = 0;
+    this.host.setRecChunkSink(null);
     this.recorder.dispose();
+    this.midi.dispose();
     this.replayer.close();
     this.webcam.stop();
     this.deviceDock.close();
     this.camChipEl?.remove();
     this.tapePickerEl?.remove();
-    this.closeSheet();
+    if (!this.modalHost.hidden) this.closeSheet();
     this.clearMixerRefs();
     this.metrics.destroy();
     this.piano.destroy();
@@ -2446,13 +2563,31 @@ export class StudioTools {
       midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
     }
     if (patch.audioOutputId !== undefined && patch.audioOutputId !== prevSink) {
-      this.host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
+      const targetSink = this.ioPrefs.audioOutputId;
+      const my = ++this.sinkSeq;
+      this.deviceDock.setSinkError(null);
       this.syncAudioChip(this.host.getTelemetry());
-      this.host.onToast(
-        this.ioPrefs.audioOutputId === "__silent__"
-          ? "Audio output muted (Silent)"
-          : "Audio output device updated",
-      );
+      void this.host
+        .askFrame((id) => ({ type: "sink", id, sinkId: targetSink }))
+        .then((reply) => {
+          if (my !== this.sinkSeq) return;
+          if (reply.type === "failed") throw new Error(reply.error);
+          this.host.onToast(
+            targetSink === "__silent__"
+              ? "Audio output muted (Silent)"
+              : "Audio output device updated",
+          );
+        })
+        .catch((err) => {
+          if (my !== this.sinkSeq) return;
+          this.ioPrefs.audioOutputId = prevSink;
+          saveIoPrefs(this.ioPrefs);
+          this.syncAudioChip(this.host.getTelemetry());
+          const msg = err instanceof Error ? err.message : String(err);
+          this.deviceDock.setSinkError(msg);
+          this.deviceDock.refresh();
+          this.host.onToast(`Audio output failed: ${msg}`);
+        });
     }
     if (patch.hydraWebcam !== undefined && patch.hydraWebcam !== prevCam) {
       void this.webcam.setEnabled(this.ioPrefs.hydraWebcam, this.ioPrefs.webcamDeviceId);
@@ -2509,22 +2644,28 @@ export class StudioTools {
   }
 
   private async finishPerfRecording(): Promise<void> {
-    let audioTake: { sound: string; variant: number } | null = null;
-    if (this.recorder.getState().mode === "take") {
-      const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
-      if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
-    }
-    const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
-    this.syncHeaderIndicators();
-    this.deviceDock.refresh();
-    if (tape !== null) {
-      this.host.onLog(
-        `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
-      );
-      this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues)`);
-      this.replayer.open(tape, false);
-    } else {
-      this.host.onToast("Performance recording ended with no cues.");
+    if (this.finishingPerf) return;
+    this.finishingPerf = true;
+    try {
+      let audioTake: { sound: string; variant: number } | null = null;
+      if (this.recorder.getState().mode === "take") {
+        const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
+        if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
+      }
+      const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
+      this.syncHeaderIndicators();
+      this.deviceDock.refresh();
+      if (tape !== null) {
+        this.host.onLog(
+          `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
+        );
+        this.host.onToast(`Saved performance "${tape.name}" (${tape.cues.length} cues)`);
+        this.replayer.open(tape, false);
+      } else {
+        this.host.onToast("Performance recording ended with no cues.");
+      }
+    } finally {
+      this.finishingPerf = false;
     }
   }
 
@@ -2778,9 +2919,20 @@ export class StudioTools {
       const lit = verb === "bpm" ? cps.toFixed(4) : String(cps);
       ctx.setCps(cps);
       const cur = ctx.text();
-      const m = /setcp[sm]\([^)]*\)/.exec(cur);
-      if (m) ctx.replaceSlice(m.index, m.index + m[0].length, `setcps(${lit})`);
-      else ctx.replaceSlice(0, 0, `setcps(${lit})\n`);
+      const masked = maskCommentsAndStrings(cur);
+      const m = /\bsetcp[sm]\s*\(/.exec(masked);
+      if (m) {
+        let depth = 1;
+        let end = m.index + m[0].length;
+        while (end < masked.length && depth > 0) {
+          if (masked[end] === "(") depth += 1;
+          else if (masked[end] === ")") depth -= 1;
+          end += 1;
+        }
+        ctx.replaceSlice(m.index, end, `setcps(${lit})`);
+      } else {
+        ctx.replaceSlice(0, 0, `setcps(${lit})\n`);
+      }
       ctx.play();
       return `${verb} ${arg}`;
     }
@@ -2835,6 +2987,10 @@ export class StudioTools {
     return {
       ...result,
       render: (menu: HTMLElement) => this.completionMenu.render(menu, result.items, this.browser),
+      onClose: () =>
+        this.completionMenu.onClose(() =>
+          this.host.sendFrame((id) => ({ type: "auditionStop", id })),
+        ),
     };
   }
 
@@ -2924,65 +3080,11 @@ export class StudioTools {
           for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
-      const synths = [...BUILTIN_SYNTHS, "saw", "sqr", "tri"];
-      const soundSet = new Set<string>([
-        ...synths,
-        "bd",
-        "sd",
-        "hh",
-        "cp",
-        "oh",
-        "cb",
-        "cr",
-        "lt",
-        "mt",
-        "ht",
-        "rim",
-        "perc",
-        "piano",
-        "casio",
-        "arpy",
-        "pluck",
-        "bass",
-        "gtr",
-        "talkit",
-        "speak",
-        "user",
-      ]);
-      const soundList = [...soundSet];
+      const soundSet = new Set<string>();
+      const soundList: string[] = [];
       const soundEntries: { name: string; kind: string }[] = [];
-      const seenSound = new Set<string>();
-      const pushSound = (name: string, kind: string) => {
-        const low = name.toLowerCase();
-        if (!soundSet.has(low)) {
-          soundSet.add(low);
-          soundList.push(low);
-        }
-        if (!seenSound.has(low)) {
-          seenSound.add(low);
-          soundEntries.push({ name, kind });
-        }
-      };
-      for (const local of this.host.getLocalSounds()) pushSound(local, "local");
-      for (const base of soundList) pushSound(base, synths.includes(base) ? "synth" : "sample");
-      for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
-
-      const bankList = [
-        "RolandTR909",
-        "RolandTR808",
-        "RolandTR707",
-        "AkaiLinn",
-        "RhythmAce",
-        "KorgDDM110",
-        "ViscoSpaceDrum",
-        "BossDR110",
-        "BossDR55",
-        "LinnDrum",
-        "OberheimDMX",
-        "YamahaRX5",
-        "CasioRZ1",
-      ];
-      const bankSet = new Set<string>(bankList.map((b) => b.toLowerCase()));
+      const bankList: string[] = [];
+      const bankSet = new Set<string>();
       const scales = theory.scales ?? [];
       const chords = theory.chords ?? [];
       const scaleSet = new Set<string>();
@@ -3025,22 +3127,131 @@ export class StudioTools {
         },
       };
       this.intelCatalog = catalog;
+      this.intelSounds = { soundSet, soundList, soundEntries, bankSet, bankList };
+      if (onReady) this.intelOnReady = onReady;
+      this.rebuildIntelSounds();
       this.browser.setCatalogData(refs, scales, chords);
       onReady?.(catalog);
 
       void samplePromise.then((samples) => {
         if (samples.length === 0) return;
-        let added = 0;
-        for (const s of samples) {
-          const prev = seenSound.size;
-          pushSound(s.name, s.kind);
-          if (seenSound.size > prev) added += 1;
-        }
-        if (added > 0) onReady?.(catalog);
+        this.lastSampleCatalog = samples;
+        this.rebuildIntelSounds();
+        this.intelOnReady?.(catalog);
       });
       return catalog;
     });
     return this.intelPromise;
+  }
+
+  private async uploadSample(
+    sound: string,
+    variant: number,
+    name: string,
+    bytes: ArrayBuffer,
+  ): Promise<void> {
+    await uploadAndPersistSample(
+      this.host.askFrame,
+      this.host.getLocalSounds(),
+      sound,
+      variant,
+      name,
+      bytes,
+    );
+    this.onSoundsUpdated();
+  }
+
+  private async removeLocalSample(sound: string): Promise<void> {
+    const clean = await removeLocalSampleBank(
+      this.host.askFrame,
+      this.host.getLocalSounds(),
+      sound,
+    );
+    this.onSoundsUpdated();
+    this.host.onToast(`Removed local bank "${clean}"`);
+  }
+
+  private rebuildIntelSounds(): void {
+    const sounds = this.intelSounds;
+    if (!sounds) return;
+    const { soundSet, soundList, soundEntries, bankSet, bankList } = sounds;
+    soundSet.clear();
+    soundList.length = 0;
+    soundEntries.length = 0;
+    bankSet.clear();
+    bankList.length = 0;
+    const pushSound = (name: string, kind: string) => {
+      const low = name.toLowerCase();
+      if (soundSet.has(low)) return;
+      soundSet.add(low);
+      soundList.push(low);
+      soundEntries.push({ name, kind });
+      if (kind === "sample" || kind === "local") {
+        const sep = name.indexOf("_");
+        if (sep > 0) {
+          const bank = name.slice(0, sep);
+          const bankLow = bank.toLowerCase();
+          if (bankLow !== "gm" && !bankSet.has(bankLow)) {
+            bankSet.add(bankLow);
+            bankList.push(bank);
+          }
+        }
+      }
+    };
+    const synths = [...BUILTIN_SYNTHS, "sin", "saw", "sqr", "tri"];
+    for (const local of this.host.getLocalSounds()) pushSound(local, "local");
+    for (const s of synths) pushSound(s, "synth");
+    if (this.lastSampleCatalog.length > 0) {
+      for (const s of this.lastSampleCatalog) pushSound(s.name, s.kind);
+    } else {
+      for (const base of [
+        "bd",
+        "sd",
+        "hh",
+        "cp",
+        "oh",
+        "cb",
+        "cr",
+        "lt",
+        "mt",
+        "ht",
+        "rim",
+        "perc",
+        "piano",
+        "casio",
+        "arpy",
+        "pluck",
+        "bass",
+        "gtr",
+        "talkit",
+        "speak",
+        "user",
+      ]) {
+        pushSound(base, "sample");
+      }
+    }
+    for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
+    if (bankList.length === 0) {
+      for (const b of [
+        "RolandTR909",
+        "RolandTR808",
+        "RolandTR707",
+        "AkaiLinn",
+        "RhythmAce",
+        "KorgDDM110",
+        "ViscoSpaceDrum",
+        "BossDR110",
+        "BossDR55",
+        "LinnDrum",
+        "OberheimDMX",
+        "YamahaRX5",
+        "CasioRZ1",
+      ]) {
+        bankSet.add(b.toLowerCase());
+        bankList.push(b);
+      }
+    }
+    bankList.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
   }
 
   /** Rustel Studio `Ctrl+D` behavior: looks up the function under or enclosing the caret,
@@ -3067,8 +3278,13 @@ export class StudioTools {
     if (detached) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
+      if (this.host.singleDock()) this.setBottomPanel("closed");
       this.sidePanel = "reference";
       this.sideEl.hidden = false;
+      if (!this.detachedHosts.has("knobs")) {
+        this.knobPool = null;
+        this.knobEditing = false;
+      }
       if (!this.detachedHosts.has("outline")) this.outlineItems = [];
       this.renderSide();
     }
@@ -3084,8 +3300,13 @@ export class StudioTools {
     if (this.detachedHosts.has("reference")) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
+      if (this.host.singleDock()) this.setBottomPanel("closed");
       this.sidePanel = "reference";
       this.sideEl.hidden = false;
+      if (!this.detachedHosts.has("knobs")) {
+        this.knobPool = null;
+        this.knobEditing = false;
+      }
       if (!this.detachedHosts.has("outline")) this.outlineItems = [];
       this.renderSide();
     }
@@ -3547,8 +3768,8 @@ export class StudioTools {
 
   onCursorChanged(): void {
     if (this.isPanelActive("knobs")) {
-      clearTimeout(this.knobsDebounce);
-      this.knobsDebounce = setTimeout(() => {
+      clearTimeout(this.knobsCursorTimer);
+      this.knobsCursorTimer = setTimeout(() => {
         if (this.isPanelActive("knobs")) this.renderKnobs(false);
       }, 50);
     }
@@ -3592,21 +3813,25 @@ export class StudioTools {
         pushDiag(
           `state audio=${t.audio} playing=${Boolean(t.playing)} uiPlay=${isPlaying} f=${t.frame} pk=${t.peak.toFixed(3)}`,
         );
-      } else if (isPlaying && dp.at > 0 && now - dp.at >= 180 && t.frame === dp.frame) {
+        dp.frameAt = now;
+      } else if (t.frame !== dp.frame) {
+        dp.frameAt = now;
+      } else if (isPlaying && dp.frameAt > 0 && now - dp.frameAt >= 180) {
         pushDiag(
-          `STALL dt=${now - dp.at}ms audio=${t.audio} f=${t.frame} dsp=${(t.dspPeakLoad ?? 0).toFixed(1)}%`,
+          `STALL dt=${now - dp.frameAt}ms audio=${t.audio} f=${t.frame} dsp=${(t.dspPeakLoad ?? 0).toFixed(1)}%`,
         );
+        dp.frameAt = now;
       }
       if (t.late > dp.late) pushDiag(`late=${t.late} ahead=${t.ahead}`);
       if (smp !== dp.smp) pushDiag(`sampleBytes=${smp} mem=${mem}`);
       if (rev !== dp.rev) pushDiag(`reverbBytes=${rev} mem=${mem}`);
-      if ((t.dspPeakLoad ?? 0) >= 60 && now - dp.at >= 200) {
+      if ((t.dspPeakLoad ?? 0) >= 60 && now - dp.dspPeakAt >= 200) {
         pushDiag(`dspPeak=${(t.dspPeakLoad ?? 0).toFixed(1)}%`);
+        dp.dspPeakAt = now;
       }
       dp.audio = t.audio;
       dp.playing = Boolean(t.playing);
       dp.frame = t.frame;
-      dp.at = now;
       dp.late = t.late;
       dp.smp = smp;
       dp.rev = rev;
@@ -3718,7 +3943,23 @@ export class StudioTools {
   }
 
   onSoundsUpdated(): void {
-    this.browser.onSoundsUpdated();
+    this.rebuildIntelSounds();
+    if (this.intelCatalog) this.intelOnReady?.(this.intelCatalog);
+    this.browser.onSoundsUpdated(this.lastSampleCatalog);
+    this.samplesTabRefresh?.();
+  }
+
+  onCatalogChanged(): void {
+    void this.host
+      .onFetchSampleCatalog()
+      .then((samples) => {
+        if (samples.length > 0) this.lastSampleCatalog = samples;
+        this.rebuildIntelSounds();
+        if (this.intelCatalog) this.intelOnReady?.(this.intelCatalog);
+        this.browser.onSoundsUpdated(this.lastSampleCatalog);
+        this.samplesTabRefresh?.();
+      })
+      .catch(() => {});
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -3970,46 +4211,77 @@ export class StudioTools {
         if (formatted === st.formatted) return;
         const parsed = Number(formatted);
         const finalVal = Number.isFinite(parsed) ? parsed : clamped;
+        const currentText = this.host.getText();
+        if (currentText.slice(st.from, st.to) !== st.formatted) {
+          this.knobEditing = false;
+          this.renderKnobs(true);
+          return;
+        }
         const prevFrom = st.from;
         const prevTo = st.to;
-        const delta = formatted.length - (prevTo - prevFrom);
-
-        st.value = finalVal;
-        st.formatted = formatted;
-        valEl.textContent = formatted;
-        const nextPos = String(Math.round(toRatio(finalVal) * RANGE_STEPS));
-        if (range.value !== nextPos) range.value = nextPos;
-        range.setAttribute("aria-valuenow", formatted);
-
-        // Shift sibling knob offsets in-place BEFORE mutating editor so nothing ever goes stale
-        st.to = prevFrom + formatted.length;
-        if (delta !== 0) {
-          for (let j = 0; j < states.length; j += 1) {
-            if (j === idx) continue;
-            if (states[j].from >= prevTo) {
-              states[j].from += delta;
-              states[j].to += delta;
-            }
-          }
-        }
-        this.lastKnobSig = computeSig(states);
 
         this.knobSelfMutating = true;
+        let handledLive = false;
         try {
           // If backed by a live slider cell, push straight to lock-free DSP without re-eval!
           if (this.host.onSliderLive?.(prevFrom, prevTo, finalVal, fine)) {
-            return;
+            handledLive = true;
+          } else {
+            this.host.onReplaceSlice(prevFrom, prevTo, formatted, false, `knob:${idx}`);
           }
-          this.host.onReplaceSlice(prevFrom, prevTo, formatted, false, `knob:${idx}`);
         } finally {
           this.knobSelfMutating = false;
         }
-        clearTimeout(this.knobsDebounce);
-        if (immediateEval) {
-          this.host.onReplaceSlice(st.from, st.to, formatted, true);
+
+        // Re-sync offsets from actual editor text so live-slider snapping never skews siblings.
+        let actualFormatted = formatted;
+        let actualVal = finalVal;
+        if (handledLive) {
+          const after = this.host.getText();
+          const refreshed =
+            this.knobsScope === "all"
+              ? extractAllKnobs(after)
+              : extractKnobsInRange(after, ...statementRangeAt(after, this.host.getCaret()));
+          if (refreshed.length === states.length) {
+            for (let j = 0; j < states.length; j += 1) {
+              states[j].from = refreshed[j].from;
+              states[j].to = refreshed[j].to;
+              states[j].value = refreshed[j].value;
+              states[j].formatted = after.slice(refreshed[j].from, refreshed[j].to);
+            }
+            actualFormatted = states[idx].formatted;
+            actualVal = states[idx].value;
+          } else {
+            this.renderKnobs(true);
+            return;
+          }
         } else {
-          this.knobsDebounce = setTimeout(() => {
-            this.host.onReplaceSlice(st.from, st.to, formatted, true);
+          const delta = formatted.length - (prevTo - prevFrom);
+          st.to = prevFrom + formatted.length;
+          if (delta !== 0) {
+            for (let j = 0; j < states.length; j += 1) {
+              if (j !== idx && states[j].from >= prevTo) {
+                states[j].from += delta;
+                states[j].to += delta;
+              }
+            }
+          }
+          st.value = actualVal;
+          st.formatted = actualFormatted;
+        }
+        valEl.textContent = actualFormatted;
+        const nextPos = String(Math.round(toRatio(actualVal) * RANGE_STEPS));
+        if (range.value !== nextPos) range.value = nextPos;
+        range.setAttribute("aria-valuenow", actualFormatted);
+        this.lastKnobSig = computeSig(states);
+        if (handledLive) return;
+
+        clearTimeout(this.knobsEvalTimer);
+        if (immediateEval) {
+          this.host.onReplaceSlice(st.from, st.to, actualFormatted, true);
+        } else {
+          this.knobsEvalTimer = setTimeout(() => {
+            this.host.onReplaceSlice(st.from, st.to, actualFormatted, true);
           }, 50);
         }
       };
@@ -4057,6 +4329,7 @@ export class StudioTools {
       let lastTapX = 0;
 
       range.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
         this.knobEditing = true;
         dragShift = e.shiftKey || e.altKey;
         dragFineMode = this.knobsFineLock || dragShift;
@@ -4064,6 +4337,10 @@ export class StudioTools {
         dragStartRatio = toRatio(st.value);
         downX = e.clientX;
         touchMoved = false;
+        try {
+          range.setPointerCapture(e.pointerId);
+        } catch {}
+        window.addEventListener("blur", finishDrag, { once: true });
       });
       range.addEventListener("pointermove", (e) => {
         if (!this.knobEditing) return;
@@ -4099,6 +4376,7 @@ export class StudioTools {
       };
       range.addEventListener("pointerup", finishDrag);
       range.addEventListener("pointercancel", finishDrag);
+      range.addEventListener("lostpointercapture", finishDrag);
       range.addEventListener("change", finishDrag);
 
       range.addEventListener("input", () => {
@@ -4481,8 +4759,8 @@ export class StudioTools {
     ctx.clearRect(0, 0, w, h);
     const barX = strip.kind === "limiter" ? 10 : 7;
     const barW = Math.max(6, w - barX * 2);
-    const cellGap = 2;
-    const cellH = Math.max(2, (h - cellGap * (cells - 1)) / cells);
+    const cellGap = h < 46 ? 1 : 2;
+    const cellH = Math.max(1, (h - cellGap * (cells - 1)) / cells);
     const step = cellH + cellGap;
 
     if (strip.kind === "limiter") {
@@ -4546,6 +4824,7 @@ export class StudioTools {
     this.mixerRo = null;
     this.mixerDeskEl = null;
     this.mixerStrips = [];
+    this.mixerDragging = false;
   }
 
   private renderMixer(): void {
@@ -4554,12 +4833,13 @@ export class StudioTools {
     this.clearMixerRefs();
     const st = this.host.getMixerState();
     const prefs = this.host.getPrefs();
-    let master = st.master;
+    let master = prefs.masterMuted ? (st.savedMaster ?? prefs.masterGain) : st.master;
     this.mixerGains[0] = master;
 
     const emitMaster = () => {
+      const latest = this.host.getMixerState();
       this.mixerGains[0] = master;
-      this.host.onMixerChange(master, st.orbits, st.muted, st.solo);
+      this.host.onMixerChange(master, latest.orbits, latest.muted, latest.solo);
       this.drawAllMixerStrips();
     };
 
@@ -4619,9 +4899,16 @@ export class StudioTools {
       let touchMoved = false;
       let lastTapMs = 0;
       let lastTapY = 0;
+      const syncMuteBtn = (muted: boolean) => {
+        mBtn.className = muted ? "ms-btn is-mute" : "ms-btn";
+        mBtn.setAttribute("aria-pressed", String(muted));
+      };
       const resetMaster = () => {
         master = 1.0;
-        this.host.onUpdatePrefs({ masterMuted: false });
+        if (this.host.getPrefs().masterMuted) {
+          this.host.onUpdatePrefs({ masterMuted: false });
+          syncMuteBtn(false);
+        }
         emitMaster();
       };
       const setFromY = (clientY: number) => {
@@ -4629,6 +4916,10 @@ export class StudioTools {
         const frac = 1 - (clientY - dragTop) / dragH;
         const db = travelDb(frac);
         master = db <= -59.9 ? 0 : 10 ** (db / 20);
+        if (master > 0 && this.host.getPrefs().masterMuted) {
+          this.host.onUpdatePrefs({ masterMuted: false });
+          syncMuteBtn(false);
+        }
         emitMaster();
       };
       const endDrag = (e: PointerEvent) => {
@@ -4639,7 +4930,9 @@ export class StudioTools {
           lastTapMs = performance.now();
           lastTapY = downY;
         }
-        if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+        try {
+          if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+        } catch {}
       };
       cv.addEventListener("pointerdown", (e) => {
         if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -4674,6 +4967,7 @@ export class StudioTools {
       });
       cv.addEventListener("pointerup", endDrag);
       cv.addEventListener("pointercancel", endDrag);
+      cv.addEventListener("lostpointercapture", endDrag);
       cv.addEventListener("dblclick", resetMaster);
       cv.addEventListener("keydown", (e) => {
         const curDb = master > 1e-4 ? 20 * Math.log10(master) : -60;
@@ -4686,6 +4980,10 @@ export class StudioTools {
         e.preventDefault();
         const clamped = Math.max(-60, Math.min(6, nextDb));
         master = clamped <= -59.9 ? 0 : 10 ** (clamped / 20);
+        if (master > 0 && this.host.getPrefs().masterMuted) {
+          this.host.onUpdatePrefs({ masterMuted: false });
+          syncMuteBtn(false);
+        }
         emitMaster();
       });
 
@@ -4701,8 +4999,12 @@ export class StudioTools {
       mBtn.addEventListener("click", () => {
         const next = !this.host.getPrefs().masterMuted;
         this.host.onUpdatePrefs({ masterMuted: next });
-        mBtn.className = next ? "ms-btn is-mute" : "ms-btn";
-        mBtn.setAttribute("aria-pressed", String(next));
+        if (!next) {
+          const curSt = this.host.getMixerState();
+          master = curSt.savedMaster ?? this.host.getPrefs().masterGain;
+          this.mixerGains[0] = master;
+        }
+        syncMuteBtn(next);
         this.drawAllMixerStrips();
       });
       ms.append(mBtn);
@@ -4776,7 +5078,9 @@ export class StudioTools {
           lastTapMs = performance.now();
           lastTapY = downY;
         }
-        if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+        try {
+          if (cv.hasPointerCapture?.(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+        } catch {}
       };
       cv.addEventListener("pointerdown", (e) => {
         if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -4811,6 +5115,7 @@ export class StudioTools {
       });
       cv.addEventListener("pointerup", endLimDrag);
       cv.addEventListener("pointercancel", endLimDrag);
+      cv.addEventListener("lostpointercapture", endLimDrag);
       cv.addEventListener("dblclick", resetLim);
       cv.addEventListener("keydown", (e) => {
         const cur = this.host.getPrefs().limiterCeilingDb;
@@ -5062,7 +5367,7 @@ export class StudioTools {
     body.append(grid, actions);
     this.lastMemoryMs = 0;
     const t = this.host.getTelemetry();
-    if (t !== null) this.onTelemetry(t);
+    if (t !== null) this.onTelemetry(t, this.host.isPlaying());
   }
 
   onSampleStatus(
@@ -5305,7 +5610,8 @@ export class StudioTools {
 
   private insertExample(ex: ExampleEntry): void {
     const wasPlaying = this.host.isPlaying();
-    const restoreOld = !wasPlaying || ex.kind === "hydra";
+    const playingActive = this.host.isPlayingActiveScene?.() ?? wasPlaying;
+    const restoreOld = !playingActive || ex.kind === "hydra" || this.exPreviewKind === "hydra";
     this.stopExamplePreview(restoreOld);
     const cur = this.host.getText();
     const res = insertExampleIntoScore(cur, this.host.getCaret(), ex.code, {
@@ -5517,25 +5823,34 @@ export class StudioTools {
       loading.textContent = "Loading examples...";
       body.append(loading);
       try {
-        const res = await fetch("examples.json");
-        const raw = (await res.json()) as Partial<ExampleEntry>[];
-        this.examples = raw.map((e, idx) => ({
-          id: e.id ?? `ex-${idx}`,
-          title: e.title ?? "Example",
-          kind: e.kind === "hydra" ? "hydra" : "music",
-          section: e.section ?? "featured",
-          category: e.category ?? "General",
-          description: e.description ?? "",
-          change: e.change,
-          bpm: e.bpm,
-          tags: e.tags,
-          code: e.code ?? "",
-        }));
+        this.examplesPromise ??= fetch("examples.json")
+          .then(async (res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const raw = (await res.json()) as unknown;
+            if (!Array.isArray(raw)) throw new Error("invalid examples");
+            return (raw as Partial<ExampleEntry>[]).map((e, idx) => ({
+              id: e.id ?? `ex-${idx}`,
+              title: e.title ?? "Example",
+              kind: e.kind === "hydra" ? ("hydra" as const) : ("music" as const),
+              section: e.section ?? "featured",
+              category: e.category ?? "General",
+              description: e.description ?? "",
+              change: e.change,
+              bpm: e.bpm,
+              tags: e.tags,
+              code: e.code ?? "",
+            }));
+          })
+          .catch((err) => {
+            this.examplesPromise = null;
+            throw err;
+          });
+        this.examples = await this.examplesPromise;
       } catch {
         loading.textContent = "Failed to load examples.";
         return;
       }
-      if (!this.isPanelActive("examples")) return;
+      if (!this.isPanelActive("examples") || this.hostForBottom("examples") !== body) return;
       body.replaceChildren();
     }
 
@@ -6008,6 +6323,7 @@ export class StudioTools {
   closeSheet(): void {
     this.webcam.attachPreview(null);
     this.settingsCamStatusEl = null;
+    this.samplesTabRefresh = null;
     if (this.sheetKeyHandler !== null) {
       window.removeEventListener("keydown", this.sheetKeyHandler, true);
       this.sheetKeyHandler = null;
@@ -6020,10 +6336,13 @@ export class StudioTools {
     else this.host.onFocusEditor();
   }
 
-  openSheet(sheet: SheetId, focusField?: "theme"): void {
+  openSheet(sheet: SheetId, focusField?: "theme" | "samples"): void {
     if (this.modalHost.hidden) {
       this.previousSheetFocus = document.activeElement as HTMLElement | null;
     }
+    this.webcam.attachPreview(null);
+    this.settingsCamStatusEl = null;
+    this.samplesTabRefresh = null;
     if (this.sheetKeyHandler !== null) {
       window.removeEventListener("keydown", this.sheetKeyHandler, true);
       this.sheetKeyHandler = null;
@@ -6072,9 +6391,9 @@ export class StudioTools {
       if (e.key === "Tab") {
         const focusables = [
           ...box.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
-        ];
+        ].filter((el) => el.closest("[hidden]") === null);
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -6311,6 +6630,7 @@ export class StudioTools {
     } else if (sheet === "settings") {
       title.textContent = "settings";
       if (focusField === "theme") this.settingsTab = "appearance";
+      else if (focusField === "samples") this.settingsTab = "samples";
       const grid = document.createElement("div");
       grid.className = "settings-grid";
 
@@ -6926,6 +7246,9 @@ export class StudioTools {
         ),
       );
 
+      startTab("samples", "Samples");
+      this.buildSamplesSettingsTab(curPanel);
+
       const initialTab = tabDefs.some((t) => t.id === this.settingsTab)
         ? this.settingsTab
         : tabDefs[0].id;
@@ -7024,6 +7347,283 @@ export class StudioTools {
     this.modalHost.append(backdrop);
     if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
   }
+  private buildSamplesSettingsTab(panel: HTMLElement): void {
+    const bar = document.createElement("div");
+    bar.className = "samples-bar";
+    const statsEl = document.createElement("span");
+    statsEl.className = "samples-stats";
+    statsEl.textContent = "Loading sample sources...";
+
+    const refreshAllBtn = document.createElement("button");
+    refreshAllBtn.type = "button";
+    refreshAllBtn.className = "tui-act";
+    refreshAllBtn.textContent = "refresh all";
+
+    let clearArmed = false;
+    let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "tui-act";
+    clearBtn.textContent = "clear cache";
+    const resetClear = () => {
+      clearArmed = false;
+      clearTimeout(clearTimer);
+      clearBtn.textContent = "clear cache";
+    };
+    clearBtn.addEventListener("click", () => {
+      if (!clearArmed) {
+        clearArmed = true;
+        clearBtn.textContent = "confirm clear";
+        clearTimer = setTimeout(resetClear, 3000);
+        return;
+      }
+      resetClear();
+      this.host.onClearSamples();
+      void loadReport();
+    });
+
+    bar.append(statsEl, refreshAllBtn, clearBtn);
+
+    const form = document.createElement("form");
+    form.className = "samples-add-form";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "samples-add-input";
+    input.placeholder = "github:user/repo, bubo:..., shabda:..., or https://.../strudel.json";
+    input.setAttribute("aria-label", "Sample list URL or shorthand");
+    const addBtn = document.createElement("button");
+    addBtn.type = "submit";
+    addBtn.className = "tui-act";
+    addBtn.textContent = "+ add source";
+    form.append(input, addBtn);
+
+    const userSec = document.createElement("div");
+    const localSec = document.createElement("div");
+    const shippedSec = document.createElement("div");
+    panel.append(bar, form, userSec, localSec, shippedSec);
+
+    const makeSecTitle = (text: string) => {
+      const h = document.createElement("div");
+      h.className = "settings-sec";
+      h.textContent = text;
+      return h;
+    };
+
+    const statusLine = (r: SampleSourceReport): string => {
+      if (r.status === "off") return "off";
+      if (r.status === "loading") return "loading...";
+      if (r.status === "duplicate") return r.detail ?? "duplicate";
+      if (r.status === "failed") return `failed: ${r.detail ?? "error"}`;
+      const tag = r.status === "cached" ? "cached" : "ready";
+      const suffix = r.detail ? ` · ${r.detail}` : "";
+      return `${tag} · ${r.count} ${r.count === 1 ? "sound" : "sounds"}${suffix}`;
+    };
+
+    const commitSources = async (next: SampleSourceConfig[]) => {
+      saveSampleSources(next);
+      try {
+        await this.host.askFrame((id) => ({ type: "setSampleSources", id, sources: next }));
+      } catch {}
+      await loadReport();
+    };
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const spec = input.value.trim();
+      if (!spec) return;
+      const list = loadSampleSources();
+      if (list.some((s) => s.spec === spec)) {
+        this.host.onToast("Source is already in the list");
+        return;
+      }
+      input.value = "";
+      void commitSources([...list, { spec, enabled: true }]);
+    });
+
+    refreshAllBtn.addEventListener("click", () => {
+      refreshAllBtn.disabled = true;
+      refreshAllBtn.textContent = "refreshing...";
+      void this.host
+        .askFrame((id) => ({ type: "refreshSampleSources", id }), undefined, 45_000)
+        .catch(() => {})
+        .finally(() => {
+          refreshAllBtn.disabled = false;
+          refreshAllBtn.textContent = "refresh all";
+          void loadReport();
+        });
+    });
+
+    let seq = 0;
+    const renderData = (sources: readonly SampleSourceReport[], stats: SampleCacheStats) => {
+      statsEl.textContent = `cache: ${stats.manifests} lists (${formatBytes(stats.manifestBytes)}) · ${stats.audioFiles} audio (${formatBytes(stats.audioBytes)}) · ${formatBytes(stats.residentBytes)} ram`;
+
+      const userRows = sources.filter((s) => !s.shipped);
+      const shippedRows = sources.filter((s) => s.shipped);
+      const saved = loadSampleSources();
+
+      userSec.replaceChildren(makeSecTitle("imported sample lists"));
+      if (userRows.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "panel-muted";
+        empty.textContent = "No custom sample lists yet.";
+        userSec.append(empty);
+      } else {
+        for (const r of userRows) {
+          const row = document.createElement("div");
+          row.className = "settings-row";
+          const info = document.createElement("div");
+          info.className = "settings-info";
+          const lbl = document.createElement("div");
+          lbl.className = "settings-lbl";
+          lbl.textContent = r.label;
+          lbl.title = r.url ?? r.spec;
+          const hint = document.createElement("div");
+          hint.className =
+            r.status === "failed" ? "settings-hint samples-status-failed" : "settings-hint";
+          hint.textContent = statusLine(r);
+          info.append(lbl, hint);
+
+          const acts = document.createElement("div");
+          acts.className = "samples-actions";
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "settings-toggle";
+          toggle.textContent = r.enabled ? "on" : "off";
+          toggle.setAttribute("aria-pressed", String(r.enabled));
+          toggle.addEventListener("click", () => {
+            const next = saved.map((s) => (s.spec === r.spec ? { ...s, enabled: !r.enabled } : s));
+            void commitSources(next);
+          });
+          const ref = document.createElement("button");
+          ref.type = "button";
+          ref.className = "tui-act";
+          ref.textContent = "refresh";
+          ref.disabled = !r.enabled || r.status === "duplicate";
+          ref.addEventListener("click", () => {
+            ref.disabled = true;
+            void this.host
+              .askFrame((id) => ({ type: "refreshSampleSources", id, spec: r.spec }))
+              .catch(() => {})
+              .finally(() => void loadReport());
+          });
+          const rem = document.createElement("button");
+          rem.type = "button";
+          rem.className = "tui-act";
+          rem.textContent = "remove";
+          rem.addEventListener("click", () => {
+            const next = saved.filter((s) => s.spec !== r.spec);
+            void commitSources(next);
+          });
+          acts.append(toggle, ref, rem);
+          row.append(info, acts);
+          userSec.append(row);
+        }
+      }
+
+      localSec.replaceChildren(makeSecTitle("local audio banks"));
+      const localBar = document.createElement("div");
+      localBar.className = "samples-bar";
+      const audioLbl = document.createElement("label");
+      audioLbl.className = "file-btn";
+      audioLbl.textContent = "+ audio";
+      const audioIn = document.createElement("input");
+      audioIn.type = "file";
+      audioIn.accept = "audio/*";
+      audioIn.multiple = true;
+      audioIn.hidden = true;
+      audioIn.addEventListener("change", () => {
+        if (audioIn.files?.length) {
+          this.host.onUploadFiles(audioIn.files);
+          audioIn.value = "";
+        }
+      });
+      audioLbl.append(audioIn);
+
+      const folderLbl = document.createElement("label");
+      folderLbl.className = "file-btn";
+      folderLbl.textContent = "+ folder";
+      const folderIn = document.createElement("input");
+      folderIn.type = "file";
+      folderIn.multiple = true;
+      folderIn.hidden = true;
+      folderIn.setAttribute("webkitdirectory", "");
+      folderIn.addEventListener("change", () => {
+        if (folderIn.files?.length) {
+          this.host.onUploadFiles(folderIn.files);
+          folderIn.value = "";
+        }
+      });
+      folderLbl.append(folderIn);
+      localBar.append(audioLbl, folderLbl);
+      localSec.append(localBar);
+
+      if (stats.localBanks.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "panel-muted";
+        empty.textContent = "No local audio imported. Stored locally in your browser.";
+        localSec.append(empty);
+      } else {
+        for (const bank of stats.localBanks) {
+          const row = document.createElement("div");
+          row.className = "settings-row";
+          const info = document.createElement("div");
+          info.className = "settings-info";
+          const lbl = document.createElement("div");
+          lbl.className = "settings-lbl";
+          lbl.textContent = bank.name;
+          const hint = document.createElement("div");
+          hint.className = "settings-hint";
+          hint.textContent = `${bank.count} ${bank.count === 1 ? "variant" : "variants"}`;
+          info.append(lbl, hint);
+          const rem = document.createElement("button");
+          rem.type = "button";
+          rem.className = "tui-act";
+          rem.textContent = "remove";
+          rem.addEventListener("click", () => {
+            void this.removeLocalSample(bank.name).then(() => loadReport());
+          });
+          row.append(info, rem);
+          localSec.append(row);
+        }
+      }
+
+      shippedSec.replaceChildren(makeSecTitle("shipped default packs"));
+      for (const r of shippedRows) {
+        const row = document.createElement("div");
+        row.className = "settings-row";
+        const info = document.createElement("div");
+        info.className = "settings-info";
+        const lbl = document.createElement("div");
+        lbl.className = "settings-lbl";
+        const mark = document.createElement("span");
+        mark.className = "samples-shipped-mark";
+        mark.textContent = "◇";
+        lbl.append(mark, document.createTextNode(r.label));
+        const hint = document.createElement("div");
+        hint.className =
+          r.status === "failed" ? "settings-hint samples-status-failed" : "settings-hint";
+        hint.textContent = statusLine(r);
+        info.append(lbl, hint);
+        const cat = document.createElement("span");
+        cat.className = "settings-hint";
+        cat.textContent = r.category ?? "";
+        row.append(info, cat);
+        shippedSec.append(row);
+      }
+    };
+
+    const loadReport = async () => {
+      const my = ++seq;
+      try {
+        const reply = await this.host.askFrame((id) => ({ type: "getSampleSources", id }));
+        if (my !== seq || !panel.isConnected) return;
+        if (reply.type === "sampleSources") renderData(reply.sources, reply.stats);
+      } catch {}
+    };
+
+    this.samplesTabRefresh = () => void loadReport();
+    void loadReport();
+  }
 }
 
 let shareHashSeq = 0;
@@ -7109,25 +7709,31 @@ export async function copyTextReliable(payload: string): Promise<boolean> {
   }
 }
 
+export type AskFrameFn = (
+  build: (id: number) => ToFrame,
+  transfer?: Transferable[],
+  timeoutMs?: number,
+) => Promise<FromFrame>;
+
 export interface FileIngestHost {
+  askFrame: AskFrameFn;
+  localSounds: string[];
+  sanitizeSet(raw: unknown): StoredSet | null;
   onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
-  onLoadSet(
-    setName: string,
-    scenes: { id: number; name: string; text: string; lang?: ScoreLanguage }[],
-  ): void;
-  onUploadSample(sound: string, variant: number, name: string, bytes: ArrayBuffer): Promise<void>;
+  onLoadSet(set: StoredSet): void;
+  onSoundsUpdated(): void;
   onLog(line: string): void;
   onToast(text: string): void;
   onError(text: string): void;
 }
 
 export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
-  const counts = new Map<string, number>();
+  const audioFiles: File[] = [];
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
     if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
       try {
-        const text = await file.text();
+        const text = (await file.text()).replace(/\r\n?/g, "\n");
         const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
         const lang: ScoreLanguage = ext === "mondo" || ext === "tidal" ? ext : "strudel";
         host.onCreateScene(baseName, text, lang);
@@ -7152,12 +7758,14 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
     }
     if (ext === "json") {
       try {
-        const parsed = JSON.parse(await file.text()) as {
-          setName?: string;
-          scenes?: { id: number; name: string; text: string }[];
-        };
-        if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
-          host.onLoadSet(parsed.setName || "imported", parsed.scenes);
+        const raw = JSON.parse(await file.text()) as unknown;
+        const clean = host.sanitizeSet(raw);
+        if (clean) {
+          for (const s of clean.scenes) {
+            s.text = s.text.replace(/\r\n?/g, "\n");
+            s.savedText = s.savedText.replace(/\r\n?/g, "\n");
+          }
+          host.onLoadSet(clean);
         } else {
           host.onError(`Set file "${file.name}" has no valid scenes.`);
         }
@@ -7166,22 +7774,138 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
       }
       continue;
     }
-    const base =
-      file.name
-        .replace(/\.[^.]+$/, "")
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "") || "local";
-    const variant = counts.get(base) ?? 0;
-    counts.set(base, variant + 1);
+    audioFiles.push(file);
+  }
+
+  const planned = planLocalAudioUploads(audioFiles);
+  const loadedBanks = new Set<string>();
+  for (const item of planned) {
     try {
-      const bytes = await file.arrayBuffer();
-      await host.onUploadSample(base, variant, file.name, bytes);
-      host.onLog(`Loaded local sample "${base}" from ${file.name}. Use s("${base}").`);
-      host.onToast(`Sample loaded: s("${base}")`);
+      const bytes = await item.file.arrayBuffer();
+      await uploadAndPersistSample(
+        host.askFrame,
+        host.localSounds,
+        item.sound,
+        item.variant,
+        item.file.name,
+        bytes,
+      );
+      host.onSoundsUpdated();
+      loadedBanks.add(item.sound);
+      if (planned.length <= 4) {
+        host.onLog(
+          `Loaded local sample "${item.sound}" from ${item.file.name}. Use s("${item.sound}").`,
+        );
+      }
     } catch (error) {
       host.onError(error instanceof Error ? error.message : String(error));
     }
   }
+  if (loadedBanks.size === 1 && planned.length === 1) {
+    const only = [...loadedBanks][0];
+    host.onToast(`Sample loaded: s("${only}")`);
+  } else if (loadedBanks.size > 0) {
+    const msg = `Loaded ${planned.length} audio files into ${loadedBanks.size} ${loadedBanks.size === 1 ? "bank" : "banks"}`;
+    host.onLog(msg);
+    host.onToast(msg);
+  }
+}
+
+export async function uploadAndPersistSample(
+  askFrame: AskFrameFn,
+  localSounds: string[],
+  sound: string,
+  variant: number,
+  name: string,
+  bytes: ArrayBuffer,
+): Promise<string> {
+  const copy = bytes.slice(0);
+  const timeoutMs = Math.max(20_000, 20_000 + Math.ceil(bytes.byteLength / 1_048_576) * 2_000);
+  const reply = await askFrame(
+    (id) => ({ type: "uploadSample", id, sound, variant, name, bytes }),
+    [bytes],
+    timeoutMs,
+  );
+  if (reply.type !== "done") {
+    const detail =
+      reply.type === "failed" || reply.type === "fatal"
+        ? reply.error
+        : "The engine frame sent an unexpected answer.";
+    throw new Error(`Sample upload failed: ${detail}`);
+  }
+  const clean = cleanBankName(sound);
+  if (!localSounds.includes(clean)) localSounds.push(clean);
+  void persistLocalSample(clean, variant, name, copy);
+  return clean;
+}
+
+export async function removeLocalSampleBank(
+  askFrame: AskFrameFn,
+  localSounds: string[],
+  sound: string,
+): Promise<string> {
+  const clean = cleanBankName(sound);
+  await askFrame((id) => ({ type: "removeLocalSample", id, sound: clean })).catch(() => {});
+  const idx = localSounds.indexOf(clean);
+  if (idx >= 0) localSounds.splice(idx, 1);
+  await removePersistedLocalBank(clean, localSounds.length);
+  return clean;
+}
+
+export async function hydrateSamples(
+  askFrame: AskFrameFn,
+  sendFrame: (build: (id: number) => ToFrame) => void,
+  localSounds: string[],
+  onUpdated: () => void,
+): Promise<void> {
+  const sources = loadSampleSources();
+  if (sources.length > 0) {
+    sendFrame((id) => ({ type: "setSampleSources", id, sources }));
+  }
+  if (localStorage.getItem("rustel.hasLocalSamples") === "1") {
+    await restorePersistedSamples(askFrame, (names) => {
+      for (const n of names) if (!localSounds.includes(n)) localSounds.push(n);
+      onUpdated();
+    });
+  }
+}
+
+export async function persistLocalSample(
+  sound: string,
+  variant: number,
+  name: string,
+  bytes: ArrayBuffer,
+): Promise<void> {
+  await saveLocalSample(sound, variant, name, bytes);
+  try {
+    localStorage.setItem("rustel.hasLocalSamples", "1");
+  } catch {}
+}
+
+export async function removePersistedLocalBank(sound: string, remaining: number): Promise<void> {
+  await deleteLocalSampleBank(cleanBankName(sound));
+  if (remaining <= 0) {
+    try {
+      localStorage.removeItem("rustel.hasLocalSamples");
+    } catch {}
+  }
+}
+
+export async function restorePersistedSamples(
+  askFrame: (build: (id: number) => ToFrame, transfer?: Transferable[]) => Promise<FromFrame>,
+  onRestored: (names: string[]) => void,
+): Promise<void> {
+  const rows = await loadAllLocalSamples();
+  if (rows.length === 0) return;
+  const items = rows.map((r) => ({ sound: r.sound, variant: r.variant, bytes: r.bytes.slice(0) }));
+  const transfer = items.map((i) => i.bytes);
+  await askFrame((id) => ({ type: "restoreLocalSamples", id, items }), transfer);
+  onRestored([...new Set(rows.map((r) => r.sound))]);
+}
+
+export function hasHydraCalls(text: string): boolean {
+  const masked = maskCommentsAndStrings(text);
+  return /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(/.test(masked);
 }
 
 export function downloadBlob(filename: string, data: BlobPart, mime: string): void {
@@ -7199,12 +7923,18 @@ export function downloadBlob(filename: string, data: BlobPart, mime: string): vo
 export async function runExportWav(
   seconds: number,
   filename: string,
-  render: () => Promise<{ type: string; bytes?: ArrayBuffer }>,
-  onFail: (reply: { type: string }) => never,
+  text: string,
+  limiter: boolean,
+  askFrame: AskFrameFn,
+  onFail: (reply: FromFrame) => never,
   onToast: (msg: string) => void,
 ): Promise<void> {
   onToast(`Rendering ${seconds}s WAV...`);
-  const reply = await render();
+  const reply = await askFrame(
+    (id) => ({ type: "exportWav", id, text, seconds, limiter }),
+    undefined,
+    55_000,
+  );
   if (reply.type === "wavReady" && reply.bytes !== undefined) {
     downloadBlob(filename, reply.bytes, "audio/wav");
     onToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);

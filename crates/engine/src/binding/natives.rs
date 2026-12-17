@@ -400,7 +400,8 @@ fn set_steps(call: &Call) -> Result<Pattern, String> {
 fn visual(call: &Call) -> Result<Pattern, String> {
     let receiver = call.receiver()?;
     let slot = match call.arg(1) {
-        Arg::Num(number) if number.fract() == 0.0 && (0.0..64.0).contains(number) => {
+        // Slot 63 is reserved for audition routing.
+        Arg::Num(number) if number.fract() == 0.0 && (0.0..63.0).contains(number) => {
             Some(*number as u8)
         }
         _ => None,
@@ -982,4 +983,31 @@ fn arp_with_free(call: &Call) -> Result<Pattern, String> {
         Arg::Func(function) => rustel_core::arp_with(receiver, function.id as usize),
         other => rustel_core::arp_with_pattern(receiver, reify_bridged(other)?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_accepts_slot_62_and_rejects_reserved_slot_63() {
+        let base = pure(Value::F64(1.0));
+        let ok = visual(&Call {
+            this: Some(&base),
+            args: &[Arg::Undefined, Arg::Num(62.0)],
+        })
+        .expect("slot 62");
+        let h62 = ok.query_arc(Fraction::ZERO, Fraction::ONE);
+        assert_eq!(h62.len(), 1);
+        assert_eq!(h62[0].ui_visuals_context(), 1u64 << 62);
+
+        let reserved = visual(&Call {
+            this: Some(&base),
+            args: &[Arg::Undefined, Arg::Num(63.0)],
+        })
+        .expect("slot 63 ignored");
+        let h63 = reserved.query_arc(Fraction::ZERO, Fraction::ONE);
+        assert_eq!(h63.len(), 1);
+        assert_eq!(h63[0].ui_visuals_context(), 0);
+    }
 }

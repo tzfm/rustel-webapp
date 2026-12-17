@@ -47,7 +47,6 @@ import {
   RING_HEAD,
   RING_SLOTS,
   RING_TAIL,
-  ringCopyBatch,
   ringPending,
   ringRelease,
   SLOT_TAP_FRAMES,
@@ -132,6 +131,7 @@ function createRenderer(
 
   let memBuf: ArrayBuffer | null = null;
   let vBytes!: Uint8Array;
+  let vU32!: Uint32Array;
   let vF32!: Float32Array;
   let vControl!: Uint32Array;
   let vMix!: Float32Array;
@@ -151,6 +151,7 @@ function createRenderer(
     if (b === memBuf) return;
     memBuf = b;
     vBytes = new Uint8Array(b);
+    vU32 = new Uint32Array(b);
     vF32 = new Float32Array(b);
     vControl = new Uint32Array(b, f[2], MODULE_CONTROL_WORDS);
     vMix = new Float32Array(b, f[3], QUANTUM * 2);
@@ -170,7 +171,18 @@ function createRenderer(
   const bridge = openBridge(buffer, recordBytes);
   const ringU32 = new Uint32Array(buffer, bridge.ring.byteOffset, bridge.ring.byteLength >>> 2);
   const sameSize = f[0] === recordBytes;
+  const recordWords = recordBytes >>> 2;
   const stage = new Uint8Array(STAGE_SLOTS * recordBytes);
+  const stageU32 = new Uint32Array(stage.buffer);
+  const copyWords = (
+    src: Uint32Array,
+    sOff: number,
+    dst: Uint32Array,
+    dOff: number,
+    len: number,
+  ) => {
+    for (let i = 0; i < len; i += 1) dst[dOff + i] = src[sOff + i];
+  };
   const stageFrame = new Float64Array(STAGE_SLOTS);
   const stageGen = new Float64Array(STAGE_SLOTS);
   let stageHead = 0;
@@ -190,7 +202,8 @@ function createRenderer(
   const armedSlots = new Int32Array(SLOT_TAP_MAX);
   let armedSlotCount = 0;
   let silentStopped = false;
-  let starting = true;
+  let stopping = true;
+  let prevStopped = 1;
   let auditionGrace = 0;
   let orbitPeaksCleared = false;
   let cachedSampleBytes = 0;
@@ -320,7 +333,7 @@ function createRenderer(
     ) {
       lastMixerSeq = mixerSeq;
       vMasterGainI32[0] = mixerScratch[MX_MASTER];
-      vOrbitGainsI32.set(mixerScratch.subarray(MX_ORBITS, MX_ORBITS + MAX_ORBITS));
+      for (let i = 0; i < MAX_ORBITS; i += 1) vOrbitGainsI32[i] = mixerScratch[MX_ORBITS + i];
       const vLo = mixerScratch[MX_VISUAL_LO] >>> 0;
       const vHi = mixerScratch[MX_VISUAL_HI] >>> 0;
       vVisualMask[0] = vLo;
@@ -378,14 +391,21 @@ function createRenderer(
     }
     const stopped = Atomics.load(words, STOP);
     vControl[CONTROL_WORDS] = stopped;
-    // Keep the first audition in the ring until the initial stop ramp ends.
-    if (starting) starting = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
+    // Keep auditions in the ring until the stop ramp finishes.
+    if (stopped !== 0 && prevStopped === 0) stopping = true;
+    prevStopped = stopped;
+    if (stopping) stopping = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
+    const inboxWordBase = inboxBase >>> 2;
     if (stopped !== 0) {
       stageHead = stageTail = 0;
-      if (controlOk && !starting) {
+      if (controlOk && !stopping) {
         records = Math.min(ringPending(bridge, tail), INBOX_RECORDS);
         if (records > 0) {
-          ringCopyBatch(bridge, records, vBytes, inboxBase);
+          const rHead = Atomics.load(words, RING_HEAD);
+          for (let i = 0; i < records; i += 1) {
+            const sWord = ((rHead + i) & (RING_SLOTS - 1)) * recordWords;
+            copyWords(ringU32, sWord, vU32, inboxWordBase + i * recordWords, recordWords);
+          }
           ringRelease(bridge, records);
         }
       }
@@ -395,17 +415,12 @@ function createRenderer(
         const pending = ringPending(bridge, tail);
         if (pending > 0) {
           const rHead = Atomics.load(words, RING_HEAD);
-          const ring = bridge.ring;
           let consumed = 0;
           for (; consumed < pending; consumed += 1) {
-            const rOff = ((rHead + consumed) & (RING_SLOTS - 1)) * recordBytes;
-            const uBase = rOff >>> 2;
+            const uBase = ((rHead + consumed) & (RING_SLOTS - 1)) * recordWords;
             if ((ringU32[uBase + visHiW] & 0x8000_0000) !== 0) {
               if (records >= INBOX_RECORDS) break;
-              vBytes.set(
-                ring.subarray(rOff, rOff + recordBytes),
-                inboxBase + records * recordBytes,
-              );
+              copyWords(ringU32, uBase, vU32, inboxWordBase + records * recordWords, recordWords);
               records += 1;
             } else {
               const evGen = wordsValue(ringU32, uBase + genW);
@@ -413,7 +428,7 @@ function createRenderer(
               if (evGen === curGen || evFrame < curTakeover) {
                 if (((stageTail - stageHead) | 0) >= STAGE_SLOTS) break;
                 const ts = stageTail & STAGE_MASK;
-                stage.set(ring.subarray(rOff, rOff + recordBytes), ts * recordBytes);
+                copyWords(ringU32, uBase, stageU32, ts * recordWords, recordWords);
                 stageGen[ts] = evGen;
                 stageFrame[ts] = evFrame;
                 stageTail = (stageTail + 1) | 0;
@@ -427,8 +442,13 @@ function createRenderer(
       while (records < INBOX_RECORDS && stageHead !== stageTail) {
         const hs = stageHead & STAGE_MASK;
         if (stageFrame[hs] > deadline) break;
-        const hOff = hs * recordBytes;
-        vBytes.set(stage.subarray(hOff, hOff + recordBytes), inboxBase + records * recordBytes);
+        copyWords(
+          stageU32,
+          hs * recordWords,
+          vU32,
+          inboxWordBase + records * recordWords,
+          recordWords,
+        );
         records += 1;
         stageHead = (stageHead + 1) | 0;
       }

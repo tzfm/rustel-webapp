@@ -123,6 +123,7 @@ export class RustelEmbedElement extends BaseElement {
   private pendingCode: string | null = null;
   private queue: Record<string, unknown>[] = [];
   private mounted = false;
+  private mountQueued = false;
 
   constructor() {
     super();
@@ -143,12 +144,13 @@ export class RustelEmbedElement extends BaseElement {
   connectedCallback(): void {
     activeEmbeds.add(this);
     syncGlobalListener();
-    if (!this.mounted) {
-      this.mounted = true;
+    if (!this.mounted && !this.mountQueued) {
       // When `<script src="/embed.js">` loads in `<head>`, connectedCallback fires on the
       // opening `<rustel-embed>` tag before the HTML parser appends child text nodes.
       if (!this.hasAttribute("code") && (this.textContent ?? "").trim() === "") {
+        this.mountQueued = true;
         const mountWhenReady = () => {
+          this.mountQueued = false;
           if (this.isConnected && this.iframe === null) this.mountIframe();
         };
         if (typeof document !== "undefined" && document.readyState === "loading") {
@@ -166,6 +168,8 @@ export class RustelEmbedElement extends BaseElement {
     activeEmbeds.delete(this);
     syncGlobalListener();
     if (this.isPlaying) this.stop();
+    this.frameReady = false;
+    this.mountQueued = false;
   }
 
   attributeChangedCallback(name: string, _oldVal: string | null, newVal: string | null): void {
@@ -176,7 +180,12 @@ export class RustelEmbedElement extends BaseElement {
       this.setAutoEval(parseAutoEvalAttr(newVal));
     } else if (name === "height") {
       const fixed = normalizeHeightAttr(newVal);
-      if (fixed !== null) this.applyHeight(fixed);
+      this.applyHeight(fixed ?? `${this.lastHeight}px`);
+    } else if (name === "theme") {
+      this.postCommand({
+        type: "rustel-embed:set-theme",
+        theme: newVal === "light" ? "light" : "dark",
+      });
     }
   }
 
@@ -264,6 +273,7 @@ export class RustelEmbedElement extends BaseElement {
   }
 
   private mountIframe(): void {
+    this.mounted = true;
     const originAttr = this.getAttribute("origin");
     if (originAttr) {
       try {

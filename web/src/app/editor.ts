@@ -19,6 +19,13 @@ import type { VimBuffer, VimController, VimStatus } from "./vim.ts";
 
 const clamp = (v: number, lo: number, hi: number): number =>
   v < lo || hi <= lo ? lo : v > hi ? hi : v;
+const normNl = (s: string): string => s.replace(/\r\n?/g, "\n");
+
+function oddSlash(text: string, pos: number): boolean {
+  let n = 0;
+  while (text.charCodeAt(pos - 1 - n) === 92) n += 1;
+  return (n & 1) === 1;
+}
 
 function hasPairAt(text: string, idx: number): boolean {
   return (text.codePointAt(idx) ?? 0) > 0xffff;
@@ -58,6 +65,7 @@ export type CompletionProvider = (
   replaceTo: number;
   items: readonly EditorCompletionItem[];
   render(menu: HTMLElement): void;
+  onClose?(): void;
 } | null;
 
 export interface EditorOptions {
@@ -197,10 +205,10 @@ const MAX_UNDO = 128;
 const SHEET_CSS =
   ":host{display:block;position:relative}" +
   ".ed-root{position:relative;display:flex;flex-direction:column;color:var(--editor-fg);background:var(--editor-bg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;height:100%}" +
-  ".ed-root,.ed-gutters,.ed-stage,.ed-viz-slot,.ed-gutter-pad,.ed-inline-slot,.ed-touch .ed-input{box-sizing:border-box}" +
-  ".ed-hl,.ed-caret,.ed-code,.ed-viz-canvas,.ed-slider-cv,.ed-input,.ed-bar,.ed-viewport::after{pointer-events:none}" +
+  ".ed-root,.ed-gutters,.ed-stage,.ed-touch .ed-input{box-sizing:border-box}" +
+  ".ed-hl,.ed-caret,.ed-code,.ed-input,.ed-bar,.ed-viewport::after{pointer-events:none}" +
   ".ed-hl,.ed-caret,.ed-input{position:absolute;top:0;left:0}" +
-  ".ed-gutters,.ed-stage,.ed-inline-slot{user-select:none}" +
+  ".ed-gutters,.ed-stage{user-select:none}" +
   "@keyframes ed-f{0%{opacity:.34}to{opacity:0}}" +
   "@keyframes ed-fc{0%{filter:invert(10%) brightness(1.18)}to{filter:none}}" +
   "@keyframes ed-sw{0%{opacity:.36;transform:translateX(-100%)}to{opacity:0;transform:translateX(100%)}}" +
@@ -237,19 +245,9 @@ const SHEET_CSS =
   ".ed-focused .ed-caret-block{animation:none;opacity:.48}" +
   ".ed-code{position:relative;z-index:2;white-space:pre;min-height:calc(6 * 1.45em)}" +
   ".ed-wrap .ed-code{white-space:pre-wrap;overflow-wrap:anywhere}" +
-  ".ed-viz-slot,.ed-gutter-pad{height:60px;margin:2px 0 4px}" +
-  ".is-pianoroll,.is-punchcard{height:76px}" +
-  ".is-spiral,.is-pitchwheel{height:96px}" +
-  ".is-wordfall{height:44px}" +
-  ".ed-viz-canvas{display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}" +
-  ".ed-inline-slot{display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:0;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
-  ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
-  ".ed-slider-cv{display:block;width:100%;height:100%}" +
   ".ed-input{width:1px;height:1px;margin:0;padding:0;border:0;outline:0;resize:none;overflow:hidden;opacity:0;font-size:16px}" +
   ".ed-touch .ed-stage{user-select:auto;-webkit-user-select:auto;isolation:isolate}" +
   ".ed-touch .ed-hl{z-index:-1}.ed-touch .ed-code{z-index:auto}" +
-  ".ed-touch .ed-inline-slot{position:relative;z-index:5;width:7ch;height:1.22em;margin:0}" +
-  '.ed-touch .ed-inline-slot::after{content:"";position:absolute;inset:-6px -4px}' +
   ".ed-touch .ed-caret{display:none}" +
   ".ed-touch .ed-code,.ed-touch .ed-input{font-kerning:none;font-variant-ligatures:none;letter-spacing:0;word-spacing:0}" +
   ".ed-touch .ed-input{width:100%;height:100%;padding:6px 10px 26px;font:inherit;line-height:1.45em;white-space:pre;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--editor-fg);background:none;opacity:1;pointer-events:auto;z-index:2;-webkit-user-select:text;user-select:text}" +
@@ -417,7 +415,7 @@ function buildRangeFragment(
       const isMatch = cur === m1 || cur === m2;
       let next = to;
       if (isErr || isMatch) {
-        next = cur + 1;
+        next = Math.min(to, cur + (hasPairAt(lineText, cur) ? 2 : 1));
       } else {
         if (errC > cur && errC < next) next = errC;
         if (m1 > cur && m1 < next) next = m1;
@@ -573,7 +571,7 @@ export function createEditor(options: EditorOptions): Editor {
   frame.append(viewport, acEl, bar);
   root.append(frame);
 
-  let docText = options.text;
+  let docText = normNl(options.text);
   const cached: CachedLine[] = [];
   let lineStarts: number[] = [0];
   let lineTops: number[] = [6];
@@ -618,12 +616,14 @@ export function createEditor(options: EditorOptions): Editor {
   let acIndex = 0;
   let acPrefixStart = 0;
   let acPrefixEnd = 0;
+  let acOnClose: (() => void) | null = null;
   let acAuto = false;
   let acPicked = false;
   let autoSuggest = true;
   let minimapEnabled = false;
   let wordWrap = true;
   let composing = false;
+  let compSnap: Snapshot | null = null;
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   let ro: ResizeObserver | undefined;
   const isFocused = () => frame.classList.contains("ed-focused");
@@ -835,18 +835,21 @@ export function createEditor(options: EditorOptions): Editor {
   function replaceRange(
     from: number,
     to: number,
-    insert: string,
-    nextA = from + insert.length,
-    nextB = nextA,
+    rawInsert: string,
+    nextA?: number,
+    nextB?: number,
     coalesceKey = "",
     scroll = true,
   ): void {
+    const insert = normNl(rawInsert);
+    const caretA = nextA ?? from + insert.length;
+    const caretB = nextB ?? caretA;
     pushUndo(snapNow(), coalesceKey);
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
-    const a = clamp(nextA, 0, docText.length);
-    setSel(a, clamp(nextB, a, docText.length));
-    if (scroll) closeAutocomplete();
+    const a = clamp(caretA, 0, docText.length);
+    setSel(a, clamp(caretB, a, docText.length));
+    if (from !== to || insert.length > 0) closeAutocomplete();
     finishEdit(from, to, insert.length, scroll);
   }
 
@@ -1591,11 +1594,11 @@ export function createEditor(options: EditorOptions): Editor {
       ) {
         tail += 1;
       }
-      if (tail > 0) {
+      delta = lines.length - prevLen;
+      if (tail > 0 && Math.abs(delta) <= 4096) {
         lastActiveLine = moveGutterClass(lastActiveLine, -1, "ed-active-line", true);
         lastErrorLine = moveGutterClass(lastErrorLine, -1, "ed-err-line");
         oldTail = prevLen - tail;
-        delta = lines.length - prevLen;
         tailRefEl = cached[oldTail].el;
         if (delta > 0) {
           cached.splice(oldTail, 0, ...new Array<CachedLine>(delta));
@@ -1603,7 +1606,7 @@ export function createEditor(options: EditorOptions): Editor {
           for (let k = oldTail + delta; k < oldTail; k += 1) cached[k].el.remove();
           cached.splice(oldTail + delta, -delta);
         }
-      }
+      } else tail = 0;
     }
 
     while (cached.length > lines.length) {
@@ -1837,7 +1840,7 @@ export function createEditor(options: EditorOptions): Editor {
       prevBracket?.matched !== activeBracket?.matched ||
       (activeBracket !== null && focused !== lastBracketFocused);
     const activeLine = findLineIndex(lineStarts, caret);
-    if (!stageSelecting) {
+    if (stagePointerId === null) {
       options.onCursor?.(
         activeLine + 1,
         caret - lineStarts[activeLine] + 1,
@@ -2167,13 +2170,18 @@ export function createEditor(options: EditorOptions): Editor {
   let acY = 0;
   let acSeq = 0;
   const pickAc = (e: Event) => {
-    const item = (e.target as HTMLElement | null)?.closest<HTMLElement>(".ed-ac-item");
+    const target = e.target as HTMLElement | null;
+    const item = target?.closest<HTMLElement>(".ed-ac-item");
     if (!item) return;
     e.preventDefault();
     e.stopPropagation();
     // A preview uses the same touch and focus handling without inserting the row.
-    if (!(e.target instanceof HTMLButtonElement)) acceptAutocomplete(Number(item.dataset.i));
+    if (!target?.closest("button")) acceptAutocomplete(Number(item.dataset.i));
     focusInput();
+  };
+  const resetAcY = () => {
+    acY = 0;
+    if (!isFocused()) closeAutocomplete();
   };
   on(acEl, "pointerdown", (e) => {
     if (e.pointerType === "touch") acY = ++acSeq;
@@ -2183,25 +2191,27 @@ export function createEditor(options: EditorOptions): Editor {
     const id = acY;
     if (id !== 0) {
       setTimeout(() => {
-        if (acY === id) acY = 0;
+        if (!destroyed && acY === id) resetAcY();
       }, 350);
     }
   });
-  on(acEl, "pointercancel", () => {
-    acY = 0;
-  });
+  on(acEl, "pointercancel", resetAcY);
   on(acEl, "click", (e) => {
     // A preview click runs inside pointerup. Keep the blur guard until touch ends.
-    if (!(e.target instanceof HTMLButtonElement)) acY = 0;
+    if (!(e.target as HTMLElement | null)?.closest("button")) acY = 0;
     pickAc(e);
   });
 
   function closeAutocomplete(): void {
     acY = 0;
-    if (acMatches.length === 0) return;
-    acMatches = [];
-    acEl.classList.remove("ed-ac-open");
-    acEl.replaceChildren();
+    const onClose = acOnClose;
+    acOnClose = null;
+    if (acMatches.length > 0) {
+      acMatches = [];
+      acEl.classList.remove("ed-ac-open");
+      acEl.replaceChildren();
+    }
+    onClose?.();
   }
 
   function openAutocomplete(auto = false): void {
@@ -2217,6 +2227,7 @@ export function createEditor(options: EditorOptions): Editor {
     acPrefixStart = provided.replaceFrom;
     acPrefixEnd = provided.replaceTo;
     acMatches = provided.items;
+    acOnClose = provided.onClose ?? null;
     acIndex = 0;
     acAuto = auto;
     acPicked = !auto;
@@ -2294,20 +2305,32 @@ export function createEditor(options: EditorOptions): Editor {
     const row = cached[ln].text;
     // A second Enter clears the indent unless the chain continues.
     const blank = s === e && /^[ \t]+$/.test(row);
-    const indent = indentAfter(docText, blank ? s : start, s);
-    replaceRange(blank ? start : s, blank ? start + row.length : e, `\n${indent}`);
+    const end = blank ? start + row.length : s;
+    const indent = indentAfter(docText, blank ? end : start, end);
+    replaceRange(blank ? start : s, blank ? end : e, `\n${indent}`);
   }
 
   on(input, "beforeinput", (e) => {
+    const canEdit = e.cancelable && !composing && !e.isComposing;
     // Virtual keyboards can send a deletion without a Backspace keydown.
-    if (e.inputType === "deleteContentBackward" && e.cancelable && !composing && !e.isComposing) {
+    if (e.inputType === "deleteContentBackward" && canEdit) {
       const s = input.selectionStart;
       if (s === input.selectionEnd && s > 0) {
-        const i = PAIR_STARTS.indexOf(docText[s - 1]);
-        if (i >= 0 && docText[s] === PAIR_ENDS[i]) {
-          e.preventDefault();
-          replaceRange(s - 1, s + 1, "");
-          if (autoSuggest) openAutocomplete(true);
+        const ch = docText[s - 1];
+        const i = PAIR_STARTS.indexOf(ch);
+        if (i >= 0 && docText[s] === PAIR_ENDS[i] && !oddSlash(docText, s - 1)) {
+          let odd = 0;
+          if (ch === PAIR_ENDS[i]) {
+            const from = ch === "`" ? 0 : lineStarts[findLineIndex(lineStarts, s - 1)];
+            for (let k = from; k < s - 1; k += 1) {
+              if (docText[k] === ch && !oddSlash(docText, k)) odd ^= 1;
+            }
+          }
+          if (!odd) {
+            e.preventDefault();
+            replaceRange(s - 1, s + 1, "");
+            if (autoSuggest) openAutocomplete(true);
+          }
         }
       }
       return;
@@ -2317,13 +2340,14 @@ export function createEditor(options: EditorOptions): Editor {
       (e.inputType === "historyUndo" ? doUndo : doRedo)();
       return;
     }
-    if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+    if ((e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") && canEdit) {
       e.preventDefault();
       insertNewline();
       return;
     }
     // Normalize iOS Smart Punctuation curly quotes while typing into straight ASCII quotes.
     if (
+      canEdit &&
       (e.inputType === "insertText" || e.inputType === "insertReplacementText") &&
       e.data !== null &&
       /[\u2018\u2019\u201C\u201D]/.test(e.data)
@@ -2348,12 +2372,14 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   on(input, "input", (event) => {
+    const ie = event instanceof InputEvent ? event : null;
+    const isComp = composing || ie?.isComposing === true;
     const prev = docText;
     const next = input.value;
     const p = input.selectionStart;
     if (
       touchNative &&
-      !composing &&
+      !isComp &&
       next.length === prev.length + 1 &&
       p === input.selectionEnd &&
       next[p - 1] === "\n" &&
@@ -2364,16 +2390,17 @@ export function createEditor(options: EditorOptions): Editor {
       insertNewline();
       return;
     }
-    pushUndo({ text: prev, start: lastSelStart, end: lastSelEnd });
+    const snap = { text: prev, start: lastSelStart, end: lastSelEnd };
+    if (isComp) compSnap ??= snap;
+    else pushUndo(snap);
     docText = next;
     resetCaretBlink();
     emitDiffEdit(prev, docText);
+    if (isComp) return;
     if (acMatches.length > 0) openAutocomplete(acAuto);
     else if (
       autoSuggest &&
-      (next.length > prev.length ||
-        (event instanceof InputEvent &&
-          (event.data || (event.inputType === "deleteContentBackward" && !event.isComposing))))
+      (next.length > prev.length || ie?.data || ie?.inputType === "deleteContentBackward")
     ) {
       openAutocomplete(true);
     }
@@ -2381,16 +2408,14 @@ export function createEditor(options: EditorOptions): Editor {
 
   on(input, "keydown", (event) => {
     if (composing || event.isComposing || event.keyCode === 229) return;
-    const key = event.key;
+    const { key, ctrlKey, altKey: alt, shiftKey: shift, code } = event;
+    const mod = ctrlKey || event.metaKey;
     if (!/^(Shift|Control|Alt|Meta)$/.test(key)) clearHover();
     if (acMatches.length > 0) {
-      if (event.ctrlKey && event.shiftKey && (key === " " || event.code === "Space")) {
-        const preview = acEl.children[acIndex]?.querySelector("button");
-        if (preview) {
-          event.preventDefault();
-          preview.click();
-          return;
-        }
+      if (ctrlKey && shift && (key === " " || code === "Space")) {
+        event.preventDefault();
+        acEl.children[acIndex]?.querySelector("button")?.click();
+        return;
       }
       const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
       if (step !== 0) {
@@ -2405,7 +2430,7 @@ export function createEditor(options: EditorOptions): Editor {
         }
         return;
       }
-      if (key === "Tab" || (key === "Enter" && acPicked)) {
+      if (!mod && !alt && !shift && (key === "Tab" || (key === "Enter" && acPicked))) {
         event.preventDefault();
         acceptAutocomplete(acIndex);
         return;
@@ -2419,10 +2444,6 @@ export function createEditor(options: EditorOptions): Editor {
     }
 
     // Play / Stop shortcuts always active (Ctrl, Cmd, or Alt like Strudel)
-    const mod = event.ctrlKey || event.metaKey;
-    const alt = event.altKey;
-    const shift = event.shiftKey;
-    const code = event.code;
     if ((mod || alt) && key === "Enter") {
       event.preventDefault();
       options.onPlay(shift);
@@ -2506,6 +2527,7 @@ export function createEditor(options: EditorOptions): Editor {
         return;
       }
       event.preventDefault();
+      if (vimWanted && (!vim || vim.mode() === "normal")) return;
       indentSelection(shift);
       return;
     }
@@ -2545,7 +2567,7 @@ export function createEditor(options: EditorOptions): Editor {
     if (!mod && !alt && event.isTrusted && key.length === 1) {
       const oi = OPENS.indexOf(key);
       const nextCh = docText[s];
-      if (s === e && nextCh === key && CLOSES.includes(key)) {
+      if (s === e && nextCh === key && CLOSES.includes(key) && !oddSlash(docText, s)) {
         event.preventDefault();
         closeAutocomplete();
         setSel(s + 1);
@@ -2582,7 +2604,7 @@ export function createEditor(options: EditorOptions): Editor {
 
   // Pointer selection, double/triple-click (+ word/line drag), inline-widget passthrough, & hover lookup
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
-  let stageSelecting = false;
+  let stagePointerId: number | null = null;
   let stageSelectMode: 0 | 1 | 2 = 0;
   let stageAnchorA = 0;
   let stageAnchorB = 0;
@@ -2620,7 +2642,7 @@ export function createEditor(options: EditorOptions): Editor {
 
   const focusInput = () => input.focus({ preventScroll: true });
   on(stage, "pointerdown", (e) => {
-    if (skipStagePtr(e) || e.button !== 0) return;
+    if (skipStagePtr(e) || e.button !== 0 || stagePointerId !== null) return;
     e.preventDefault();
     closeAutocomplete();
     clearHover();
@@ -2649,7 +2671,7 @@ export function createEditor(options: EditorOptions): Editor {
       stageAnchorA = stageAnchorB = anchor;
       setSel(Math.min(anchor, off), Math.max(anchor, off), off < anchor ? "backward" : "forward");
     }
-    stageSelecting = true;
+    stagePointerId = e.pointerId;
     try {
       stage.setPointerCapture(e.pointerId);
     } catch {}
@@ -2658,7 +2680,8 @@ export function createEditor(options: EditorOptions): Editor {
   });
 
   on(stage, "pointermove", (e) => {
-    if (stageSelecting) {
+    if (stagePointerId !== null) {
+      if (e.pointerId !== stagePointerId) return;
       const vr = rectOf(viewport);
       if (e.clientY < vr.top + 16) scroller.scrollTop = Math.max(0, scroller.scrollTop - 22);
       else if (e.clientY > vr.bottom - 16) scroller.scrollTop += 22;
@@ -2676,19 +2699,27 @@ export function createEditor(options: EditorOptions): Editor {
     clearTimeout(hoverTimer);
     const { clientX: cx, clientY: cy } = e;
     hoverTimer = setTimeout(() => {
-      if (!stageSelecting) options.onHover?.(offsetFromPoint(cx, cy));
+      if (stagePointerId === null) options.onHover?.(offsetFromPoint(cx, cy));
     }, 240);
   });
 
-  const endStagePointer = (e: PointerEvent) => {
-    if (stageSelecting) {
-      stageSelecting = false;
-      if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
-      updateCursorVisuals();
+  const endStageDrag = () => {
+    const id = stagePointerId;
+    stagePointerId = null;
+    if (id !== null) {
+      try {
+        stage.releasePointerCapture(id);
+      } catch {}
     }
+  };
+  const endStagePointer = (e: PointerEvent) => {
+    if (stagePointerId === null || e.pointerId !== stagePointerId) return;
+    endStageDrag();
+    updateCursorVisuals();
   };
   on(stage, "pointerup", endStagePointer);
   on(stage, "pointercancel", endStagePointer);
+  on(stage, "lostpointercapture", endStagePointer);
   on(stage, "pointerleave", (e) => {
     if (e.relatedTarget instanceof Node && tipCtrl?.contains(e.relatedTarget)) return;
     clearTimeout(hoverTimer);
@@ -2716,15 +2747,23 @@ export function createEditor(options: EditorOptions): Editor {
   on(input, "selectionchange", onSelChange);
   on(document, "selectionchange", onSelChange);
 
+  const flushCompUndo = (next: string) => {
+    const snap = compSnap;
+    compSnap = null;
+    if (snap !== null && snap.text !== next) pushUndo(snap);
+  };
   on(input, "compositionstart", () => {
     composing = true;
+    compSnap = snapNow();
   });
   on(input, "compositionend", () => {
     composing = false;
-    if (input.value !== docText) {
-      const prev = docText;
-      pushUndo({ text: prev, start: lastSelStart, end: lastSelEnd });
-      docText = input.value;
+    const prev = docText;
+    const next = input.value;
+    compSnap ??= { text: prev, start: lastSelStart, end: lastSelEnd };
+    flushCompUndo(next);
+    if (next !== prev) {
+      docText = next;
       emitDiffEdit(prev, docText);
     }
     ensureCaretVisible();
@@ -2745,6 +2784,7 @@ export function createEditor(options: EditorOptions): Editor {
   });
   on(input, "blur", () => {
     composing = false;
+    flushCompUndo(docText);
     frame.classList.remove("ed-focused");
     clearTimeout(caretBlinkTimer);
     caretBlinkTimer = undefined;
@@ -2813,10 +2853,15 @@ export function createEditor(options: EditorOptions): Editor {
 
   return {
     text: () => docText,
-    setText(text) {
+    setText(rawText) {
+      const text = normNl(rawText);
       if (text === docText && errorMark === null) return;
       docText = text;
       input.value = text;
+      composing = false;
+      compSnap = null;
+      endStageDrag();
+      clearHover();
       rememberSel();
       closeAutocomplete();
       errorMark = null;
@@ -2826,6 +2871,8 @@ export function createEditor(options: EditorOptions): Editor {
       redoStack.length = 0;
       lastCoalesceKey = "";
       syncDOM();
+      if (vim?.isEnabled()) vim.reset(vimBuf);
+      updateCursorVisuals();
     },
     caret: () => input.selectionStart,
     selection: () => [input.selectionStart, input.selectionEnd],
@@ -2973,7 +3020,8 @@ export function createEditor(options: EditorOptions): Editor {
       }
       focusInput();
     },
-    replaceSlice(from, to, insert, coalesceKey = "", nextCaret) {
+    replaceSlice(from, to, rawInsert, coalesceKey = "", nextCaret) {
+      const insert = normNl(rawInsert);
       const s = input.selectionStart;
       const e = input.selectionEnd;
       const d = insert.length - (to - from);
@@ -3042,6 +3090,8 @@ export function createEditor(options: EditorOptions): Editor {
     redo: doRedo,
     destroy() {
       destroyed = true;
+      closeAutocomplete();
+      endStageDrag();
       cancelAnimationFrame(navSyncRaf);
       document.removeEventListener("selectionchange", onSelChange);
       clearTimeout(caretBlinkTimer);

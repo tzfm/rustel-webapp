@@ -53,12 +53,34 @@ pub enum SlotState {
 struct SoundEntry {
     variants: FnvMap<u32, SlotState>,
     variant_count: u32,
-    /// Non-empty for note-keyed multi-sample banks (`piano`, VCSL orchestra, etc.):
-    /// `note_keys[i]` is the root MIDI note of variant `i`.
+    /// Root MIDI note of each file for note-keyed banks.
+    /// Repeated equal notes form a contiguous run that `n` wraps within.
     note_keys: Vec<f64>,
 }
 
-/// Rounds half-up (`Math.round`) and Euclidean-wraps into `0..len` (matches Rustel Studio).
+/// Rounds half-up (`Math.round`) and clamps negatives to zero when bank length is unknown.
+fn raw_variant_index(index: f64) -> u32 {
+    if index.is_finite() && index >= 0.0 {
+        (index + 0.5).floor() as u32
+    } else {
+        0
+    }
+}
+
+/// Returns `duration_secs` when finite and positive, else `0.0`.
+pub fn sanitize_duration_secs(duration_secs: f64) -> f64 {
+    if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        0.0
+    }
+}
+
+fn has_ascii_upper(sound: &str) -> bool {
+    sound.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+/// Rounds half-up (`Math.round`) and Euclidean-wraps into `0..len`.
 fn sound_index(n: f64, len: usize) -> u32 {
     if len == 0 || !n.is_finite() {
         return 0;
@@ -67,37 +89,19 @@ fn sound_index(n: f64, len: usize) -> u32 {
     rounded.rem_euclid(len as i64) as u32
 }
 
-/// Parses a Strudel/VCSL note key (`A0`, `Ds1`, `F#3`, `Bb4`, `C8`) into its MIDI number.
+/// Parses a note key (`A0`, `Ds1`, `F#3`, `Bb4`, `C8`) into its MIDI number.
 pub fn parse_note_key(key: &str) -> Option<f64> {
-    let b = key.as_bytes();
-    if b.len() < 2 {
-        return None;
-    }
-    let semi: i32 = match b[0].to_ascii_uppercase() {
-        b'C' => 0,
-        b'D' => 2,
-        b'E' => 4,
-        b'F' => 5,
-        b'G' => 7,
-        b'A' => 9,
-        b'B' => 11,
-        _ => return None,
-    };
-    let (acc, rest) = match b[1] {
-        b'#' | b's' => (1, &key[2..]),
-        b'b' => (-1, &key[2..]),
-        _ => (0, &key[1..]),
-    };
-    let oct: i32 = rest.parse().ok()?;
-    Some(f64::from((oct + 1) * 12 + semi + acc))
+    rustel_core::util::note_to_midi(key, 3)
+        .ok()
+        .filter(|midi| midi.is_finite())
 }
 
-/// Closest note key index to `midi` (strict `<` keeps first of ties, matching Rustel Studio).
+/// Closest note key index to `midi` with strict `<` keeping the first of ties.
 fn closest_note_key(keys: &[f64], midi: f64) -> Option<usize> {
     let mut closest: Option<(usize, f64)> = None;
     for (index, &key) in keys.iter().enumerate() {
         let dist = (key - midi).abs();
-        if closest.is_none_or(|(_, held)| dist < held) {
+        if dist.is_finite() && closest.is_none_or(|(_, held)| dist < held) {
             closest = Some((index, dist));
         }
     }
@@ -108,19 +112,21 @@ fn closest_note_key(keys: &[f64], midi: f64) -> Option<usize> {
 fn select_variant(entry: &SoundEntry, index: f64, midi: f64) -> Option<(u32, f64)> {
     if !entry.note_keys.is_empty() {
         let idx = closest_note_key(&entry.note_keys, midi)?;
-        Some((idx as u32, midi - entry.note_keys[idx]))
+        let key = entry.note_keys[idx];
+        let mut run = 1usize;
+        while idx + run < entry.note_keys.len() && entry.note_keys[idx + run] == key {
+            run += 1;
+        }
+        // `n` selects a file within the contiguous run for this root note.
+        let variant = idx + sound_index(index, run) as usize;
+        Some((variant as u32, midi - key))
     } else {
-        let raw_index = if index.is_finite() && index >= 0.0 {
-            (index + 0.5).floor() as u32
-        } else {
-            0
-        };
         let variant = if entry.variant_count > 0 {
             sound_index(index, entry.variant_count as usize)
         } else {
-            raw_index
+            raw_variant_index(index)
         };
-        // Array banks anchor at C3 = MIDI 36, matching Rustel Studio `pick_from_bank`.
+        // Array banks anchor at C3 = MIDI 36, matching Rustel Studio.
         Some((variant, midi - 36.0))
     }
 }
@@ -162,6 +168,8 @@ struct CachedStretch {
 #[derive(Default)]
 pub struct SampleCatalog {
     sounds: FnvMap<String, SoundEntry>,
+    /// Maps lowercase ASCII keys to canonical names containing uppercase ASCII.
+    folded: FnvMap<String, String>,
     font_staging: Vec<FontZone>,
     requests: RefCell<Vec<(String, u32)>>,
     seen_requests: RefCell<Vec<(String, u32)>>,
@@ -170,27 +178,89 @@ pub struct SampleCatalog {
 }
 
 impl SampleCatalog {
+    fn stored_name<'a>(&'a self, sound: &'a str) -> Option<&'a str> {
+        if let Some((key, _)) = self.sounds.get_key_value(sound) {
+            return Some(key.as_str());
+        }
+        if has_ascii_upper(sound) {
+            let lower = sound.to_ascii_lowercase();
+            if let Some((key, _)) = self.sounds.get_key_value(lower.as_str()) {
+                return Some(key.as_str());
+            }
+            return self.folded.get(lower.as_str()).map(String::as_str);
+        }
+        self.folded.get(sound).map(String::as_str)
+    }
+
     fn entry_mut(&mut self, sound: &str) -> &mut SoundEntry {
         if !self.sounds.contains_key(sound) {
+            if has_ascii_upper(sound) {
+                self.folded
+                    .insert(sound.to_ascii_lowercase(), sound.to_owned());
+            }
             self.sounds.insert(sound.to_owned(), SoundEntry::default());
         }
         self.sounds.get_mut(sound).expect("entry inserted above")
     }
 
-    fn clear_seen(&self, sound: &str, variant: u32) {
-        let mut seen = self.seen_requests.borrow_mut();
-        if let Some(pos) = seen
-            .iter()
-            .position(|(name, v)| *v == variant && name == sound)
-        {
-            seen.swap_remove(pos);
+    fn remove_sound(&mut self, sound: &str) {
+        if self.sounds.remove(sound).is_none() {
+            return;
+        }
+        if has_ascii_upper(sound) {
+            let lower = sound.to_ascii_lowercase();
+            if self.folded.get(&lower).is_some_and(|name| name == sound) {
+                self.folded.remove(&lower);
+                if let Some(other) = self
+                    .sounds
+                    .keys()
+                    .find(|name| has_ascii_upper(name) && name.eq_ignore_ascii_case(&lower))
+                {
+                    self.folded.insert(lower, other.clone());
+                }
+            }
+        }
+        self.stretched
+            .get_mut()
+            .retain(|key, _| key.sound != sound || key.variant == BUNDLED_STRETCH_VARIANT);
+    }
+
+    fn drop_empty_folded_alias(&mut self, sound: &str) {
+        let Some(existing) = self.stored_name(sound) else {
+            return;
+        };
+        if existing == sound {
+            return;
+        }
+        let is_empty = self
+            .sounds
+            .get(existing)
+            .is_some_and(|entry| entry.variant_count == 0 && entry.note_keys.is_empty());
+        if is_empty {
+            let alias = existing.to_owned();
+            self.remove_sound(&alias);
         }
     }
 
+    fn clear_seen(&self, sound: &str, variant: u32) {
+        self.seen_requests
+            .borrow_mut()
+            .retain(|(name, v)| !(*v == variant && name.eq_ignore_ascii_case(sound)));
+    }
+
+    fn clear_seen_sound(&self, sound: &str) {
+        self.seen_requests
+            .borrow_mut()
+            .retain(|(name, _)| !name.eq_ignore_ascii_case(sound));
+    }
+
     pub fn clear(&mut self) {
-        for entry in self.sounds.values_mut() {
+        self.sounds.retain(|_, entry| {
             entry.variants.clear();
-        }
+            entry.variant_count > 0 || !entry.note_keys.is_empty()
+        });
+        self.folded
+            .retain(|_, canonical| self.sounds.contains_key(canonical));
         self.font_staging.clear();
         self.requests.borrow_mut().clear();
         self.seen_requests.borrow_mut().clear();
@@ -199,30 +269,48 @@ impl SampleCatalog {
     }
 
     pub fn set_variant_count(&mut self, sound: &str, count: u32) {
+        self.clear_seen_sound(sound);
+        if count == 0 {
+            self.remove_sound(sound);
+            return;
+        }
+        self.drop_empty_folded_alias(sound);
         let entry = self.entry_mut(sound);
         entry.variant_count = count;
         entry.note_keys.clear();
     }
 
     pub fn set_note_keys(&mut self, sound: &str, keys: Vec<f64>) {
+        self.clear_seen_sound(sound);
+        if keys.is_empty() {
+            self.remove_sound(sound);
+            return;
+        }
+        self.drop_empty_folded_alias(sound);
         let entry = self.entry_mut(sound);
         entry.variant_count = keys.len() as u32;
         entry.note_keys = keys;
     }
 
     pub fn register_ready(&mut self, sound: &str, variant: u32, meta: SampleMeta) {
-        let entry = self.entry_mut(sound);
+        if variant == BUNDLED_STRETCH_VARIANT {
+            return;
+        }
+        self.drop_empty_folded_alias(sound);
+        let key = self.stored_name(sound).map(str::to_owned);
+        let entry = self.entry_mut(key.as_deref().unwrap_or(sound));
         entry.variants.insert(variant, SlotState::Ready(meta));
-        if variant + 1 > entry.variant_count {
-            entry.variant_count = variant + 1;
+        let next_count = variant.saturating_add(1);
+        if next_count > entry.variant_count {
+            entry.variant_count = next_count;
         }
         self.clear_seen(sound, variant);
     }
 
     // A note-keyed bank can resolve to a different variant than the requested index.
     pub(crate) fn preview_begin(&self, sound: &str, id: SampleId) -> f32 {
-        self.sounds
-            .get(sound)
+        self.stored_name(sound)
+            .and_then(|name| self.sounds.get(name))
             .and_then(|entry| {
                 entry.variants.values().find_map(|slot| match slot {
                     SlotState::Ready(meta) if meta.id == id => Some(meta.preview_begin),
@@ -242,32 +330,87 @@ impl SampleCatalog {
 
     pub fn commit_font(&mut self, sound: &str, variant: u32) {
         let zones = std::mem::take(&mut self.font_staging);
-        if zones.is_empty() {
+        if zones.is_empty() || variant == BUNDLED_STRETCH_VARIANT {
             return;
         }
-        let entry = self.entry_mut(sound);
+        self.drop_empty_folded_alias(sound);
+        let key = self.stored_name(sound).map(str::to_owned);
+        let entry = self.entry_mut(key.as_deref().unwrap_or(sound));
         entry.variants.insert(variant, SlotState::ReadyFont(zones));
-        if variant + 1 > entry.variant_count {
-            entry.variant_count = variant + 1;
+        let next_count = variant.saturating_add(1);
+        if next_count > entry.variant_count {
+            entry.variant_count = next_count;
         }
         self.clear_seen(sound, variant);
     }
 
     pub fn set_state(&mut self, sound: &str, variant: u32, state: Option<SlotState>) {
-        let entry = self.entry_mut(sound);
+        self.clear_seen(sound, variant);
         match state {
             Some(state) => {
+                let key = self.stored_name(sound).map(str::to_owned);
+                let entry = self.entry_mut(key.as_deref().unwrap_or(sound));
                 entry.variants.insert(variant, state);
             }
             None => {
-                entry.variants.remove(&variant);
-                self.clear_seen(sound, variant);
+                let Some(key) = self.stored_name(sound).map(str::to_owned) else {
+                    return;
+                };
+                let empty = if let Some(entry) = self.sounds.get_mut(&key) {
+                    entry.variants.remove(&variant);
+                    entry.variant_count == 0
+                        && entry.note_keys.is_empty()
+                        && entry.variants.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.remove_sound(&key);
+                }
             }
         }
     }
 
+    /// Clears failed slots for `sound` so an explicit audition retries loading them.
+    pub fn clear_failed(&mut self, sound: &str) {
+        let Some(key) = self.stored_name(sound).map(str::to_owned) else {
+            return;
+        };
+        let mut removed = Vec::new();
+        let empty = if let Some(entry) = self.sounds.get_mut(&key) {
+            entry.variants.retain(|&variant, state| {
+                if *state == SlotState::Failed {
+                    removed.push(variant);
+                    false
+                } else {
+                    true
+                }
+            });
+            entry.variant_count == 0 && entry.note_keys.is_empty() && entry.variants.is_empty()
+        } else {
+            false
+        };
+        for variant in removed {
+            self.clear_seen(&key, variant);
+        }
+        if empty {
+            self.remove_sound(&key);
+        }
+    }
+
+    /// Marks cached stretches eligible for eviction when a score installs or replaces.
+    pub fn reset_stretched_usage(&mut self) {
+        for body in self.stretched.get_mut().values_mut() {
+            body.used_by_score = false;
+        }
+    }
+
+    pub fn pending_request_count(&self) -> usize {
+        self.requests.borrow().len() + self.stretch_requests.borrow().len()
+    }
+
     pub fn has_pending_requests(&self) -> bool {
-        !self.requests.borrow().is_empty() || !self.stretch_requests.borrow().is_empty()
+        self.pending_request_count() > 0
     }
 
     pub fn take_requests_json(&self) -> String {
@@ -343,13 +486,18 @@ impl SampleCatalog {
         id: SampleId,
         duration_secs: f64,
     ) {
-        let key = StretchKey::new(sound, variant, ratio, region);
+        let key = StretchKey::new(
+            self.stored_name(sound).unwrap_or(sound),
+            variant,
+            ratio,
+            region,
+        );
         self.sync_stretch(
             key,
             StretchState::Ready(SampleMeta {
                 id,
                 preview_begin: 0.0,
-                duration_secs: duration_secs.max(0.01),
+                duration_secs: sanitize_duration_secs(duration_secs),
                 transpose: 0.0,
                 loop_secs: None,
                 envelope_peak: 1.0,
@@ -367,7 +515,12 @@ impl SampleCatalog {
         region: Region,
         state: u32,
     ) {
-        let key = StretchKey::new(sound, variant, ratio, region);
+        let key = StretchKey::new(
+            self.stored_name(sound).unwrap_or(sound),
+            variant,
+            ratio,
+            region,
+        );
         match state {
             1 => self.sync_stretch(key, StretchState::Loading),
             3 => {
@@ -428,12 +581,10 @@ impl SampleCatalog {
 
 impl SampleLookup for SampleCatalog {
     fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
-        let raw_index = if index.is_finite() && index >= 0.0 {
-            (index + 0.5).floor() as u32
-        } else {
-            0
-        };
-        if let Some(entry) = self.sounds.get(sound) {
+        let raw_index = raw_variant_index(index);
+        if let Some(name) = self.stored_name(sound)
+            && let Some(entry) = self.sounds.get(name)
+        {
             let Some((variant, base_transpose)) = select_variant(entry, index, midi) else {
                 return SampleResolution::Failed;
             };
@@ -468,7 +619,7 @@ impl SampleLookup for SampleCatalog {
                 };
             }
             if entry.variant_count > 0 {
-                self.note_missing(sound, variant);
+                self.note_missing(name, variant);
                 return SampleResolution::Loading;
             }
         }
@@ -500,61 +651,45 @@ impl SampleLookup for SampleCatalog {
         let Ok(region) = settled_region(region) else {
             return SampleResolution::Failed;
         };
-        let Some(entry) = self.sounds.get(sound) else {
-            // The bundled `bd` plays from slot 0 before a sample pack loads,
-            // so a stretch of it uses that same source.
-            let raw_index = if index.is_finite() && index >= 0.0 {
-                (index + 0.5).floor() as u32
-            } else {
-                0
+        if let Some(name) = self.stored_name(sound)
+            && let Some(entry) = self.sounds.get(name)
+        {
+            let Some((variant, transpose)) = select_variant(entry, index, midi) else {
+                return SampleResolution::Failed;
             };
-            if sound == "bd" && raw_index == 0 {
-                let key = StretchKey::new(sound, BUNDLED_STRETCH_VARIANT, ratio, region);
-                if let Some(resolution) = self.stretched_resolution(&key, midi - 36.0) {
+            let slot = entry.variants.get(&variant);
+            if entry.variant_count > 0 || slot.is_some() {
+                let key = StretchKey::new(name, variant, ratio, region);
+                if let Some(resolution) = self.stretched_resolution(&key, transpose) {
                     return resolution;
                 }
-                return self.ask_stretch(key);
-            }
-            return SampleResolution::Unknown;
-        };
-        let Some((variant, transpose)) = select_variant(entry, index, midi) else {
-            return SampleResolution::Failed;
-        };
-        let key = StretchKey::new(sound, variant, ratio, region);
-        if let Some(resolution) = self.stretched_resolution(&key, transpose) {
-            return resolution;
-        }
-        // The source body must be in a slot before the host can render the
-        // region of it. A font zone is one recorded note per key: the voice
-        // refuses `timeStretch` on it before asking here.
-        match entry.variants.get(&variant) {
-            Some(SlotState::Ready(_)) => {}
-            Some(SlotState::Loading) => return SampleResolution::Loading,
-            Some(SlotState::ReadyFont(_)) => return SampleResolution::Unknown,
-            Some(SlotState::Failed) => return SampleResolution::Failed,
-            None => {
-                if entry.variant_count > 0 {
-                    self.note_missing(sound, variant);
-                    return SampleResolution::Loading;
-                }
-                return SampleResolution::Unknown;
+                // The source body must sit in a slot before the host renders its region.
+                return match slot {
+                    Some(SlotState::Ready(_)) => self.ask_stretch(key),
+                    Some(SlotState::Loading) => SampleResolution::Loading,
+                    Some(SlotState::ReadyFont(_)) => SampleResolution::Unknown,
+                    Some(SlotState::Failed) => SampleResolution::Failed,
+                    None => {
+                        self.note_missing(name, variant);
+                        SampleResolution::Loading
+                    }
+                };
             }
         }
-        self.ask_stretch(key)
+        // The bundled `bd` plays from slot 0 before a sample pack loads.
+        if sound == "bd" && raw_variant_index(index) == 0 {
+            let key = StretchKey::new(sound, BUNDLED_STRETCH_VARIANT, ratio, region);
+            if let Some(resolution) = self.stretched_resolution(&key, midi - 36.0) {
+                return resolution;
+            }
+            return self.ask_stretch(key);
+        }
+        SampleResolution::Unknown
     }
 
     fn note_range(&self, sound: &str, index: f64) -> Option<(f64, f64)> {
-        let raw_index = if index.is_finite() && index >= 0.0 {
-            index.floor() as u32
-        } else {
-            0
-        };
-        let entry = self.sounds.get(sound)?;
-        let variant = if entry.variant_count > 0 {
-            raw_index % entry.variant_count
-        } else {
-            raw_index
-        };
+        let entry = self.sounds.get(self.stored_name(sound)?)?;
+        let (variant, _) = select_variant(entry, index, 36.0)?;
         let SlotState::ReadyFont(zones) = entry.variants.get(&variant)? else {
             return None;
         };
@@ -851,5 +986,169 @@ mod tests {
             SampleResolution::Unknown
         ));
         assert_eq!(cat.take_requests_json(), "");
+    }
+
+    #[test]
+    fn repeated_note_runs_and_case_folding_match_studio() {
+        assert_eq!(parse_note_key("df3"), Some(49.0));
+        assert_eq!(parse_note_key("c-"), None);
+
+        let mut cat = SampleCatalog::default();
+        cat.set_note_keys("wt", vec![38.0, 38.0, 38.0, 50.0]);
+        cat.register_ready("wt", 2, ready_meta(8));
+        assert!(matches!(
+            cat.resolve("wt", -1.0, 40.0),
+            SampleResolution::Found { id, transpose, .. }
+                if id == SampleId(8) && (transpose - 2.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            cat.resolve("wt", 3.0, 40.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"wt\",0]]");
+
+        // Canonical mixed-case name resolves from lowercase and uppercase without duplicating.
+        cat.set_variant_count("RolandTR808_bd", 4);
+        assert!(matches!(
+            cat.resolve("rolandtr808_bd", 1.0, 36.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"RolandTR808_bd\",1]]");
+        cat.register_ready("ROLANDTR808_BD", 1, ready_meta(42));
+        assert_eq!(cat.sounds.len(), 2);
+        assert!(matches!(
+            cat.resolve("RolandTR808_bd", 1.0, 36.0),
+            SampleResolution::Found { id, .. } if id == SampleId(42)
+        ));
+
+        // Lowercase canonical name resolves from mixed-case query.
+        cat.set_variant_count("tr909_bd", 2);
+        assert!(matches!(
+            cat.resolve("TR909_BD", 1.0, 36.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"tr909_bd\",1]]");
+
+        // Clearing a bank with count 0 removes count, note keys, folded index, and seen requests.
+        cat.set_variant_count("bd", 3);
+        let _ = cat.resolve("bd", 0.0, 36.0);
+        let _ = cat.take_requests_json();
+        cat.set_variant_count("bd", 0);
+        assert!(matches!(
+            cat.resolve("bd", 0.0, 36.0),
+            SampleResolution::Found { id, .. } if id == BUNDLED_BD_SAMPLE_ID
+        ));
+        cat.set_variant_count("RolandTR808_bd", 0);
+        assert!(matches!(
+            cat.resolve("rolandtr808_bd", 1.0, 36.0),
+            SampleResolution::Unknown
+        ));
+    }
+
+    #[test]
+    fn failures_clear_seen_requests_and_variant_updates_prune_stale_entries() {
+        let mut cat = SampleCatalog::default();
+        for i in 0..70u32 {
+            let name = format!("missing_{i}");
+            let _ = cat.resolve(&name, 0.0, 60.0);
+            cat.set_state(&name, 0, Some(SlotState::Failed));
+        }
+        let _ = cat.take_requests_json();
+        assert!(matches!(
+            cat.resolve("sd", 0.0, 60.0),
+            SampleResolution::Unknown
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"sd\",0]]");
+
+        // Setting variant count prunes prior raw-index seen entries for that sound.
+        let _ = cat.resolve("hat", 9.0, 36.0);
+        let _ = cat.take_requests_json();
+        cat.set_variant_count("hat", 2);
+        assert!(cat.seen_requests.borrow().iter().all(|(n, _)| n != "hat"));
+
+        // Explicit clear_failed lets a note-keyed bank retry while preserving its keys.
+        cat.set_note_keys("Piano", vec![48.0, 60.0]);
+        cat.set_state("piano", 1, Some(SlotState::Failed));
+        assert!(matches!(
+            cat.resolve("piano", 0.0, 60.0),
+            SampleResolution::Failed
+        ));
+        cat.clear_failed("piano");
+        assert!(matches!(
+            cat.resolve("piano", 0.0, 60.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"Piano\",1]]");
+    }
+
+    #[test]
+    fn stretch_usage_reset_short_durations_bundled_fallback_and_ffi_guards() {
+        let mut cat = catalog_with_source();
+        for i in 0..MAX_TIME_STRETCH_VARIANTS {
+            let ratio = 1.0 + (i as f64) * 0.01 + 0.01;
+            assert!(matches!(
+                cat.time_stretch("pad", 0.0, 36.0, (0.0, 1.0), ratio),
+                SampleResolution::Loading
+            ));
+        }
+        assert!(matches!(
+            cat.time_stretch("pad", 0.0, 36.0, (0.0, 1.0), 3.5),
+            SampleResolution::Failed
+        ));
+        cat.reset_stretched_usage();
+        assert!(matches!(
+            cat.time_stretch("pad", 0.0, 36.0, (0.0, 1.0), 3.5),
+            SampleResolution::Loading
+        ));
+
+        // Sub-10ms positive durations stay intact without a 0.01 s floor.
+        let mut short_cat = catalog_with_source();
+        short_cat.register_stretched_ready("pad", 0, 0.5, (0.0, 0.1), SampleId(11), 0.001);
+        assert!(matches!(
+            short_cat.time_stretch("pad", 0.0, 36.0, (0.0, 0.1), 0.5),
+            SampleResolution::Found { duration_secs, .. } if (duration_secs - 0.001).abs() < 1e-9
+        ));
+        assert_eq!(sanitize_duration_secs(f64::NAN), 0.0);
+        assert_eq!(sanitize_duration_secs(-0.5), 0.0);
+
+        // Absent clear and zero-count failure on bd:1 keep bundled bd:0 stretchable.
+        cat.set_state("bd", 0, None);
+        assert!(!cat.sounds.contains_key("bd"));
+        cat.set_state("bd", 1, Some(SlotState::Failed));
+        assert!(matches!(
+            cat.time_stretch("bd", 0.0, 36.0, (0.0, 1.0), 2.0),
+            SampleResolution::Loading
+        ));
+
+        // BUNDLED_STRETCH_VARIANT is ignored by register_ready and commit_font without overflow.
+        cat.register_ready("kit", BUNDLED_STRETCH_VARIANT, ready_meta(1));
+        assert!(!cat.sounds.contains_key("kit"));
+        cat.begin_font();
+        cat.push_font_zone(FontZone {
+            id: SampleId(2),
+            key_lo: 21.0,
+            key_hi: 108.0,
+            base_detune: 6000.0,
+            duration_secs: 0.002,
+            loop_secs: None,
+        });
+        cat.commit_font("kit", BUNDLED_STRETCH_VARIANT);
+        assert!(!cat.sounds.contains_key("kit"));
+        assert!(cat.font_staging.is_empty());
+
+        // note_range wraps negative and half-up indices like select_variant.
+        cat.set_variant_count("gm_test", 2);
+        cat.begin_font();
+        cat.push_font_zone(FontZone {
+            id: SampleId(3),
+            key_lo: 36.0,
+            key_hi: 72.0,
+            base_detune: 6000.0,
+            duration_secs: 0.5,
+            loop_secs: None,
+        });
+        cat.commit_font("gm_test", 1);
+        assert_eq!(cat.note_range("gm_test", -1.0), Some((36.0, 72.0)));
+        assert_eq!(cat.note_range("GM_TEST", 0.6), Some((36.0, 72.0)));
     }
 }

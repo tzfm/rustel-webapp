@@ -77,8 +77,13 @@ export async function serve(
   sites: { app: Site; engine: Site },
   hooks: Hooks = {},
 ): Promise<Running> {
-  const headers: { app: Headers; embed: Headers; engine: Headers; engineWorker: Headers } =
-    JSON.parse(readFileSync(join(import.meta.dirname, "..", "headers.json"), "utf8"));
+  const headers: {
+    app: Headers;
+    embed: Headers;
+    engine: Headers;
+    engineWorker: Headers;
+    stretchWorker: Headers;
+  } = JSON.parse(readFileSync(join(import.meta.dirname, "..", "headers.json"), "utf8"));
   const origins = { app: "", engine: "" };
 
   // A header value holds {appOrigin} and {engineOrigin} as placeholders.
@@ -91,9 +96,11 @@ export async function serve(
       const set =
         kind === "engine" && path === WORKER_PATH
           ? headers.engineWorker
-          : kind === "app" && EMBED_APP_PATH_RE.test(path)
-            ? headers.embed
-            : headers[kind];
+          : kind === "engine" && path === "/stretch-worker.js"
+            ? headers.stretchWorker
+            : kind === "app" && EMBED_APP_PATH_RE.test(path)
+              ? headers.embed
+              : headers[kind];
       const send: Send = (status, type, body, omit = []) => {
         const sent = Object.fromEntries(
           Object.entries(set)

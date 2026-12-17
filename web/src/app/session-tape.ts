@@ -48,7 +48,13 @@ export function loadStoredTapes(): PerformanceTape[] {
     if (!raw) return [];
     const arr = JSON.parse(raw) as unknown;
     if (!Array.isArray(arr)) return [];
-    return arr.filter(isValidTape).slice(0, MAX_STORED_TAPES);
+    const out: PerformanceTape[] = [];
+    for (const item of arr) {
+      const clean = sanitizeStoredTape(item);
+      if (clean !== null) out.push(clean);
+      if (out.length >= MAX_STORED_TAPES) break;
+    }
+    return out;
   } catch {
     return [];
   }
@@ -71,15 +77,100 @@ export function saveStoredTapes(tapes: readonly PerformanceTape[]): void {
   }
 }
 
-function isValidTape(v: unknown): v is PerformanceTape {
-  if (!v || typeof v !== "object") return false;
+const clampGain = (v: number): number => Math.max(0, Math.min(2, v));
+
+function sanitizeCues(rawCues: readonly unknown[]): PerfCue[] {
+  const cues: PerfCue[] = [];
+  for (const item of rawCues) {
+    if (!item || typeof item !== "object") continue;
+    const c = item as Partial<PerfCue> & Record<string, unknown>;
+    if (typeof c.tMs !== "number" || !Number.isFinite(c.tMs)) continue;
+    const tMs = Math.max(0, Math.round(c.tMs));
+    if (c.kind === "eval" && typeof c.text === "string") {
+      cues.push({
+        tMs,
+        kind: "eval",
+        scene: typeof c.scene === "string" ? c.scene : "scene",
+        text: c.text,
+        ...(c.rewind === true ? { rewind: true } : {}),
+      });
+    } else if (
+      c.kind === "slider" &&
+      typeof c.sliderId === "string" &&
+      typeof c.value === "number" &&
+      Number.isFinite(c.value)
+    ) {
+      cues.push({ tMs, kind: "slider", sliderId: c.sliderId, value: c.value });
+    } else if (
+      c.kind === "mixer" &&
+      typeof c.master === "number" &&
+      Number.isFinite(c.master) &&
+      Array.isArray(c.orbits) &&
+      Array.isArray(c.muted)
+    ) {
+      const orbits = new Array<number>(16);
+      const muted = new Array<boolean>(16);
+      for (let i = 0; i < 16; i += 1) {
+        const rawO = c.orbits[i];
+        orbits[i] = typeof rawO === "number" && Number.isFinite(rawO) ? clampGain(rawO) : 1;
+        muted[i] = Boolean(c.muted[i]);
+      }
+      const solo =
+        typeof c.solo === "number" && Number.isInteger(c.solo) && c.solo >= -1 && c.solo < 16
+          ? c.solo
+          : -1;
+      cues.push({ tMs, kind: "mixer", master: clampGain(c.master), orbits, muted, solo });
+    } else if (
+      c.kind === "lane" &&
+      (c.action === "mute" || c.action === "solo" || c.action === "clear")
+    ) {
+      const lane =
+        typeof c.lane === "number" && Number.isInteger(c.lane) && c.lane >= -1 ? c.lane : undefined;
+      const value = typeof c.value === "number" && Number.isFinite(c.value) ? c.value : undefined;
+      cues.push({
+        tMs,
+        kind: "lane",
+        action: c.action,
+        ...(lane !== undefined ? { lane } : {}),
+        ...(value !== undefined ? { value } : {}),
+      });
+    } else if (c.kind === "stop") {
+      cues.push({ tMs, kind: "stop" });
+    }
+    if (cues.length >= MAX_CUES_PER_TAPE) break;
+  }
+  cues.sort((a, b) => a.tMs - b.tMs);
+  return cues;
+}
+
+function sanitizeStoredTape(v: unknown): PerformanceTape | null {
+  if (!v || typeof v !== "object") return null;
   const o = v as Partial<PerformanceTape>;
-  return (
-    typeof o.id === "number" &&
-    typeof o.name === "string" &&
-    typeof o.durationMs === "number" &&
-    Array.isArray(o.cues)
-  );
+  if (
+    typeof o.id !== "number" ||
+    !Number.isFinite(o.id) ||
+    typeof o.name !== "string" ||
+    typeof o.durationMs !== "number" ||
+    !Number.isFinite(o.durationMs) ||
+    !Array.isArray(o.cues)
+  ) {
+    return null;
+  }
+  const cues = sanitizeCues(o.cues);
+  if (cues.length === 0) return null;
+  const lastMs = cues[cues.length - 1].tMs;
+  return {
+    id: o.id,
+    name: o.name,
+    createdAt:
+      typeof o.createdAt === "number" && Number.isFinite(o.createdAt) ? o.createdAt : Date.now(),
+    durationMs: Math.max(500, Math.round(Math.max(o.durationMs, lastMs))),
+    cues,
+    ...(typeof o.wavSound === "string" ? { wavSound: o.wavSound } : {}),
+    ...(typeof o.wavVariant === "number" && Number.isInteger(o.wavVariant)
+      ? { wavVariant: o.wavVariant }
+      : {}),
+  };
 }
 
 export function parseImportedTape(raw: string, fallbackName = "imported-set"): PerformanceTape {
@@ -87,69 +178,22 @@ export function parseImportedTape(raw: string, fallbackName = "imported-set"): P
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.cues)) {
     throw new Error("Invalid performance tape JSON (missing cues array).");
   }
-  const cues: PerfCue[] = [];
-  for (const c of parsed.cues) {
-    if (!c || typeof c !== "object" || typeof c.tMs !== "number") continue;
-    if (c.kind === "eval" && typeof c.text === "string") {
-      cues.push({
-        tMs: Math.max(0, Math.round(c.tMs)),
-        kind: "eval",
-        scene: typeof c.scene === "string" ? c.scene : "scene",
-        text: c.text,
-        ...(c.rewind ? { rewind: true } : {}),
-      });
-    } else if (
-      c.kind === "slider" &&
-      typeof c.sliderId === "string" &&
-      typeof c.value === "number"
-    ) {
-      cues.push({
-        tMs: Math.max(0, Math.round(c.tMs)),
-        kind: "slider",
-        sliderId: c.sliderId,
-        value: c.value,
-      });
-    } else if (
-      c.kind === "mixer" &&
-      typeof c.master === "number" &&
-      Array.isArray(c.orbits) &&
-      Array.isArray(c.muted)
-    ) {
-      cues.push({
-        tMs: Math.max(0, Math.round(c.tMs)),
-        kind: "mixer",
-        master: c.master,
-        orbits: c.orbits.map(Number),
-        muted: c.muted.map(Boolean),
-        solo: typeof c.solo === "number" ? c.solo : -1,
-      });
-    } else if (
-      c.kind === "lane" &&
-      (c.action === "mute" || c.action === "solo" || c.action === "clear")
-    ) {
-      cues.push({
-        tMs: Math.max(0, Math.round(c.tMs)),
-        kind: "lane",
-        action: c.action,
-        ...(typeof c.lane === "number" ? { lane: c.lane } : {}),
-        ...(typeof c.value === "number" ? { value: c.value } : {}),
-      });
-    } else if (c.kind === "stop") {
-      cues.push({ tMs: Math.max(0, Math.round(c.tMs)), kind: "stop" });
-    }
-    if (cues.length >= MAX_CUES_PER_TAPE) break;
-  }
+  const cues = sanitizeCues(parsed.cues);
   if (cues.length === 0) throw new Error("Performance tape contains no playable cues.");
-  cues.sort((a, b) => a.tMs - b.tMs);
   const lastMs = cues[cues.length - 1].tMs;
   const dur =
-    typeof parsed.durationMs === "number" && parsed.durationMs > lastMs
+    typeof parsed.durationMs === "number" &&
+    Number.isFinite(parsed.durationMs) &&
+    parsed.durationMs > lastMs
       ? Math.round(parsed.durationMs)
       : lastMs + 1000;
   return {
     id: Date.now(),
     name: typeof parsed.name === "string" && parsed.name ? parsed.name : fallbackName,
-    createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Date.now(),
+    createdAt:
+      typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)
+        ? parsed.createdAt
+        : Date.now(),
     durationMs: Math.max(500, dur),
     cues,
   };
@@ -364,18 +408,21 @@ export class PerformanceReplayer {
   }
 
   close(): void {
+    if (this.tape === null) return;
     this.stop(true);
     this.tape = null;
     if (this.barEl !== null) this.barEl.hidden = true;
   }
 
   play(): void {
-    if (this.tape === null) return;
+    if (this.tape === null || this.playing) return;
+    const resuming = this.posMs < this.tape.durationMs && (this.posMs > 0 || this.nextCueIdx > 0);
     if (this.posMs >= this.tape.durationMs) {
       this.posMs = 0;
       this.nextCueIdx = 0;
     }
     this.playing = true;
+    if (resuming) this.applyStateAt(this.posMs, true);
     this.startedWallMs = Date.now() - this.posMs;
     this.scheduleNextCue();
     clearInterval(this.tickTimer);
@@ -393,23 +440,22 @@ export class PerformanceReplayer {
   }
 
   stop(silence = true): void {
+    const wasPlaying = this.playing;
     this.playing = false;
     this.posMs = 0;
     this.nextCueIdx = 0;
     this.stopTimers();
-    if (silence) this.host.onApplyStop();
+    if (silence && wasPlaying) this.host.onApplyStop();
     this.syncUi();
   }
 
-  seek(targetMs: number): void {
+  private applyStateAt(targetMs: number, applyPlayback: boolean): void {
     const tape = this.tape;
     if (tape === null) return;
     const clamped = Math.max(0, Math.min(tape.durationMs, Math.round(targetMs)));
-    const wasPlaying = this.playing;
-    this.stopTimers();
     this.posMs = clamped;
 
-    // Reconstruct latest score/mixer/lane state up to clamped timestamp
+    // Reconstruct latest score, mixer, and lane state up to clamped timestamp.
     let lastEval: Extract<PerfCue, { kind: "eval" }> | null = null;
     let lastMixer: Extract<PerfCue, { kind: "mixer" }> | null = null;
     let stoppedAtEnd = false;
@@ -437,11 +483,20 @@ export class PerformanceReplayer {
     }
     this.host.onApplyLane("clear");
     for (const l of lanes) this.host.onApplyLane(l.action, l.lane, l.value);
-    if (stoppedAtEnd) {
-      this.host.onApplyStop();
-    } else if (lastEval) {
-      this.host.onApplyEval(lastEval.text, true);
+    if (applyPlayback) {
+      if (stoppedAtEnd) {
+        this.host.onApplyStop();
+      } else if (lastEval) {
+        this.host.onApplyEval(lastEval.text, true);
+      }
     }
+  }
+
+  seek(targetMs: number): void {
+    if (this.tape === null || !Number.isFinite(targetMs)) return;
+    const wasPlaying = this.playing;
+    this.stopTimers();
+    this.applyStateAt(targetMs, wasPlaying);
 
     if (wasPlaying) {
       this.startedWallMs = Date.now() - this.posMs;
