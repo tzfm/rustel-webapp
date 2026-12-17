@@ -41,7 +41,7 @@ import {
   removeTab,
   sceneTab,
 } from "./layout/tree.ts";
-import type { FormatMode, ScoreLanguage } from "./share.ts";
+import type { ScoreLanguage } from "./share.ts";
 
 export type { LayoutPresetId, PanelTabId };
 
@@ -111,8 +111,6 @@ export interface WorkstationHost {
   onOpenSettings(): void;
   onAction?(id: string): void;
   getAutoEval?(): boolean;
-  getFormatMode?(): FormatMode;
-  onSetFormatMode?(mode: FormatMode): void;
   getLaneControls?(): boolean;
   onLaneControl?(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
   onLaneChanged?(): void;
@@ -207,8 +205,6 @@ export class Workstation {
   private mobilePlayBtn: HTMLButtonElement | null = null;
   private mobileStopBtn: HTMLButtonElement | null = null;
   private mobileAutoBtn: HTMLButtonElement | null = null;
-  private mobileFmtBtn: HTMLButtonElement | null = null;
-  private formatMode: FormatMode = "manual";
   private laneBarEl: HTMLDivElement | null = null;
   private laneControlsOn = false;
   private laneSig = "";
@@ -794,40 +790,14 @@ export class Workstation {
     this.mobileAutoBtn.setAttribute("aria-pressed", String(on));
   }
 
-  syncFormatMode(mode: FormatMode): void {
-    this.formatMode = mode;
-    const btn = this.mobileFmtBtn;
-    if (btn === null) return;
-    btn.dataset.fmt = mode;
-    btn.textContent = mode === "always" ? "fmt*" : "fmt";
-    btn.classList.toggle("is-off", mode === "off");
-    btn.classList.toggle("is-manual", mode === "manual");
-    btn.classList.toggle("is-always", mode === "always");
-    btn.setAttribute(
-      "aria-pressed",
-      mode === "always" ? "true" : mode === "manual" ? "mixed" : "false",
-    );
-    btn.title =
-      mode === "always"
-        ? "Auto-format on eval (tap to format or turn off · hold to cycle)"
-        : mode === "off"
-          ? "Format off (tap to format & enable manual · hold to cycle)"
-          : "Manual format (tap to format · tap when clean for auto · hold to cycle)";
-  }
-
-  formatActive(silent = false, auto = false): boolean {
+  formatActive(): void {
     const ed = this.host.getEditor?.();
-    if (!ed) return false;
+    if (!ed) return;
     const prev = ed.text();
     const next = formatScore(prev);
     if (next === prev) {
-      if (!silent) this.host.onToast?.("Already formatted");
-      return false;
-    }
-    const caret = ed.caret();
-    let nonWs = 0;
-    for (let i = 0; i < caret && i < prev.length; i += 1) {
-      if (prev.charCodeAt(i) > 32) nonWs += 1;
+      this.host.onToast?.("Already formatted");
+      return;
     }
     let start = 0;
     const minLen = Math.min(prev.length, next.length);
@@ -842,16 +812,19 @@ export class Workstation {
       prevEnd -= 1;
       nextEnd -= 1;
     }
-    let pos = 0;
-    let seen = 0;
-    while (pos < next.length && seen < nonWs) {
-      if (next.charCodeAt(pos) > 32) seen += 1;
-      pos += 1;
+    const caret = ed.caret();
+    let pos: number | undefined;
+    if (caret > start && caret < prevEnd) {
+      pos = start;
+      for (let i = start; i < caret; i += 1) {
+        if (prev.charCodeAt(i) > 32) {
+          while (pos < nextEnd && next.charCodeAt(pos) <= 32) pos += 1;
+        }
+        if (pos < nextEnd && prev[i] === next[pos]) pos += 1;
+      }
     }
-    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), auto ? "\0" : "", pos);
-    if (ed.text() === prev) return false;
-    if (!silent) this.host.onToast?.("Formatted score");
-    return true;
+    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", pos);
+    this.host.onToast?.("Formatted score");
   }
 
   syncLaneControls(on: boolean): void {
@@ -1087,68 +1060,12 @@ export class Workstation {
     this.mobileAutoBtn = autoBtn;
     this.syncAutoEval(this.host.getAutoEval?.() ?? true);
 
-    const cycleFmt = (next: FormatMode, msg: string) => {
-      this.syncFormatMode(next);
-      this.host.onSetFormatMode?.(next);
-      this.host.onToast?.(msg);
-    };
-    let fmtHoldTimer: ReturnType<typeof setTimeout> | undefined;
-    let fmtHeld = false;
-    const fmtBtn = mkBtn("fmt", "fmt", "mb-btn mb-fmt", "Format score mode", () => {
-      if (fmtHeld) {
-        fmtHeld = false;
-        return;
-      }
-      if (this.formatMode === "off") {
-        const formatted = this.formatActive(true);
-        cycleFmt(
-          "manual",
-          formatted ? "Formatted score · manual" : "Format: manual (tap to format)",
-        );
-      } else if (this.formatMode === "manual") {
-        if (!this.formatActive(false)) {
-          cycleFmt("always", "Format: auto on eval");
-        }
-      } else {
-        if (!this.formatActive(true)) {
-          cycleFmt("off", "Format: off");
-        } else {
-          this.host.onToast?.("Formatted score (auto on eval)");
-        }
-      }
-      keepKbdFocus();
-    });
-    fmtBtn.addEventListener(
-      "pointerdown",
-      () => {
-        fmtHeld = false;
-        clearTimeout(fmtHoldTimer);
-        fmtHoldTimer = setTimeout(() => {
-          fmtHeld = true;
-          const next: FormatMode =
-            this.formatMode === "off" ? "manual" : this.formatMode === "manual" ? "always" : "off";
-          cycleFmt(
-            next,
-            next === "always"
-              ? "Format: auto on eval"
-              : next === "manual"
-                ? "Format: manual"
-                : "Format: off",
-          );
-        }, 550);
-      },
-      { passive: true },
-    );
-    const cancelFmtHold = () => clearTimeout(fmtHoldTimer);
-    fmtBtn.addEventListener("pointerup", cancelFmtHold, { passive: true });
-    fmtBtn.addEventListener("pointercancel", cancelFmtHold, { passive: true });
-    fmtBtn.addEventListener("pointerleave", cancelFmtHold, { passive: true });
-    this.mobileFmtBtn = fmtBtn;
-    this.syncFormatMode(this.host.getFormatMode?.() ?? "manual");
-
     strip.append(
       autoBtn,
-      fmtBtn,
+      mkBtn("fmt", "fmt", "mb-btn mb-fmt", "Format score", () => {
+        this.formatActive();
+        keepKbdFocus();
+      }),
       mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
         const ed = this.host.getEditor?.();
         if (!ed) return;

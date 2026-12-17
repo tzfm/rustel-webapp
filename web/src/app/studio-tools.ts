@@ -76,7 +76,6 @@ import {
 } from "./session-tape.ts";
 import type {
   EvalAnim,
-  FormatMode,
   LimiterCharacter,
   SceneItem,
   ScoreLanguage,
@@ -6552,19 +6551,6 @@ export class StudioTools {
         makeToggle(
           () => this.host.getPrefs().laneControls,
           (v) => this.host.onUpdatePrefs({ laneControls: v }),
-        ),
-      );
-      addRow(
-        "Format mode",
-        "Off disables fmt button; Manual formats on click; Always auto-formats cleanly once evaluated",
-        makeSeg<FormatMode>(
-          [
-            ["off", "off"],
-            ["manual", "manual"],
-            ["always", "always"],
-          ],
-          () => this.host.getPrefs().formatMode,
-          (v) => this.host.onUpdatePrefs({ formatMode: v }),
         ),
       );
       addRow(

@@ -246,8 +246,7 @@ async function runMobileProfile(
           fmtRect &&
             fmtRect.width >= 30 &&
             fmtRect.right <= vw + 1 &&
-            fmtBtn?.dataset.fmt === "manual" &&
-            fmtBtn.classList.contains("is-manual"),
+            fmtBtn?.getAttribute("aria-label") === "Format score",
         ),
         audioChipVis: Boolean(audioChipEl && !audioChipEl.hidden),
         noPullRefresh:
@@ -263,7 +262,7 @@ async function runMobileProfile(
     check("zero inline [style] attributes", boot.inlineStyles === 0, `count=${boot.inlineStyles}`);
     check("touch editor mode active (>=16px font)", boot.touchMode && boot.fontSize >= 16);
     check(
-      "mobile defaults enable wrap, hide minimap & wrap btn, show audio chip, lock pull-to-refresh, and expose pinned play/stop + auto/3-state fmt",
+      "mobile defaults enable wrap, hide minimap & wrap btn, show audio chip, lock pull-to-refresh, and expose pinned play/stop + auto and fmt",
       !boot.minimapOn &&
         boot.wordWrapOn &&
         boot.playMobVis &&
@@ -562,7 +561,7 @@ async function runMobileProfile(
     await tapCenter(page, page.locator('[data-rail="mixer"]'));
     await page.waitForTimeout(150);
 
-    // 5. Auto-eval toggle + mobile Return auto-indent + fmt autoformat button + undo + unwrapped/wrapped alignment
+    // 5. Auto-eval toggle + mobile Return auto-indent + manual format + undo + unwrapped/wrapped alignment
     await tapCenter(page, page.locator('[data-mb="auto"]'));
     await page.waitForTimeout(100);
     const autoOff = await page.evaluate(() =>
@@ -636,38 +635,6 @@ async function runMobileProfile(
         'setcps(0.5)\nnote("c3 e3 g3 c4")\n  .s("sawtooth")\n  .lpf(800)\n  .gain(0.0001)' &&
         fmtUndone === chainScore,
       JSON.stringify({ fmtAfter, fmtUndone }),
-    );
-
-    // Verify 3-state fmt button transitions: manual (already formatted) -> always -> off -> manual
-    await tapCenter(page, page.locator('[data-mb="fmt"]')); // formats chainScore (stays manual)
-    await page.waitForTimeout(100);
-    await tapCenter(page, page.locator('[data-mb="fmt"]')); // clean -> always (green)
-    await page.waitForTimeout(100);
-    const fmtAlways = await page.evaluate(() => {
-      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
-      return { mode: b?.dataset.fmt, isAlways: b?.classList.contains("is-always") ?? false };
-    });
-    await tapCenter(page, page.locator('[data-mb="fmt"]')); // always -> off (muted)
-    await page.waitForTimeout(100);
-    const fmtOff = await page.evaluate(() => {
-      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
-      return { mode: b?.dataset.fmt, isOff: b?.classList.contains("is-off") ?? false };
-    });
-    await tapCenter(page, page.locator('[data-mb="fmt"]')); // off -> manual (cyan)
-    await page.waitForTimeout(100);
-    const fmtManual = await page.evaluate(() => {
-      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
-      return { mode: b?.dataset.fmt, isManual: b?.classList.contains("is-manual") ?? false };
-    });
-    check(
-      "mobile fmt button cycles through 3 color states (manual -> always -> off -> manual)",
-      fmtAlways.mode === "always" &&
-        fmtAlways.isAlways &&
-        fmtOff.mode === "off" &&
-        fmtOff.isOff &&
-        fmtManual.mode === "manual" &&
-        fmtManual.isManual,
-      JSON.stringify({ fmtAlways, fmtOff, fmtManual }),
     );
 
     // Verify per-lane solo/mute bar appears automatically on mobile for multi-lane scores
@@ -1168,84 +1135,55 @@ async function runMobileProfile(
       JSON.stringify(playingState),
     );
 
-    // 8a. Mobile auto-format ("always") formats cleanly on live auto-eval, and initCam() / initHydra() work with 0 errors
-    await page.evaluate(() => {
-      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
-      // Tap until in "always" mode (clean score -> always)
-      if (b?.dataset.fmt === "off") b.click();
-      if (b?.dataset.fmt === "manual") b.click();
-      if (b?.dataset.fmt === "manual") b.click();
-    });
-    await page.waitForTimeout(120);
-    await setEditorText(
-      page,
-      'await initHydra()\ninitCam()\nsrc(s0).out()\nnote("c3 e3").s("sawtooth").gain(0.0001)',
-    );
+    // Two taps on a clean score must never enable formatting while playing.
+    const fmt = page.locator('[data-mb="fmt"]');
+    await tapCenter(page, fmt);
+    await tapCenter(page, fmt);
+    const liveScore =
+      'await initHydra()\ninitCam()\nsrc(s0).out()\nnote("c3 e3").s("sawtooth").gain(0.0001)';
+    await setEditorText(page, liveScore);
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
     await page.waitForTimeout(1200);
-    const autoFmtHydra = await page.evaluate(() => {
-      const val =
-        document
-          .getElementById("editor")
-          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "";
+    const live = await page.evaluate(() => {
+      const ta = document
+        .getElementById("editor")
+        ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input");
       return {
         err: document.getElementById("error")?.textContent?.trim() ?? "",
-        formatted: val.includes('\n  .s("sawtooth")\n  .gain(0.0001)'),
-        fmtMode: document.querySelector<HTMLButtonElement>('[data-mb="fmt"]')?.dataset.fmt ?? "",
-        val,
+        text: ta?.value,
+        caret: ta?.selectionStart,
       };
     });
     check(
-      "mobile auto-format runs on auto-eval and initHydra()/initCam()/src(s0).out() runs with zero errors",
-      autoFmtHydra.err === "" && autoFmtHydra.formatted && autoFmtHydra.fmtMode === "always",
-      JSON.stringify(autoFmtHydra),
+      "live evaluation keeps both blank lines and the caret after the Hydra score",
+      live.err === "" && live.text === `${liveScore}\n\n` && live.caret === live.text.length,
+      JSON.stringify(live),
     );
-    // Verify auto-format ("always") never fights Undo or wipes Redo after typingPauseMs
-    const beforeAutoFmtEdit = autoFmtHydra.val;
-    await setEditorText(page, 'setcps(0.5)\nnote("c3").s("sine").lpf(900).gain(0.0001)');
+
+    await tapCenter(page, fmt);
+    const readScore = () =>
+      page.evaluate(
+        () =>
+          document
+            .getElementById("editor")
+            ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value,
+      );
+    const formatted = await readScore();
+    await page.evaluate(() =>
+      document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="undo"]')?.click(),
+    );
     await page.waitForTimeout(1050);
-    const afterAutoFmt = await page.evaluate(
-      () =>
-        document
-          .getElementById("editor")
-          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
-    );
-    await page.evaluate(() => {
-      document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="undo"]')?.click();
-    });
-    await page.waitForTimeout(1050);
-    const afterUndoWait = await page.evaluate(
-      () =>
-        document
-          .getElementById("editor")
-          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
-    );
-    await page.evaluate(() => {
-      document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="redo"]')?.click();
-    });
-    await page.waitForTimeout(250);
-    const afterRedo = await page.evaluate(
-      () =>
-        document
-          .getElementById("editor")
-          ?.shadowRoot?.querySelector<HTMLTextAreaElement>(".ed-input")?.value ?? "",
+    const undone = await readScore();
+    await page.evaluate(() =>
+      document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="redo"]')?.click(),
     );
     check(
-      "auto-format never fights Undo or wipes Redo history across auto-eval",
-      afterAutoFmt.includes("\n  .lpf(900)") &&
-        afterUndoWait === beforeAutoFmtEdit &&
-        afterRedo === afterAutoFmt,
-      JSON.stringify({
-        fmtOk: afterAutoFmt.includes("\n  .lpf(900)"),
-        undoStayed: afterUndoWait === beforeAutoFmtEdit,
-        redoRestored: afterRedo === afterAutoFmt,
-      }),
+      "manual formatting stays undoable across live evaluations",
+      formatted?.includes('\n  .s("sawtooth")\n  .gain(0.0001)') === true &&
+        undone === live.text &&
+        (await readScore()) === formatted,
     );
-    // Restore fmt to manual so subsequent slider tests stay untouched
-    await page.evaluate(() => {
-      const b = document.querySelector<HTMLButtonElement>('[data-mb="fmt"]');
-      if (b?.dataset.fmt === "always") b.click();
-      if (b?.dataset.fmt === "off") b.click();
-    });
 
     // Tap bottom-left audio chip to open Rustel Studio Audio & Devices Dock (Profiles, Recording, MIDI Sync, Camera)
     await tapCenter(page, page.locator("#audio-chip"));

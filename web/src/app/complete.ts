@@ -319,6 +319,8 @@ function charMask(s: string): number {
   return m;
 }
 
+const EXACT_MATCH = 1050;
+
 function fuzzyScoreWithLower(
   q: string,
   q0Code: number,
@@ -333,7 +335,7 @@ function fuzzyScoreWithLower(
 
   // 1. Exact / prefix check guarded by first-char code (avoids startsWith on 95%+ misses).
   if (candLower.charCodeAt(0) === q0Code && (qLen === 1 || candLower.startsWith(q))) {
-    return cLen === qLen ? 1050 : 1000 - (cLen - qLen);
+    return cLen === qLen ? EXACT_MATCH : 1000 - (cLen - qLen);
   }
 
   // Pass 2 max is < 720 and pass 3 max is < 300; skip them when top-K is already stronger.
@@ -392,7 +394,7 @@ function fuzzyScoreLower(q: string, candidate: string, minScore = 0): number {
         break;
       }
     }
-    if (prefixMatch) return cLen === qLen ? 1050 : 1000 - (cLen - qLen);
+    if (prefixMatch) return cLen === qLen ? EXACT_MATCH : 1000 - (cLen - qLen);
   }
   if (minScore >= 720) return 0;
   return fuzzyScoreWithLower(q, q0, candidate.toLowerCase(), candidate, minScore);
@@ -589,7 +591,7 @@ export function computeCompletions(
     if (nextCc !== 0 && isWordCode(nextCc)) return null;
     const before = text.slice(Math.max(0, caret - 48), caret);
     if (
-      !/(?:^|[^0-9.])\.(?:_[A-Za-z$][\w$]*|[A-Za-z$][\w$]+)$/.test(before) &&
+      !/(?:^|[^0-9.])\._?[A-Za-z$][\w$]*$/.test(before) &&
       !/(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`][^"'`]*[A-Za-z0-9_#+-]$/.test(
         before,
       ) &&
@@ -847,7 +849,14 @@ export function computeCompletions(
   // Score-local definitions first
   const matchQ = wantUnderscore && qLower.length > 1 ? qLower.slice(1) : qLower;
   const matchQ0 = matchQ.charCodeAt(0);
+  const method = afterDot
+    ? (catalog.refByName.get(prefix) ?? catalog.refByName.get(qLower))
+    : undefined;
+  const spelling =
+    !method || method.name === prefix || method.synonyms?.includes(prefix) ? prefix : qLower;
   const scoreCode = (candLow: string, candOrig: string, cutoff: number): number => {
+    // Keep the typed spelling first, its full name second and other case variants next.
+    if (candLow === qLower) return candOrig === spelling ? EXACT_MATCH : EXACT_MATCH - 2;
     if (qLower === "_") return 1000;
     if (wantUnderscore) {
       return fuzzyScoreWithLower(matchQ, matchQ0, candLow.slice(1), candOrig.slice(1), cutoff);
@@ -880,12 +889,13 @@ export function computeCompletions(
     if (refExcluded[i] !== 0) continue;
     const ref = catalog.refs[i];
     const nameLow = refNames[i];
+    const expandsAlias = ref === method && ref.name !== spelling;
     if (!wantUnderscore || nameLow.charCodeAt(0) === 95) {
-      if ((refNameMasks[i] & qMask) === qMask) {
+      if (expandsAlias || (refNameMasks[i] & qMask) === qMask) {
         const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
         const firstCode = wantUnderscore ? nameLow.charCodeAt(1) : nameLow.charCodeAt(0);
-        if (qLower === "_" || cutoff < 720 || firstCode === matchQ0) {
-          const rs = scoreCode(nameLow, ref.name, cutoff);
+        if (expandsAlias || qLower === "_" || cutoff < 720 || firstCode === matchQ0) {
+          const rs = expandsAlias ? EXACT_MATCH - 1 : scoreCode(nameLow, ref.name, cutoff);
           if (rs > 0 && canEnterTopK(top, maxItems, rs, ref.name, true) && !seen.has(ref.name)) {
             seen.add(ref.name);
             const detail = ref.summary.length > 52 ? `${ref.summary.slice(0, 51)}…` : ref.summary;
@@ -909,13 +919,14 @@ export function computeCompletions(
         const synLow = synsLower[j];
         if (wantUnderscore && synLow.charCodeAt(0) !== 95) continue;
         if ((sMasks[j] & qMask) !== qMask) continue;
-        const synCutoff = top.length >= maxItems ? top[maxItems - 1].score + 5 : 0;
+        const penalty = synLow === qLower ? 0 : 5;
+        const synCutoff = top.length >= maxItems ? top[maxItems - 1].score + penalty : 0;
         const synFirst = wantUnderscore ? synLow.charCodeAt(1) : synLow.charCodeAt(0);
         if (qLower !== "_" && synCutoff >= 720 && synFirst !== matchQ0) continue;
         const syn = syns[j];
         const s = scoreCode(synLow, syn, synCutoff);
         if (s > 0) {
-          const adj = s - 5;
+          const adj = s - penalty;
           if (canEnterTopK(top, maxItems, adj, syn, true) && !seen.has(syn)) {
             seen.add(syn);
             insertTopK(

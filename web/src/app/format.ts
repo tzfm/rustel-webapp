@@ -64,8 +64,8 @@ function findMatchingClose(src: string, from: number, open: string, close: strin
   return -1;
 }
 
-/** Splits top-level comma-separated argument slices inside `src`, respecting strings/comments/nesting. */
-function splitTopCommas(src: string): string[] {
+/** Keep commented groups intact. Rejoining arguments can put a comma inside a line comment. */
+function splitTopCommas(src: string): string[] | null {
   const parts: string[] = [];
   let start = 0;
   let depth = 0;
@@ -82,18 +82,7 @@ function splitTopCommas(src: string): string[] {
       i += 1;
       continue;
     }
-    if (ch === "/" && src[i + 1] === "/") {
-      const nl = src.indexOf("\n", i + 2);
-      if (nl < 0) break;
-      i = nl + 1;
-      continue;
-    }
-    if (ch === "/" && src[i + 1] === "*") {
-      const end = src.indexOf("*/", i + 2);
-      if (end < 0) break;
-      i = end + 2;
-      continue;
-    }
+    if (ch === "/" && (src[i + 1] === "/" || src[i + 1] === "*")) return null;
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
       i += 1;
@@ -183,7 +172,8 @@ function formatExpr(src: string, baseIndent: string): string {
   let depth = 0;
   let quote: "" | '"' | "'" | "`" = "";
   let lastSig = "";
-  const chainIndent = `${baseIndent}  `;
+  let chainIndent = `${baseIndent}  `;
+  let groupClose = -1;
   let i = 0;
 
   while (i < src.length) {
@@ -241,19 +231,28 @@ function formatExpr(src: string, baseIndent: string): string {
       const fnName = prevIdent(src, i);
       if (EXPAND_CALLS.has(fnName)) {
         const closeIdx = findMatchingClose(src, i, "(", ")");
+        if (depth === 0) groupClose = closeIdx;
         if (closeIdx > i + 1) {
           const inner = src.slice(i + 1, closeIdx);
           const args = splitTopCommas(inner);
-          const trimmedArgs = args.map((a) => a.trim()).filter((a) => a.length > 0);
+          // Preserve deliberate spacing between groups of voices.
+          if (args === null || !inner.trim() || /\n[ \t]*\n/.test(inner)) {
+            out += src.slice(i, closeIdx + 1);
+            lastSig = ")";
+            i = closeIdx + 1;
+            continue;
+          }
+          const trimmedArgs = args.map((a) => a.trim());
+          const trailingComma = trimmedArgs.length > 1 && trimmedArgs.at(-1) === "";
+          if (trailingComma) trimmedArgs.pop();
           const shouldExpand =
-            trimmedArgs.length > 1 &&
-            (inner.length > MAX_INLINE_CALL ||
-              inner.includes("\n") ||
-              trimmedArgs.some((a) => hasChainedMethod(a)));
+            inner.includes("\n") ||
+            (trimmedArgs.length > 1 &&
+              (inner.length > MAX_INLINE_CALL || trimmedArgs.some(hasChainedMethod)));
           if (shouldExpand) {
             const argIndent = `${baseIndent}  `;
             const formattedArgs = trimmedArgs.map((a) => `${argIndent}${formatExpr(a, argIndent)}`);
-            out += `(\n${formattedArgs.join(",\n")}\n${baseIndent})`;
+            out += `(\n${formattedArgs.join(",\n")}${trailingComma ? "," : ""}\n${baseIndent})`;
             lastSig = ")";
             i = closeIdx + 1;
             continue;
@@ -304,32 +303,20 @@ function formatExpr(src: string, baseIndent: string): string {
       (lastSig === ")" || lastSig === "]" || lastSig === "`") &&
       isIdentStart(src.charCodeAt(i + 1))
     ) {
-      out = out.replace(/[ \t]+$/, "");
-      if (!out.endsWith(`\n${chainIndent}`)) {
-        if (out.endsWith("\n")) out += chainIndent;
-        else out += `\n${chainIndent}`;
+      // Keep the first effect on the closing parenthesis of its group.
+      if (groupClose >= 0) chainIndent = baseIndent;
+      if (groupClose >= 0 && src.slice(groupClose + 1, i).trim() === "") {
+        out = out.trimEnd();
+      } else {
+        out = out.replace(/[ \t]+$/, "");
+        if (!out.endsWith("\n")) out += "\n";
+        out += chainIndent;
       }
+      groupClose = -1;
       out += ".";
       lastSig = ".";
       i += 1;
       continue;
-    }
-
-    // Collapse redundant whitespace right before a newline-broken chained `.method`
-    if (depth === 0 && ch === "\n") {
-      let j = i + 1;
-      while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
-      if (
-        src[j] === "." &&
-        (lastSig === ")" || lastSig === "]" || lastSig === "`") &&
-        isIdentStart(src.charCodeAt(j + 1))
-      ) {
-        out = out.replace(/[ \t]+$/, "");
-        out += `\n${chainIndent}.`;
-        lastSig = ".";
-        i = j + 1;
-        continue;
-      }
     }
 
     out += ch;
@@ -344,46 +331,6 @@ function formatExpr(src: string, baseIndent: string): string {
  * comments, strings, and blank lines intact. */
 function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string }[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  const splitLines: string[] = [];
-  for (const rawLine of lines) {
-    let q: "" | '"' | "'" | "`" = "";
-    let d = 0;
-    let segStart = 0;
-    let pushed = false;
-    for (let i = 0; i < rawLine.length; i += 1) {
-      const ch = rawLine[i];
-      if (q !== "") {
-        if (ch === "\\") {
-          i += 1;
-          continue;
-        }
-        if (ch === q) q = "";
-        continue;
-      }
-      if (ch === "/" && rawLine[i + 1] === "/") break;
-      if (ch === "/" && rawLine[i + 1] === "*") {
-        const end = rawLine.indexOf("*/", i + 2);
-        if (end < 0) break;
-        i = end + 1;
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === "`") {
-        q = ch;
-        continue;
-      }
-      if (ch === "(" || ch === "[" || ch === "{") d += 1;
-      else if (ch === ")" || ch === "]" || ch === "}") d = Math.max(0, d - 1);
-      else if (ch === ";" && d === 0) {
-        const after = rawLine.slice(i + 1).trim();
-        if (after !== "" && !after.startsWith("//")) {
-          splitLines.push(rawLine.slice(segStart, i).trimEnd());
-          segStart = i + 1;
-          pushed = true;
-        }
-      }
-    }
-    splitLines.push(pushed ? rawLine.slice(segStart).trimStart() : rawLine);
-  }
   const blocks: { kind: "blank" | "code"; raw: string }[] = [];
   const state: ScanState = { quote: "", blockComment: false };
   let depth = 0;
@@ -396,8 +343,7 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
     }
   };
 
-  for (let li = 0; li < splitLines.length; li += 1) {
-    const line = splitLines[li];
+  for (const line of lines) {
     const trimmed = line.trim();
 
     if (depth === 0 && state.quote === "" && !state.blockComment && trimmed === "") {
@@ -426,14 +372,14 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
       flush();
     }
 
-    buf.push(line);
-
     if (isLineComment) {
+      buf.push(line);
       flush();
       continue;
     }
 
-    // Track nesting, strings, and block comments across the line.
+    // Only split statements outside strings, comments and nested expressions.
+    let start = 0;
     for (let i = 0; i < line.length; i += 1) {
       const ch = line[i];
       if (state.blockComment) {
@@ -463,7 +409,16 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
       }
       if (ch === "(" || ch === "[" || ch === "{") depth += 1;
       else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      else if (ch === ";" && depth === 0) {
+        const rest = line.slice(i + 1).trimStart();
+        if (rest && !rest.startsWith("//")) {
+          buf.push(line.slice(start, i).trimEnd());
+          flush();
+          start = line.length - rest.length;
+        }
+      }
     }
+    buf.push(line.slice(start));
 
     if (state.quote !== "`") state.quote = "";
   }
@@ -480,7 +435,7 @@ export function formatScore(text: string): string {
 
   for (const blk of blocks) {
     if (blk.kind === "blank") {
-      if (outLines.length > 0 && outLines[outLines.length - 1] !== "") outLines.push("");
+      outLines.push("");
       continue;
     }
     const raw = blk.raw;
@@ -491,14 +446,13 @@ export function formatScore(text: string): string {
       trimmed.startsWith("/*") ||
       trimmed.startsWith("`")
     ) {
-      outLines.push(raw.replace(/[ \t]+$/gm, ""));
+      outLines.push(raw);
       continue;
     }
     const body = raw.trimStart().replace(/^(_?\$[A-Za-z0-9_]*)\s*:[ \t]*(\S)/, "$1: $2");
     const formatted = formatExpr(body, "");
-    outLines.push(formatted.replace(/[ \t]+$/gm, ""));
+    outLines.push(formatted);
   }
 
-  while (outLines.length > 0 && outLines[outLines.length - 1] === "") outLines.pop();
   return outLines.join("\n");
 }

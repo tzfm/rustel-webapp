@@ -986,8 +986,6 @@ async function initWorkstation(): Promise<void> {
     onOpenSettings: () => void openSheet("settings"),
     onAction: handleAction,
     getAutoEval: () => prefs.autoEvaluate,
-    getFormatMode: () => prefs.formatMode,
-    onSetFormatMode: (formatMode) => updatePrefs({ formatMode }),
     getLaneControls: () => prefs.laneControls,
     onLaneControl(action, lane, value) {
       sendFireAndForget((id) => ({ type: "lane", id, action, lane, value }));
@@ -1568,20 +1566,11 @@ async function runScore(
   const ed = editorForScene(cur.id);
   const liveText = ed?.text();
   const editedDuringEval = liveText !== undefined && liveText !== text;
-  if (
-    !editedDuringEval &&
-    (!cur.lang || cur.lang === "strudel") &&
-    prefs.formatMode === "always" &&
-    workstationInstance?.formatActive(true, true)
-  ) {
-    lastEvalText = ed?.text() ?? text;
-    clearAutoEval();
-  }
   if (editedDuringEval) {
     cur.text = liveText;
     if (prefs.autoSave) cur.savedText = liveText;
   } else {
-    cur.text = cur.savedText = lastEvalText;
+    cur.text = cur.savedText = text;
   }
   syncSceneNameFromTitle(cur);
   setDirty = !saveStoredSet(set);
@@ -1590,7 +1579,7 @@ async function runScore(
     void ensureTools();
     pushMixerToEngine();
   }
-  toolsInstance?.onPerfEval(cur.name, lastEvalText, type === "play");
+  toolsInstance?.onPerfEval(cur.name, text, type === "play");
   renderSceneTabs();
   if (flash && prefs.evalAnim !== "off") ed?.flashEval(prefs.evalAnim);
   syncShareHash(cur.text);
@@ -1825,7 +1814,6 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
   if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) eachEditor(applyEditorPrefs);
   if (patch.autoEvaluate !== undefined) workstationInstance?.syncAutoEval(prefs.autoEvaluate);
-  if (patch.formatMode !== undefined) workstationInstance?.syncFormatMode(prefs.formatMode);
   if (patch.laneControls !== undefined) workstationInstance?.syncLaneControls(prefs.laneControls);
   if (patch.vim !== undefined) {
     if (isMobileViewport()) prefs.vim = false;
