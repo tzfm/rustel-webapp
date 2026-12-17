@@ -2252,7 +2252,8 @@
   html.is-kbd .main-split {
     grid-template-rows: minmax(0, 1fr);
   }
-  html.is-kbd .split-root {
+  html.is-kbd .split-root,
+  html.is-kbd .side-dock {
     grid-row: 1;
   }
   html.is-dock-kbd .main-split {
@@ -3931,8 +3932,21 @@ button.metric-chip {
   }
 }
 
-/* Virtual keyboard open while searching inside Browser/Log dock: hide outer chrome & give dock room */
+/* Leave room for the score and the selected function on a short screen. */
+@media (max-width: 640px) {
+  html.is-kbd .side-dock {
+    flex-basis: 55%;
+  }
+}
+
 @media (max-width: 760px), (pointer: coarse) {
+  html.is-kbd .doc-detail {
+    display: block;
+    overflow-y: auto;
+  }
+  html.is-kbd .side-dock .browser-tabs,
+  html.is-kbd .side-dock .knob-hint,
+  html.is-kbd .side-dock .doc-card,
   html.is-dock-kbd .menu-row,
   html.is-dock-kbd .activity-rail,
   html.is-dock-kbd .sliders-bar,

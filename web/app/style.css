@@ -948,13 +948,13 @@ input:focus-visible {
   display: none;
 }
 
-/* Mobile virtual keyboard open: dedicate viewport above keyboard to the code editor */
+/* Keep the editor and its documentation visible above the keyboard. */
 @media (max-width: 760px), (pointer: coarse) {
   html.is-kbd .menu-row,
   html.is-kbd .activity-rail,
   html.is-kbd .sliders-bar,
   html.is-kbd .stage-wrap:not(.viz-backdrop) > .viz-canvas,
-  html.is-kbd .side-dock,
+  html.is-kbd .side-dock:not(:has(.doc-detail, .doc-card)),
   html.is-kbd .bottom-dock,
   html.is-kbd .splitter,
   html.is-kbd .studio-footer {
