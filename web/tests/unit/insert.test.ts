@@ -22,6 +22,8 @@ describe("computeSmartInsertion", () => {
     assert.equal(apply(chain, r2), 'note("c3 e3").s("sawtooth")');
 
     const blank = "";
+    const first = computeSmartInsertion(blank, 0, { kind: "sound", name: "agogo", variant: 0 });
+    assert.equal(first.text, 's("agogo:0")');
     const r3 = computeSmartInsertion(blank, 0, { kind: "sound", name: "bd", variant: 3 });
     assert.equal(r3.text, 's("bd:3")');
 

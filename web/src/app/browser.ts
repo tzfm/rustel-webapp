@@ -6,7 +6,7 @@
 // - Full keyboard navigation (Up/Down/Left/Right/Space/Enter/Shift+Enter) + Exact-Caret Drag-and-Drop
 
 import type { SampleCatalogEntry } from "../protocol.ts";
-import { INSERT_MIME, type InsertPayload } from "./insert.ts";
+import { INSERT_MIME, type InsertPayload, soundToken } from "./insert.ts";
 
 import { groups } from "./sound-library.ts";
 
@@ -697,7 +697,6 @@ export class StudioBrowser {
       prevV.addEventListener("click", () => this.stepVariant(-1));
       const vLbl = document.createElement("span");
       vLbl.className = "var-lbl";
-      vLbl.textContent = ":0";
       this.variantEl = vLbl;
       const nextV = document.createElement("button");
       nextV.type = "button";
@@ -928,10 +927,11 @@ export class StudioBrowser {
       this.syncPreviewVisual();
     });
 
-    // 5. Scrollable List with event delegation (3 listeners instead of 4 per row)
+    // 5. Scrollable List with event delegation (click and drag)
     const list = document.createElement("div");
     list.className = "browser-list";
     list.setAttribute("role", "listbox");
+    let firstClickKey: string | undefined;
     list.addEventListener("click", (e) => {
       const target = e.target as HTMLElement | null;
       const rowEl = target?.closest<HTMLElement>(".b-row");
@@ -939,13 +939,17 @@ export class StudioBrowser {
       const idx = Number(rowEl.dataset.idx);
       if (!Number.isInteger(idx) || idx < 0 || idx >= this.currentRows.length) return;
       const entry = this.currentRows[idx];
+      // Touch browsers can count taps on different rows as a double-click.
+      const insert = target?.closest(".b-ins");
+      const doubleClick = e.detail === 2 && firstClickKey === entry.key;
+      firstClickKey = e.detail === 1 && !insert ? entry.key : undefined;
       if (idx !== this.selectedIdx) this.selectedVariant = entry.take ?? 0;
       this.selectedIdx = idx;
       if (entry.group) {
         this.toggleGroup(entry.group);
         return;
       }
-      if (target?.closest(".b-ins")) {
+      if (insert || doubleClick) {
         e.stopPropagation();
         this.highlightSelectedRow();
         this.syncPreviewVisual();
@@ -962,14 +966,6 @@ export class StudioBrowser {
       this.syncPreviewVisual();
       if (this.autoPreview) this.auditionSelected();
     });
-    list.addEventListener("dblclick", (e) => {
-      const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(".b-row");
-      if (!rowEl) return;
-      const idx = Number(rowEl.dataset.idx);
-      if (!this.currentRows[idx]?.payload) return;
-      this.selectedIdx = idx;
-      this.insertSelected(false);
-    });
     list.addEventListener("dragstart", (e) => {
       const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(".b-row");
       if (!rowEl) return;
@@ -979,19 +975,18 @@ export class StudioBrowser {
       if (this.selectedIdx !== idx) this.selectedVariant = entry.take ?? 0;
       this.selectedIdx = idx;
       this.highlightSelectedRow();
-      const sendPayload: InsertPayload = { ...entry.payload };
-      if (sendPayload.kind === "sound") sendPayload.variant = this.selectedVariant;
-      if (e.dataTransfer) {
+      const sendPayload = this.selectedPayload();
+      if (e.dataTransfer && sendPayload) {
         e.dataTransfer.effectAllowed = "copy";
         e.dataTransfer.setData(INSERT_MIME, JSON.stringify(sendPayload));
-        e.dataTransfer.setData("text/plain", entry.key);
+        const label =
+          sendPayload.kind === "sound"
+            ? soundToken(sendPayload.name, sendPayload.variant)
+            : entry.key;
+        e.dataTransfer.setData("text/plain", label);
         const ghost = document.createElement("div");
         ghost.className = "b-drag-ghost";
-        const suffix =
-          sendPayload.kind === "sound" && (sendPayload.variant ?? 0) > 0
-            ? `:${sendPayload.variant}`
-            : "";
-        ghost.textContent = entry.take === undefined ? `${entry.key}${suffix}` : entry.key;
+        ghost.textContent = label;
         document.body.append(ghost);
         e.dataTransfer.setDragImage(ghost, 12, 10);
         requestAnimationFrame(() => ghost.remove());
@@ -1241,8 +1236,8 @@ export class StudioBrowser {
     const count = row?.variantCount ?? 1;
     if (count <= 1) return;
     this.selectedVariant = (this.selectedVariant + delta + count) % count;
-    if (row?.take !== undefined) {
-      this.selectedIdx += this.selectedVariant - row.take;
+    if (row.take !== undefined || row.key === this.expandedSound) {
+      this.selectedIdx += this.selectedVariant - (row.take ?? -1);
       this.highlightSelectedRow(true);
     }
     this.syncPreviewVisual();
@@ -1321,16 +1316,22 @@ export class StudioBrowser {
     this.auditionRow(this.selectedIdx);
   }
 
+  private selectedPayload(): InsertPayload | undefined {
+    const payload = this.currentRows[this.selectedIdx]?.payload;
+    // A bank has no explicit index. Its first child names take zero.
+    return payload?.kind === "sound" && this.selectedVariant > 0
+      ? { ...payload, variant: this.selectedVariant }
+      : payload;
+  }
+
   private insertSelected(keepFocus: boolean): void {
     const row = this.currentRows[this.selectedIdx];
     if (row?.group) {
       this.toggleGroup(row.group);
       return;
     }
-    if (!row?.payload) return;
-    const payload: InsertPayload = { ...row.payload };
-    if (payload.kind === "sound") payload.variant = this.selectedVariant;
-    this.host.onInsertItem(payload, keepFocus);
+    const payload = this.selectedPayload();
+    if (payload) this.host.onInsertItem(payload, keepFocus);
   }
 
   private highlightSelectedRow(scroll = false): void {
@@ -1361,20 +1362,16 @@ export class StudioBrowser {
       const count = row?.variantCount ?? 1;
       if (this.removeButton) this.removeButton.hidden = row?.sound?.kind !== "local";
       if (this.waveCanvas) this.waveCanvas.hidden = !row?.sound || row.sound.kind === "synth";
-      if (this.waveLabelEl) this.waveLabelEl.hidden = !row?.sound || row.sound.kind === "synth";
+      if (this.waveLabelEl)
+        this.waveLabelEl.hidden = count > 1 || !row?.sound || row.sound.kind === "synth";
       if (this.variantEl?.parentElement) this.variantEl.parentElement.hidden = count < 2;
       const nextKey = row?.payload ? `${row.payload.name}:${this.selectedVariant}:${count}` : "";
       if (nextKey === this.lastWavePreviewKey) return;
       this.lastWavePreviewKey = nextKey;
-      if (this.variantEl) {
-        this.variantEl.textContent = count > 1 ? `:${this.selectedVariant} / ${count}` : ":0";
-      }
       if (row?.payload) {
-        this.waveSoundKey = `${row.payload.name}:${this.selectedVariant}`;
-        if (this.waveLabelEl) {
-          const suffix = this.selectedVariant > 0 ? `:${this.selectedVariant}` : "";
-          this.waveLabelEl.textContent = `${row.payload.name}${suffix}`;
-        }
+        this.waveSoundKey = soundToken(row.payload.name, this.selectedVariant);
+        if (this.variantEl) this.variantEl.textContent = this.waveSoundKey;
+        if (this.waveLabelEl) this.waveLabelEl.textContent = row.payload.name;
       }
       if (!row?.payload) {
         this.waveSoundKey = "";
@@ -1452,7 +1449,6 @@ export class StudioBrowser {
         if (slot.title !== title) {
           slot.title = title;
           slot.nameEl.textContent = title;
-          slot.insBtn.setAttribute("aria-label", `Insert ${title}`);
         }
         if (slot.detail !== detail) {
           slot.detail = detail;
@@ -1464,6 +1460,7 @@ export class StudioBrowser {
       }
       const entry = this.currentRows[idx];
       slot.insBtn.hidden = !!entry.group;
+      if (!entry.group) slot.insBtn.setAttribute("aria-label", `Insert ${entry.key}`);
       slot.row.draggable = !entry.group;
       slot.row.classList.toggle("b-group", !!entry.group);
       if (entry.group)
@@ -1485,9 +1482,9 @@ export class StudioBrowser {
         putRow(this.currentRows.length - 1, (expanded ? "▾ " : "▸ ") + title, String(count));
         return expanded;
       };
-      const add = (sound: SoundRow, take?: number) => {
+      const add = (sound: SoundRow, family?: string, take?: number) => {
         const { name, count, category, pitched } = sound;
-        const key = take === undefined ? name : `${name}:${take}`;
+        const key = soundToken(name, take);
         const expand = take === undefined && count > 1;
         const opened = expand && name === this.expandedSound;
         this.currentRows.push({
@@ -1495,16 +1492,20 @@ export class StudioBrowser {
           sound,
           take,
           variantCount: count,
-          payload: { kind: "sound", name, variant: take ?? 0, pitched },
+          payload: { kind: "sound", name, variant: take, pitched },
         });
-        const label =
-          take === undefined ? (expand ? (opened ? "▾ " : "▸ ") : "") + name : ` :${take}`;
+        const indent = family ? " │ " : "";
+        const short =
+          family && name.startsWith(`${family}_`) ? name.slice(family.length + 1) : name;
+        const marker = expand ? (opened ? "▾ " : "▸ ") : "";
+        const label = take === undefined ? indent + marker + short : `${indent} ${key}`;
+        const detail = take === undefined && sound.kind !== "synth" ? `(${count})` : "";
         putRow(
           this.currentRows.length - 1,
           label,
-          take !== undefined ? "" : (q ? `${category} ` : "") + (expand ? `×${count}` : ""),
+          take === undefined && q ? `${detail} ${category}`.trim() : detail,
         );
-        if (opened) for (let i = 0; i < count; i++) add(sound, i);
+        if (opened) for (let i = 0; i < count; i++) add(sound, family, i);
       };
       if (q) {
         for (const sound of this.soundRows)
@@ -1515,7 +1516,7 @@ export class StudioBrowser {
           for (const [prefix, group] of groups(items, (item) => item.name.split("_", 1)[0])) {
             if (group.length > 1 && !heading(`@${category}/${prefix}`, ` ${prefix}`, group.length))
               continue;
-            for (const item of group) add(item);
+            for (const item of group) add(item, group.length > 1 ? prefix : undefined);
           }
         }
       }
@@ -1631,7 +1632,6 @@ export class StudioBrowser {
     insBtn.type = "button";
     insBtn.className = "b-ins";
     insBtn.textContent = "+";
-    insBtn.setAttribute("aria-label", `Insert ${title}`);
 
     row.append(nameEl, detEl, insBtn);
     return { row, nameEl, detEl, insBtn, title, detail, isDoc };

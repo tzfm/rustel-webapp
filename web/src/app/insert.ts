@@ -97,6 +97,10 @@ function isAfterChain(doc: string, offset: number): boolean {
   return p >= 0 && (doc[p] === ")" || doc[p] === '"' || doc[p] === "'" || doc[p] === "`");
 }
 
+export function soundToken(name: string, variant?: number): string {
+  return variant === undefined ? name : `${name}:${variant}`;
+}
+
 export function computeSmartInsertion(
   doc: string,
   rawOffset: number,
@@ -106,8 +110,7 @@ export function computeSmartInsertion(
   const ctx = findStringContext(doc, offset);
 
   if (item.kind === "sound") {
-    const token =
-      item.variant !== undefined && item.variant > 0 ? `${item.name}:${item.variant}` : item.name;
+    const token = soundToken(item.name, item.variant);
     if (ctx !== null && (ctx.callName === "s" || ctx.callName === "sound")) {
       return insertTokenInString(doc, offset, token);
     }

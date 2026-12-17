@@ -2387,13 +2387,18 @@
 }
 
 .var-stepper {
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 3px;
 }
 
 .var-lbl {
-  min-width: 42px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
   text-align: center;
   font-size: 11px;
   color: var(--accent);
