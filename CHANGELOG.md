@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep panel sizes after a reload. Use View > Reset Layout to return to one editor without closing scores.
 - Raise the local-sample PCM limit to 64 MiB, keeping downloads at 16 MiB: an 87 s stereo 44.1 kHz local take is 29.2 MiB (30.6 MB) decoded and now loads and plays. The resident cap stays 64 MiB, and an oversize file reports its decoded size.
 - Add `timeStretch` to play samples longer or shorter at the same pitch in live scores and WAV exports. Use `begin` and `end` to stretch a region.
 - Upgrade the engine crates to rustel v0.1.10 with heap-free POD `WireEvent` transfer and 2 MiB Worker stack.

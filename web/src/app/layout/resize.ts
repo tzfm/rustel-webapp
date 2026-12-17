@@ -11,7 +11,7 @@ export interface SplitterOptions {
   min: number | (() => number);
   max: () => number;
   defaultSize: number | (() => number);
-  snapCollapsePx?: number | (() => number);
+  snapCollapsePx?: number | (() => number | undefined);
   onDragStart?: () => void;
   onCollapse?: () => void;
   onDragEnd?: () => void;

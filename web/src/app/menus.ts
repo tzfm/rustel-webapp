@@ -271,6 +271,8 @@ const MENUS: MenuGroup[] = [
         checked: (s) => s.zen,
         hidden: (s) => Boolean(s.isMobile),
       },
+      { sep: true },
+      { id: "view:reset-layout", label: "Reset Layout" },
     ],
   },
   {

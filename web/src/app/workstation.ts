@@ -7,6 +7,7 @@
 
 import type { Editor } from "./editor.ts";
 import { formatScore } from "./format.ts";
+import { compactLayout, type PanelBounds, panelBounds } from "./layout/dimensions.ts";
 import {
   endExternalDrag,
   isTabDragEvent,
@@ -16,14 +17,13 @@ import {
   type TabMeta,
 } from "./layout/dock.ts";
 import {
-  DEFAULT_BOTTOM_HEIGHT,
-  DEFAULT_SIDE_WIDTH,
-  DEFAULT_VIZ_HEIGHT,
+  defaultLayout,
   type LayoutPresetId,
   loadLayout,
   type PersistedBottomPanel,
   type PersistedLayout,
   type PersistedSidePanel,
+  presetLayout,
   saveLayout,
 } from "./layout/presets.ts";
 import { attachSplitter } from "./layout/resize.ts";
@@ -32,14 +32,11 @@ import {
   allTabs,
   findLeaf,
   findTab,
-  type LayoutNode,
   type LayoutTab,
   nextVisualsTab,
   type PanelTabId,
-  panelTab,
   reconcileScenes,
   removeTab,
-  sceneTab,
 } from "./layout/tree.ts";
 import type { ScoreLanguage } from "./share.ts";
 
@@ -195,13 +192,9 @@ export class Workstation {
   private readonly sheet: LayoutStyleSheet;
   private readonly dock: SplitDock;
   private layout: PersistedLayout;
-  private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly applyDimensions: () => void;
   private restoreSeq = 0;
   private restoring = false;
-  private mobileDockHeight: number | null = null;
-  private lastSideAria = -1;
-  private lastBottomAria = -1;
-  private lastVizAria = -1;
   private mobilePlayBtn: HTMLButtonElement | null = null;
   private mobileStopBtn: HTMLButtonElement | null = null;
   private mobileAutoBtn: HTMLButtonElement | null = null;
@@ -221,6 +214,7 @@ export class Workstation {
     const sceneIds = host.getScenes().map((s) => s.id);
     this.layout = loadLayout(sceneIds, host.getActiveSceneId());
 
+    this.applyDimensions = this.wireSplitters();
     this.applyDimensions();
 
     this.dock = new SplitDock(host.splitRoot, this.sheet, this.layout.tree, {
@@ -238,12 +232,11 @@ export class Workstation {
       mountPanelTab: (panelId, el, tabId) => host.mountPanelTab(panelId, el, tabId),
       onTreeChanged: (tree) => {
         this.layout.tree = tree;
-        this.saveNow();
+        saveLayout(this.layout);
         this.syncRailAndPresets();
       },
     });
 
-    this.wireSplitters();
     this.wireDockDragHandles();
     this.wireActivityRail();
     this.wirePresetBar();
@@ -252,27 +245,20 @@ export class Workstation {
     this.wireGlobalKeys();
     this.wireFileDrop();
 
-    // Restore persisted side & bottom docks on boot (before first paint).
-    const tasks: Promise<void>[] = [];
-    if (this.layout.sidePanel !== "closed" || this.layout.bottomPanel !== "closed") {
-      this.restoring = true;
-      if (this.layout.sidePanel !== "closed") {
-        const p = host.onToggleSide(this.layout.sidePanel);
-        if (p) tasks.push(p);
-      }
-      if (this.layout.bottomPanel !== "closed") {
-        const p = host.onToggleBottom(this.layout.bottomPanel);
-        if (p) tasks.push(p);
-      }
-    }
+    this.restored = this.restorePanels();
+  }
+
+  private async restorePanels(): Promise<void> {
+    this.restoring = true;
     const seq = ++this.restoreSeq;
-    this.restored = Promise.all(tasks).then(() => {
-      if (this.restoreSeq === seq) {
-        this.restoring = false;
-        this.syncDockSplitters();
-      }
-    });
-    if (tasks.length === 0) this.syncDockSplitters();
+    const { sidePanel, bottomPanel } = this.layout;
+    await Promise.all([
+      this.host.getSidePanel() !== sidePanel && this.host.onToggleSide(sidePanel),
+      this.host.getBottomPanel() !== bottomPanel && this.host.onToggleBottom(bottomPanel),
+    ]);
+    if (seq !== this.restoreSeq) return;
+    this.restoring = false;
+    this.syncDockSplitters();
   }
 
   private describeTab(tab: LayoutTab): TabMeta {
@@ -307,137 +293,80 @@ export class Workstation {
     };
   }
 
-  private applyDimensions(): void {
-    this.sheet.setVar("--side-w", `${this.layout.sideWidth}px`);
-    this.sheet.setVar("--bottom-h", `${this.layout.bottomHeight}px`);
-    this.sheet.setVar("--viz-h", `${this.layout.vizHeight}px`);
-    if (this.mobileDockHeight !== null) {
-      this.sheet.setVar("--mobile-dock-h", `${this.mobileDockHeight}px`);
-    }
-    this.sheet.flush();
-    if (this.layout.sideWidth !== this.lastSideAria) {
-      this.lastSideAria = this.layout.sideWidth;
-      this.host.sideSplitter.setAttribute("aria-valuenow", String(this.lastSideAria));
-    }
-    if (this.layout.bottomHeight !== this.lastBottomAria) {
-      this.lastBottomAria = this.layout.bottomHeight;
-      this.host.bottomSplitter.setAttribute("aria-valuenow", String(this.lastBottomAria));
-    }
-    if (this.layout.vizHeight !== this.lastVizAria) {
-      this.lastVizAria = this.layout.vizHeight;
-      this.host.vizSplitter.setAttribute("aria-valuenow", String(this.lastVizAria));
-    }
+  singleDock(): boolean {
+    return compactLayout() !== null;
   }
 
-  private saveNow(): void {
-    clearTimeout(this.saveTimer);
-    saveLayout(this.layout);
-  }
-
-  private scheduleSave(): void {
-    clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => saveLayout(this.layout), 180);
-  }
-
-  private wireSplitters(): void {
-    // 1. Visualizer canvas height splitter inside stageWrap
-    attachSplitter(this.host.vizSplitter, {
-      axis: "row",
-      sign: 1,
-      getSize: () => this.host.vizCanvas.getBoundingClientRect().height || this.layout.vizHeight,
-      setSize: (px) => {
-        this.layout.vizHeight = Math.round(px);
-        this.applyDimensions();
-      },
-      min: 48,
-      max: () => Math.max(120, Math.round(window.innerHeight * 0.6)),
-      defaultSize: DEFAULT_VIZ_HEIGHT,
-      onDragEnd: () => this.scheduleSave(),
-    });
-
-    // 2. Side dock splitter: horizontal width on desktop/tablet/landscape, vertical height on portrait phones
-    const isSideStacked = (): boolean => {
-      const parent = this.host.sideDock.parentElement;
-      return parent !== null && getComputedStyle(parent).flexDirection === "column";
+  private wireSplitters(): () => void {
+    const bind = (
+      handle: HTMLElement,
+      target: HTMLElement,
+      variable: string,
+      onCollapse?: () => void,
+    ) => {
+      let bounds: PanelBounds;
+      let drag: PanelBounds | null = null;
+      const current = () => drag ?? bounds;
+      const horizontal = () => current().key === "sideWidth";
+      const apply = () => {
+        const { key, min, max, initial } = bounds;
+        const px = Math.max(min, Math.min(max, this.layout[key] ?? initial));
+        this.sheet.setVar(variable, `${px}px`);
+        handle.setAttribute("aria-valuenow", String(px));
+      };
+      attachSplitter(handle, {
+        axis: () => (horizontal() ? "col" : "row"),
+        sign: handle === this.host.vizSplitter ? 1 : -1,
+        onDragStart: () => {
+          drag = bounds;
+        },
+        getSize: () => {
+          const rect = target.getBoundingClientRect();
+          return horizontal() ? rect.width : rect.height;
+        },
+        setSize: (px) => {
+          this.layout[current().key] = Math.round(px);
+          apply();
+          this.sheet.flush();
+        },
+        min: () => current().min,
+        max: () => current().max,
+        defaultSize: () => current().initial,
+        snapCollapsePx: () => current().collapseBelow,
+        onCollapse,
+        onDragEnd: () => {
+          drag = null;
+          saveLayout(this.layout);
+        },
+      });
+      return (next: PanelBounds) => {
+        bounds = next;
+        handle.setAttribute(
+          "aria-orientation",
+          next.key === "sideWidth" ? "vertical" : "horizontal",
+        );
+        handle.setAttribute("aria-valuemin", String(next.min));
+        handle.setAttribute("aria-valuemax", String(next.max));
+        apply();
+      };
     };
-    let dragSideStacked: boolean | null = null;
-    const curSideStacked = (): boolean => dragSideStacked ?? isSideStacked();
-    attachSplitter(this.host.sideSplitter, {
-      axis: () => (curSideStacked() ? "row" : "col"),
-      sign: -1,
-      onDragStart: () => {
-        dragSideStacked = isSideStacked();
-      },
-      getSize: () =>
-        curSideStacked()
-          ? this.host.sideDock.getBoundingClientRect().height ||
-            this.mobileDockHeight ||
-            Math.min(260, Math.round(window.innerHeight * 0.38))
-          : this.host.sideDock.getBoundingClientRect().width || this.layout.sideWidth,
-      setSize: (px) => {
-        if (curSideStacked()) {
-          this.mobileDockHeight = Math.round(px);
-        } else {
-          this.layout.sideWidth = Math.round(px);
-        }
-        this.applyDimensions();
-      },
-      min: () => (curSideStacked() ? 110 : 180),
-      max: () =>
-        curSideStacked()
-          ? Math.max(160, Math.round(window.innerHeight * 0.65))
-          : Math.max(240, Math.round(window.innerWidth * 0.65)),
-      defaultSize: () =>
-        curSideStacked()
-          ? Math.min(260, Math.round(window.innerHeight * 0.38))
-          : DEFAULT_SIDE_WIDTH,
-      snapCollapsePx: () => (curSideStacked() ? 70 : 110),
-      onCollapse: () => this.host.onToggleSide("closed"),
-      onDragEnd: () => {
-        dragSideStacked = null;
-        this.scheduleSave();
-      },
-    });
-
-    // 3. Bottom dock height splitter (dragging up grows bottom dock -> sign = -1)
-    const isCompactBottom = (): boolean =>
-      window.innerWidth <= 640 ||
-      (window.innerHeight <= 480 &&
-        typeof matchMedia === "function" &&
-        matchMedia("(pointer: coarse)").matches);
-    const defaultCompactBottomH = (): number =>
-      window.innerWidth <= 640 ? Math.min(260, Math.round(window.innerHeight * 0.38)) : 118;
-    let dragCompactBottom: boolean | null = null;
-    const curCompactBottom = (): boolean => dragCompactBottom ?? isCompactBottom();
-    attachSplitter(this.host.bottomSplitter, {
-      axis: "row",
-      sign: -1,
-      onDragStart: () => {
-        dragCompactBottom = isCompactBottom();
-      },
-      getSize: () =>
-        this.host.bottomDock.getBoundingClientRect().height ||
-        (curCompactBottom()
-          ? (this.mobileDockHeight ?? defaultCompactBottomH())
-          : this.layout.bottomHeight),
-      setSize: (px) => {
-        if (curCompactBottom()) {
-          this.mobileDockHeight = Math.round(px);
-        } else {
-          this.layout.bottomHeight = Math.round(px);
-        }
-        this.applyDimensions();
-      },
-      min: () => (curCompactBottom() ? 76 : 100),
-      max: () => Math.max(160, Math.round(window.innerHeight * 0.65)),
-      defaultSize: () => (curCompactBottom() ? defaultCompactBottomH() : DEFAULT_BOTTOM_HEIGHT),
-      snapCollapsePx: 54,
-      onCollapse: () => this.host.onToggleBottom("closed"),
-      onDragEnd: () => {
-        dragCompactBottom = null;
-        this.scheduleSave();
-      },
-    });
+    const host = this.host;
+    const side = bind(host.sideSplitter, host.sideDock, "--side-size", () =>
+      host.onToggleSide("closed"),
+    );
+    const bottom = bind(host.bottomSplitter, host.bottomDock, "--bottom-h", () =>
+      host.onToggleBottom("closed"),
+    );
+    const viz = bind(host.vizSplitter, host.vizCanvas, "--viz-h");
+    const refresh = () => {
+      const bounds = panelBounds();
+      side(bounds.side);
+      bottom(bounds.bottom);
+      viz(bounds.viz);
+      this.sheet.flush();
+    };
+    window.addEventListener("resize", refresh);
+    return refresh;
   }
 
   private wireDockDragHandles(): void {
@@ -577,80 +506,29 @@ export class Workstation {
     });
   }
 
+  resetLayout(): void {
+    this.layout = defaultLayout(
+      this.host.getScenes().map((s) => s.id),
+      this.host.getActiveSceneId(),
+    );
+    this.applyDimensions();
+    this.installLayout();
+  }
+
   applyPreset(preset: LayoutPresetId): void {
-    this.layout.preset = preset;
+    if (preset === "visual") this.host.onOpenVizMode();
     const sceneIds = this.host.getScenes().map((s) => s.id);
-    const activeId = this.host.getActiveSceneId();
-    // Start from clean single scene leaf so presets are predictable and crisp.
-    let tree: LayoutNode = {
-      type: "leaf",
-      id: "g1",
-      tabs: sceneIds.map(sceneTab),
-      activeTabId: `scene:${activeId}`,
+    this.layout = {
+      ...this.layout,
+      ...presetLayout(preset, sceneIds, this.host.getActiveSceneId()),
     };
-    let wantSide: PersistedSidePanel = "closed";
-    let wantBottom: PersistedBottomPanel = "closed";
+    this.installLayout();
+  }
 
-    if (preset === "studio") {
-      wantSide = "reference";
-      wantBottom = "mixer";
-    } else if (preset === "visual") {
-      tree = {
-        type: "split",
-        id: "s1",
-        dir: "row",
-        ratio: 0.56,
-        a: tree,
-        b: {
-          type: "leaf",
-          id: "g2",
-          tabs: [panelTab("visuals")],
-          activeTabId: "panel:visuals",
-        },
-      };
-      this.host.onOpenVizMode();
-    } else if (preset === "live") {
-      wantSide = "knobs";
-      wantBottom = "mixer";
-      tree = {
-        type: "split",
-        id: "s1",
-        dir: "row",
-        ratio: 0.62,
-        a: tree,
-        b: {
-          type: "leaf",
-          id: "g2",
-          tabs: [panelTab("visuals")],
-          activeTabId: "panel:visuals",
-        },
-      };
-    }
-
-    this.layout.sidePanel = wantSide;
-    this.layout.bottomPanel = wantBottom;
-    this.layout.tree = tree;
-    this.dock.setTree(tree, "g1");
-    this.saveNow();
-
+  private installLayout(): void {
     this.restoring = true;
-    const seq = ++this.restoreSeq;
-    const tasks: Promise<void>[] = [];
-    if (this.host.getSidePanel() !== wantSide) {
-      const p = this.host.onToggleSide(wantSide);
-      if (p) tasks.push(p);
-    }
-    if (this.host.getBottomPanel() !== wantBottom) {
-      const p = this.host.onToggleBottom(wantBottom);
-      if (p) tasks.push(p);
-    }
-    void Promise.all(tasks).then(() => {
-      if (this.restoreSeq === seq) {
-        this.restoring = false;
-        this.syncDockSplitters();
-      }
-    });
-    this.syncRailAndPresets();
+    this.dock.setTree(this.layout.tree, "g1");
+    void this.restorePanels();
   }
 
   syncScenes(): void {
@@ -694,7 +572,7 @@ export class Workstation {
       if (side !== this.layout.sidePanel || bottom !== this.layout.bottomPanel) {
         this.layout.sidePanel = side;
         this.layout.bottomPanel = bottom;
-        this.saveNow();
+        saveLayout(this.layout);
       }
     }
     this.syncRailAndPresets();

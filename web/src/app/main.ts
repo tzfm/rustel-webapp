@@ -698,6 +698,7 @@ function ensureTools(): Promise<StudioTools> {
         findBar,
         modalHost,
         {
+          singleDock: () => workstationInstance?.singleDock() ?? false,
           getText: () => activeEditor()?.text() ?? "",
           getCaret: () => activeEditor()?.caret() ?? 0,
           getCps: () => currentCps.get(),
@@ -1963,6 +1964,7 @@ const ACTIONS: Record<string, () => void> = {
   "master:mute": () => updatePrefs({ masterMuted: !masterDock.isMuted() }),
   "view:piano": withTools((t) => t.togglePianoMode()),
   "view:zen": () => setZen(!zenMode.get()),
+  "view:reset-layout": () => workstationInstance?.resetLayout(),
   "opt:themes": () => void openSheet("settings", "theme"),
   "opt:vim": () => {
     if (isMobileViewport()) return;

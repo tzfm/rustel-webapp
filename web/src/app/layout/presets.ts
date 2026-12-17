@@ -1,6 +1,7 @@
 // Persisted workstation layout preferences + 1-click Layout Presets (Code / Studio / Visual / Live).
 
-import { createInitialTree, type LayoutNode, validateTree } from "./tree.ts";
+import { DEFAULT_SIZES, type PanelSizes } from "./dimensions.ts";
+import { createInitialTree, type LayoutNode, panelTab, validateTree } from "./tree.ts";
 
 export type LayoutPresetId = "code" | "studio" | "visual" | "live";
 export type PersistedSidePanel = "closed" | "knobs" | "outline" | "reference";
@@ -13,22 +14,15 @@ export type PersistedBottomPanel =
   | "problems"
   | "log";
 
-export interface PersistedLayout {
+export interface PersistedLayout extends PanelSizes {
   version: 1;
   preset: LayoutPresetId;
   sidePanel: PersistedSidePanel;
   bottomPanel: PersistedBottomPanel;
-  sideWidth: number;
-  bottomHeight: number;
-  vizHeight: number;
   tree: LayoutNode;
 }
 
 const STORAGE_KEY = "rustel.layout.v1";
-
-export const DEFAULT_SIDE_WIDTH = 300;
-export const DEFAULT_BOTTOM_HEIGHT = 204;
-export const DEFAULT_VIZ_HEIGHT = 96;
 
 const VALID_SIDE = new Set<string>(["closed", "knobs", "outline", "reference"]);
 const VALID_BOTTOM = new Set<string>([
@@ -51,25 +45,51 @@ function defaultBottomForPreset(preset: LayoutPresetId): PersistedBottomPanel {
   return preset === "studio" || preset === "live" ? "mixer" : "closed";
 }
 
-function clamp(v: unknown, min: number, max: number, fallback: number): number {
-  if (typeof v !== "number" || !Number.isFinite(v)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(v)));
+export function presetLayout(
+  preset: LayoutPresetId,
+  sceneIds: readonly number[],
+  activeId: number,
+) {
+  let tree: LayoutNode = createInitialTree(sceneIds, activeId);
+  if (preset === "visual" || preset === "live") {
+    const visuals = panelTab("visuals");
+    tree = {
+      type: "split",
+      id: "s1",
+      dir: "row",
+      ratio: preset === "visual" ? 0.56 : 0.62,
+      a: tree,
+      b: { type: "leaf", id: "g2", tabs: [visuals], activeTabId: visuals.id },
+    };
+  }
+  return {
+    preset,
+    sidePanel: defaultSideForPreset(preset),
+    bottomPanel: defaultBottomForPreset(preset),
+    tree,
+  };
+}
+
+function size(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : undefined;
+}
+
+export function defaultLayout(
+  validSceneIds: readonly number[],
+  activeSceneId: number,
+): PersistedLayout {
+  return {
+    version: 1,
+    ...DEFAULT_SIZES,
+    ...presetLayout("code", validSceneIds, activeSceneId),
+  };
 }
 
 export function loadLayout(
   validSceneIds: readonly number[],
   activeSceneId: number,
 ): PersistedLayout {
-  const fallback: PersistedLayout = {
-    version: 1,
-    preset: "code",
-    sidePanel: "closed",
-    bottomPanel: "closed",
-    sideWidth: DEFAULT_SIDE_WIDTH,
-    bottomHeight: DEFAULT_BOTTOM_HEIGHT,
-    vizHeight: DEFAULT_VIZ_HEIGHT,
-    tree: createInitialTree(validSceneIds, activeSceneId),
-  };
+  const fallback = defaultLayout(validSceneIds, activeSceneId);
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
@@ -90,31 +110,17 @@ export function loadLayout(
       typeof parsed.bottomPanel === "string" && VALID_BOTTOM.has(parsed.bottomPanel)
         ? (parsed.bottomPanel as PersistedBottomPanel)
         : defaultBottomForPreset(preset);
-    const vpW = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 1400;
-    const vpH = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 1100;
     return {
       version: 1,
       preset,
       sidePanel,
       bottomPanel,
-      sideWidth: clamp(
-        parsed.sideWidth,
-        180,
-        Math.max(180, Math.round(vpW * 0.65)),
-        DEFAULT_SIDE_WIDTH,
-      ),
-      bottomHeight: clamp(
-        parsed.bottomHeight,
-        100,
-        Math.max(100, Math.round(vpH * 0.65)),
-        DEFAULT_BOTTOM_HEIGHT,
-      ),
-      vizHeight: clamp(
-        parsed.vizHeight,
-        48,
-        Math.max(48, Math.round(vpH * 0.6)),
-        DEFAULT_VIZ_HEIGHT,
-      ),
+      sideWidth: size(parsed.sideWidth) ?? fallback.sideWidth,
+      bottomHeight: size(parsed.bottomHeight) ?? fallback.bottomHeight,
+      vizHeight: size(parsed.vizHeight) ?? fallback.vizHeight,
+      stackedSideHeight: size(parsed.stackedSideHeight),
+      stackedBottomHeight: size(parsed.stackedBottomHeight),
+      landscapeBottomHeight: size(parsed.landscapeBottomHeight),
       tree: validateTree(parsed.tree, validSceneIds, activeSceneId),
     };
   } catch {

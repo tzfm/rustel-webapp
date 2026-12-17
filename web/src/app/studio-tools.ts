@@ -304,6 +304,7 @@ export type BottomPanelId =
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
 export interface ToolsHost {
+  singleDock(): boolean;
   getText(): string;
   playingText(): string;
   getCaret(): number;
@@ -3452,19 +3453,10 @@ export class StudioTools {
     return this.browser.getTab();
   }
 
-  private isCompactViewport(): boolean {
-    return (
-      window.innerWidth <= 640 ||
-      (window.innerHeight <= 480 &&
-        typeof matchMedia === "function" &&
-        matchMedia("(pointer: coarse)").matches)
-    );
-  }
-
   setSidePanel(id: SidePanelId, subTab?: "ref" | "sounds"): void {
     if (subTab === "sounds") this.browser.setTab("sounds");
     else if (subTab === "ref") this.browser.setTab("docs");
-    if (id !== "closed" && this.isCompactViewport()) {
+    if (id !== "closed" && this.host.singleDock()) {
       this.setBottomPanel("closed");
     }
     this.sidePanel = id;
@@ -3505,7 +3497,7 @@ export class StudioTools {
   }
 
   setBottomPanel(id: BottomPanelId): void {
-    if (id !== "closed" && this.isCompactViewport()) {
+    if (id !== "closed" && this.host.singleDock()) {
       this.setSidePanel("closed");
     }
     this.bottomPanel = id;

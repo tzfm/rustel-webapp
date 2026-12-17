@@ -618,8 +618,8 @@
 }
 
 .side-dock {
-  width: var(--side-w, 300px);
-  flex: 0 0 var(--side-w, 300px);
+  width: var(--side-size, 300px);
+  flex: 0 0 var(--side-size, 300px);
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -2101,7 +2101,7 @@
   }
   .side-dock {
     width: 100%;
-    flex: 0 0 var(--mobile-dock-h, min(38dvh, 260px));
+    flex: 0 0 var(--side-size, min(38dvh, 260px));
     max-height: 68%;
     min-height: 0;
     border-left: 0;
@@ -2109,7 +2109,7 @@
   }
   .bottom-dock {
     height: auto;
-    flex: 0 0 var(--mobile-dock-h, min(38dvh, 260px));
+    flex: 0 0 var(--bottom-h, min(38dvh, 260px));
     max-height: 68%;
     min-height: 0;
   }
@@ -2244,7 +2244,7 @@
   .side-dock {
     grid-column: 3;
     grid-row: 2;
-    width: clamp(180px, var(--side-w, min(320px, 44vw)), 65vw);
+    width: clamp(180px, var(--side-size, min(320px, 44vw)), 65vw);
     max-height: none;
     min-height: 0;
     border-left: 1px solid var(--rule);
@@ -2256,7 +2256,7 @@
   }
   .bottom-dock {
     height: auto;
-    flex: 0 0 var(--mobile-dock-h, 118px);
+    flex: 0 0 var(--bottom-h, 118px);
     max-height: 75%;
     min-height: 76px;
   }
