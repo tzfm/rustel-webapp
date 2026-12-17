@@ -917,7 +917,7 @@ async function toggleDock(
   } else {
     const t = await ensureTools();
     const cur = side ? t.getSidePanel() : t.getBottomPanel();
-    const next = cur === panel && subTab === undefined ? "closed" : panel;
+    const next = cur === panel && (!subTab || subTab === t.getBrowserTab()) ? "closed" : panel;
     if (next !== "closed") workstationInstance?.ensurePanelNotInTree(next);
     if (side) t.setSidePanel(next as SidePanelId, subTab);
     else t.setBottomPanel(next as BottomPanelId);

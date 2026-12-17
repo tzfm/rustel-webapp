@@ -3977,6 +3977,8 @@ button.metric-chip {
     overflow-y: auto;
   }
   html.is-kbd .side-dock .browser-tabs,
+  html.is-kbd .side-dock .aud-bar,
+  html.is-kbd .side-dock .browser-preview,
   html.is-kbd .side-dock .knob-hint,
   html.is-kbd .side-dock .doc-card,
   html.is-dock-kbd .menu-row,

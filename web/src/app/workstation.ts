@@ -100,7 +100,10 @@ export interface WorkstationHost {
   onCloseScene(sceneId: number): void;
   onNewScene(): void;
   onRenameScene(sceneId: number): void;
-  onToggleSide(panel: "closed" | "knobs" | "outline" | "reference"): void | Promise<void>;
+  onToggleSide(
+    panel: "closed" | "knobs" | "outline" | "reference",
+    subTab?: "sounds",
+  ): void | Promise<void>;
   onToggleBottom(
     panel: "closed" | "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
   ): void | Promise<void>;
@@ -937,18 +940,22 @@ export class Workstation {
 
     strip.append(
       autoBtn,
-      mkBtn("fmt", "fmt", "mb-btn mb-fmt", "Format score", () => {
-        this.formatActive();
-        keepKbdFocus();
-      }),
       mkBtn("ac", "ac", "mb-btn mb-ac", "Autocomplete", () => {
         const ed = this.host.getEditor?.();
         if (!ed) return;
         ed.focus();
         ed.openAutocomplete();
       }),
+      mkBtn("samples", "samples", "mb-btn", "Toggle samples", () => {
+        this.host.getEditor?.()?.closeAutocomplete?.();
+        void this.host.onToggleSide("reference", "sounds");
+      }),
       mkBtn("doc", "doc", "mb-btn mb-doc", "Toggle documentation panel", () => {
         this.host.onAction?.("side:docs");
+      }),
+      mkBtn("fmt", "fmt", "mb-btn mb-fmt", "Format score", () => {
+        this.formatActive();
+        keepKbdFocus();
       }),
       mkBtn("↺", "undo", "mb-btn mb-ico", "Undo", () => {
         const ed = this.host.getEditor?.();
