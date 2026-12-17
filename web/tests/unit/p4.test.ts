@@ -706,15 +706,16 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(resolveDocTarget("note().lpf()", 11, richMap)?.name, "lpf");
     assert.equal(resolveDocTarget("note().lp(400)", 11, richMap)?.name, "lpf");
 
-    // 6. Auto-suggest gate (`auto = true`) avoids nagging: never mid-word, never bare `.` or `._`,
-    // never JS keywords, never <3-char top-level words, and closes on sole exact matches.
+    // 6. Automatic suggestions skip keywords, short top-level names and mid-word edits.
     assert.equal(computeCompletions('note("c3").', 11, richCat, 14, true), null);
     assert.equal(computeCompletions('note("c3")._', 12, richCat, 14, true), null);
     assert.equal(computeCompletions('note("c3")._pianoroll()', 12, richCat, 14, true), null);
     assert.equal(computeCompletions('s("bdrums")', 4, drumCat, 14, true), null);
     assert.equal(computeCompletions("sl", 2, richCat, 14, true), null);
     assert.equal(computeCompletions("const", 5, richCat, 14, true), null);
-    assert.equal(computeCompletions('note("c3").slider', 17, richCat, 14, true), null);
+    // Keep a single exact match available to insert the call.
+    const exact = computeCompletions('note("c3").slider', 17, richCat, 14, true);
+    assert.equal(exact?.items[0].insert, "slider()");
     assert.ok(computeCompletions('note("c3").pi', 13, richCat, 14, true) !== null);
     assert.ok(computeCompletions('note("c3")._p', 13, richCat, 14, true) !== null);
     assert.ok(computeCompletions('s("b', 4, drumCat, 14, true) !== null);

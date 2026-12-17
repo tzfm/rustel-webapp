@@ -821,9 +821,6 @@ export function computeCompletions(
       }
     }
 
-    if (auto && prefix !== "" && top.length === 1 && top[0].item.insert.toLowerCase() === prefix) {
-      return null;
-    }
     return finishTopK(replaceFrom, caret, top);
   }
 
@@ -968,7 +965,6 @@ export function computeCompletions(
     collect(true);
   }
 
-  if (auto && top.length === 1 && top[0].item.label.toLowerCase() === qLower) return null;
   return finishTopK(start, caret, top);
 }
 
