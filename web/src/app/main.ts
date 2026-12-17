@@ -153,7 +153,6 @@ const zenMode = signal(false);
 const audioState = signal<string>("idle");
 
 const logs: string[] = [];
-const localSounds: string[] = [];
 const orbitGains = new Array<number>(16).fill(1.0);
 const orbitMuted = new Array<boolean>(16).fill(false);
 let orbitSolo = -1;
@@ -709,7 +708,6 @@ function ensureTools(): Promise<StudioTools> {
           getActiveSceneName: () => activeScene().name,
           getTelemetry: () => latest.get(),
           getLogs: () => logs,
-          getLocalSounds: () => localSounds,
           getMixerState: () => ({
             master: masterDock.getGain(),
             orbits: orbitGains,
@@ -889,8 +887,6 @@ if (prefs.showMetrics) void ensureTools();
 
 function clearSampleCache(): void {
   sendFireAndForget((id) => ({ type: "clearSamples", id }));
-  localSounds.length = 0;
-  toolsInstance?.onSoundsUpdated();
   appendLog("Cleared loaded sample cache.");
   showToast("Sample cache cleared");
 }
@@ -1386,6 +1382,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       }
       break;
     }
+    case "samplesChanged":
+      toolsInstance?.onSoundsUpdated();
+      break;
     case "sampleStatus": {
       const { sound, variant, state, detail } = data;
       toolsInstance?.onSampleStatus(sound, variant, state);
@@ -1761,13 +1760,13 @@ async function uploadSampleToEngine(
   } catch (error) {
     throw new Error(`Sample upload failed: ${describe(error as Refusal)}`);
   }
-  if (!localSounds.includes(sound)) localSounds.push(sound);
-  toolsInstance?.onSoundsUpdated();
 }
 
 async function ingestFiles(files: FileList): Promise<void> {
+  // The picker clears its live list as soon as the change handler returns.
+  const picked = [...files];
   const { ingestFilesIntoStudio } = await loadToolsMod();
-  await ingestFilesIntoStudio(files, {
+  await ingestFilesIntoStudio(picked, {
     onCreateScene: createScene,
     onLoadSet(setName, scenes) {
       clearAutoEval();

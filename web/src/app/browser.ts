@@ -1,5 +1,5 @@
 // S-Tier Interactive Studio Browser:
-// - 4 Tabs: Sounds (:0..N variants + default packs + 128 GM + synths + local), Scales, Chords, Docs
+// - 4 Tabs: Sounds (:0..N variants + default packs + GM + synths + local), Scales, Chords, Docs
 // - Real Rustel WASM Auditioning (works both playing and stopped!)
 // - Sticky Live Audition Peak Volume Meter + Draggable Gain Fader + Auto toggle + Replay/Stop
 // - Interactive 2-Octave Clickable Piano (Scales/Chords) & 96-Bin Sample Waveform (Sounds)
@@ -7,6 +7,8 @@
 
 import type { SampleCatalogEntry } from "../protocol.ts";
 import { INSERT_MIME, type InsertPayload } from "./insert.ts";
+
+import { groups } from "./sound-library.ts";
 
 export type BrowserTab = "sounds" | "scales" | "chords" | "docs";
 
@@ -51,11 +53,9 @@ export interface AuditionReq {
 }
 
 export interface BrowserHost {
-  getLocalSounds(): readonly string[];
   onAudition(req: AuditionReq): void;
   onAuditionStop(): void;
   onAuditionGain(gain: number): void;
-  onFetchSampleCatalog(): Promise<SampleCatalogEntry[]>;
   onLoadCatalog?: () => Promise<{
     refs: readonly RefItem[];
     scales: readonly TheoryScale[];
@@ -63,7 +63,7 @@ export interface BrowserHost {
   }>;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
   onUploadFiles(files: FileList): void;
-  onClearSamples(): void;
+  onRemoveSample(sound: string, variant: number): void;
 }
 
 const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const;
@@ -72,55 +72,6 @@ const PIANO_START_MIDI = 48; // C3
 const PIANO_KEYS = 24; // C3..B4
 const DEFAULT_AUDITION_GAIN = 0.85;
 const BLACK_PCS = new Set([1, 3, 6, 8, 10]);
-
-export const BUILTIN_SYNTHS: readonly string[] = [
-  "sine",
-  "sawtooth",
-  "square",
-  "triangle",
-  "supersaw",
-  "pulse",
-  "sbd",
-  "white",
-  "pink",
-  "brown",
-  "crackle",
-  "z_sine",
-  "z_sawtooth",
-  "z_square",
-  "z_triangle",
-  "z_noise",
-  "z_tan",
-  "zzfx",
-  "bytebeat",
-];
-
-const FALLBACK_DRUMS: readonly string[] = [
-  "bd",
-  "sd",
-  "hh",
-  "cp",
-  "oh",
-  "cb",
-  "cr",
-  "lt",
-  "mt",
-  "ht",
-  "rim",
-  "perc",
-  "808bd",
-  "808sd",
-  "808hc",
-  "808oh",
-  "808cy",
-  "909",
-  "piano",
-  "casio",
-  "arpy",
-  "pluck",
-  "bass",
-  "gtr",
-];
 
 const PREVIEW_SYNTHS: readonly [string, string][] = [
   ["triangle", "tri"],
@@ -131,12 +82,7 @@ const PREVIEW_SYNTHS: readonly [string, string][] = [
   ["gm_epiano1", "epiano"],
 ];
 
-interface SoundRow {
-  name: string;
-  search: string;
-  detail: string;
-  count: number;
-  kind: "local" | "synth" | "sample" | "gm";
+interface SoundRow extends SampleCatalogEntry {
   pitched: boolean;
 }
 
@@ -171,8 +117,9 @@ export class StudioBrowser {
   private previewSynth = "triangle";
 
   private soundRows: SoundRow[] = [];
-  private catalogLoaded = false;
-  private catalogLoading = false;
+  private readonly openGroups = new Set<string>();
+  private expandedSound = "";
+  private removeButton?: HTMLButtonElement;
   private scales: readonly TheoryScale[] = [];
   private scaleSearch: string[] = [];
   private scaleNormNames: string[] = [];
@@ -191,7 +138,9 @@ export class StudioBrowser {
   private selectedVariant = 0;
   private currentRows: {
     key: string;
-    payload: InsertPayload;
+    payload?: InsertPayload;
+    group?: string;
+    take?: number;
     sound?: SoundRow;
     variantCount?: number;
     semis?: number[];
@@ -259,7 +208,6 @@ export class StudioBrowser {
   constructor(host: BrowserHost) {
     this.host = host;
     this.loadPrefs();
-    this.rebuildSoundRows(null);
   }
 
   private loadPrefs(): void {
@@ -355,9 +303,26 @@ export class StudioBrowser {
     this.drawAuditionMeter();
   }
 
-  onSoundsUpdated(): void {
-    this.rebuildSoundRows(null);
-    if (this.container && this.tab === "sounds") this.renderList();
+  setSounds(entries: SampleCatalogEntry[]): void {
+    this.soundRows = entries.map((item) => ({
+      ...item,
+      pitched:
+        item.kind === "gm" ||
+        item.name === "piano" ||
+        (item.kind === "synth" &&
+          !["white", "blue", "pink", "brown", "crackle", "sbd", "in"].includes(item.name)),
+    }));
+    if (this.container && this.tab === "sounds") {
+      const selected = this.currentRows[this.selectedIdx]?.key;
+      this.renderList();
+      this.selectedIdx = Math.max(
+        0,
+        this.currentRows.findIndex((row) => row.key === selected),
+      );
+      this.selectedVariant = this.currentRows[this.selectedIdx]?.take ?? 0;
+      this.highlightSelectedRow();
+      this.syncPreviewVisual();
+    }
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -474,15 +439,6 @@ export class StudioBrowser {
   mount(container: HTMLElement): void {
     this.container = container;
     this.render();
-    if (!this.catalogLoaded && !this.catalogLoading) {
-      this.catalogLoading = true;
-      void this.host.onFetchSampleCatalog().then((entries) => {
-        this.catalogLoaded = true;
-        this.catalogLoading = false;
-        this.rebuildSoundRows(entries);
-        if (this.container && this.tab === "sounds") this.renderList();
-      });
-    }
     if ((!this.theoryLoaded || !this.docsLoaded) && this.host.onLoadCatalog !== undefined) {
       if (!this.catalogDataLoading) {
         this.catalogDataLoading = true;
@@ -524,63 +480,10 @@ export class StudioBrowser {
     }
   }
 
-  private rebuildSoundRows(catalog: SampleCatalogEntry[] | null): void {
-    const rows: SoundRow[] = [];
-    const seen = new Set<string>();
-    for (const local of this.host.getLocalSounds()) {
-      if (seen.has(local)) continue;
-      seen.add(local);
-      rows.push({
-        name: local,
-        search: `${local.toLowerCase()}\0local`,
-        detail: "local",
-        count: 1,
-        kind: "local",
-        pitched: false,
-      });
-    }
-    for (const synth of BUILTIN_SYNTHS) {
-      if (seen.has(synth)) continue;
-      seen.add(synth);
-      rows.push({
-        name: synth,
-        search: `${synth.toLowerCase()}\0synth`,
-        detail: "synth",
-        count: 1,
-        kind: "synth",
-        pitched: !["white", "pink", "brown", "crackle", "sbd"].includes(synth),
-      });
-    }
-    if (catalog !== null && catalog.length > 0) {
-      for (const item of catalog) {
-        if (seen.has(item.name)) continue;
-        seen.add(item.name);
-        const kind = item.kind === "local" ? "local" : item.kind === "gm" ? "gm" : "sample";
-        const count = Math.max(1, item.count);
-        rows.push({
-          name: item.name,
-          search: `${item.name.toLowerCase()}\0${kind}`,
-          detail: count > 1 ? `×${count}` : kind,
-          count,
-          kind,
-          pitched: item.kind === "gm" || item.name === "piano" || item.name === "arpy",
-        });
-      }
-    } else {
-      for (const d of FALLBACK_DRUMS) {
-        if (seen.has(d)) continue;
-        seen.add(d);
-        rows.push({
-          name: d,
-          search: `${d.toLowerCase()}\0sample`,
-          detail: "sample",
-          count: 1,
-          kind: "sample",
-          pitched: d === "piano" || d === "arpy" || d === "pluck" || d === "gtr" || d === "bass",
-        });
-      }
-    }
-    this.soundRows = rows;
+  private toggleGroup(key: string): void {
+    if (!this.openGroups.delete(key)) this.openGroups.add(key);
+    this.renderList();
+    this.syncPreviewVisual();
   }
 
   render(): void {
@@ -768,12 +671,20 @@ export class StudioBrowser {
       });
       fileLabel.append(fileInput);
 
-      const clearBtn = document.createElement("button");
-      clearBtn.type = "button";
-      clearBtn.className = "tui-act";
-      clearBtn.textContent = "clear";
-      clearBtn.title = "Clear loaded sample cache";
-      clearBtn.addEventListener("click", () => this.host.onClearSamples());
+      const remove = document.createElement("button");
+      this.removeButton = remove;
+      remove.type = "button";
+      remove.className = "tui-act";
+      remove.textContent = "remove";
+      remove.hidden = true;
+      remove.addEventListener("click", () => {
+        const item = this.currentRows[this.selectedIdx]?.sound;
+        if (
+          item?.kind === "local" &&
+          confirm(`Remove ${item.name}:${this.selectedVariant} from this library?`)
+        )
+          this.host.onRemoveSample(item.name, this.selectedVariant);
+      });
 
       const varWrap = document.createElement("div");
       varWrap.className = "var-stepper";
@@ -797,7 +708,7 @@ export class StudioBrowser {
       nextV.addEventListener("click", () => this.stepVariant(1));
       varWrap.append(prevV, vLbl, nextV);
 
-      topRow.append(fileLabel, clearBtn, varWrap);
+      topRow.append(fileLabel, remove, varWrap);
 
       const waveCv = document.createElement("canvas");
       waveCv.className = "wave-canvas";
@@ -1027,24 +938,35 @@ export class StudioBrowser {
       if (!rowEl) return;
       const idx = Number(rowEl.dataset.idx);
       if (!Number.isInteger(idx) || idx < 0 || idx >= this.currentRows.length) return;
+      const entry = this.currentRows[idx];
+      if (idx !== this.selectedIdx) this.selectedVariant = entry.take ?? 0;
+      this.selectedIdx = idx;
+      if (entry.group) {
+        this.toggleGroup(entry.group);
+        return;
+      }
       if (target?.closest(".b-ins")) {
         e.stopPropagation();
-        this.selectedIdx = idx;
         this.highlightSelectedRow();
+        this.syncPreviewVisual();
         this.insertSelected(e.shiftKey);
         return;
       }
-      this.selectedIdx = idx;
-      this.selectedVariant = 0;
+      this.selectedVariant = entry.take ?? 0;
+      if (entry.sound && entry.take === undefined && entry.sound.count > 1) {
+        this.expandedSound = this.expandedSound === entry.key ? "" : entry.key;
+        this.renderList();
+        this.selectedIdx = this.currentRows.findIndex((row) => row.key === entry.key);
+      }
       this.highlightSelectedRow();
       this.syncPreviewVisual();
-      if (this.autoPreview) this.auditionRow(idx);
+      if (this.autoPreview) this.auditionSelected();
     });
     list.addEventListener("dblclick", (e) => {
       const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(".b-row");
       if (!rowEl) return;
       const idx = Number(rowEl.dataset.idx);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= this.currentRows.length) return;
+      if (!this.currentRows[idx]?.payload) return;
       this.selectedIdx = idx;
       this.insertSelected(false);
     });
@@ -1053,7 +975,8 @@ export class StudioBrowser {
       if (!rowEl) return;
       const idx = Number(rowEl.dataset.idx);
       const entry = this.currentRows[idx];
-      if (!entry) return;
+      if (!entry?.payload) return;
+      if (this.selectedIdx !== idx) this.selectedVariant = entry.take ?? 0;
       this.selectedIdx = idx;
       this.highlightSelectedRow();
       const sendPayload: InsertPayload = { ...entry.payload };
@@ -1068,7 +991,7 @@ export class StudioBrowser {
           sendPayload.kind === "sound" && (sendPayload.variant ?? 0) > 0
             ? `:${sendPayload.variant}`
             : "";
-        ghost.textContent = `${entry.key}${suffix}`;
+        ghost.textContent = entry.take === undefined ? `${entry.key}${suffix}` : entry.key;
         document.body.append(ghost);
         e.dataTransfer.setDragImage(ghost, 12, 10);
         requestAnimationFrame(() => ghost.remove());
@@ -1307,7 +1230,7 @@ export class StudioBrowser {
     const len = this.currentRows.length;
     if (len === 0) return;
     this.selectedIdx = (this.selectedIdx + delta + len) % len;
-    this.selectedVariant = 0;
+    this.selectedVariant = this.currentRows[this.selectedIdx]?.take ?? 0;
     this.highlightSelectedRow(true);
     this.syncPreviewVisual();
     if (this.autoPreview) this.auditionSelected();
@@ -1318,7 +1241,10 @@ export class StudioBrowser {
     const count = row?.variantCount ?? 1;
     if (count <= 1) return;
     this.selectedVariant = (this.selectedVariant + delta + count) % count;
-    if (row.payload.kind === "sound") row.payload.variant = this.selectedVariant;
+    if (row?.take !== undefined) {
+      this.selectedIdx += this.selectedVariant - row.take;
+      this.highlightSelectedRow(true);
+    }
     this.syncPreviewVisual();
     if (this.autoPreview) this.auditionSelected();
   }
@@ -1350,7 +1276,11 @@ export class StudioBrowser {
       this.wavePlayStart = performance.now();
       this.drawWaveform();
       this.auditionSound(s, v);
-    } else if (row.semis && (row.payload.kind === "scale" || row.payload.kind === "chord")) {
+    } else if (
+      row.semis &&
+      row.payload &&
+      (row.payload.kind === "scale" || row.payload.kind === "chord")
+    ) {
       this.auditionTheory(row.payload.kind, row.semis, ROOT_MIDI_BASE + this.rootIdx);
     }
   }
@@ -1393,7 +1323,11 @@ export class StudioBrowser {
 
   private insertSelected(keepFocus: boolean): void {
     const row = this.currentRows[this.selectedIdx];
-    if (!row) return;
+    if (row?.group) {
+      this.toggleGroup(row.group);
+      return;
+    }
+    if (!row?.payload) return;
     const payload: InsertPayload = { ...row.payload };
     if (payload.kind === "sound") payload.variant = this.selectedVariant;
     this.host.onInsertItem(payload, keepFocus);
@@ -1425,18 +1359,28 @@ export class StudioBrowser {
     const row = this.currentRows[this.selectedIdx];
     if (this.tab === "sounds") {
       const count = row?.variantCount ?? 1;
-      const nextKey = row ? `${row.payload.name}:${this.selectedVariant}:${count}` : "";
+      if (this.removeButton) this.removeButton.hidden = row?.sound?.kind !== "local";
+      if (this.waveCanvas) this.waveCanvas.hidden = !row?.sound || row.sound.kind === "synth";
+      if (this.waveLabelEl) this.waveLabelEl.hidden = !row?.sound || row.sound.kind === "synth";
+      if (this.variantEl?.parentElement) this.variantEl.parentElement.hidden = count < 2;
+      const nextKey = row?.payload ? `${row.payload.name}:${this.selectedVariant}:${count}` : "";
       if (nextKey === this.lastWavePreviewKey) return;
       this.lastWavePreviewKey = nextKey;
       if (this.variantEl) {
         this.variantEl.textContent = count > 1 ? `:${this.selectedVariant} / ${count}` : ":0";
       }
-      if (row) {
+      if (row?.payload) {
         this.waveSoundKey = `${row.payload.name}:${this.selectedVariant}`;
         if (this.waveLabelEl) {
           const suffix = this.selectedVariant > 0 ? `:${this.selectedVariant}` : "";
           this.waveLabelEl.textContent = `${row.payload.name}${suffix}`;
         }
+      }
+      if (!row?.payload) {
+        this.waveSoundKey = "";
+        this.waveLoading = false;
+        this.wavePeaks = null;
+        if (this.waveLabelEl) this.waveLabelEl.textContent = "";
       }
       this.drawWaveform();
     } else if (this.pianoKeys.length > 0 && (this.tab === "scales" || this.tab === "chords")) {
@@ -1518,6 +1462,15 @@ export class StudioBrowser {
           slot.isDoc = isDoc;
         }
       }
+      const entry = this.currentRows[idx];
+      slot.insBtn.hidden = !!entry.group;
+      slot.row.draggable = !entry.group;
+      slot.row.classList.toggle("b-group", !!entry.group);
+      if (entry.group)
+        slot.row.setAttribute("aria-expanded", String(this.openGroups.has(entry.group)));
+      else if (entry.take === undefined && entry.sound && entry.sound.count > 1)
+        slot.row.setAttribute("aria-expanded", String(entry.key === this.expandedSound));
+      else slot.row.removeAttribute("aria-expanded");
       if (idx >= this.visibleCount) slot.row.hidden = false;
       if (idx >= this.attachedCount) {
         appendFrag ??= document.createDocumentFragment();
@@ -1526,18 +1479,45 @@ export class StudioBrowser {
     };
 
     if (this.tab === "sounds") {
-      const rows = this.soundRows;
-      let idx = 0;
-      for (let i = 0; i < rows.length && idx < 220; i += 1) {
-        const s = rows[i];
-        if (q && !s.search.includes(q)) continue;
+      const heading = (key: string, title: string, count: number) => {
+        const expanded = this.openGroups.has(key);
+        this.currentRows.push({ key, group: key });
+        putRow(this.currentRows.length - 1, (expanded ? "▾ " : "▸ ") + title, String(count));
+        return expanded;
+      };
+      const add = (sound: SoundRow, take?: number) => {
+        const { name, count, category, pitched } = sound;
+        const key = take === undefined ? name : `${name}:${take}`;
+        const expand = take === undefined && count > 1;
+        const opened = expand && name === this.expandedSound;
         this.currentRows.push({
-          key: s.name,
-          payload: { kind: "sound", name: s.name, variant: 0, pitched: s.pitched },
-          sound: s,
-          variantCount: s.count,
+          key,
+          sound,
+          take,
+          variantCount: count,
+          payload: { kind: "sound", name, variant: take ?? 0, pitched },
         });
-        putRow(idx++, s.name, s.detail);
+        const label =
+          take === undefined ? (expand ? (opened ? "▾ " : "▸ ") : "") + name : ` :${take}`;
+        putRow(
+          this.currentRows.length - 1,
+          label,
+          take !== undefined ? "" : (q ? `${category} ` : "") + (expand ? `×${count}` : ""),
+        );
+        if (opened) for (let i = 0; i < count; i++) add(sound, i);
+      };
+      if (q) {
+        for (const sound of this.soundRows)
+          if (sound.name.toLowerCase().includes(q) || sound.category.includes(q)) add(sound);
+      } else {
+        for (const [category, items] of groups(this.soundRows, (item) => item.category)) {
+          if (!heading(`@${category}`, category, items.length)) continue;
+          for (const [prefix, group] of groups(items, (item) => item.name.split("_", 1)[0])) {
+            if (group.length > 1 && !heading(`@${category}/${prefix}`, ` ${prefix}`, group.length))
+              continue;
+            for (const item of group) add(item);
+          }
+        }
       }
     } else if (this.tab === "scales") {
       const scales = this.scales;

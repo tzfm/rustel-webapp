@@ -72,7 +72,8 @@ export interface TraceEvent {
 export interface SampleCatalogEntry {
   name: string;
   count: number;
-  kind: "local" | "sample" | "gm";
+  kind: "local" | "sample" | "gm" | "synth";
+  category: string;
 }
 
 export interface RawLintDiag {
@@ -127,6 +128,7 @@ export type ToFrame =
       name: string;
       bytes: ArrayBuffer;
     }
+  | { type: "removeSample"; id: number; sound: string; variant: number }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
   | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
@@ -214,6 +216,7 @@ export type FromFrame =
   | { type: "allocations"; id: number; count: number }
   | { type: "traces"; events: TraceEvent[] }
   | SampleStatusEvent
+  | { type: "samplesChanged" }
   | { type: "sampleCatalog"; id: number; items: SampleCatalogEntry[] }
   | {
       type: "sampleWaveform";

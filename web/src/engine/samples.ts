@@ -261,7 +261,7 @@ function parseWebAudioFontZones(text: string): RawFontZone[] {
 export class SampleManager {
   syncWorker: () => void;
   variants: () => [string, number][];
-  registerSpecs: (specs: readonly SampleSpec[]) => Promise<void>;
+  registerSpecs: (specs: readonly SampleSpec[]) => Promise<boolean>;
   requestBatch: (items: readonly SampleRequest[]) => void;
   offline: (
     items: readonly SampleRequest[],
@@ -270,6 +270,7 @@ export class SampleManager {
   getCatalog: () => Promise<SampleCatalogEntry[]>;
   emitCachedWaveform: (sound: string, variant: number) => void;
   installLocalFile: (sound: string, variant: number, bytes: ArrayBuffer) => Promise<void>;
+  removeLocal: (sound: string, variant: number) => void;
   clearAll: () => void;
 
   constructor(
@@ -908,6 +909,25 @@ export class SampleManager {
         );
       } finally {
         if (current()) uploads.delete(lk);
+      }
+    };
+
+    this.removeLocal = (sound, variant) => {
+      const count = catalog.removeLocal(sound, variant);
+      if (!count) return;
+      localRawBytes -= localRaw.get(`${sound}:${variant}`)?.byteLength ?? 0;
+      // Later takes move down one slot. Reload only those slots on demand.
+      for (let i = variant; i < count; i++) {
+        const key = `${sound}:${i}`;
+        uploads.delete(key);
+        discardStretches(sound, i);
+        const old = resident.get(key);
+        if (old) dropResident(key, old);
+        waveforms.delete(key);
+        states.delete(key);
+        if (i + 1 < count) localRaw.set(key, localRaw.get(`${sound}:${i + 1}`) ?? null);
+        else localRaw.delete(key);
+        cb.notifyWorkersState(sound, i, "absent");
       }
     };
 

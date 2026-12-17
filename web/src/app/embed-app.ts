@@ -538,6 +538,7 @@ addEventListener("message", (event: MessageEvent) => {
         for (const fn of waiting.values()) fn(data);
         waiting.clear();
         break;
+      case "samplesChanged":
       case "sampleStatus":
       case "sampleWaveform":
       case "scalesStatus":

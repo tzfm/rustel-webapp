@@ -2557,11 +2557,15 @@
 }
 
 .b-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--fg);
   font-weight: 600;
   white-space: nowrap;
 }
 
+.b-group .b-name,
 .b-row.is-selected .b-name {
   color: var(--accent);
 }

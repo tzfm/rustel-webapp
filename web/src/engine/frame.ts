@@ -328,7 +328,13 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       sr: context.sampleRate,
       first,
       send,
-      onSs: (specs) => void samples.catalog.registerSpecs(specs).catch(sampleError),
+      onSs: (specs) =>
+        void samples.catalog
+          .registerSpecs(specs)
+          .then((changed) => {
+            if (changed && samples === sSamples) send({ type: "samplesChanged" });
+          })
+          .catch(sampleError),
       onSr: (items) =>
         void samples
           .load()
@@ -750,8 +756,14 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
           items: await (sSamples?.catalog ?? offlineCatalog).entries(),
         });
         return;
+      case "removeSample":
       case "clearSamples":
-        if (sSamples) (await sSamples.load()).clearAll();
+        if (sSamples) {
+          const bank = await sSamples.load();
+          if (message.type === "removeSample") bank.removeLocal(message.sound, message.variant);
+          else bank.clearAll();
+          send({ type: "samplesChanged" });
+        }
         doneMsg(message.id);
         return;
       case "resetAudio":
@@ -842,6 +854,7 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
           message.variant,
           message.bytes,
         );
+        send({ type: "samplesChanged" });
         break;
       default:
         return;

@@ -108,7 +108,13 @@ fn closest_note_key(keys: &[f64], midi: f64) -> Option<usize> {
 fn select_variant(entry: &SoundEntry, index: f64, midi: f64) -> Option<(u32, f64)> {
     if !entry.note_keys.is_empty() {
         let idx = closest_note_key(&entry.note_keys, midi)?;
-        Some((idx as u32, midi - entry.note_keys[idx]))
+        let root = entry.note_keys[idx];
+        // Each note owns a contiguous group of takes. Wrap n within that note.
+        let count = entry.note_keys[idx..]
+            .iter()
+            .take_while(|&&key| key == root)
+            .count();
+        Some((idx as u32 + sound_index(index, count), midi - root))
     } else {
         let raw_index = if index.is_finite() && index >= 0.0 {
             (index + 0.5).floor() as u32
@@ -482,7 +488,9 @@ impl SampleLookup for SampleCatalog {
                 soundfont: false,
             };
         }
-        self.note_missing(sound, raw_index);
+        if !rustel_voice::native_synth_yields_to_sample(sound) {
+            self.note_missing(sound, raw_index);
+        }
         SampleResolution::Unknown
     }
 
@@ -654,6 +662,20 @@ mod tests {
             cat.resolve("piano", 0.0, 58.0),
             SampleResolution::Found { id, transpose, .. }
                 if id == SampleId(20) && (transpose - 1.0).abs() < 1e-6
+        ));
+
+        // The third take wraps to the first take of the nearest note.
+        cat.set_note_keys("piano", vec![21.0, 48.0, 57.0, 57.0, 60.0]);
+        assert!(matches!(
+            cat.resolve("piano", 2.0, 58.0),
+            SampleResolution::Found {
+                id: SampleId(20),
+                ..
+            }
+        ));
+        assert!(matches!(
+            cat.resolve("piano", 1.0, 58.0),
+            SampleResolution::Loading
         ));
 
         // Array bank transposes relative to C3 = 36 and rounds/wraps index like Rustel Studio

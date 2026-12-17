@@ -1,32 +1,20 @@
 // Sample names, pack manifests and source URLs. The editor can list sounds without loading PCM.
 import type { SampleCatalogEntry } from "../protocol.ts";
+import { type Bank, isAllowedSampleUrl, parseBank } from "./sample-bank.ts";
 import type { SampleSpec } from "./score/names.ts";
+
+export { isAllowedSampleUrl };
 
 /** Maximum manifest JSON fetch size (2 MiB). */
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const GH = "https://raw.githubusercontent.com/";
-const DOUGH = `${GH}felixroos/dough-samples/main/`;
-const DEFAULT_PACKS: readonly string[] = [
-  `${GH}tidalcycles/Dirt-Samples/master/strudel.json`,
-  `${DOUGH}tidal-drum-machines.json`,
-  `${GH}tidalcycles/uzu-drumkit/main/strudel.json`,
-  `${DOUGH}piano.json`,
-  `${DOUGH}vcsl.json`,
-];
-export const decoder = new TextDecoder();
-
-/** Rejects non-HTTPS, credentials, localhost, and raw IP literals. */
-export function isAllowedSampleUrl(raw: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:" || url.username || url.password) return false;
-  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
-  return host.includes(".") && !/^(localhost|\d+(\.\d+){3})$|^\[|\.local(host)?$/.test(host);
+interface Defaults {
+  synths: string[];
+  banks: Record<string, Bank>;
+  links: [string, string][];
 }
+
+export const decoder = new TextDecoder();
 
 export async function fetchCapped(url: string, maxBytes: number): Promise<Uint8Array> {
   const res = await fetch(url, {
@@ -64,18 +52,14 @@ export function resolvePackShorthand(spec: string): string {
     : spec;
 }
 
-function joinUrl(base: string, rel: string): string {
-  if (rel.startsWith("https://") || !base) return rel;
-  try {
-    return new URL(rel, base.endsWith("/") ? base : `${base}/`).toString();
-  } catch {
-    return "";
-  }
-}
-
 export function createSampleCatalog(notify?: (entries: [string, number][]) => void) {
-  const catalog = new Map<string, string[]>();
-  const noteKeys = new Map<string, string>();
+  const catalog = new Map<string, Bank>();
+  const folded = new Map<string, Bank>();
+  function put(name: string, bank: Bank) {
+    catalog.set(name, bank);
+    folded.set(name.toLowerCase(), bank);
+  }
+  let synths: string[] = [];
   const gmFonts = new Map<string, string[]>();
   let gmBase = "";
   let gmFontsPromise: Promise<void> | null = null;
@@ -84,14 +68,8 @@ export function createSampleCatalog(notify?: (entries: [string, number][]) => vo
   const localNames = new Map<string, number>();
 
   const tagKey = (k: string): string => {
-    const nk = noteKeys.get(k);
-    return nk ? `${k}\0${nk}` : k;
-  };
-
-  const emitVariantsBatch = (entries: Iterable<[string, number]>): void => {
-    const out: [string, number][] = [];
-    for (const [k, n] of entries) out.push([tagKey(k), n]);
-    if (out.length > 0) notify?.(out);
+    const keys = localNames.has(k) ? undefined : catalog.get(k)?.keys;
+    return keys ? `${k}\0${keys.join(",")}` : k;
   };
 
   const fetchManifest = async (url: string): Promise<Record<string, unknown> | null> => {
@@ -110,55 +88,40 @@ export function createSampleCatalog(notify?: (entries: [string, number][]) => vo
     }
   };
 
-  const ingestMap = (
-    map: Record<string, unknown>,
-    fallbackBase: string,
-    outBatch?: Map<string, number>,
-  ): void => {
+  let revision = 0;
+  const ingestMap = (map: Record<string, unknown>, fallbackBase: string): void => {
     const base = typeof map._base === "string" ? map._base : fallbackBase;
-    const target = outBatch ?? new Map<string, number>();
-    for (const [key, value] of Object.entries(map)) {
-      if (key.startsWith("_")) continue;
-      const list: string[] = [];
-      const add = (item: unknown): boolean => {
-        const u = typeof item === "string" ? joinUrl(base, item) : "";
-        return Boolean(u && isAllowedSampleUrl(u) && list.push(u));
-      };
-      const ks: string[] = [];
-      if (typeof value === "string") add(value);
-      else if (Array.isArray(value)) for (const item of value) add(item);
-      else if (value && typeof value === "object") {
-        for (const [nk, item] of Object.entries(value as Record<string, unknown>)) {
-          if (add(item)) ks.push(nk);
-        }
-      }
-      if (list.length > 0) {
-        catalog.set(key, list);
-        if (ks.length > 0 && ks.length === list.length) noteKeys.set(key, ks.join(","));
-        else noteKeys.delete(key);
-        target.set(key, list.length);
-      }
+    const batch: [string, number][] = [];
+    for (const [name, value] of Object.entries(map)) {
+      if (name.startsWith("_")) continue;
+      const bank = parseBank(value, base, "score");
+      if (!bank) continue;
+      revision++;
+      put(name, bank);
+      if (!localNames.has(name)) batch.push([tagKey(name), bank.files.length]);
     }
-    if (outBatch === undefined) emitVariantsBatch(target);
-  };
-
-  const ingestFetched = (
-    url: string,
-    json: Record<string, unknown> | null,
-    outBatch?: Map<string, number>,
-  ): void => {
-    if (json !== null) ingestMap(json, url.slice(0, url.lastIndexOf("/") + 1), outBatch);
+    if (batch.length) notify?.(batch);
   };
 
   const ensureDefaults = (): Promise<void> =>
-    (defaultsPromise ??= Promise.all(DEFAULT_PACKS.map(fetchManifest)).then((maps) => {
-      const merged = new Map<string, number>();
-      maps.forEach((m, i) => {
-        ingestFetched(DEFAULT_PACKS[i], m, merged);
-      });
-      emitVariantsBatch(merged);
-      if (fetchedManifests.size === 0) defaultsPromise = null;
-    }));
+    (defaultsPromise ??= (async () => {
+      try {
+        const response = await fetch(new URL("banks.json", import.meta.url));
+        if (!response.ok) throw Error();
+        const data: Defaults = await response.json();
+        synths = data.synths;
+        for (const [alias, source] of data.links) data.banks[alias] = data.banks[source];
+        const batch: [string, number][] = [];
+        for (const [name, bank] of Object.entries(data.banks)) {
+          if (catalog.has(name)) continue;
+          put(name, bank);
+          if (!localNames.has(name)) batch.push([tagKey(name), bank.files.length]);
+        }
+        notify?.(batch);
+      } catch {
+        defaultsPromise = null;
+      }
+    })());
 
   const ensureGmFonts = (): Promise<void> =>
     (gmFontsPromise ??= (async () => {
@@ -178,7 +141,7 @@ export function createSampleCatalog(notify?: (entries: [string, number][]) => vo
             batch.push([name, files.length]);
           }
         }
-        emitVariantsBatch(batch);
+        notify?.(batch);
       } catch {
         gmFontsPromise = null;
       }
@@ -198,45 +161,52 @@ export function createSampleCatalog(notify?: (entries: [string, number][]) => vo
         return [true, variant, `${gmBase}/${files[variant]}.js`];
       }
     }
-    let urls = catalog.get(sound);
-    if (urls === undefined) {
-      await ensureDefaults();
-      urls = catalog.get(sound);
-    }
-    if (!urls || urls.length === 0) return null;
-    const variant = wrap(rawVariant, urls.length);
-    return [false, variant, urls[variant]];
+    if (!catalog.has(sound)) await ensureDefaults();
+    const bank = catalog.get(sound) ?? folded.get(sound.toLowerCase());
+    if (!bank) return null;
+    if (!catalog.has(sound))
+      notify?.([[bank.keys ? `${sound}\0${bank.keys.join(",")}` : sound, bank.files.length]]);
+    const variant = wrap(rawVariant, bank.files.length);
+    return [false, variant, bank.files[variant]];
   };
 
   const allVariants = (): [string, number][] => {
     const out: [string, number][] = [];
-    for (const [k, u] of catalog) out.push([tagKey(k), u.length]);
-    for (const [k, f] of gmFonts) out.push([tagKey(k), f.length]);
-    for (const [k, n] of localNames) if (!catalog.has(k)) out.push([tagKey(k), n]);
+    for (const [k, bank] of catalog)
+      if (!localNames.has(k)) out.push([tagKey(k), bank.files.length]);
+    for (const [k, f] of gmFonts)
+      if (!catalog.has(k) && !localNames.has(k)) out.push([k, f.length]);
+    for (const [k, n] of localNames) out.push([k, n]);
     return out;
   };
 
-  const registerSpecs = async (specs: readonly SampleSpec[]): Promise<void> => {
+  const registerSpecs = async (specs: readonly SampleSpec[]) => {
+    const before = revision;
     for (const spec of specs) {
       if (typeof spec.source === "string") {
         const url = resolvePackShorthand(spec.source);
-        ingestFetched(url, await fetchManifest(url));
+        const map = await fetchManifest(url);
+        if (map) ingestMap(map, url.slice(0, url.lastIndexOf("/") + 1));
       } else if (spec.source !== null && typeof spec.source === "object") {
         ingestMap(spec.source as Record<string, unknown>, spec.baseUrl ?? "");
       }
     }
+    return before !== revision;
   };
 
   const entries = async (): Promise<SampleCatalogEntry[]> => {
     await Promise.all([ensureDefaults(), ensureGmFonts()]);
-    const entries: SampleCatalogEntry[] = [];
-    const push = (name: string, count: number, kind: SampleCatalogEntry["kind"]) =>
-      entries.push({ name, count, kind });
-    for (const [name, count] of localNames) push(name, count, "local");
-    for (const [name, urls] of catalog)
-      if (!localNames.has(name)) push(name, urls.length, "sample");
-    for (const [name, files] of gmFonts) push(name, files.length, "gm");
-    return entries.sort((a, b) => +(a.name > b.name) - +(a.name < b.name));
+    const rows: SampleCatalogEntry[] = [];
+    const free = (name: string) => !localNames.has(name) && !catalog.has(name);
+    for (const name of synths)
+      if (free(name)) rows.push({ name, count: 1, kind: "synth", category: "synth" });
+    for (const [name, { count, category }] of catalog)
+      if (!localNames.has(name)) rows.push({ name, count, category, kind: "sample" });
+    for (const [name, files] of gmFonts)
+      if (free(name)) rows.push({ name, count: files.length, kind: "gm", category: "gm" });
+    for (const [name, count] of localNames)
+      rows.push({ name, count, kind: "local", category: "mine" });
+    return rows;
   };
 
   return {
@@ -248,7 +218,25 @@ export function createSampleCatalog(notify?: (entries: [string, number][]) => vo
       return catalog.size + gmFonts.size;
     },
     registerLocal(sound: string, variant: number) {
-      localNames.set(sound, Math.max(localNames.get(sound) ?? 0, variant + 1));
+      const count = Math.max(localNames.get(sound) ?? 0, variant + 1);
+      localNames.set(sound, count);
+      notify?.([[sound, count]]);
+    },
+    removeLocal(sound: string, variant: number) {
+      const count = localNames.get(sound) ?? 0;
+      if (!Number.isInteger(variant) || variant < 0 || variant >= count) return 0;
+      if (count > 1) localNames.set(sound, count - 1);
+      else localNames.delete(sound);
+      notify?.([
+        [
+          tagKey(sound),
+          localNames.get(sound) ??
+            catalog.get(sound)?.files.length ??
+            gmFonts.get(sound)?.length ??
+            0,
+        ],
+      ]);
+      return count;
     },
     clearLocal() {
       localNames.clear();

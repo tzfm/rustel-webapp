@@ -16,7 +16,6 @@ import type {
 import {
   type AuditionReq,
   type BrowserTab,
-  BUILTIN_SYNTHS,
   type RefItem,
   StudioBrowser,
   type TheoryChord,
@@ -87,6 +86,7 @@ import type {
   UserPrefs,
 } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
+import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
 export type {
@@ -316,7 +316,6 @@ export interface ToolsHost {
   getActiveSceneName(): string;
   getTelemetry(): Telemetry | null;
   getLogs(): readonly string[];
-  getLocalSounds(): readonly string[];
   getMixerState(): { master: number; orbits: number[]; muted: boolean[]; solo: number };
   getPrefs(): UserPrefs;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
@@ -2069,6 +2068,7 @@ export class StudioTools {
   private knobEditing = false;
   private knobSelfMutating = false;
   private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
+  private onCatalogReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void;
   private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -2137,11 +2137,11 @@ export class StudioTools {
     const stopAud = () => host.sendFrame((id) => ({ type: "auditionStop", id }));
     this.piano = new PianoSynth((text, chord) => host.onPianoStatus(text, chord), sendAud, stopAud);
     this.browser = new StudioBrowser({
-      getLocalSounds: () => host.getLocalSounds(),
       onAudition: sendAud,
       onAuditionStop: stopAud,
       onAuditionGain: (gain) => host.sendFrame((id) => ({ type: "auditionGain", id, gain })),
-      onFetchSampleCatalog: () => host.onFetchSampleCatalog(),
+      onRemoveSample: (sound, variant) =>
+        host.sendFrame((id) => ({ type: "removeSample", id, sound, variant })),
       onLoadCatalog: () =>
         this.ensureIntelligenceCatalogAsync().then((cat) => ({
           refs: cat.complete.refs,
@@ -2150,7 +2150,6 @@ export class StudioTools {
         })),
       onInsertItem: (item, keep) => host.onInsertItem(item, keep),
       onUploadFiles: (files) => host.onUploadFiles(files),
-      onClearSamples: () => host.onClearSamples(),
     });
     this.loadToolPrefs();
     this.ioPrefs = loadIoPrefs();
@@ -2838,6 +2837,7 @@ export class StudioTools {
   ensureIntelligenceCatalog(
     onReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void,
   ): { lint: LintCatalog; complete: CompletionCatalog } | null {
+    this.onCatalogReady = onReady;
     if (this.intelCatalog !== null) return this.intelCatalog;
     void this.ensureIntelligenceCatalogAsync(onReady);
     return null;
@@ -2854,7 +2854,7 @@ export class StudioTools {
       if (onReady) void this.intelPromise.then(onReady);
       return this.intelPromise;
     }
-    const samplePromise = this.host.onFetchSampleCatalog().catch(() => [] as SampleCatalogEntry[]);
+    this.onSoundsUpdated();
     this.intelPromise = Promise.all([
       fetch("reference.json")
         .then((r) => (r.ok ? (r.json() as Promise<RefItem[]>) : []))
@@ -2920,65 +2920,6 @@ export class StudioTools {
           for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
-      const synths = [...BUILTIN_SYNTHS, "saw", "sqr", "tri"];
-      const soundSet = new Set<string>([
-        ...synths,
-        "bd",
-        "sd",
-        "hh",
-        "cp",
-        "oh",
-        "cb",
-        "cr",
-        "lt",
-        "mt",
-        "ht",
-        "rim",
-        "perc",
-        "piano",
-        "casio",
-        "arpy",
-        "pluck",
-        "bass",
-        "gtr",
-        "talkit",
-        "speak",
-        "user",
-      ]);
-      const soundList = [...soundSet];
-      const soundEntries: { name: string; kind: string }[] = [];
-      const seenSound = new Set<string>();
-      const pushSound = (name: string, kind: string) => {
-        const low = name.toLowerCase();
-        if (!soundSet.has(low)) {
-          soundSet.add(low);
-          soundList.push(low);
-        }
-        if (!seenSound.has(low)) {
-          seenSound.add(low);
-          soundEntries.push({ name, kind });
-        }
-      };
-      for (const local of this.host.getLocalSounds()) pushSound(local, "local");
-      for (const base of soundList) pushSound(base, synths.includes(base) ? "synth" : "sample");
-      for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
-
-      const bankList = [
-        "RolandTR909",
-        "RolandTR808",
-        "RolandTR707",
-        "AkaiLinn",
-        "RhythmAce",
-        "KorgDDM110",
-        "ViscoSpaceDrum",
-        "BossDR110",
-        "BossDR55",
-        "LinnDrum",
-        "OberheimDMX",
-        "YamahaRX5",
-        "CasioRZ1",
-      ];
-      const bankSet = new Set<string>(bankList.map((b) => b.toLowerCase()));
       const scales = theory.scales ?? [];
       const chords = theory.chords ?? [];
       const scaleSet = new Set<string>();
@@ -3002,10 +2943,7 @@ export class StudioTools {
 
       const catalog = {
         lint: {
-          sounds: soundSet,
-          soundList,
-          banks: bankSet,
-          bankList,
+          ...this.soundLint(),
           scales: scaleSet,
           scaleList,
           chords: chordSet,
@@ -3014,8 +2952,9 @@ export class StudioTools {
         complete: {
           refs,
           refByName,
-          sounds: soundEntries,
-          banks: bankList,
+          library: this.library,
+          sounds: this.library.entries,
+          banks: [...this.library.banks.values()],
           scales,
           chords,
         },
@@ -3024,16 +2963,6 @@ export class StudioTools {
       this.browser.setCatalogData(refs, scales, chords);
       onReady?.(catalog);
 
-      void samplePromise.then((samples) => {
-        if (samples.length === 0) return;
-        let added = 0;
-        for (const s of samples) {
-          const prev = seenSound.size;
-          pushSound(s.name, s.kind);
-          if (seenSound.size > prev) added += 1;
-        }
-        if (added > 0) onReady?.(catalog);
-      });
       return catalog;
     });
     return this.intelPromise;
@@ -3711,8 +3640,37 @@ export class StudioTools {
     this.deviceDock.refresh();
   }
 
+  private library = new SoundLibrary([]);
+  private catalogRequest = 0;
+
+  private soundLint() {
+    const library = this.library;
+    return {
+      library,
+      sounds: library.names,
+      soundList: [...library.names],
+      banks: new Set(library.banks.keys()),
+      bankList: [...library.banks.values()],
+    };
+  }
+
   onSoundsUpdated(): void {
-    this.browser.onSoundsUpdated();
+    const request = ++this.catalogRequest;
+    void this.host.onFetchSampleCatalog().then((entries) => {
+      if (!entries.length || request !== this.catalogRequest) return;
+      this.library = new SoundLibrary(entries);
+      this.browser.setSounds(this.library.entries);
+      if (this.intelCatalog) {
+        const lint = this.soundLint();
+        Object.assign(this.intelCatalog.lint, lint);
+        Object.assign(this.intelCatalog.complete, {
+          library: this.library,
+          sounds: this.library.entries,
+          banks: lint.bankList,
+        });
+        this.onCatalogReady?.(this.intelCatalog);
+      }
+    });
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -7094,7 +7052,10 @@ export interface FileIngestHost {
   onError(text: string): void;
 }
 
-export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+export async function ingestFilesIntoStudio(
+  files: Iterable<File>,
+  host: FileIngestHost,
+): Promise<void> {
   const counts = new Map<string, number>();
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
