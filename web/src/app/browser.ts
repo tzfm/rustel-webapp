@@ -70,6 +70,7 @@ const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] 
 const ROOT_MIDI_BASE = 60; // C4
 const PIANO_START_MIDI = 48; // C3
 const PIANO_KEYS = 24; // C3..B4
+const DEFAULT_AUDITION_GAIN = 0.85;
 const BLACK_PCS = new Set([1, 3, 6, 8, 10]);
 
 export const BUILTIN_SYNTHS: readonly string[] = [
@@ -165,7 +166,7 @@ export class StudioBrowser {
   private tab: BrowserTab = "sounds";
   private query = "";
   private autoPreview = true;
-  private auditionGain = 0.85;
+  private auditionGain = DEFAULT_AUDITION_GAIN;
   private rootIdx = 0; // C
   private previewSynth = "triangle";
 
@@ -199,6 +200,7 @@ export class StudioBrowser {
 
   // Live visual refs
   private meterCanvas: HTMLCanvasElement | null = null;
+  private gainLabel?: HTMLElement;
   private meterCtx: CanvasRenderingContext2D | null = null;
   private smoothedPeak = 0;
   private heldPeak = 0;
@@ -337,8 +339,20 @@ export class StudioBrowser {
     if (this.container) this.render();
   }
 
-  getAuditionGain(): number {
-    return this.auditionGain;
+  get previewMuted(): boolean {
+    return this.auditionGain <= 1e-4;
+  }
+
+  unmutePreview(): void {
+    if (this.previewMuted) this.setAuditionGain(DEFAULT_AUDITION_GAIN);
+  }
+
+  private setAuditionGain(gain: number, save = true): void {
+    this.auditionGain = gain;
+    if (save) this.savePrefs();
+    if (this.gainLabel) this.gainLabel.textContent = fmtDb(gain);
+    this.host.onAuditionGain(gain);
+    this.drawAuditionMeter();
   }
 
   onSoundsUpdated(): void {
@@ -645,6 +659,7 @@ export class StudioBrowser {
     this.meterCtx = meterCv.getContext("2d");
 
     const dbEl = document.createElement("span");
+    this.gainLabel = dbEl;
     dbEl.className = "aud-db";
     dbEl.textContent = fmtDb(this.auditionGain);
 
@@ -654,20 +669,10 @@ export class StudioBrowser {
     let downX = 0;
     let lastTapMs = 0;
     let lastTapX = 0;
-    const resetGain = () => {
-      this.auditionGain = 1.0;
-      this.savePrefs();
-      dbEl.textContent = fmtDb(1.0);
-      this.host.onAuditionGain(1.0);
-      this.drawAuditionMeter();
-    };
+    const resetGain = () => this.setAuditionGain(1);
     const setGainFromX = (clientX: number) => {
       if (dragW <= 0) return;
-      const g = normToGain((clientX - dragLeft) / dragW);
-      this.auditionGain = g;
-      dbEl.textContent = fmtDb(g);
-      this.host.onAuditionGain(g);
-      this.drawAuditionMeter();
+      this.setAuditionGain(normToGain((clientX - dragLeft) / dragW), false);
     };
     let draggingGain = false;
     meterCv.addEventListener("pointerdown", (e) => {
@@ -719,12 +724,7 @@ export class StudioBrowser {
       (e) => {
         e.preventDefault();
         const cur = gainToNorm(this.auditionGain);
-        const next = normToGain(cur + (e.deltaY < 0 ? 0.04 : -0.04));
-        this.auditionGain = next;
-        this.savePrefs();
-        dbEl.textContent = fmtDb(next);
-        this.host.onAuditionGain(next);
-        this.drawAuditionMeter();
+        this.setAuditionGain(normToGain(cur + (e.deltaY < 0 ? 0.04 : -0.04)));
       },
       { passive: false },
     );

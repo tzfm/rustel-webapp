@@ -32,10 +32,13 @@ function styleMenu(menu: HTMLElement): void {
       }
       .ed-ac-item button:active {background:color-mix(in srgb,currentColor 18%,transparent)}
       .ed-ac-item button:not([aria-busy=true])::before {content:"▶"}
+      .ed-ac-item button[data-playing]::before {content:"♫"}
       .ed-ac-item button[data-failed]::before {content:"↻"}
       .ed-touch .ed-ac-item {min-height:44px}
       .ed-touch .ed-ac-item button {width:48px; height:44px}
       .ed-touch .ed-ac-open {width:min(21rem,100% - 12px)}
+      .ed-ac-item button[data-muted] {width:58px; font-size:.75rem}
+      .ed-ac-item button[data-muted]::before {content:"unmute"}
       .ed-ac-item button[aria-busy=true]::after {
         content:""; width:12px; height:12px; border:2px solid;
         border-right-color:transparent; border-radius:50%; animation:ac-spin .75s linear infinite;
@@ -59,6 +62,13 @@ function rootMidi(root: string): number {
   return note >= 0 && note <= 115 ? note : 60;
 }
 
+function setAction(button: HTMLButtonElement, label: string, muted: boolean): void {
+  const action = muted ? `Unmute and preview ${label}` : `Preview ${label}`;
+  button.toggleAttribute("data-muted", muted);
+  button.setAttribute("aria-label", action);
+  button.title = `${action} (Ctrl+Shift+Space)`;
+}
+
 export class CompletionMenu {
   // A cached sound may send no load events. Never retain a dismissed menu.
   private active?: { sound: string; button: WeakRef<HTMLButtonElement> };
@@ -67,8 +77,20 @@ export class CompletionMenu {
     if (!this.active || this.active.sound !== sound || variant !== 0) return;
     const button = this.active.button.deref();
     button?.setAttribute("aria-busy", String(state === "loading"));
+    button?.removeAttribute("data-playing");
     button?.toggleAttribute("data-failed", state === "failed");
-    if (state !== "loading") this.active = undefined;
+    if (state === "failed" || state === "evicted") this.active = undefined;
+  }
+
+  onPeak(peak: number): void {
+    if (!this.active) return;
+    const button = this.active.button.deref();
+    if (!button?.isConnected) {
+      this.active = undefined;
+    } else if (button.getAttribute("aria-busy") !== "true") {
+      // Silence between notes or before a sample loads does not end the request.
+      button.toggleAttribute("data-playing", peak > 0);
+    }
   }
 
   render(menu: HTMLElement, items: readonly CompletionItem[], browser: StudioBrowser): void {
@@ -91,13 +113,40 @@ export class CompletionMenu {
       if (preview) {
         const button = document.createElement("button");
         button.type = "button";
-        button.setAttribute("aria-label", `Preview ${entry.label}`);
+        setAction(button, entry.label, browser.previewMuted);
         button.setAttribute("aria-keyshortcuts", "Control+Shift+Space");
-        button.title = `Preview ${entry.label} (Ctrl+Shift+Space)`;
-        button.onpointerdown = (event) => event.preventDefault();
-        button.onclick = () => {
+        // A touch can end without a click while the keyboard is open.
+        let tapped = false;
+        button.onpointerdown = (event) => {
+          tapped = false;
+          event.preventDefault();
+        };
+        button.onpointerup = (event) => {
+          if (event.pointerType !== "touch" || !event.isPrimary) return;
+          const { left, right, top, bottom } = button.getBoundingClientRect();
+          if (
+            event.clientX < left ||
+            event.clientX > right ||
+            event.clientY < top ||
+            event.clientY > bottom
+          )
+            return;
+          tapped = true;
+          button.click();
+        };
+        button.onclick = (event) => {
+          if (tapped && event.detail !== 0) return;
           if (button.getAttribute("aria-busy") === "true") return;
-          this.active?.button.deref()?.removeAttribute("aria-busy");
+          if (button.hasAttribute("data-muted")) {
+            browser.unmutePreview();
+            for (const [i, item] of items.entries()) {
+              const control = menu.children[i]?.querySelector("button");
+              if (control) setAction(control, item.label, false);
+            }
+          }
+          const previous = this.active?.button.deref();
+          previous?.removeAttribute("aria-busy");
+          previous?.removeAttribute("data-playing");
           button.removeAttribute("data-failed");
           const sound =
             preview.kind === "sound"

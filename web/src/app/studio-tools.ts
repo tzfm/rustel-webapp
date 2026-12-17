@@ -3574,6 +3574,7 @@ export class StudioTools {
   }
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
+    this.completionMenu.onPeak(t.auditionPeak ?? 0);
     this.metrics.update(t, isPlaying);
     this.syncAudioChip(t);
     this.deviceDock.tickLive();

@@ -963,14 +963,21 @@ async function scores(result: Result): Promise<void> {
   await sleep(80);
   const firstAc = root.querySelector(".ed-ac.ed-ac-open .ed-ac-item");
   const scaleSuggested = firstAc?.textContent?.startsWith("phrygian") === true;
-  // Mobile browsers can blur the editor between touch and click.
+  // The keyboard can blur the editor and suppress the click after a tap.
   const preview = firstAc?.querySelector("button");
   inputP4.focus();
-  const touch = { bubbles: true, pointerType: "touch", cancelable: true };
+  const bounds = preview?.getBoundingClientRect();
+  const touch = {
+    bubbles: true,
+    pointerType: "touch",
+    isPrimary: true,
+    cancelable: true,
+    clientX: (bounds?.left ?? 0) + 4,
+    clientY: (bounds?.top ?? 0) + 4,
+  };
   preview?.dispatchEvent(new PointerEvent("pointerdown", touch));
   inputP4.blur();
-  preview?.dispatchEvent(new PointerEvent("pointerup", touch));
-  if (preview?.isConnected) preview.click();
+  if (preview?.isConnected) preview.dispatchEvent(new PointerEvent("pointerup", touch));
   for (let i = 0; i < 25 && !bench.telemetry()?.auditionPeak; i++) await sleep(40);
   const scalePreviewed =
     (bench.telemetry()?.auditionPeak ?? 0) > 0 &&
