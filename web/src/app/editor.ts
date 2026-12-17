@@ -1094,7 +1094,9 @@ export function createEditor(options: EditorOptions): Editor {
     const walkText = (node: Node): [Node, number] | null => {
       if (node.nodeType === 3) {
         const n = node.textContent?.length ?? 0;
-        if (targetCol <= cur + n) return [node, Math.max(0, targetCol - cur)];
+        if (targetCol < cur + n || (!preferAfter && targetCol === cur + n)) {
+          return [node, Math.max(0, targetCol - cur)];
+        }
         cur += n;
         return null;
       }
@@ -2732,7 +2734,16 @@ export function createEditor(options: EditorOptions): Editor {
   on(input, "keyup", () => {
     syncCursorIfMoved(true);
   });
-  on(input, "click", () => {
+  on(input, "click", (e) => {
+    // Mobile browsers snap taps to word edges. Keep native range selection.
+    if (
+      touchNative &&
+      e.detail === 1 &&
+      !composing &&
+      input.selectionStart === input.selectionEnd
+    ) {
+      setSel(offsetFromPoint(e.clientX, e.clientY));
+    }
     closeAutocomplete();
     updateCursorVisuals();
   });
