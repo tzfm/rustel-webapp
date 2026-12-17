@@ -190,6 +190,7 @@ function createRenderer(
   const armedSlots = new Int32Array(SLOT_TAP_MAX);
   let armedSlotCount = 0;
   let silentStopped = false;
+  let starting = true;
   let auditionGrace = 0;
   let orbitPeaksCleared = false;
   let cachedSampleBytes = 0;
@@ -377,9 +378,11 @@ function createRenderer(
     }
     const stopped = Atomics.load(words, STOP);
     vControl[CONTROL_WORDS] = stopped;
+    // Keep the first audition in the ring until the initial stop ramp ends.
+    if (starting) starting = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
     if (stopped !== 0) {
       stageHead = stageTail = 0;
-      if (controlOk) {
+      if (controlOk && !starting) {
         records = Math.min(ringPending(bridge, tail), INBOX_RECORDS);
         if (records > 0) {
           ringCopyBatch(bridge, records, vBytes, inboxBase);

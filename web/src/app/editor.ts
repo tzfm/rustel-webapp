@@ -53,7 +53,12 @@ export type CompletionProvider = (
   text: string,
   caret: number,
   auto?: boolean,
-) => { replaceFrom: number; replaceTo: number; items: readonly EditorCompletionItem[] } | null;
+) => {
+  replaceFrom: number;
+  replaceTo: number;
+  items: readonly EditorCompletionItem[];
+  render(menu: HTMLElement): void;
+} | null;
 
 export interface EditorOptions {
   parent: HTMLElement;
@@ -260,13 +265,7 @@ const SHEET_CSS =
   ".ed-bar-open{display:flex}" +
   ".ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}" +
   ".ed-vim-badge{font-weight:700;color:var(--editor-fg)}" +
-  ".ed-ac{display:none;position:absolute;left:10px;top:24px;background:var(--surface);z-index:10;max-height:min(13rem,calc(100% - 12px));min-width:min(13rem,calc(100% - 12px));max-width:min(24rem,calc(100% - 12px));overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.34);font-size:.8125rem}" +
-  ".ed-ac-open{display:block}" +
-  ".ed-ac-item{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 8px;cursor:pointer;color:var(--editor-fg)}" +
-  ".ed-touch .ed-ac-item{padding:7px 10px}" +
-  ".ed-ac-sel{background:var(--focus);color:var(--accent-fg)}" +
-  ".ed-ac-detail{font-size:.72rem;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:13rem}" +
-  ".ed-ac-sel .ed-ac-detail{opacity:.92}";
+  ".ed-ac{display:none}";
 
 let sharedSheet: CSSStyleSheet | undefined;
 function getSheet(): CSSStyleSheet {
@@ -557,7 +556,6 @@ export function createEditor(options: EditorOptions): Editor {
   const acEl = mk("div", "ed-ac");
   let wrapCss = "";
   let caretCss = "";
-  let acScrolled = false;
   const bar = mk("div", "ed-bar");
   const barLeft = mk("span", "ed-vim-badge");
   const barRight = mk("span");
@@ -616,7 +614,7 @@ export function createEditor(options: EditorOptions): Editor {
   let activeBracket: { a: number; b: number; matched: boolean } | null = null;
   let tabFocusMode = false;
   let escapeArmed = false;
-  let acMatches: EditorCompletionItem[] = [];
+  let acMatches: readonly EditorCompletionItem[] = [];
   let acIndex = 0;
   let acPrefixStart = 0;
   let acPrefixEnd = 0;
@@ -2200,7 +2198,6 @@ export function createEditor(options: EditorOptions): Editor {
     acY = 0;
     if (acMatches.length === 0) return;
     acMatches = [];
-    acScrolled = false;
     acEl.classList.remove("ed-ac-open");
     acEl.replaceChildren();
   }
@@ -2217,11 +2214,13 @@ export function createEditor(options: EditorOptions): Editor {
     }
     acPrefixStart = provided.replaceFrom;
     acPrefixEnd = provided.replaceTo;
-    acMatches = [...provided.items];
+    acMatches = provided.items;
     acIndex = 0;
     acAuto = auto;
     acPicked = !auto;
-    renderAutocomplete();
+    provided.render(acEl);
+    acEl.classList.add("ed-ac-open");
+    acEl.scrollTop = 0;
     const acW = acEl.offsetWidth || 240;
     const acH = Math.min(
       acEl.offsetHeight || acMatches.length * 24 + 8,
@@ -2232,34 +2231,11 @@ export function createEditor(options: EditorOptions): Editor {
     acStyle.cssText = `left:${x}px;top:${y}px`;
   }
 
-  function renderAutocomplete(): void {
-    const frag = document.createDocumentFragment();
-    for (let i = 0; i < acMatches.length; i += 1) {
-      const entry = acMatches[i];
-      const item = mk("div", i === acIndex ? "ed-ac-item ed-ac-sel" : "ed-ac-item");
-      item.dataset.i = String(i);
-      const label = mk("span");
-      label.textContent = entry.label;
-      item.append(label);
-      if (entry.detail) {
-        const detail = mk("span", "ed-ac-detail");
-        detail.textContent = entry.detail;
-        item.append(detail);
-      }
-      frag.append(item);
-    }
-    acEl.replaceChildren(frag);
-    acEl.classList.add("ed-ac-open");
-    if (acScrolled) {
-      acEl.scrollTop = 0;
-      acScrolled = false;
-    }
-  }
-
   function acceptAutocomplete(index: number): void {
     const entry = acMatches[index];
     if (entry === undefined) return;
     insertAt(acPrefixStart, acPrefixEnd, entry.insert, entry.cursorBack);
+    if (autoSuggest && entry.cursorBack) openAutocomplete(true);
   }
 
   function insertAt(start: number, end: number, text: string, back = 0): void {
@@ -2406,6 +2382,14 @@ export function createEditor(options: EditorOptions): Editor {
     const key = event.key;
     if (!/^(Shift|Control|Alt|Meta)$/.test(key)) clearHover();
     if (acMatches.length > 0) {
+      if (event.ctrlKey && event.shiftKey && (key === " " || event.code === "Space")) {
+        const preview = acEl.children[acIndex]?.querySelector("button");
+        if (preview) {
+          event.preventDefault();
+          preview.click();
+          return;
+        }
+      }
       const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
       if (step !== 0) {
         event.preventDefault();
@@ -2416,7 +2400,6 @@ export function createEditor(options: EditorOptions): Editor {
         if (sel !== undefined) {
           sel.classList.add("ed-ac-sel");
           sel.scrollIntoView({ block: "nearest" });
-          acScrolled = true;
         }
         return;
       }
@@ -2562,6 +2545,7 @@ export function createEditor(options: EditorOptions): Editor {
       const nextCh = docText[s];
       if (s === e && nextCh === key && CLOSES.includes(key)) {
         event.preventDefault();
+        closeAutocomplete();
         setSel(s + 1);
         updateCursorVisuals();
         return;
@@ -2574,6 +2558,7 @@ export function createEditor(options: EditorOptions): Editor {
       if (s < e || canOpen) {
         event.preventDefault();
         wrap(s, e, key, CLOSES[oi]);
+        if (autoSuggest && s === e) openAutocomplete(true);
         return;
       }
     }
@@ -2982,6 +2967,7 @@ export function createEditor(options: EditorOptions): Editor {
         wrap(s, e, snippet.slice(0, -cursorBack), snippet.slice(-cursorBack));
       } else {
         insertAt(s, e, snippet, cursorBack);
+        if (autoSuggest && cursorBack > 0) openAutocomplete(true);
       }
       focusInput();
     },

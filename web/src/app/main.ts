@@ -605,9 +605,7 @@ function buildMenuState(): MenuState {
 
 let pendingManualAc = false;
 const provideCompletions: CompletionProvider = (text, caret, auto) => {
-  if (intelCatalog && toolsMod) {
-    return toolsMod.computeCompletions(text, caret, intelCatalog.complete, 14, auto);
-  }
+  if (intelCatalog && toolsInstance) return toolsInstance.completions(text, caret, auto);
   if (!auto) {
     pendingManualAc = true;
     void ensureTools();

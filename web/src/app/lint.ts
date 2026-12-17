@@ -9,6 +9,7 @@
 // - Invalid slider(val, min, max, step) bounds/step & out-of-range orbit() literals
 
 import type { RawLintDiag } from "../protocol.ts";
+import { editDistance } from "./edit-distance.ts";
 import type { OverlayMetrics } from "./editor.ts";
 
 export type DiagnosticSeverity = "error" | "warning";
@@ -57,9 +58,6 @@ const MINI_CALLEES = new Set([
 const CHORD_TOKEN_RE = /\b([A-Ga-g][#b]?)([^\s<>[\](),*@!/~-]*)/g;
 const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
 
-// Reusable DP scratch buffers for edit distance (avoids allocations per check)
-let dpPrev = new Uint16Array(64);
-let dpCurr = new Uint16Array(64);
 const lowerCache = new WeakMap<readonly string[], string[]>();
 
 function isSpaceCode(c: number): boolean {
@@ -74,35 +72,6 @@ function isIdentStart(c: number): boolean {
 function isIdentCont(c: number): boolean {
   const low = c | 32;
   return (low >= 97 && low <= 122) || (c >= 48 && c <= 57) || c === 95;
-}
-
-function editDistance(a: string, b: string, maxDist: number): number {
-  const m = a.length;
-  const n = b.length;
-  if (Math.abs(m - n) > maxDist) return maxDist + 1;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  if (dpPrev.length < n + 1) {
-    dpPrev = new Uint16Array(n + 16);
-    dpCurr = new Uint16Array(n + 16);
-  }
-  for (let j = 0; j <= n; j += 1) dpPrev[j] = j;
-  for (let i = 1; i <= m; i += 1) {
-    dpCurr[0] = i;
-    let rowMin = i;
-    const ca = a.charCodeAt(i - 1);
-    for (let j = 1; j <= n; j += 1) {
-      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
-      const v = Math.min(dpPrev[j] + 1, dpCurr[j - 1] + 1, dpPrev[j - 1] + cost);
-      dpCurr[j] = v;
-      if (v < rowMin) rowMin = v;
-    }
-    if (rowMin > maxDist) return maxDist + 1;
-    const tmp = dpPrev;
-    dpPrev = dpCurr;
-    dpCurr = tmp;
-  }
-  return dpPrev[n];
 }
 
 /** Finds the closest candidate name within bounded Levenshtein distance. */

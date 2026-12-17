@@ -72,7 +72,7 @@ const PIANO_START_MIDI = 48; // C3
 const PIANO_KEYS = 24; // C3..B4
 const BLACK_PCS = new Set([1, 3, 6, 8, 10]);
 
-const BUILTIN_SYNTHS: readonly string[] = [
+export const BUILTIN_SYNTHS: readonly string[] = [
   "sine",
   "sawtooth",
   "square",
@@ -1349,42 +1349,42 @@ export class StudioBrowser {
       this.waveLoading = s.kind === "sample" || s.kind === "gm";
       this.wavePlayStart = performance.now();
       this.drawWaveform();
-      this.host.onAudition({
-        sound: s.name,
-        variant: s.kind === "synth" ? undefined : v,
-        notes: s.pitched ? [60] : undefined,
-        durationMs: s.pitched ? 480 : 650,
-        gain: this.auditionGain,
-        choke: true,
-      });
-    } else if (row.semis !== undefined) {
-      if (row.payload.kind === "scale") {
-        const base = ROOT_MIDI_BASE + this.rootIdx;
-        const run = new Array<number>(row.semis.length + 1);
-        for (let i = 0; i < row.semis.length; i += 1) run[i] = base + row.semis[i];
-        run[row.semis.length] = base + 12;
-        this.host.onAudition({
-          sound: this.previewSynth,
-          notes: run,
-          stepMs: 140,
-          durationMs: 240,
-          gain: this.auditionGain,
-          choke: true,
-        });
-      } else if (row.payload.kind === "chord") {
-        const base = ROOT_MIDI_BASE - 12 + this.rootIdx; // C3 register for warm voicings
-        const notes = new Array<number>(row.semis.length);
-        for (let i = 0; i < row.semis.length; i += 1) notes[i] = base + row.semis[i];
-        this.host.onAudition({
-          sound: this.previewSynth,
-          notes,
-          stepMs: 22, // subtle strum feel
-          durationMs: 950,
-          gain: this.auditionGain,
-          choke: true,
-        });
-      }
+      this.auditionSound(s, v);
+    } else if (row.semis && (row.payload.kind === "scale" || row.payload.kind === "chord")) {
+      this.auditionTheory(row.payload.kind, row.semis, ROOT_MIDI_BASE + this.rootIdx);
     }
+  }
+
+  auditionSound(sound: { name: string; kind: string; pitched?: boolean }, variant = 0): string {
+    const pitched =
+      sound.pitched ??
+      this.soundRows.find((row) => row.name === sound.name)?.pitched ??
+      (sound.kind === "gm" || sound.kind === "synth");
+    this.host.onAudition({
+      sound: sound.name,
+      variant: sound.kind === "synth" ? undefined : variant,
+      notes: pitched ? [60] : undefined,
+      durationMs: pitched ? 480 : 650,
+      gain: this.auditionGain,
+      choke: true,
+    });
+    return sound.name;
+  }
+
+  auditionTheory(kind: "scale" | "chord", semis: readonly number[], root: number): string {
+    const scale = kind === "scale";
+    const base = scale ? root : root - 12;
+    const notes = semis.map((step) => base + step);
+    if (scale) notes.push(base + 12);
+    this.host.onAudition({
+      sound: this.previewSynth,
+      notes,
+      stepMs: scale ? 140 : 22,
+      durationMs: scale ? 240 : 950,
+      gain: this.auditionGain,
+      choke: true,
+    });
+    return this.previewSynth;
   }
 
   private auditionSelected(): void {

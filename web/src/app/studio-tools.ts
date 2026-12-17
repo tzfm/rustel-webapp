@@ -16,6 +16,7 @@ import type {
 import {
   type AuditionReq,
   type BrowserTab,
+  BUILTIN_SYNTHS,
   type RefItem,
   StudioBrowser,
   type TheoryChord,
@@ -28,6 +29,7 @@ import {
   resolveDocTarget,
   resolveHoverTarget,
 } from "./complete.ts";
+import { CompletionMenu } from "./completion-menu.ts";
 import {
   DeviceDockPopover,
   type DeviceDockTab,
@@ -2094,6 +2096,7 @@ export class StudioTools {
 
   private readonly piano: PianoSynth;
   private readonly browser: StudioBrowser;
+  private readonly completionMenu = new CompletionMenu();
   private readonly metrics: MetricsHud;
   private ioPrefs: IoPrefs;
   private readonly midi: MidiBridge;
@@ -2825,7 +2828,17 @@ export class StudioTools {
     return this.detachedHosts.get(id) ?? this.bottomBody;
   }
 
-  /** Lazily loads `reference.json`, `theory.json`, and sample catalog for lint & completion without blocking docs on sample discovery. */
+  completions(text: string, caret: number, auto = false) {
+    if (!this.intelCatalog) return null;
+    const result = computeCompletions(text, caret, this.intelCatalog.complete, 14, auto);
+    if (!result) return null;
+    return {
+      ...result,
+      render: (menu: HTMLElement) => this.completionMenu.render(menu, result.items, this.browser),
+    };
+  }
+
+  /** Load the reference and theory without waiting for sample discovery. */
   ensureIntelligenceCatalog(
     onReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void,
   ): { lint: LintCatalog; complete: CompletionCatalog } | null {
@@ -2911,29 +2924,9 @@ export class StudioTools {
           for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
+      const synths = [...BUILTIN_SYNTHS, "saw", "sqr", "tri"];
       const soundSet = new Set<string>([
-        "sine",
-        "sawtooth",
-        "saw",
-        "square",
-        "sqr",
-        "triangle",
-        "tri",
-        "supersaw",
-        "pulse",
-        "sbd",
-        "white",
-        "pink",
-        "brown",
-        "crackle",
-        "z_sine",
-        "z_sawtooth",
-        "z_square",
-        "z_triangle",
-        "z_noise",
-        "z_tan",
-        "zzfx",
-        "bytebeat",
+        ...synths,
         "bd",
         "sd",
         "hh",
@@ -2971,7 +2964,7 @@ export class StudioTools {
         }
       };
       for (const local of this.host.getLocalSounds()) pushSound(local, "local");
-      for (const base of soundList) pushSound(base, "synth");
+      for (const base of soundList) pushSound(base, synths.includes(base) ? "synth" : "sample");
       for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
 
       const bankList = [
@@ -5076,6 +5069,7 @@ export class StudioTools {
     variant: number,
     state: "loading" | "ready" | "failed" | "evicted",
   ): void {
+    this.completionMenu.onSampleStatus(sound, variant, state);
     if (this.exPreviewId === null || this.exPreviewKind !== "music") return;
     const key = `${sound}:${variant}`;
     if (state === "loading") {

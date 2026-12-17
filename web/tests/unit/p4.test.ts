@@ -536,6 +536,37 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(soundRes.items[0].label, "gm_piano");
   });
 
+  test("offers close spellings without changing existing arguments", () => {
+    const names = ["chorus", "chord", "orbit", "gain"];
+    const refs = names.map((name) => ({ name, summary: name }));
+    const cat = { ...catalog, refs, refByName: new Map(refs.map((ref) => [ref.name, ref])) };
+    for (const typo of ["chirds", "cheers", "chords"]) {
+      const text = `${typo}("Am7")`;
+      const match = computeCompletions(text, typo.length, cat, 2, true);
+      assert.ok(match);
+      assert.deepEqual(
+        match.items.map((item) => item.label),
+        ["chord", "chorus"],
+      );
+      assert.equal(match.items[0].insert + text.slice(match.replaceTo), 'chord("Am7")');
+    }
+    assert.equal(computeCompletions("s().gian", 8, cat, 1, true)?.items[0].insert, "gain()");
+    assert.equal(computeCompletions("// chirds", 9, cat, 2, true), null);
+    assert.equal(computeCompletions("xzqwx", 5, cat, 2, true), null);
+  });
+
+  test("completes empty calls and preserves the tonic when correcting a scale", () => {
+    for (const text of ["chord()", "scale()", "s()"]) {
+      const item = computeCompletions(text, text.length - 1, catalog, 14, true)?.items[0];
+      assert.ok(item);
+      assert.equal(item.insert, JSON.stringify(item.label));
+    }
+    const text = 'scale("D3:doiran")';
+    const scale = computeCompletions(text, text.length - 2, catalog, 14, true);
+    assert.equal(scale?.items[0].insert, "dorian");
+    assert.equal(scale?.replaceFrom, 'scale("D3:'.length);
+  });
+
   test("scores exact matches highest, supports multi-word scales, chord root defaults, and dot filtering", () => {
     assert.ok(fuzzyScore("lpf", "lpf") > fuzzyScore("lp", "lpf"));
 
