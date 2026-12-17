@@ -401,6 +401,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   sAudioTap = sStereoTap = false;
   ready = true;
   startPump(context);
+  resumePreview();
   watchAudio(context, 1200);
 }
 
@@ -412,6 +413,13 @@ function setPlaybackSession(): void {
 }
 
 let pendingTap: ReturnType<typeof setTimeout> | undefined;
+let blockedPreview: Extract<ToFrame, { type: "audition" }> | undefined;
+
+// Keep only the last preview while the browser waits for a direct audio gesture.
+function resumePreview(): void {
+  if (!blockedPreview || !ready || startedCtx?.state !== "running") return;
+  fastHandle(blockedPreview);
+}
 
 const emitAudio = (state: AudioContextState, tapped?: boolean): void => {
   if (tapped) {
@@ -434,6 +442,7 @@ function watchAudio(ctx: AudioContext, ms: number): void {
 }
 
 function resetAudio(): void {
+  blockedPreview = undefined;
   staleAudio = ready = false;
   pendingReset = true;
   ctxBornAt = lastQuanta = 0;
@@ -461,6 +470,7 @@ function start(fromGesture = false): { context: AudioContext; ready: Promise<voi
       if (context !== startedCtx) return;
       if (context.state === "running") {
         staleAudio = false;
+        resumePreview();
       } else if (context.state === ("interrupted" as AudioContextState)) {
         staleAudio = true;
       }
@@ -497,14 +507,20 @@ function wakeAudio(context: AudioContext): void {
 
 // Direct synchronous user-gesture unlock inside the cross-origin engine frame (required by iOS Safari).
 function unlockFromGesture(notifyTap: boolean): void {
+  const preview = blockedPreview;
   if (
     startedCtx &&
     Date.now() - ctxBornAt > 1200 &&
-    (staleAudio || startedCtx.state !== "running")
+    (staleAudio || (!preview && startedCtx.state !== "running"))
   ) {
     resetAudio();
+    blockedPreview = preview;
   }
   const { context } = start(true);
+  if (preview) {
+    resumePreview();
+    return;
+  }
   clearTimeout(pendingTap);
   pendingTap = notifyTap
     ? undefined
@@ -518,7 +534,11 @@ function unlockFromGesture(notifyTap: boolean): void {
 
 const unlockBtn = document.getElementById("unlock");
 if (unlockBtn !== null) {
-  unlockBtn.addEventListener("touchend", () => unlockFromGesture(false), { passive: true });
+  unlockBtn.addEventListener("touchend", (event) => {
+    // A second, synthetic click would start the score after unlocking a preview.
+    if (blockedPreview) event.preventDefault();
+    unlockFromGesture(false);
+  });
   unlockBtn.addEventListener("click", () => unlockFromGesture(true));
 }
 
@@ -661,6 +681,7 @@ async function runOfflineExport(
 function fastHandle(message: ToFrame): boolean {
   switch (message.type) {
     case "audition":
+      blockedPreview = undefined;
       wakePump?.();
       sSamples?.current?.emitCachedWaveform(message.sound, message.variant ?? 0);
       sPair.pa(message);
@@ -696,6 +717,16 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       ? ++scoreOp
       : scoreOp;
   try {
+    if (
+      blockedPreview &&
+      (message.type === "auditionStop" ||
+        message.type === "stop" ||
+        message.type === "play" ||
+        message.type === "resetAudio")
+    ) {
+      blockedPreview = undefined;
+      send({ type: "audioGesture", state: startedCtx?.state ?? "closed", preview: false });
+    }
     // Zero-await synchronous fast path once AudioContext is running & session is up.
     if (ready && startedCtx?.state === "running" && fastHandle(message)) {
       return;
@@ -735,6 +766,11 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
     if (needsWake) {
       wakePump?.();
       if (context.state !== "running") wakeAudio(context);
+    }
+    if (message.type === "audition" && context.state !== "running") {
+      blockedPreview = message;
+      send({ type: "audioGesture", state: context.state, preview: true });
+      return;
     }
     await readyP;
     if (context !== startedCtx || !ready) {

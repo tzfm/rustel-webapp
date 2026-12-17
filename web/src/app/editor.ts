@@ -2171,7 +2171,8 @@ export function createEditor(options: EditorOptions): Editor {
     if (!item) return;
     e.preventDefault();
     e.stopPropagation();
-    acceptAutocomplete(Number(item.dataset.i));
+    // A preview uses the same touch and focus handling without inserting the row.
+    if (!(e.target instanceof HTMLButtonElement)) acceptAutocomplete(Number(item.dataset.i));
     focusInput();
   };
   on(acEl, "pointerdown", (e) => {

@@ -226,7 +226,7 @@ export type FromFrame =
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | { type: "linted"; id: number; diags: RawLintDiag[] }
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
-  | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean }
+  | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean; preview?: boolean }
   | { type: "frameReady" }
   | { type: "generation"; generation: number; frame: number }
   | Recovered

@@ -961,8 +961,22 @@ async function scores(result: Result): Promise<void> {
     new KeyboardEvent("keydown", { key: " ", ctrlKey: true, bubbles: true, cancelable: true }),
   );
   await sleep(80);
-  const firstAc = root.querySelector(".ed-ac.ed-ac-open .ed-ac-item")?.textContent ?? "";
-  const scaleSuggested = firstAc.startsWith("phrygian");
+  const firstAc = root.querySelector(".ed-ac.ed-ac-open .ed-ac-item");
+  const scaleSuggested = firstAc?.textContent?.startsWith("phrygian") === true;
+  // Mobile browsers can blur the editor between touch and click.
+  const preview = firstAc?.querySelector("button");
+  inputP4.focus();
+  const touch = { bubbles: true, pointerType: "touch", cancelable: true };
+  preview?.dispatchEvent(new PointerEvent("pointerdown", touch));
+  inputP4.blur();
+  preview?.dispatchEvent(new PointerEvent("pointerup", touch));
+  if (preview?.isConnected) preview.click();
+  for (let i = 0; i < 25 && !bench.telemetry()?.auditionPeak; i++) await sleep(40);
+  const scalePreviewed =
+    (bench.telemetry()?.auditionPeak ?? 0) > 0 &&
+    inputP4.value === 'n("0 2").scale("g:gian")' &&
+    inputP4.selectionStart === acCaret &&
+    root.activeElement === inputP4;
   inputP4.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await sleep(40);
 
@@ -992,6 +1006,7 @@ async function scores(result: Result): Promise<void> {
   };
   const p4ContextAutocomplete =
     scaleSuggested &&
+    scalePreviewed &&
     orbitAfterBackspace &&
     completeMethod("o", "o") &&
     completeMethod("o", "orbit", true) &&

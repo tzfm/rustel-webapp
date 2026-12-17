@@ -1302,6 +1302,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       break;
     case "audioGesture":
       audioState.set(data.state);
+      if (data.preview !== undefined) showUnlockBanner = data.preview;
       if (data.reset) {
         hasTelemetry = false;
         latest.set(null);

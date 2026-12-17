@@ -94,13 +94,8 @@ export class CompletionMenu {
         button.setAttribute("aria-label", `Preview ${entry.label}`);
         button.setAttribute("aria-keyshortcuts", "Control+Shift+Space");
         button.title = `Preview ${entry.label} (Ctrl+Shift+Space)`;
-        // Keep focus in the score. A tap previews without accepting the row.
-        button.onpointerdown = (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-        };
-        button.onclick = (event) => {
-          event.stopPropagation();
+        button.onpointerdown = (event) => event.preventDefault();
+        button.onclick = () => {
           if (button.getAttribute("aria-busy") === "true") return;
           this.active?.button.deref()?.removeAttribute("aria-busy");
           button.removeAttribute("data-failed");
