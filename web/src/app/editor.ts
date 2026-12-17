@@ -300,6 +300,11 @@ function findLineIndex(starts: number[], offset: number): number {
 }
 
 const BRACKETS = "()[]{}<>";
+const OPENS = "([{\"'`";
+const CLOSES = ")]}\"'`";
+// The toolbar inserts angle pairs. A typed < or > can be a comparison.
+const PAIR_STARTS = `${OPENS}<`;
+const PAIR_ENDS = `${CLOSES}>`;
 
 function mk<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
@@ -834,7 +839,7 @@ export function createEditor(options: EditorOptions): Editor {
     from: number,
     to: number,
     insert: string,
-    nextA: number,
+    nextA = from + insert.length,
     nextB = nextA,
     coalesceKey = "",
     scroll = true,
@@ -2254,11 +2259,20 @@ export function createEditor(options: EditorOptions): Editor {
   function acceptAutocomplete(index: number): void {
     const entry = acMatches[index];
     if (entry === undefined) return;
+    insertAt(acPrefixStart, acPrefixEnd, entry.insert, entry.cursorBack);
+  }
+
+  function insertAt(start: number, end: number, text: string, back = 0): void {
+    replaceRange(start, end, text, start + Math.max(0, text.length - back));
+  }
+
+  function wrap(start: number, end: number, open: string, close: string): void {
     replaceRange(
-      acPrefixStart,
-      acPrefixEnd,
-      entry.insert,
-      Math.max(acPrefixStart, acPrefixStart + entry.insert.length - (entry.cursorBack ?? 0)),
+      start,
+      end,
+      open + docText.slice(start, end) + close,
+      start + open.length,
+      end + open.length,
     );
   }
 
@@ -2266,33 +2280,26 @@ export function createEditor(options: EditorOptions): Editor {
     const s = input.selectionStart;
     const e = input.selectionEnd;
     const l0 = findLineIndex(lineStarts, s);
-    const l1 = findLineIndex(lineStarts, Math.max(s, e > s ? e - 1 : e));
+    const l1 = findLineIndex(lineStarts, Math.max(s, e - 1));
     const from = lineStarts[l0];
     const to = lineStarts[l1] + (cached[l1]?.text.length ?? 0);
     const next = fn(docText.slice(from, to).split("\n")).join("\n");
-    replaceRange(
-      from,
-      to,
-      next,
-      preserveCaret
-        ? clamp(s + next.length - (to - from), from, from + next.length)
-        : from + next.length,
-    );
+    const end = from + next.length;
+    replaceRange(from, to, next, preserveCaret ? Math.max(from, end - (to - s)) : end);
   }
 
   function toggleLineComment(): void {
     mapBlock((slice) => {
-      const all = slice.every((l) => l.trim() === "" || l.trimStart().startsWith("//"));
-      return slice.map((l) =>
-        all ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.trim() !== "" ? `// ${l}` : l,
-      );
+      if (slice.length === 1 && !slice[0].trim()) return [`${slice[0]}// `];
+      const all = slice.every((l) => /^\s*(\/\/|$)/.test(l));
+      return slice.map((l) => (all ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.trim() ? `// ${l}` : l));
     }, true);
   }
 
   function indentSelection(outdent: boolean): void {
     const s = input.selectionStart;
     if (s === input.selectionEnd && !outdent) {
-      replaceRange(s, s, "  ", s + 2);
+      replaceRange(s, s, "  ");
       return;
     }
     mapBlock(
@@ -2309,14 +2316,26 @@ export function createEditor(options: EditorOptions): Editor {
     const ls = lineStarts[ln] ?? 0;
     const row = cached[ln]?.text ?? "";
     if (s === e && /^[ \t]+$/.test(row)) {
-      replaceRange(ls, ls + row.length, "\n", ls + 1);
+      replaceRange(ls, ls + row.length, "\n");
       return;
     }
     const ins = `\n${/^[ \t]*/.exec(row.slice(0, head - ls))?.[0] ?? ""}`;
-    replaceRange(s, e, ins, s + ins.length);
+    replaceRange(s, e, ins);
   }
 
   on(input, "beforeinput", (e) => {
+    // Virtual keyboards can send a deletion without a Backspace keydown.
+    if (e.inputType === "deleteContentBackward" && e.cancelable && !composing && !e.isComposing) {
+      const s = input.selectionStart;
+      if (s === input.selectionEnd && s > 0) {
+        const i = PAIR_STARTS.indexOf(docText[s - 1]);
+        if (i >= 0 && docText[s] === PAIR_ENDS[i]) {
+          e.preventDefault();
+          replaceRange(s - 1, s + 1, "");
+        }
+      }
+      return;
+    }
     if (e.inputType === "historyUndo" || e.inputType === "historyRedo") {
       e.preventDefault();
       (e.inputType === "historyUndo" ? doUndo : doRedo)();
@@ -2335,12 +2354,7 @@ export function createEditor(options: EditorOptions): Editor {
     ) {
       e.preventDefault();
       const norm = e.data.replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'");
-      replaceRange(
-        input.selectionStart,
-        input.selectionEnd,
-        norm,
-        input.selectionStart + norm.length,
-      );
+      replaceRange(input.selectionStart, input.selectionEnd, norm);
     }
   });
 
@@ -2530,7 +2544,7 @@ export function createEditor(options: EditorOptions): Editor {
         if (hit !== undefined) {
           event.preventDefault();
           if (isDel && hit.deleteEndOffset !== undefined) {
-            replaceRange(hit.offset, hit.deleteEndOffset, "", hit.offset);
+            replaceRange(hit.offset, hit.deleteEndOffset, "");
           } else if (hit.endOffset !== undefined) {
             const dst = back ? hit.offset : hit.endOffset;
             setSel(dst);
@@ -2543,38 +2557,24 @@ export function createEditor(options: EditorOptions): Editor {
     }
     escapeArmed = false;
 
-    if (!mod && !alt && event.isTrusted) {
-      const OPENS = "([{\"'`";
-      const CLOSES = ")]}\"'`";
-      const oi = key.length === 1 ? OPENS.indexOf(key) : -1;
-      if (key === "Backspace" && s === e && s > 0 && s < docText.length) {
-        const pi = OPENS.indexOf(docText[s - 1]);
-        if (pi >= 0 && docText[s] === CLOSES[pi]) {
-          event.preventDefault();
-          replaceRange(s - 1, s + 1, "", s - 1);
-          return;
-        }
-      } else if (s < e && oi >= 0) {
+    if (!mod && !alt && event.isTrusted && key.length === 1) {
+      const oi = OPENS.indexOf(key);
+      const nextCh = docText[s];
+      if (s === e && nextCh === key && CLOSES.includes(key)) {
         event.preventDefault();
-        replaceRange(s, e, key + docText.slice(s, e) + CLOSES[oi], s + 1, e + 1);
+        setSel(s + 1);
+        updateCursorVisuals();
         return;
-      } else if (s === e && key.length === 1) {
-        const nextCh = docText[s] ?? "";
-        if (CLOSES.includes(key) && nextCh === key) {
-          event.preventDefault();
-          setSel(s + 1);
-          updateCursorVisuals();
-          return;
-        }
-        if (
-          oi >= 0 &&
-          (nextCh === "" || /[\s)\]},;:]/.test(nextCh)) &&
-          (oi < 3 || s === 0 || (docText[s - 1] !== key && !/[\w$\\]/.test(docText[s - 1])))
-        ) {
-          event.preventDefault();
-          replaceRange(s, s, key + CLOSES[oi], s + 1);
-          return;
-        }
+      }
+      if (oi < 0) return;
+      const prev = docText[s - 1];
+      const canOpen =
+        (!nextCh || /[\s)\]},;:]/.test(nextCh)) &&
+        (oi < 3 || !prev || (prev !== key && !/[\w$\\]/.test(prev)));
+      if (s < e || canOpen) {
+        event.preventDefault();
+        wrap(s, e, key, CLOSES[oi]);
+        return;
       }
     }
 
@@ -2587,8 +2587,8 @@ export function createEditor(options: EditorOptions): Editor {
         updateCursorVisuals();
       } else if (key === "Backspace") {
         event.preventDefault();
-        if (s !== e) replaceRange(s, e, "", s);
-        else if (s > 0) replaceRange(s - 1, s, "", s - 1);
+        if (s !== e) replaceRange(s, e, "");
+        else if (s > 0) replaceRange(s - 1, s, "");
       }
     }
   });
@@ -2979,11 +2979,9 @@ export function createEditor(options: EditorOptions): Editor {
       const s = input.selectionStart;
       const e = input.selectionEnd;
       if (s < e && cursorBack > 0 && cursorBack < snippet.length) {
-        const open = snippet.slice(0, snippet.length - cursorBack);
-        const close = snippet.slice(snippet.length - cursorBack);
-        replaceRange(s, e, open + docText.slice(s, e) + close, s + open.length, e + open.length);
+        wrap(s, e, snippet.slice(0, -cursorBack), snippet.slice(-cursorBack));
       } else {
-        replaceRange(s, e, snippet, Math.max(s, s + snippet.length - cursorBack));
+        insertAt(s, e, snippet, cursorBack);
       }
       focusInput();
     },

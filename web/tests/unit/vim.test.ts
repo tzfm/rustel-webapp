@@ -48,6 +48,14 @@ function key(k: string, opts: Partial<KeyboardEvent> = {}) {
 }
 
 describe("VimController audit invariants", () => {
+  test("i starts insert mode in an empty score", () => {
+    const { buf } = makeBuf("");
+    const vim = new VimController(() => {});
+    vim.setEnabled(true, buf);
+    vim.handleKeyDown(key("i").ev, buf);
+    assert.equal(vim.mode(), "insert");
+  });
+
   test("backward characterwise visual delete and linewise Vd cut only the intended range", () => {
     const h = makeBuf("abcd", 2); // caret on 'c'
     const vim = new VimController(() => {});

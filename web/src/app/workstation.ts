@@ -974,6 +974,8 @@ export class Workstation {
       ["[]", "brack", "[]", 1, "Insert brackets"],
       ["<>", "angle", "<>", 1, "Insert angle brackets"],
       ["⇥", "tab", "  ", 0, "Insert indent"],
+      ["''", "single", "''", 1, "Insert single quotes"],
+      ["_", "underscore", "_", 0, "Insert underscore"],
     ];
     for (const [label, key, snippet, back, aria] of syms) {
       strip.append(
@@ -982,6 +984,14 @@ export class Workstation {
         }),
       );
     }
+
+    strip.append(
+      mkBtn("//", "sym-comment", "mb-btn mb-sym", "Toggle line comment", () => {
+        const ed = this.host.getEditor?.();
+        ed?.toggleComment();
+        ed?.focus();
+      }),
+    );
 
     const doneBtn = mkBtn("done", "done", "mb-kbd", "Hide keyboard", () => {
       this.host.getEditor?.()?.blur?.();

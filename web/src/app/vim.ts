@@ -519,7 +519,6 @@ export class VimController {
     count: number,
     forOperator: boolean,
   ): { to: number; inclusive: boolean; linewise: boolean } | null {
-    const n = text.length;
     if (key === "h" || key === "ArrowLeft") {
       this.desiredCol = null;
       const { start } = lineBounds(text, caret);
@@ -621,7 +620,6 @@ export class VimController {
         ? null
         : { to: pos, inclusive: kind === "f" || kind === "t", linewise: false };
     }
-    if (n === 0) return { to: 0, inclusive: false, linewise: false };
     return null;
   }
 
