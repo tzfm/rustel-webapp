@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { indentAfter } from "../../src/app/indent.ts";
 import { hasPairAt, type VimBuffer, VimController } from "../../src/app/vim.ts";
 
 function makeBuf(initial: string, pos = 0) {
@@ -8,6 +9,7 @@ function makeBuf(initial: string, pos = 0) {
   let selB = pos;
   const buf: VimBuffer = {
     text: () => doc,
+    indentAfter,
     caret: () => selB,
     selection: () => [Math.min(selA, selB), Math.max(selA, selB)],
     setSelection(start: number, end: number) {
@@ -48,6 +50,16 @@ function key(k: string, opts: Partial<KeyboardEvent> = {}) {
 }
 
 describe("VimController audit invariants", () => {
+  test("o before a chained method uses its indentation", () => {
+    const lane = 'S$: s("supersaw")';
+    const { buf, getDoc } = makeBuf(`${lane}\n  .seg(16)`);
+    const vim = new VimController(() => {});
+    vim.setEnabled(true, buf);
+    vim.handleKeyDown(key("o").ev, buf);
+    assert.equal(getDoc(), `${lane}\n  \n  .seg(16)`);
+    assert.equal(buf.caret(), lane.length + 3);
+  });
+
   test("i starts insert mode in an empty score", () => {
     const { buf } = makeBuf("");
     const vim = new VimController(() => {});

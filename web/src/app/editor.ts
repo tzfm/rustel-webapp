@@ -6,6 +6,7 @@
 // single constructed CSSStyleSheet adopted by the open shadow root, so the app
 // page's `style-src 'self'` CSP sees zero violations.
 
+import { indentAfter } from "./indent.ts";
 import type { MinimapController } from "./minimap.ts";
 import {
   type LineToken,
@@ -20,9 +21,7 @@ const clamp = (v: number, lo: number, hi: number): number =>
   v < lo || hi <= lo ? lo : v > hi ? hi : v;
 
 function hasPairAt(text: string, idx: number): boolean {
-  return (
-    (text.charCodeAt(idx) & 0xfc00) === 0xd800 && (text.charCodeAt(idx + 1) & 0xfc00) === 0xdc00
-  );
+  return (text.codePointAt(idx) ?? 0) > 0xffff;
 }
 
 const VIM_OFF: VimStatus = {
@@ -863,6 +862,7 @@ export function createEditor(options: EditorOptions): Editor {
       ensureCaretVisible();
     },
     replace: replaceRange,
+    indentAfter,
     matchBracket: (offset) => matchBracketCached(docText, cached, lineStarts, offset),
     undo: doUndo,
     redo: doRedo,
@@ -2311,16 +2311,13 @@ export function createEditor(options: EditorOptions): Editor {
   function insertNewline(): void {
     const s = input.selectionStart;
     const e = input.selectionEnd;
-    const head = activeCaret();
-    const ln = findLineIndex(lineStarts, head);
-    const ls = lineStarts[ln] ?? 0;
-    const row = cached[ln]?.text ?? "";
-    if (s === e && /^[ \t]+$/.test(row)) {
-      replaceRange(ls, ls + row.length, "\n");
-      return;
-    }
-    const ins = `\n${/^[ \t]*/.exec(row.slice(0, head - ls))?.[0] ?? ""}`;
-    replaceRange(s, e, ins);
+    const ln = findLineIndex(lineStarts, s);
+    const start = lineStarts[ln];
+    const row = cached[ln].text;
+    // A second Enter clears the indent unless the chain continues.
+    const blank = s === e && /^[ \t]+$/.test(row);
+    const indent = indentAfter(docText, blank ? s : start, s);
+    replaceRange(blank ? start : s, blank ? start + row.length : e, `\n${indent}`);
   }
 
   on(input, "beforeinput", (e) => {

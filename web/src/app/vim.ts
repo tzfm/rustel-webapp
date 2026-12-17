@@ -19,6 +19,7 @@ export interface VimBuffer {
   selection(): [number, number];
   setSelection(start: number, end: number): void;
   replace(from: number, to: number, insert: string, nextCaret: number): void;
+  indentAfter(text: string, start: number, end: number): string;
   matchBracket(offset: number): { a: number; b: number; matched: boolean } | null;
   undo(): void;
   redo(): void;
@@ -902,8 +903,10 @@ export class VimController {
       case "o":
       case "O": {
         const { start, end } = lineBounds(text, caret);
-        const indent = text.slice(start, firstNonBlank(text, start, end));
         const up = key === "O";
+        const indent = up
+          ? text.slice(start, firstNonBlank(text, start, end))
+          : buf.indentAfter(text, start, end);
         const at = up ? start : end;
         buf.replace(
           at,
