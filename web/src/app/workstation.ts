@@ -795,10 +795,7 @@ export class Workstation {
     if (!ed) return;
     const prev = ed.text();
     const next = formatScore(prev);
-    if (next === prev) {
-      this.host.onToast?.("Already formatted");
-      return;
-    }
+    if (next === prev) return;
     let start = 0;
     const minLen = Math.min(prev.length, next.length);
     while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) start += 1;
