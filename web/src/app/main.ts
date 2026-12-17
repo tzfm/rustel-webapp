@@ -524,6 +524,7 @@ let createEditorFactory: typeof CreateEditorFn | null = null;
 let lintSeq = 0;
 
 function runLintNow(): void {
+  lintTimer = undefined;
   if (editor === undefined || toolsMod === null) return;
   const mod = toolsMod;
   const text = editor.text();
@@ -564,7 +565,10 @@ function runLintNow(): void {
     .catch(() => {});
 }
 
-function scheduleLint(delayMs = 260): void {
+const MOBILE_LINT_MS = 1000;
+function scheduleLint(delayMs?: number): void {
+  // Background updates must not shorten a pending typing pause.
+  if (delayMs === undefined && lintTimer) return;
   if (toolsMod === null) void ensureTools();
   clearTimeout(lintTimer);
   lintTimer = setTimeout(runLintNow, delayMs);
@@ -863,14 +867,14 @@ function ensureTools(): Promise<StudioTools> {
       toolsInstance.setMetricsEnabled(prefs.showMetrics, latest.get(), phase.get() === "playing");
       toolsInstance.ensureIntelligenceCatalog((cat) => {
         intelCatalog = cat;
-        scheduleLint(0);
+        scheduleLint();
         syncHoverAndDoc(null);
         if (pendingManualAc) {
           pendingManualAc = false;
           activeEditor()?.openAutocomplete();
         }
       });
-      scheduleLint(0);
+      scheduleLint();
       syncVisualConfig();
       return toolsInstance;
     })
@@ -1520,7 +1524,7 @@ function scheduleAutoEval(ownerId: number): void {
     autoEvalTimer = undefined;
     if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
     const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
-    if (text !== undefined) show(evaluate(text, ownerId, false), text, ownerId);
+    if (text !== undefined) show(evaluate(text, ownerId, false), text, ownerId, true);
   }, prefs.typingPauseMs);
 }
 
@@ -1583,7 +1587,7 @@ async function runScore(
   renderSceneTabs();
   if (flash && prefs.evalAnim !== "off") ed?.flashEval(prefs.evalAnim);
   syncShareHash(cur.text);
-  scheduleLint(0);
+  scheduleLint();
   syncVisualConfig();
   if (editedDuringEval && prefs.autoEvaluate && phase.get() === "playing") {
     scheduleAutoEval(cur.id);
@@ -1643,7 +1647,14 @@ function mustEditor(): Editor {
   return ed;
 }
 
-function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Promise<T> {
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function show<T>(
+  task: Promise<T>,
+  sent?: string,
+  targetId = set.activeId,
+  auto = false,
+): Promise<T> {
   const seq = ++statusSeq;
   task.then(
     () => {
@@ -1652,7 +1663,12 @@ function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Prom
       errorPos.set(null);
       editorForScene(targetId)?.clearMark();
     },
-    (error: Refusal) => {
+    async (error: Refusal) => {
+      // Give incomplete edits the same grace period as lint without delaying playback.
+      if (auto && isMobileViewport()) {
+        await wait(MOBILE_LINT_MS - prefs.typingPauseMs);
+        if (editorForScene(targetId)?.text() !== sent) return;
+      }
       if (seq !== statusSeq || error.message === "superseded") return;
       errorText.set(describe(error));
       const { position } = error;
@@ -2104,7 +2120,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       if (setSceneText(owner, text)) renderSceneTabs();
       workstationInstance?.syncLanes(text);
       toolsInstance?.onEditorChanged();
-      scheduleLint();
+      scheduleLint(isMobileViewport() ? MOBILE_LINT_MS : 260);
       scheduleAutoSave();
       scheduleAutoEval(owner.id);
     },
@@ -2193,7 +2209,6 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   syncVimBtn(vimOn);
   if (vimOn) created.setVimEnabled(true);
   await initWorkstation().catch(() => {});
-  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   if (toolsPromise !== null) {
     await toolsPromise.catch(() => {});
     await Promise.resolve();
