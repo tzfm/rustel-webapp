@@ -2608,7 +2608,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         exLoaded.fnTokens > 5 &&
         exLoaded.inlineStyles === 0 &&
         exPreviewing.barVisible &&
-        /(queuing over score|loading |joining in |playing over score)/.test(exPreviewing.barText) &&
+        /(queuing over score|loading |playing over score)/.test(exPreviewing.barText) &&
         exPreviewing.barProgW > 0 &&
         exPreviewing.cardProgW > 0 &&
         exPreviewing.edVal === scoreBeforeEx &&

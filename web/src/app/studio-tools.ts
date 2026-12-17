@@ -1949,10 +1949,6 @@ export class StudioTools {
   private exPreviewTitle = "";
   private exPreviewKind: "music" | "hydra" = "music";
   private exPreviewStartGen = 0;
-  private exPreviewStartFrame = 0;
-  private exPreviewStartedAt = 0;
-  private exPreviewLanded = false;
-  private exCountInTarget: number | null = null;
   private readonly exLoadingSamples = new Set<string>();
   private readonly exLoadedSamples = new Set<string>();
   private readonly exFailedSamples = new Set<string>();
@@ -3615,9 +3611,7 @@ export class StudioTools {
     if (this.isPanelActive("reference")) {
       this.browser.onTelemetry(t.auditionPeak ?? 0);
     }
-    if (this.exPreviewId !== null) {
-      this.syncExampleProgress(t);
-    }
+    this.scheduleExampleProgress();
     if (this.isPanelActive("mixer")) {
       const now = performance.now();
       this.mixerPeaks[0] = Math.min(2, Math.max(0, t.peak));
@@ -5083,18 +5077,13 @@ export class StudioTools {
       this.exLoadingSamples.delete(key);
       this.exFailedSamples.add(key);
     }
-    this.syncExampleProgress(this.host.getTelemetry());
+    this.scheduleExampleProgress();
   }
 
   private resetExampleProgressTracking(): void {
     cancelAnimationFrame(this.exProgRaf);
     this.exProgRaf = 0;
-    const t = this.host.getTelemetry();
-    this.exPreviewStartGen = t?.generation ?? 0;
-    this.exPreviewStartFrame = t?.frame ?? 0;
-    this.exPreviewStartedAt = performance.now();
-    this.exPreviewLanded = false;
-    this.exCountInTarget = null;
+    this.exPreviewStartGen = this.host.getTelemetry()?.generation ?? 0;
     this.exLoadingSamples.clear();
     this.exLoadedSamples.clear();
     this.exFailedSamples.clear();
@@ -5135,8 +5124,8 @@ export class StudioTools {
       return;
     }
 
-    if (prog.phase === "samples" || prog.phase === "countin") {
-      ctx.fillStyle = prog.phase === "samples" ? warn : accent;
+    if (prog.phase === "samples") {
+      ctx.fillStyle = warn;
       ctx.fillRect(0, 0, Math.round(w * prog.fraction), h);
     } else if (prog.phase === "playing" && prog.beatPos >= 0) {
       const px = Math.round(w * prog.beatPos);
@@ -5150,7 +5139,7 @@ export class StudioTools {
       ctx.fillRect(0, 0, w, h);
     }
 
-    if (prog.phase === "countin" || prog.phase === "playing") {
+    if (prog.phase === "playing") {
       ctx.fillStyle = cs.getPropertyValue("--bg").trim() || "#0d1117";
       for (let b = 1; b < 4; b += 1) {
         ctx.fillRect(Math.round((w * b) / 4), 0, Math.max(1, Math.round(dpr)), h);
@@ -5158,20 +5147,12 @@ export class StudioTools {
     }
   }
 
-  private scheduleExampleProgressAnim(): void {
+  private scheduleExampleProgress(): void {
     if (this.exProgRaf !== 0 || this.exPreviewId === null) return;
-    const step = (now: number) => {
+    this.exProgRaf = requestAnimationFrame((now) => {
       this.exProgRaf = 0;
-      if (this.exPreviewId === null) return;
       this.syncExampleProgress(this.host.getTelemetry(), now);
-      if (
-        this.exLastProg !== null &&
-        (this.exLastProg.fraction < 0 || this.exLastProg.phase === "loading")
-      ) {
-        this.exProgRaf = requestAnimationFrame(step);
-      }
-    };
-    this.exProgRaf = requestAnimationFrame(step);
+    });
   }
 
   private syncExampleProgress(t: Telemetry | null, nowMs = performance.now()): void {
@@ -5183,23 +5164,17 @@ export class StudioTools {
       playing: t?.playing === true,
       generation: t?.generation ?? 0,
       startGen: this.exPreviewStartGen,
-      frame: t?.frame ?? 0,
-      startFrame: this.exPreviewStartFrame,
       cycle: t?.cycle ?? null,
-      elapsedMs: nowMs - this.exPreviewStartedAt,
       loadingSamples: [...this.exLoadingSamples],
       loadedCount: this.exLoadedSamples.size,
       failedCount: this.exFailedSamples.size,
-      landed: this.exPreviewLanded,
-      countInTarget: this.exCountInTarget,
     });
-    this.exPreviewLanded = prog.nextLanded;
-    this.exCountInTarget = prog.nextCountInTarget;
     this.exLastProg = prog;
 
     if (this.exProgBarLabelEl !== null) {
       const icon = prog.phase === "playing" || prog.phase === "hydra" ? "▶" : "◌";
-      this.exProgBarLabelEl.textContent = `${icon} ${this.exPreviewTitle} · ${prog.label}`;
+      const text = `${icon} ${this.exPreviewTitle} · ${prog.label}`;
+      if (this.exProgBarLabelEl.textContent !== text) this.exProgBarLabelEl.textContent = text;
     }
     this.paintProgressCanvas(this.exProgBarCanvas, prog, nowMs);
 
@@ -5213,9 +5188,7 @@ export class StudioTools {
         this.paintProgressCanvas(cardCv, prog, nowMs);
       }
     }
-    if (prog.fraction < 0 || prog.phase === "loading") {
-      this.scheduleExampleProgressAnim();
-    }
+    if (prog.fraction < 0) this.scheduleExampleProgress();
   }
 
   private renderColoredExampleCode(pre: HTMLElement, code: string): void {

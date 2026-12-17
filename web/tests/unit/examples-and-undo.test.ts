@@ -105,7 +105,7 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     assert.ok(spans.some((s) => s.kind === "number" && s.text === "0.8"));
   });
 
-  it("computes live preview progress across loading, sample downloads, count-in, and playing", () => {
+  it("shows playback as soon as the preview takes over, even mid-cycle", () => {
     const base = {
       kind: "music" as const,
       layered: true,
@@ -113,15 +113,10 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
       playing: true,
       generation: 5,
       startGen: 5,
-      frame: 48000,
-      startFrame: 48000,
       cycle: 1.25,
-      elapsedMs: 100,
       loadingSamples: [] as string[],
       loadedCount: 0,
       failedCount: 0,
-      landed: false,
-      countInTarget: null as number | null,
     };
     const loading = computePreviewProgress(base);
     assert.equal(loading.phase, "loading");
@@ -136,23 +131,12 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     assert.ok(samples.label.includes("1/3"));
     assert.ok(samples.fraction > 0.2 && samples.fraction < 0.5);
 
-    const countIn = computePreviewProgress({
-      ...base,
-      generation: 6,
-      cycle: 1.5,
-    });
-    assert.equal(countIn.phase, "countin");
-    assert.equal(countIn.btnText, "■ in 2");
-    assert.equal(countIn.nextCountInTarget, 2);
-
     const playing = computePreviewProgress({
       ...base,
       generation: 6,
-      cycle: 2.25,
-      countInTarget: 2,
+      loadingSamples: ["RolandTR909_cp:0"],
     });
     assert.equal(playing.phase, "playing");
-    assert.equal(playing.nextLanded, true);
     assert.equal(playing.btnText, "■ stop");
     assert.ok(Math.abs(playing.beatPos - 0.25) < 1e-6);
 
