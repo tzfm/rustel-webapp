@@ -15,7 +15,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { build, transform } from "esbuild";
 
 import { sampleBanks } from "./sample-banks.ts";
@@ -443,11 +443,11 @@ function buildReferenceJson(coreDir: string): RefItem[] {
   const visualsFile = join(coreDir, "../studio/src/visuals/painter.rs");
   const files: { path: string; isVisuals: boolean }[] = [
     ...walkRustFiles(join(coreDir, "../jsruntime/src"))
-      .filter((f) => !/\/(hydra|kabelsalat)\/|\/(csound|unsupported)\.rs$/.test(f))
+      .filter((f) => !/[/\\](hydra|kabelsalat)[/\\]|[/\\](csound|unsupported)\.rs$/.test(f))
       .map((path) => ({ path, isVisuals: false })),
     ...walkRustFiles(join(coreDir, "../ext/src")).map((path) => ({ path, isVisuals: false })),
     ...walkRustFiles(join(coreDir, "src"))
-      .filter((f) => !/\/(tonaljs_scales|voicings)\.rs$/.test(f))
+      .filter((f) => !/[/\\](tonaljs_scales|voicings)\.rs$/.test(f))
       .map((path) => ({ path, isVisuals: false })),
     ...(existsSync(visualsFile) ? [{ path: visualsFile, isVisuals: true }] : []),
   ];
@@ -528,6 +528,19 @@ function buildReferenceJson(coreDir: string): RefItem[] {
     }
   }
   return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const BUILD_HASH_EXTS = [".wasm", ".js", ".css", ".json"];
+
+function walkHashedFiles(dir: string, rootDir: string, out: string[]): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkHashedFiles(full, rootDir, out);
+    } else if (BUILD_HASH_EXTS.some((ext) => entry.name.endsWith(ext))) {
+      out.push(relative(rootDir, full).split(sep).join("/"));
+    }
+  }
 }
 
 export async function bundle(options: Options): Promise<void> {
@@ -631,36 +644,6 @@ export async function bundle(options: Options): Promise<void> {
     legalComments: "none",
   });
   writeFileSync(join(engine, "frame.css"), minFrameCss.code);
-  const buildId = createHash("sha256")
-    .update(readFileSync(join(app, "main.js")))
-    .update(readFileSync(join(app, "editor.js")))
-    .update(readFileSync(join(app, "studio-tools.js")))
-    .update(readFileSync(join(app, "workstation.js")))
-    .update(minCss.code)
-    .update(minToolsCss.code)
-    .update(readFileSync(join(engine, "frame.js")))
-    .update(readFileSync(join(engine, "samples.js")))
-    .update(readFileSync(join(engine, "stretch-worker.js")))
-    .update(readFileSync(join(engine, "worker.js")))
-    .update(readFileSync(join(engine, "worklet.js")))
-    .update(minFrameCss.code)
-    .update(readFileSync(join(root, "web/app/index.html")))
-    .update(readFileSync(join(root, "web/engine/frame.html")))
-    .digest("hex")
-    .slice(0, 12);
-  const indexHtml = readFileSync(join(root, "web/app/index.html"), "utf8")
-    .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
-    .replaceAll("__BUILD_ID__", buildId)
-    .replace(/(<pre>[\s\S]*?<\/pre>)|>\s+</g, (_m, pre) => (pre ? pre : "><"));
-  writeFileSync(join(app, "index.html"), indexHtml.trim());
-  writeFileSync(
-    join(engine, "frame.html"),
-    readFileSync(join(root, "web/engine/frame.html"), "utf8").replaceAll("__BUILD_ID__", buildId),
-  );
-  writeFileSync(
-    join(app, "sw.js"),
-    readFileSync(join(root, "web/app/sw.js"), "utf8").replaceAll("__BUILD_ID__", buildId),
-  );
   copyFileSync(join(release, "rustel_web_stretch.wasm"), join(engine, "stretch.wasm"));
   copyFileSync(join(release, "rustel_web_dsp.wasm"), join(engine, "dsp.wasm"));
   copyFileSync(join(release, "rustel_web_engine.wasm"), join(engine, "engine.wasm"));
@@ -674,7 +657,7 @@ export async function bundle(options: Options): Promise<void> {
       copyFileSync(scalesPath, join(engine, "scales.json.gz"));
     }
     writeFileSync(
-      join(engine, "banks.json"),
+      join(engine, "sample-banks.json"),
       JSON.stringify(await sampleBanks(coreDir, join(root, "target", "sample-manifests"))),
     );
     const gmFontsPath = join(coreDir, "../runtime/assets/gm-fonts.json");
@@ -688,6 +671,45 @@ export async function bundle(options: Options): Promise<void> {
   }
   const examples = buildExamplesJson(coreDir);
   writeFileSync(join(app, "examples.json"), JSON.stringify(examples));
+
+  // Hash all emitted wasm, script, style, and json files plus templates before stamping buildId.
+  const indexTemplate = readFileSync(join(root, "web/app/index.html"), "utf8");
+  const frameTemplate = readFileSync(join(root, "web/engine/frame.html"), "utf8");
+  const swTemplate = readFileSync(join(root, "web/app/sw.js"), "utf8");
+  const hashedFiles: string[] = [];
+  walkHashedFiles(options.outDir, options.outDir, hashedFiles);
+  hashedFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const hash = createHash("sha256");
+  for (const rel of hashedFiles) {
+    hash
+      .update(rel)
+      .update("\0")
+      .update(readFileSync(join(options.outDir, rel)))
+      .update("\0");
+  }
+  hash
+    .update("web/app/index.html\0")
+    .update(indexTemplate)
+    .update("\0web/engine/frame.html\0")
+    .update(frameTemplate)
+    .update("\0web/app/sw.js\0")
+    .update(swTemplate)
+    .update("\0");
+  const buildId = hash.digest("hex").slice(0, 12);
+  const appChunks = readdirSync(app)
+    .filter((name) => name.startsWith("chunk-") && name.endsWith(".js"))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const chunkEntries = appChunks.map((name) => `${JSON.stringify(`./${name}`)},`).join("\n  ");
+  const indexHtml = indexTemplate
+    .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
+    .replaceAll("__BUILD_ID__", buildId)
+    .replace(/(<pre>[\s\S]*?<\/pre>)|>\s+</g, (_m, pre) => (pre ? pre : "><"));
+  writeFileSync(join(app, "index.html"), indexHtml.trim());
+  writeFileSync(join(engine, "frame.html"), frameTemplate.replaceAll("__BUILD_ID__", buildId));
+  writeFileSync(
+    join(app, "sw.js"),
+    swTemplate.replaceAll("/* __APP_CHUNKS__ */", chunkEntries).replaceAll("__BUILD_ID__", buildId),
+  );
 }
 
 interface BuiltExampleItem {

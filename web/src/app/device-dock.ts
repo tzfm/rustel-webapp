@@ -326,6 +326,7 @@ export class DeviceDockPopover {
   private latencyEl: HTMLElement | null = null;
   private midiInLed: HTMLElement | null = null;
   private midiOutLed: HTMLElement | null = null;
+  private sinkError: string | null = null;
 
   constructor(host: DeviceDockHost) {
     this.host = host;
@@ -370,6 +371,11 @@ export class DeviceDockPopover {
   refresh(): void {
     if (!this.openState) return;
     this.renderBody();
+  }
+
+  setSinkError(message: string | null): void {
+    this.sinkError = message;
+    if (this.openState && this.activeTab === "audio-out") this.renderBody();
   }
 
   tickLive(): void {
@@ -577,10 +583,12 @@ export class DeviceDockPopover {
     const entries: { id: string; label: string; tag?: string }[] = [
       { id: "", label: "Default (System Output)" },
     ];
-    for (let i = 0; i < this.devices.outputs.length; i += 1) {
-      const d = this.devices.outputs[i];
-      if (d.deviceId === "default") continue;
-      entries.push({ id: d.deviceId, label: d.label || `Audio Output ${i + 1}` });
+    if (this.devices.sinkSupported) {
+      for (let i = 0; i < this.devices.outputs.length; i += 1) {
+        const d = this.devices.outputs[i];
+        if (d.deviceId === "default") continue;
+        entries.push({ id: d.deviceId, label: d.label || `Audio Output ${i + 1}` });
+      }
     }
     entries.push({ id: "__silent__", label: "Silent (Mute Output)", tag: "muted" });
 
@@ -604,12 +612,21 @@ export class DeviceDockPopover {
         btn.append(tag);
       }
       btn.addEventListener("click", () => {
+        this.sinkError = null;
         this.host.onUpdateIoPrefs({ audioOutputId: item.id });
         this.renderBody();
       });
       list.append(btn);
     }
     body.append(list);
+
+    if (this.sinkError !== null) {
+      const err = document.createElement("div");
+      err.className = "dd-hint is-err";
+      err.setAttribute("role", "alert");
+      err.textContent = this.sinkError;
+      body.append(err);
+    }
 
     if (!this.devices.sinkSupported) {
       const note = document.createElement("div");
@@ -628,7 +645,7 @@ export class DeviceDockPopover {
     limBtn.textContent = limActive ? `limiter: ${up.limiterChar}` : "limiter: off";
     limBtn.addEventListener("click", () => {
       const next = !(up.limiterOn && !up.limiterBypass);
-      this.host.onUpdateUserPrefs({ limiterOn: next, limiterBypass: !next });
+      this.host.onUpdateUserPrefs({ limiterOn: next, limiterBypass: false });
       this.renderBody();
     });
     const memBtn = document.createElement("button");

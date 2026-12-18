@@ -21,6 +21,7 @@ import {
   sceneTab,
   setSplitRatio,
   splitLeafWithTab,
+  VALID_PANELS,
 } from "./tree.ts";
 
 export const TAB_MIME = "application/x-rustel-tab";
@@ -76,15 +77,36 @@ export function readDraggedTab(e: DragEvent): LayoutTab | null {
   const raw = e.dataTransfer?.getData(TAB_MIME);
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<LayoutTab>;
-    if (parsed.kind === "scene" && typeof parsed.sceneId === "number") {
-      return sceneTab(parsed.sceneId);
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== "object") return null;
+    const obj = parsed as Partial<LayoutTab>;
+    if (
+      obj.kind === "scene" &&
+      typeof obj.sceneId === "number" &&
+      Number.isSafeInteger(obj.sceneId) &&
+      obj.sceneId >= 0
+    ) {
+      if (obj.id !== undefined && obj.id !== `scene:${obj.sceneId}`) return null;
+      return sceneTab(obj.sceneId);
     }
-    if (parsed.kind === "panel" && typeof parsed.panelId === "string") {
-      return panelTab(
-        parsed.panelId as PanelTabId,
-        typeof parsed.id === "string" ? parsed.id : undefined,
-      );
+    if (
+      obj.kind === "panel" &&
+      typeof obj.panelId === "string" &&
+      VALID_PANELS.has(obj.panelId as PanelTabId)
+    ) {
+      const pid = obj.panelId as PanelTabId;
+      if (pid === "visuals") {
+        if (
+          obj.id !== undefined &&
+          (typeof obj.id !== "string" || !/^panel:visuals(?::\d+)?$/.test(obj.id))
+        ) {
+          return null;
+        }
+        return panelTab(pid, obj.id);
+      }
+      const expectedId = `panel:${pid}`;
+      if (obj.id !== undefined && obj.id !== expectedId) return null;
+      return panelTab(pid, expectedId);
     }
   } catch {
     // Ignore invalid drag payload.
@@ -639,6 +661,7 @@ export class SplitDock {
       const dragged = readDraggedTab(e);
       activeDrag = null;
       if (!dragged) return;
+      if (dragged.kind === "scene" && findTab(this.tree, dragged.id) === null) return;
       const next = moveTab(this.tree, dragged, leaf.id, "center", tabInsertIndex);
       if (dragged.kind === "scene" && dragged.sceneId !== undefined) {
         this.host.onActivateScene(dragged.sceneId);
@@ -779,6 +802,7 @@ export class SplitDock {
       const dragged = readDraggedTab(e);
       activeDrag = null;
       if (!dragged) return;
+      if (dragged.kind === "scene" && findTab(this.tree, dragged.id) === null) return;
       const next = moveTab(this.tree, dragged, leaf.id, zone);
       const placed = findTab(next, dragged.id);
       if (dragged.kind === "scene" && dragged.sceneId !== undefined) {

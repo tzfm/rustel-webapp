@@ -44,6 +44,8 @@ const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REVERB_UNUSED_BYTES: usize = 5 * 1024 * 1024;
 const MAX_REVERB_TOTAL_BYTES: usize = 18 * 1024 * 1024;
 const MAX_REVERB_RESPONSES: usize = 4;
+const MAX_FX_REVERB_RESPONSES: usize = 16;
+const MAX_FX_REVERB_DECLINED: usize = 64;
 const PREWARM_VOICE_THRESHOLD: u32 = 64;
 const PREWARM_HEAP_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_REVERB_PARAMS: ReverbParams = ReverbParams {
@@ -373,6 +375,7 @@ struct Dsp {
     uncached_reverb_bytes: [usize; MAX_ORBITS],
     orbit_reverb_state_bytes: [usize; MAX_ORBITS],
     fx_reverb_installed: Vec<ReverbParams>,
+    fx_reverb_declined: Vec<ReverbParams>,
     fx_reverb_bytes: usize,
     layout: DspLayout,
     baseline: Violations,
@@ -432,7 +435,11 @@ fn reverb_params_of(event: &WireEvent) -> Option<(usize, ReverbParams)> {
     ))
 }
 
-fn fx_reverb_params_of(event: &WireEvent, installed: &[ReverbParams]) -> Option<ReverbParams> {
+fn fx_reverb_params_of(
+    event: &WireEvent,
+    installed: &[ReverbParams],
+    declined: &[ReverbParams],
+) -> Option<ReverbParams> {
     for stage in event.controls.fx_stages.iter().flatten() {
         let Some(rc) = stage.room else { continue };
         if !rc.wet.is_finite() || rc.wet <= 0.0 {
@@ -445,7 +452,7 @@ fn fx_reverb_params_of(event: &WireEvent, installed: &[ReverbParams]) -> Option<
             rc.lp_end_hz,
             None,
         );
-        if !installed.contains(&params) {
+        if !installed.contains(&params) && !declined.contains(&params) {
             return Some(params);
         }
     }
@@ -502,8 +509,9 @@ impl Dsp {
             self.write_reverb_need(orbit as u32, params);
         }
         if self.pending_fx_reverb.is_none()
-            && self.fx_reverb_installed.len() < MAX_REVERB_RESPONSES
-            && let Some(fx_params) = fx_reverb_params_of(event, &self.fx_reverb_installed)
+            && self.fx_reverb_installed.len() < MAX_FX_REVERB_RESPONSES
+            && let Some(fx_params) =
+                fx_reverb_params_of(event, &self.fx_reverb_installed, &self.fx_reverb_declined)
         {
             if self.reverb_need[0] == 0 {
                 self.write_reverb_need(FX_REVERB_ORBIT, fx_params);
@@ -514,6 +522,7 @@ impl Dsp {
     }
 
     fn evict_unused_reverbs(&mut self, current_gen: u64, reserve_bytes: usize) {
+        let before = self.reverb_cache.len();
         // Evict unused spectra from older score generations immediately so live edits
         // reuse freed wasm pages in place instead of growing linear memory.
         self.reverb_cache
@@ -546,6 +555,9 @@ impl Dsp {
             } else {
                 idx += 1;
             }
+        }
+        if self.reverb_cache.len() < before {
+            self.fx_reverb_declined.clear();
         }
     }
 
@@ -680,33 +692,51 @@ impl Dsp {
         true
     }
 
+    fn record_declined_fx_reverb(&mut self, params: ReverbParams) {
+        if self.fx_reverb_declined.contains(&params) {
+            return;
+        }
+        if self.fx_reverb_declined.len() >= MAX_FX_REVERB_DECLINED {
+            self.fx_reverb_declined.remove(0);
+        }
+        self.fx_reverb_declined.push(params);
+    }
+
     fn prepare_and_install_fx_reverb(&mut self, params: ReverbParams) -> bool {
         let params = ReverbParams { ir: None, ..params };
-        if self.fx_reverb_installed.contains(&params) {
+        if let Some(pos) = self.fx_reverb_installed.iter().position(|p| *p == params) {
+            let entry = self.fx_reverb_installed.remove(pos);
+            self.fx_reverb_installed.push(entry);
             return true;
         }
-        if self.fx_reverb_installed.len() >= MAX_REVERB_RESPONSES
-            || self.active_reverb_bytes(None) >= MAX_REVERB_TOTAL_BYTES
-        {
+        if self.fx_reverb_declined.contains(&params) {
             return false;
         }
         let cur_gen = self.generation.load(Ordering::Relaxed);
         let rate = self.live.sample_rate();
-        self.evict_unused_reverbs(
-            cur_gen,
-            estimate_reverb_response_bytes(rate, params.size_secs),
-        );
+        let est_bytes = estimate_reverb_response_bytes(rate, params.size_secs);
+        self.evict_unused_reverbs(cur_gen, est_bytes);
+        if self.fx_reverb_installed.len() >= MAX_FX_REVERB_RESPONSES
+            || self.active_reverb_bytes(None).saturating_add(est_bytes) > MAX_REVERB_TOTAL_BYTES
+        {
+            self.record_declined_fx_reverb(params);
+            return false;
+        }
         let dispatch = self.live.dispatch();
         let reverb = OrbitReverb::generate_streaming_with_dispatch(rate, params, dispatch);
         let approx_bytes = reverb.approx_bytes();
-        let installed = self.live.install_fx_reverb(Box::new(reverb)).is_none();
-        if installed {
-            self.fx_reverb_bytes = self.fx_reverb_bytes.saturating_add(approx_bytes);
+        if self.active_reverb_bytes(None).saturating_add(approx_bytes) > MAX_REVERB_TOTAL_BYTES {
+            self.record_declined_fx_reverb(params);
+            return false;
         }
-        // Record the fingerprint even if the pool byte cap declined it so later events do not
-        // repeatedly synthesize the same over-budget room on the audio thread.
-        self.fx_reverb_installed.push(params);
-        installed
+        if self.live.install_fx_reverb(Box::new(reverb)).is_none() {
+            self.fx_reverb_bytes = self.fx_reverb_bytes.saturating_add(approx_bytes);
+            self.fx_reverb_installed.push(params);
+            true
+        } else {
+            self.record_declined_fx_reverb(params);
+            false
+        }
     }
 }
 
@@ -990,6 +1020,7 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         uncached_reverb_bytes: [0; MAX_ORBITS],
         orbit_reverb_state_bytes: [0; MAX_ORBITS],
         fx_reverb_installed: Vec::new(),
+        fx_reverb_declined: Vec::new(),
         fx_reverb_bytes: 0,
         layout: DspLayout {
             record_bytes: size_of::<WireEvent>(),
@@ -1381,6 +1412,9 @@ pub extern "C" fn dsp_clear_reverbs() -> u32 {
     }
     dsp.reverb_cache.clear();
     dsp.pending_fx_reverb = None;
+    // LiveScalarBackend exposes no FX reverb clear API yet, so keep installed counts accurate
+    // and clear only declined fingerprints to allow retries once orbit memory drops.
+    dsp.fx_reverb_declined.clear();
     0
 }
 
@@ -1428,6 +1462,38 @@ pub extern "C" fn dsp_sample_begin(
     {
         return ptr::null_mut();
     }
+    let Some(pcm_bytes) = (total_samples as usize).checked_mul(size_of::<f32>()) else {
+        return ptr::null_mut();
+    };
+    let target_rate = dsp.live.sample_rate();
+    let committed_bytes = if sample_rate != target_rate {
+        let frames = u128::from(total_samples / channels);
+        let predicted = frames
+            .saturating_mul(u128::from(target_rate))
+            .div_ceil(u128::from(sample_rate))
+            .saturating_mul(u128::from(channels));
+        if predicted <= MAX_SAMPLE_FLOATS as u128 {
+            (predicted as usize).saturating_mul(size_of::<f32>())
+        } else {
+            pcm_bytes
+        }
+    } else {
+        pcm_bytes
+    };
+    let displaced_bytes = dsp
+        .live
+        .sample(SampleId(id))
+        .map_or(0, |old| old.pcm_bytes());
+    let Some(next_bytes) = dsp
+        .sample_bytes
+        .saturating_sub(displaced_bytes)
+        .checked_add(committed_bytes)
+    else {
+        return ptr::null_mut();
+    };
+    if next_bytes > MAX_TOTAL_SAMPLE_BYTES {
+        return ptr::null_mut();
+    }
     // Reclaim any prior unfinished staging buffer or displaced sample in slot `id`
     // before allocating the new staging PCM so wasm's allocator reuses freed pages in place.
     dsp.staging = None;
@@ -1438,7 +1504,6 @@ pub extern "C" fn dsp_sample_begin(
     // On `dsp_sample_commit`, `DecodedSample::from_parts` converts `Vec<f32>` -> `Arc<[f32]>`:
     // placing `Arc` into the lower hole and freeing `pcm` at the heap top prevents dlmalloc
     // from trapping uncoalescable staging holes between consecutively loaded samples.
-    let pcm_bytes = (total_samples as usize).saturating_mul(size_of::<f32>());
     let guard_bytes = pcm_bytes.saturating_add(size_of::<usize>() * 2 + 256);
     let mut guard = Vec::<u8>::with_capacity(guard_bytes);
     let _ = std::hint::black_box(guard.as_mut_ptr());
@@ -1514,6 +1579,9 @@ pub extern "C" fn dsp_sample_commit(id: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_sample_clear(id: u32) -> u32 {
     let Some(dsp) = dsp() else { return 0 };
+    if dsp.staging.as_ref().is_some_and(|staged| staged.id == id) {
+        dsp.staging = None;
+    }
     if let Some(old) = dsp.live.clear_sample(SampleId(id)) {
         dsp.sample_bytes = dsp.sample_bytes.saturating_sub(old.pcm_bytes());
     }
@@ -2119,5 +2187,64 @@ mod tests {
         assert_eq!(dsp_reverb_bytes(), 0);
         assert!(dsp.default_reverb.is_some());
         assert_eq!(dsp_allocations(), 0);
+    }
+
+    #[test]
+    fn sample_begin_budget_precheck_preserves_slot_and_clear_drops_staging() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let ptr = dsp_sample_begin(1, 48_000, 1, 1024);
+        assert!(!ptr.is_null());
+        assert_eq!(dsp_sample_commit(1), 4096);
+
+        // Simulate near-full bank where a 1 MiB upload overflows without evicting slot 1.
+        let d = dsp().expect("dsp live");
+        d.sample_bytes = MAX_TOTAL_SAMPLE_BYTES - 1024;
+        assert!(dsp_sample_begin(1, 48_000, 1, 262_144).is_null());
+        assert!(
+            d.live.sample(SampleId(1)).is_some(),
+            "rejected begin must keep existing slot"
+        );
+        // Replacing slot 1 with the same 4096 bytes stays within the budget and succeeds.
+        assert!(!dsp_sample_begin(1, 48_000, 1, 1024).is_null());
+        // Clearing a different slot keeps staging. Clearing the matching slot drops staging.
+        dsp_sample_clear(2);
+        assert!(d.staging.is_some());
+        dsp_sample_clear(1);
+        assert!(d.staging.is_none());
+    }
+
+    #[test]
+    fn fx_reverb_tracks_declined_separately_and_allows_retry_after_clear() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let d = dsp().expect("dsp live");
+        // Occupy active reverb budget with an uncached orbit estimate so FX reverb declines.
+        d.uncached_reverb_bytes[0] = MAX_REVERB_TOTAL_BYTES;
+        let room = ReverbParams {
+            size_secs: 0.4,
+            fade_secs: 0.05,
+            lp_start_hz: 15_000.0,
+            lp_end_hz: 1_000.0,
+            ir: None,
+        };
+        assert!(!d.prepare_and_install_fx_reverb(room));
+        assert!(d.fx_reverb_installed.is_empty());
+        assert_eq!(d.fx_reverb_declined.len(), 1);
+        // Repeat request stays declined without polluting installed slots.
+        assert!(!d.prepare_and_install_fx_reverb(room));
+        assert!(d.fx_reverb_installed.is_empty());
+
+        dsp_clear_reverbs();
+        assert!(d.fx_reverb_declined.is_empty());
+        // Five distinct small FX reverbs install once budget headroom returns.
+        for i in 0..5u32 {
+            let p = ReverbParams {
+                size_secs: 0.2 + (i as f32) * 0.05,
+                ..room
+            };
+            assert!(d.prepare_and_install_fx_reverb(p), "fx reverb {i} failed");
+        }
+        assert_eq!(d.fx_reverb_installed.len(), 5);
     }
 }

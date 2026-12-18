@@ -480,8 +480,12 @@ pub extern "C" fn bind_mondo_range(max_h: u32, min_h: u32) -> u32 {
     let (Some(max_pat), Some(min_pat)) = (pattern(max_h), pattern(min_h)) else {
         return fail("pattern handle is not live".into());
     };
-    let min_first = min_pat.query_arc(Fraction::ZERO, Fraction::ONE);
-    let max_first = max_pat.query_arc(Fraction::ZERO, Fraction::ONE);
+    let (min_first, max_first) = with_callback_host(&HOST, || {
+        (
+            min_pat.query_arc(Fraction::ZERO, Fraction::ONE),
+            max_pat.query_arc(Fraction::ZERO, Fraction::ONE),
+        )
+    });
     for (haps, label) in [(&min_first, "start"), (&max_first, "stop")] {
         for hap in haps {
             if !hap.value.as_f64().is_some_and(f64::is_finite) {
@@ -593,10 +597,14 @@ pub extern "C" fn bind_query_state(handle: u32, cells: u32) -> u32 {
                 .insert(key.clone(), crate::binding::reify::value_of(value));
         }
     }
-    let haps = with_callback_host(&HOST, || pattern.query(&engine_state));
-    if let Some(error) = rustel_core::take_query_error() {
-        return fail(error);
-    }
+    let outcome = with_callback_host(&HOST, || {
+        pattern.query_arc_outcome_with_budget(&engine_state, DEFAULT_HAP_BUDGET)
+    });
+    let haps = match outcome {
+        Ok(QueryArcOutcome::Haps(haps)) => haps,
+        Ok(QueryArcOutcome::Thrown(message)) => return fail(message),
+        Err(limit) => return fail(format!("{limit:?}")),
+    };
     TAPE.with_borrow_mut(|tape| {
         ATOMS.with_borrow_mut(|atoms| {
             TABLE.with_borrow_mut(|table| {
@@ -612,4 +620,33 @@ pub extern "C" fn bind_query_state(handle: u32, cells: u32) -> u32 {
         })
     })
     .unwrap_or_else(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::tape::StateArg;
+    use rustel_core::{Value, pure};
+
+    #[test]
+    fn bind_query_state_enforces_hap_budget() {
+        let huge = pure(Value::F64(60.0)).fast(Fraction::int(1_000_000_000));
+        let handle = keep(huge);
+        let state = Arg::List(vec![Arg::State(Box::new(StateArg {
+            span: TimeSpan::new(Fraction::ZERO, Fraction::ONE),
+            controls: Arg::Object(Vec::new()),
+        }))]);
+        let cells = TAPE.with_borrow_mut(|tape| {
+            ATOMS.with_borrow_mut(|atoms| {
+                TABLE.with_borrow_mut(|table| {
+                    let mut writer = Writer::new(tape, atoms);
+                    writer.arg(&state, table).expect("write state");
+                    writer.cells() as u32
+                })
+            })
+        });
+        assert_eq!(bind_query_state(handle, cells), u32::MAX);
+        assert!(bind_last_error() > 0);
+        bind_free(handle);
+    }
 }

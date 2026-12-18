@@ -69,11 +69,54 @@ export interface TraceEvent {
   m?: MidiTrace;
 }
 
+export type SampleCategory =
+  | "mine"
+  | "score"
+  | "synth"
+  | "drums"
+  | "percussion"
+  | "piano"
+  | "orchestra"
+  | "wavetable"
+  | "dirt"
+  | "gm"
+  | "other";
+
 export interface SampleCatalogEntry {
   name: string;
   count: number;
   kind: "local" | "sample" | "gm" | "synth";
-  category: string;
+  category: SampleCategory;
+  origin?: "local" | "score" | "global" | "gm" | "default";
+  import?: string;
+  pitched?: boolean;
+}
+
+export interface SampleSourceConfig {
+  spec: string;
+  enabled: boolean;
+}
+
+export interface SampleSourceReport {
+  spec: string;
+  label: string;
+  url?: string;
+  enabled: boolean;
+  shipped: boolean;
+  status: "ready" | "loading" | "failed" | "off" | "cached" | "duplicate";
+  count: number;
+  detail?: string;
+  owner?: string;
+  category?: SampleCategory;
+}
+
+export interface SampleCacheStats {
+  manifests: number;
+  manifestBytes: number;
+  audioFiles: number;
+  audioBytes: number;
+  residentBytes: number;
+  localBanks: { name: string; count: number }[];
 }
 
 export interface RawLintDiag {
@@ -120,6 +163,16 @@ export type ToFrame =
   | { type: "auditionStop"; id: number }
   | { type: "auditionGain"; id: number; gain: number }
   | { type: "getSampleCatalog"; id: number }
+  | { type: "setSampleSources"; id: number; sources: SampleSourceConfig[] }
+  | { type: "refreshSampleSources"; id: number; spec?: string }
+  | { type: "removeLocalSample"; id: number; sound: string; variant?: number }
+  | { type: "clearSampleCache"; id: number }
+  | { type: "getSampleSources"; id: number }
+  | {
+      type: "restoreLocalSamples";
+      id: number;
+      items: { sound: string; variant: number; bytes: ArrayBuffer }[];
+    }
   | {
       type: "uploadSample";
       id: number;
@@ -128,7 +181,6 @@ export type ToFrame =
       name: string;
       bytes: ArrayBuffer;
     }
-  | { type: "removeSample"; id: number; sound: string; variant: number }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
   | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
@@ -200,6 +252,7 @@ export interface SampleStatusEvent {
   variant: number;
   state: "loading" | "ready" | "failed" | "evicted";
   detail?: string;
+  stretch?: boolean;
 }
 
 /** Frame to app page. */
@@ -216,8 +269,9 @@ export type FromFrame =
   | { type: "allocations"; id: number; count: number }
   | { type: "traces"; events: TraceEvent[] }
   | SampleStatusEvent
-  | { type: "samplesChanged" }
   | { type: "sampleCatalog"; id: number; items: SampleCatalogEntry[] }
+  | { type: "sampleSources"; id: number; sources: SampleSourceReport[]; stats: SampleCacheStats }
+  | { type: "catalogChanged" }
   | {
       type: "sampleWaveform";
       sound: string;

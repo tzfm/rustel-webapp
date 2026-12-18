@@ -14,6 +14,26 @@ import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
 /** Total inline horizontal footprint of `.ed-inline-slot` (`88px` + `4px` margin). */
 export const INLINE_SLIDER_WIDTH = 92;
 
+const SLIDER_CSS =
+  ".ed-inline-slot{box-sizing:border-box;user-select:none;display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:0;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
+  ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
+  ".ed-slider-cv{pointer-events:none;display:block;width:100%;height:100%}" +
+  ".ed-touch .ed-inline-slot{position:relative;z-index:5;width:7ch;height:1.22em;margin:0}" +
+  '.ed-touch .ed-inline-slot::after{content:"";position:absolute;inset:-6px -4px}';
+let sliderSheet: CSSStyleSheet | undefined;
+const adoptedSliderRoots = new WeakSet<object>();
+function adoptSliderSheet(el: Element): void {
+  if (typeof CSSStyleSheet !== "function" || typeof el.getRootNode !== "function") return;
+  const root = el.getRootNode() as ShadowRoot | null;
+  if (!root || !("adoptedStyleSheets" in root) || adoptedSliderRoots.has(root)) return;
+  adoptedSliderRoots.add(root);
+  if (!sliderSheet) {
+    sliderSheet = new CSSStyleSheet();
+    sliderSheet.replaceSync(SLIDER_CSS);
+  }
+  root.adoptedStyleSheets = [...root.adoptedStyleSheets, sliderSheet];
+}
+
 const FREQ_CALLEES = new Set([
   "lpf",
   "hpf",
@@ -162,7 +182,7 @@ export function formatSliderValue(value: number, step: number): string {
     if (step >= 1 && Math.abs(step - Math.round(step)) < 1e-9) {
       decimals = 0;
     } else {
-      decimals = Math.min(4, decimalPlaces(step));
+      decimals = Math.min(6, decimalPlaces(step));
     }
   }
   const fixed = value.toFixed(decimals);
@@ -448,6 +468,7 @@ export class InlineSliderManager {
   private paintSlot(entry: InlineSliderEntry): void {
     const slot = this.domSlots.get(entry.id);
     if (slot === undefined) return;
+    adoptSliderSheet(slot.wrap);
     const isLog = isLogTravel(entry.frequency, entry.min, entry.max);
     if (slot.lastMin !== entry.min) {
       slot.lastMin = entry.min;
@@ -546,6 +567,7 @@ export class InlineSliderManager {
     const canvas = document.createElement("canvas");
     canvas.className = "ed-slider-cv";
     wrap.append(canvas);
+    queueMicrotask(() => adoptSliderSheet(wrap));
 
     const slot: DomSliderSlot = {
       wrap,
@@ -571,6 +593,7 @@ export class InlineSliderManager {
     let fineAnchorRatio = 0;
     let wasFine = false;
     let downX = 0;
+    let activePointerId: number | null = null;
     let touchMoved = false;
     let lastTouchTapMs = 0;
     let lastTouchTapX = 0;
@@ -613,7 +636,7 @@ export class InlineSliderManager {
     wrap.addEventListener("touchstart", (e) => e.stopPropagation(), { passive: true });
 
     wrap.addEventListener("pointerdown", (e) => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if ((e.button ?? 0) !== 0 || slot.dragging) return;
       e.preventDefault();
       e.stopPropagation();
       const idx = this.entryIndexById(slot.id);
@@ -637,6 +660,7 @@ export class InlineSliderManager {
       downX = e.clientX;
       touchMoved = false;
       slot.dragging = true;
+      activePointerId = e.pointerId;
       wasFine = e.shiftKey || e.altKey;
       fineAnchorX = e.clientX;
       fineAnchorRatio = this.ratioOf(cur);
@@ -654,7 +678,7 @@ export class InlineSliderManager {
     });
 
     wrap.addEventListener("pointermove", (e) => {
-      if (!slot.dragging) return;
+      if (!slot.dragging || e.pointerId !== activePointerId) return;
       e.preventDefault();
       e.stopPropagation();
       if (Math.abs(e.clientX - downX) > 6) touchMoved = true;
@@ -668,19 +692,25 @@ export class InlineSliderManager {
       this.applyValue(idx, target, fine, true);
     });
 
-    const endDrag = (e: PointerEvent) => {
-      if (!slot.dragging) return;
+    const endDrag = (e: PointerEvent, allowTap = false) => {
+      if (!slot.dragging || e.pointerId !== activePointerId) return;
       slot.dragging = false;
-      if (e.pointerType === "touch" && !touchMoved) {
+      activePointerId = null;
+      if (allowTap && e.pointerType === "touch" && !touchMoved) {
         lastTouchTapMs = performance.now();
         lastTouchTapX = downX;
       }
-      if (wrap.hasPointerCapture(e.pointerId)) wrap.releasePointerCapture(e.pointerId);
+      try {
+        if (wrap.hasPointerCapture?.(e.pointerId) !== false) {
+          wrap.releasePointerCapture?.(e.pointerId);
+        }
+      } catch {}
       const idx = this.entryIndexById(slot.id);
       if (idx >= 0) this.paintSlot(this.entries[idx]);
     };
-    wrap.addEventListener("pointerup", endDrag);
-    wrap.addEventListener("pointercancel", endDrag);
+    wrap.addEventListener("pointerup", (e) => endDrag(e, true));
+    wrap.addEventListener("pointercancel", (e) => endDrag(e));
+    wrap.addEventListener("lostpointercapture", (e) => endDrag(e));
 
     wrap.addEventListener("dblclick", (e) => {
       e.preventDefault();
@@ -929,8 +959,8 @@ export class InlineSliderManager {
       if (!isValidSliderParams(initial, min, max, step)) continue;
       const from = toUtf16(w.from);
       const to = toUtf16(w.to);
-      const callFrom = toUtf16(w.call_from || w.from);
-      const callTo = toUtf16(w.call_to || w.to);
+      const callFrom = toUtf16(w.call_from ?? w.from);
+      const callTo = toUtf16(w.call_to ?? w.to);
       const entry: InlineSliderEntry = {
         id: w.id,
         liveId: w.id,

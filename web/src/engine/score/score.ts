@@ -61,6 +61,7 @@ export async function openScoreHost(
 ): Promise<ScoreHost> {
   const binding = await openBinding(module);
   const surface = installSurface(binding);
+  const silence = surface.scope.silence as PatternObject;
   const names = installNames(surface, binding);
   installQuery(binding, surface);
   installLanguages(surface, binding, getParser);
@@ -108,8 +109,7 @@ export async function openScoreHost(
     // A score with nothing to play yet is silence: an empty score, and a score
     // which ends in a registration, as the engine session installs the score. Any
     // other value is a mistake of the score.
-    if (result === undefined || hints?.final_expression_is_registration)
-      return surface.scope.silence as PatternObject;
+    if (result === undefined || hints?.final_expression_is_registration) return silence;
     throw new TypeError("the score does not end in a pattern");
   }
 

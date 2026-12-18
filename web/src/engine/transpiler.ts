@@ -123,7 +123,7 @@ export function createTranspiler(
     // The memory grows during a call, so every view is made after the call.
     const scratch = wasm.tp_scratch(bytes.length);
     new Uint8Array(wasm.memory.buffer, scratch, bytes.length).set(bytes);
-    const length = invoke(bytes.length);
+    const length = invoke(bytes.length) >>> 0;
     if (length === FAILED) throw new Error("the transpiler refused the bytes");
     const json = decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.tp_result(), length));
     return JSON.parse(json) as T;

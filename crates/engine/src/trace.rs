@@ -156,7 +156,8 @@ pub fn encode_turn_traces(
     }
     let total = traces.len();
     let any_event_extra = events.iter().any(|e| {
-        e.log_line.is_some()
+        e.cps.is_some()
+            || e.log_line.is_some()
             || matches!(&e.value, Value::Object(map) if map.contains_key("midiport"))
     });
     let count = total.min(MAX_TRACE_PER_TURN);
@@ -217,7 +218,11 @@ pub fn encode_turn_traces(
         }
         written += 1;
         let frame = onset_frame_at(trace.target_time, sample_rate);
-        let dur_secs = (trace.duration.to_f64() * inv_cps).max(0.01);
+        let event_inv_cps = matched
+            .and_then(|ev| ev.cps)
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map_or(inv_cps, |c| 1.0 / c);
+        let dur_secs = (trace.duration.to_f64() * event_inv_cps).max(0.01);
         let dur_frames = (dur_secs * sr).round() as u64;
         let generation = trace.generation.wrapping_add(generation_base);
         out.push_str("{\"f\":");
@@ -329,7 +334,9 @@ pub(crate) fn append_log_trace(out: &mut String, frame: u64, generation: u64, me
         out.push('[');
     } else if out.ends_with(']') {
         out.pop();
-        out.push(',');
+        if out.len() > 1 {
+            out.push(',');
+        }
     } else {
         return;
     }
@@ -466,5 +473,68 @@ mod tests {
             (MAX_TRACE_PER_TURN..=MAX_TRACE_PER_TURN + 2).contains(&obj_count),
             "expected ~{MAX_TRACE_PER_TURN} sampled traces, got {obj_count}"
         );
+    }
+
+    #[test]
+    fn append_log_trace_omits_leading_comma_on_empty_array_and_uses_event_cps() {
+        use rustel_fraction::Fraction;
+        use std::sync::Arc;
+
+        let mut empty = String::from("[]");
+        append_log_trace(&mut empty, 12, 3, "boom");
+        assert_eq!(empty, "[{\"f\":12,\"d\":0,\"g\":3,\"log\":\"boom\"}]");
+        append_log_trace(&mut empty, 24, 3, "next");
+        assert_eq!(
+            empty,
+            "[{\"f\":12,\"d\":0,\"g\":3,\"log\":\"boom\"},{\"f\":24,\"d\":0,\"g\":3,\"log\":\"next\"}]"
+        );
+
+        let zero = Fraction::new(0, 1);
+        let one = Fraction::new(1, 1);
+        let traces = [ScheduleTraceEvent {
+            onset_id: 1,
+            generation: 1,
+            whole_begin: zero,
+            whole_end: one,
+            part_begin: zero,
+            part_end: one,
+            duration: one,
+            target_time: 0.0,
+            value_show: None,
+            color: None,
+            label: None,
+            active_label: None,
+            theme: None,
+            group_update: false,
+            scale: None,
+            frequency_hz: Some(440.0),
+            gain: None,
+            sample: None,
+            lane: None,
+            sound: None,
+            ui_visuals: 0,
+            context: Vec::new(),
+        }];
+        let events = [Event {
+            onset_id: 1,
+            generation: 1,
+            whole_begin: zero,
+            whole_end: one,
+            duration: one,
+            target_time: 0.0,
+            cps: Some(2.0),
+            value_show: Arc::<str>::from(""),
+            value: Value::Object(OrderedMap::new()),
+            live_controls: [0; 4],
+            ui_visuals: 0,
+            log_line: None,
+            schedule_hooks: None,
+            hook_hap: None,
+            is_part_update: false,
+        }];
+        let mut json = String::new();
+        encode_turn_traces(&traces, &events, 48_000, 0.5, 0, &mut json);
+        // One cycle at event cps 2.0 is 0.5 s = 24000 frames, not 96000 at session cps 0.5.
+        assert!(json.contains("\"d\":24000"), "got {json}");
     }
 }

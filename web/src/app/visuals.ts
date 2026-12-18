@@ -61,6 +61,7 @@ function parseRgbTuple(css: string): readonly [number, number, number] {
 
 function pushRectBucket(
   buckets: Map<string, number[]>,
+  fallback: number[],
   key: string,
   x: number,
   y: number,
@@ -68,7 +69,10 @@ function pushRectBucket(
 ): void {
   let buf = buckets.get(key);
   if (buf === undefined) {
-    if (buckets.size >= 32) buckets.clear();
+    if (buckets.size >= 32) {
+      fallback.push(x, y, w);
+      return;
+    }
     buf = [];
     buckets.set(key, buf);
   }
@@ -926,7 +930,10 @@ export class VisualEngine {
     if (extraBuckets.size === 0) return;
     for (const [col, buf] of extraBuckets) {
       const len = buf.length;
-      if (len === 0) continue;
+      if (len === 0) {
+        extraBuckets.delete(col);
+        continue;
+      }
       if (!styled) {
         ctx.globalAlpha = alpha;
         styled = true;
@@ -1020,7 +1027,14 @@ export class VisualEngine {
       if (ci >= 0) {
         (active ? activePal : idlePal)[ci].push(x, y, bw);
       } else {
-        pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+        pushRectBucket(
+          active ? this.rollActive : this.rollIdle,
+          (active ? activePal : idlePal)[0],
+          this.eventColors[i],
+          x,
+          y,
+          bw,
+        );
       }
       if (active) edges.push(x, y, bw < 3 ? bw : 3);
     }
@@ -1106,7 +1120,14 @@ export class VisualEngine {
       if (ci >= 0) {
         (active ? activePal : idlePal)[ci].push(x, y, bw);
       } else {
-        pushRectBucket(active ? this.rollActive : this.rollIdle, this.eventColors[i], x, y, bw);
+        pushRectBucket(
+          active ? this.rollActive : this.rollIdle,
+          (active ? activePal : idlePal)[0],
+          this.eventColors[i],
+          x,
+          y,
+          bw,
+        );
       }
     }
     this.flushRectBuckets(ctx, idlePal, this.rollIdle, 0.45, rectH);
@@ -1425,19 +1446,21 @@ export class VisualEngine {
       if (ci >= 0) {
         (active ? activePal : idlePal)[ci].push(r, a0, a1);
       } else {
-        const col = this.eventColors[i];
-        const map = active ? this.spiralActive : this.spiralInactive;
-        let buf = map.get(col);
-        if (buf === undefined) {
-          buf = [];
-          map.set(col, buf);
-        }
-        buf.push(r, a0, a1);
+        pushRectBucket(
+          active ? this.spiralActive : this.spiralInactive,
+          (active ? activePal : idlePal)[0],
+          this.eventColors[i],
+          r,
+          a0,
+          a1,
+        );
       }
     }
 
     if (hasInactive) this.flushSpiralBuckets(ctx, cx, cy, idlePal, this.spiralInactive, 2.5, 0.35);
+    else if (this.spiralInactive.size > 0) this.spiralInactive.clear();
     if (hasActive) this.flushSpiralBuckets(ctx, cx, cy, activePal, this.spiralActive, 5, 0.95);
+    else if (this.spiralActive.size > 0) this.spiralActive.clear();
     if (hasInactive || hasActive) ctx.globalAlpha = 1;
   }
 
@@ -1470,7 +1493,10 @@ export class VisualEngine {
     if (extraBuckets.size === 0) return;
     for (const [col, buf] of extraBuckets) {
       const len = buf.length;
-      if (len === 0) continue;
+      if (len === 0) {
+        extraBuckets.delete(col);
+        continue;
+      }
       ctx.strokeStyle = col;
       ctx.beginPath();
       for (let k = 0; k < len; k += 3) {
@@ -1611,17 +1637,21 @@ export class VisualEngine {
         palBuckets[ci].push(i);
       } else {
         const fill = this.eventColors[i];
-        let buf = buckets.get(fill);
-        if (buf === undefined) {
-          if (buckets.size >= 32) buckets.clear();
-          buf = [];
-          buckets.set(fill, buf);
+        const buf = buckets.get(fill);
+        if (buf !== undefined) {
+          buf.push(i);
+        } else if (buckets.size >= 32) {
+          palBuckets[0].push(i);
+        } else {
+          buckets.set(fill, [i]);
         }
-        buf.push(i);
       }
       any = true;
     }
-    if (!any) return;
+    if (!any) {
+      if (buckets.size > 0) buckets.clear();
+      return;
+    }
 
     ctx.font = "13px ui-monospace, monospace";
     ctx.textAlign = "center";
@@ -1642,6 +1672,10 @@ export class VisualEngine {
     }
     if (buckets.size > 0) {
       for (const [fill, idxs] of buckets) {
+        if (idxs.length === 0) {
+          buckets.delete(fill);
+          continue;
+        }
         lastAlpha = this.flushWordGroup(
           ctx,
           fill,

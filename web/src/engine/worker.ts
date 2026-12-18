@@ -148,13 +148,14 @@ export type FromWorker =
       miniLocations?: [number, number][];
       cps?: number;
       ss?: SampleSpec[];
+      ba?: unknown[];
       sb?: SliderBindings;
       tp?: Transpiled;
     }
   | { type: "traces"; events: TraceEvent[] }
   | { type: "generation"; generation: number; frame: number }
   | { type: "sq"; items: SampleRequest[] }
-  | { type: "on"; ss: SampleSpec[]; items: SampleRequest[] }
+  | { type: "on"; ss: SampleSpec[]; ba?: unknown[]; items: SampleRequest[] }
   | { type: "si"; count: number }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
@@ -294,6 +295,7 @@ let transpilerModule: WebAssembly.Module;
 let transpilerInstance: Transpiler | undefined;
 let evaluator: ReturnType<typeof createEvaluator> | undefined;
 let silence: PatternObject;
+let silenceHandle = 0;
 let turning: ReturnType<typeof every> | undefined;
 let policy = false;
 let stops = 0;
@@ -372,6 +374,7 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
   transpilerModule = message.t;
   scoreHost = await openScoreHost(message.e, ensureTranspiler);
   silence = scoreHost.surface.scope.silence as PatternObject;
+  silenceHandle = scoreHost.binding.handleOf(silence);
   engine = scoreHost.binding.exports as unknown as EngineExports;
   const address = engine.engine_init(message.sr);
   if (address === 0) {
@@ -501,13 +504,19 @@ function fail(id: number, error: string, position?: Position): void {
   send({ type: "failed", id, error, position });
 }
 
-async function evaluate(message: Extract<ToWorker, { type: "play" | "set" }>): Promise<void> {
+async function evaluate(
+  message: Extract<ToWorker, { type: "play" | "set" }>,
+  before: number,
+): Promise<void> {
   const reason = refusal();
   if (reason !== null || evaluator === undefined) {
     fail(message.id, reason ?? NO_POLICY);
     return;
   }
-  const before = stops;
+  if (message.type === "play" && stops !== before) {
+    fail(message.id, "The sound was stopped while the score ran.");
+    return;
+  }
   const outcome = await evaluator(message.text);
   if (!outcome.ok) {
     fail(message.id, outcome.error, outcome.position);
@@ -529,6 +538,7 @@ async function evaluate(message: Extract<ToWorker, { type: "play" | "set" }>): P
     miniLocations: outcome.miniLocations,
     cps: outcome.cps,
     ss: outcome.sampleSpecs,
+    ba: outcome.bankAliases,
     sb: readSliderBindings(),
     tp: outcome.transpiled,
   });
@@ -546,7 +556,9 @@ async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
 
 function promote(message: Extract<ToWorker, { type: "pr" }>): void {
   const frame = audioFrame(bridge);
-  if (message.s) engine.engine_set_score(silence.handle, frame);
+  if (message.s && engine.engine_set_score(silenceHandle, frame) < 0) {
+    throw new Error(engineError());
+  }
   const words = new Int32Array(POSITION_WORDS);
   let whole = false;
   for (let tries = 0; tries < READ_TRIES && !whole; tries += 1) {
@@ -626,10 +638,10 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   const stretchedBodies = new Set<string>();
   const fontsDone = new Set<string>();
   let renderStretch: ReturnType<typeof createStretchRenderer> | undefined;
-  const fetchAndApply = async (ss: SampleSpec[], items: SampleRequest[]) => {
+  const fetchAndApply = async (ss: SampleSpec[], items: SampleRequest[], ba?: unknown[]) => {
     const reply = await new Promise<Extract<ToWorker, { type: "or" }>>((resolve) => {
       offlineWaiter = resolve;
-      send({ type: "on", ss, items });
+      send({ type: "on", ss, ba, items });
     });
     if (reply.variants.length > 0) {
       await handle({ type: "vb", e: reply.variants });
@@ -685,7 +697,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     return installedNow;
   };
 
-  if (outcome.sampleSpecs.length > 0) await fetchAndApply(outcome.sampleSpecs, []);
+  if (outcome.sampleSpecs.length > 0 || outcome.bankAliases?.length) {
+    await fetchAndApply(outcome.sampleSpecs, [], outcome.bankAliases);
+  }
   for (let pass = 0; pass < 8; pass += 1) {
     const needed: SampleRequest[] = [];
     engine.engine_play(0);
@@ -812,7 +826,7 @@ function runFast(message: ToWorker): boolean {
   return true;
 }
 
-async function handle(message: ToWorker): Promise<void> {
+async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
   if (runFast(message)) return;
   switch (message.type) {
     case "init":
@@ -836,7 +850,7 @@ async function handle(message: ToWorker): Promise<void> {
       break;
     case "set":
     case "play":
-      await evaluate(message);
+      await evaluate(message, queuedStops);
       break;
     case "is": {
       if (engine.engine_scales_loaded() === 0) {
@@ -928,7 +942,7 @@ async function handle(message: ToWorker): Promise<void> {
       break;
     case "cps":
       if (message.cps > 0) {
-        engine.engine_set_cps(message.cps, audioFrame(bridge));
+        engine.engine_set_cps(message.cps, phase === "active" ? audioFrame(bridge) : 0);
         if (phase === "active") turn();
       }
       break;
@@ -962,5 +976,6 @@ addEventListener("message", (event: MessageEvent<ToWorker>) => {
       return;
     }
   }
-  line = line.then(() => handle(message)).catch(crash);
+  const queuedStops = stops;
+  line = line.then(() => handle(message, queuedStops)).catch(crash);
 });
