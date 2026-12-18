@@ -954,7 +954,7 @@ input:focus-visible {
   html.is-kbd .activity-rail,
   html.is-kbd .sliders-bar,
   html.is-kbd .stage-wrap:not(.viz-backdrop) > .viz-canvas,
-  html.is-kbd .side-dock:not(:has(.doc-detail, .doc-card)),
+  html.is-kbd .side-dock:not(:has(.doc-detail, .doc-card, .wave-canvas)),
   html.is-kbd .bottom-dock,
   html.is-kbd .splitter,
   html.is-kbd .studio-footer {

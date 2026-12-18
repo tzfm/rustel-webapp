@@ -374,7 +374,7 @@ export class SampleManager {
   getCatalog: () => Promise<SampleCatalogEntry[]>;
   emitCachedWaveform: (sound: string, variant: number) => void;
   installLocalFile: (sound: string, variant: number, bytes: ArrayBuffer) => Promise<void>;
-  removeLocal: (sound: string) => boolean;
+  removeLocal: (sound: string, variant?: number) => void;
   exportLocalRaw: () => LocalSampleRaw[];
   restoreLocalRaw: (items: readonly LocalSampleRaw[]) => void;
   clearCache: () => Promise<void>;
@@ -1055,27 +1055,26 @@ export class SampleManager {
       }
     };
 
-    this.removeLocal = (sound: string): boolean => {
+    this.removeLocal = (sound, variant) => {
       const clean = cleanSoundName(sound);
-      const prefix = `${clean}:`;
-      let removed = false;
-      for (const [key, buf] of [...localRaw.entries()]) {
-        if (!key.startsWith(prefix)) continue;
-        removed = true;
-        if (buf) localRawBytes = Math.max(0, localRawBytes - buf.byteLength);
-        localRaw.delete(key);
-        const variant = Number(key.slice(prefix.length)) | 0;
+      const count = catalog.removeLocal(clean, variant);
+      // Close the gap in the bank and reload shifted takes on demand.
+      for (let i = variant ?? 0; i < count; i++) {
+        const key = `${clean}:${i}`;
+        if (variant === undefined || i === variant)
+          localRawBytes -= localRaw.get(key)?.byteLength ?? 0;
+        if (variant !== undefined && i + 1 < count)
+          localRaw.set(key, localRaw.get(`${clean}:${i + 1}`) ?? null);
+        else localRaw.delete(key);
         uploads.delete(key);
         loads.delete(key);
         waveforms.delete(key);
-        discardStretches(clean, variant);
+        discardStretches(clean, i);
         const res = resident.get(key);
         if (res) dropResident(key, res);
         states.delete(key);
-        cb.notifyWorkersState(clean, variant, "absent");
+        cb.notifyWorkersState(clean, i, "absent");
       }
-      if (catalog.removeLocal(clean)) removed = true;
-      return removed;
     };
 
     this.exportLocalRaw = (): LocalSampleRaw[] => {

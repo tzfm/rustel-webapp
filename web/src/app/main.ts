@@ -160,7 +160,6 @@ const zenMode = signal(false);
 const audioState = signal<string>("idle");
 
 const logs: string[] = [];
-const localSounds: string[] = [];
 const orbitGains = new Array<number>(16).fill(1.0);
 const orbitMuted = new Array<boolean>(16).fill(false);
 let orbitSolo = -1;
@@ -543,6 +542,7 @@ let workstationInstance: Workstation | null = null;
 let createEditorFactory: typeof CreateEditorFn | null = null;
 
 function runLintNow(): void {
+  lintTimer = undefined;
   if (editor === undefined || toolsMod === null) return;
   toolsMod.runLintForEditor(
     () => editor?.text(),
@@ -561,7 +561,10 @@ function runLintNow(): void {
   );
 }
 
-function scheduleLint(delayMs = 260): void {
+const MOBILE_LINT_MS = 1000;
+function scheduleLint(delayMs?: number): void {
+  // Background updates must not shorten a pending typing pause.
+  if (delayMs === undefined && lintTimer) return;
   if (toolsMod === null) void ensureTools();
   clearTimeout(lintTimer);
   lintTimer = setTimeout(runLintNow, delayMs);
@@ -600,14 +603,9 @@ function buildMenuState(): MenuState {
   };
 }
 
-let pendingManualAc = false;
 const provideCompletions: CompletionProvider = (text, caret, auto) => {
-  if (intelCatalog && toolsInstance) return toolsInstance.completions(text, caret, auto);
-  if (!auto) {
-    pendingManualAc = true;
-    void ensureTools();
-  }
-  return null;
+  if (!toolsInstance) void ensureTools();
+  return toolsInstance?.completions(text, caret, auto);
 };
 
 function applyMiniLocations(
@@ -702,7 +700,6 @@ function ensureTools(): Promise<StudioTools> {
           getActiveSceneName: () => activeScene().name,
           getTelemetry: () => latest.get(),
           getLogs: () => logs,
-          getLocalSounds: () => localSounds,
           getMixerState: () => ({
             master: masterDock.getGain(),
             savedMaster: masterDock.getSavedGain(),
@@ -862,14 +859,11 @@ function ensureTools(): Promise<StudioTools> {
       toolsInstance.setMetricsEnabled(prefs.showMetrics, latest.get(), phase.get() === "playing");
       toolsInstance.ensureIntelligenceCatalog((cat) => {
         intelCatalog = cat;
-        scheduleLint(0);
+        scheduleLint();
         syncHoverAndDoc(null);
-        if (pendingManualAc) {
-          pendingManualAc = false;
-          activeEditor()?.openAutocomplete();
-        }
+        activeEditor()?.retryAutocomplete();
       });
-      scheduleLint(0);
+      scheduleLint();
       syncVisualConfig();
       return toolsInstance;
     })
@@ -915,7 +909,7 @@ async function toggleDock(
     const t = await ensureTools();
     if (seq !== (side ? sideDockSeq : bottomDockSeq)) return;
     const cur = side ? t.getSidePanel() : t.getBottomPanel();
-    const next = cur === panel && subTab === undefined ? "closed" : panel;
+    const next = cur === panel && (!subTab || subTab === t.getBrowserTab()) ? "closed" : panel;
     if (next !== "closed") workstationInstance?.ensurePanelNotInTree(next);
     if (side) t.setSidePanel(next as SidePanelId, subTab);
     else t.setBottomPanel(next as BottomPanelId);
@@ -1284,9 +1278,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       markFrameLoaded();
       if (lsGet("rustel.sampleSources.v1") || lsGet("rustel.hasLocalSamples")) {
         void loadToolsMod().then((m) =>
-          m.hydrateSamples(ask, sendFireAndForget, localSounds, () =>
-            toolsInstance?.onSoundsUpdated(),
-          ),
+          m.hydrateSamples(ask, sendFireAndForget, () => toolsInstance?.onSoundsUpdated()),
         );
       }
       break;
@@ -1373,7 +1365,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       break;
     }
     case "catalogChanged":
-      toolsInstance?.onCatalogChanged();
+      toolsInstance?.onSoundsUpdated();
       break;
     case "sampleStatus": {
       if (data.stretch) break;
@@ -1516,7 +1508,7 @@ function scheduleAutoEval(ownerId: number): void {
     autoEvalTimer = undefined;
     if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
     const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
-    if (text !== undefined) show(evaluate(text, ownerId, false), text, ownerId);
+    if (text !== undefined) show(evaluate(text, ownerId, false), text, ownerId, true);
   }, prefs.typingPauseMs);
 }
 
@@ -1586,7 +1578,7 @@ async function runScore(
   renderSceneTabs();
   if (flash && prefs.evalAnim !== "off") ed?.flashEval(prefs.evalAnim);
   syncShareHash(cur.text);
-  scheduleLint(0);
+  scheduleLint();
   syncVisualConfig();
   if (editedDuringEval && prefs.autoEvaluate && phase.get() === "playing") {
     scheduleAutoEval(cur.id);
@@ -1650,7 +1642,14 @@ function mustEditor(): Editor {
   return ed;
 }
 
-function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Promise<T> {
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function show<T>(
+  task: Promise<T>,
+  sent?: string,
+  targetId = set.activeId,
+  auto = false,
+): Promise<T> {
   const seq = ++statusSeq;
   task.then(
     () => {
@@ -1659,7 +1658,12 @@ function show<T>(task: Promise<T>, sent?: string, targetId = set.activeId): Prom
       errorPos.set(null);
       editorForScene(targetId)?.clearMark();
     },
-    (error: Refusal) => {
+    async (error: Refusal) => {
+      // Give incomplete edits the same grace period as lint without delaying playback.
+      if (auto && isMobileViewport()) {
+        await wait(MOBILE_LINT_MS - prefs.typingPauseMs);
+        if (editorForScene(targetId)?.text() !== sent) return;
+      }
       if (seq !== statusSeq || error.message === "superseded") return;
       errorText.set(describe(error));
       const { position } = error;
@@ -1741,10 +1745,11 @@ async function copyShareLink(asMarkdown = false): Promise<void> {
 }
 
 async function ingestFiles(files: FileList): Promise<void> {
+  // The picker clears its live list as soon as the change handler returns.
+  const picked = [...files];
   const { ingestFilesIntoStudio } = await loadToolsMod();
-  await ingestFilesIntoStudio(files, {
+  await ingestFilesIntoStudio(picked, {
     askFrame: ask,
-    localSounds,
     sanitizeSet: sanitizeStoredSet,
     onCreateScene: createScene,
     onLoadSet(clean) {
@@ -1997,6 +2002,8 @@ menuBarEl.addEventListener("click", (e) => {
 
 // ── UI Wire-Up & Global Shortcuts ────────────────────────────────────────────
 
+// Keep the keyboard open so the error stays under the tap until click.
+errorBtn.addEventListener("mousedown", (event) => event.preventDefault());
 for (const [node, fn] of [
   [playBtn, () => sendScore(false)],
   [rewindBtn, () => sendScore(true)],
@@ -2080,7 +2087,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       if (setSceneText(owner, text)) renderSceneTabs();
       workstationInstance?.syncLanes(text);
       toolsInstance?.onEditorChanged();
-      scheduleLint();
+      scheduleLint(isMobileViewport() ? MOBILE_LINT_MS : 260);
       scheduleAutoSave();
       scheduleAutoEval(owner.id);
     },
@@ -2169,7 +2176,6 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   syncVimBtn(vimOn);
   if (vimOn) created.setVimEnabled(true);
   await initWorkstation().catch(() => {});
-  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   if (toolsPromise !== null) {
     await toolsPromise.catch(() => {});
     await Promise.resolve();

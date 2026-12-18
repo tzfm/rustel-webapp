@@ -92,7 +92,7 @@ export async function saveLocalSample(
     sound: clean,
     variant,
     name,
-    bytes: bytes.slice(0),
+    bytes,
   };
   await new Promise<void>((resolve) => {
     try {
@@ -137,7 +137,7 @@ export async function loadAllLocalSamples(): Promise<StoredLocalSample[]> {
   return rows;
 }
 
-export async function deleteLocalSampleBank(sound: string): Promise<void> {
+export async function deleteLocalSampleBank(sound: string, variant?: number): Promise<void> {
   const db = await openDb();
   if (!db) return;
   const clean = cleanBankName(sound);
@@ -146,16 +146,38 @@ export async function deleteLocalSampleBank(sound: string): Promise<void> {
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
       const store = tx.objectStore(IDB_STORE);
-      const req = store.openCursor();
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return;
-        if (typeof cursor.key === "string" && cursor.key.startsWith(prefix)) {
-          cursor.delete();
+      // Read in numeric order. IndexedDB sorts "10" before "2".
+      const keys = store.getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+      keys.onsuccess = () => {
+        if (variant === undefined) {
+          for (const key of keys.result) store.delete(key);
+          return;
         }
-        cursor.continue();
+        const later = keys.result
+          .map((key) => Number(String(key).slice(prefix.length)))
+          .filter((i) => i > variant)
+          .sort((a, b) => a - b);
+        store.delete(prefix + variant);
+        for (const i of later) {
+          const read = store.get(prefix + i);
+          store.delete(prefix + i);
+          read.onsuccess = () => {
+            if (read.result) store.put({ ...read.result, key: prefix + (i - 1), variant: i - 1 });
+          };
+        }
       };
-      tx.oncomplete = () => resolve();
+      tx.oncomplete = () => {
+        const count = db.transaction(IDB_STORE).objectStore(IDB_STORE).count();
+        count.onsuccess = () => {
+          if (!count.result) {
+            try {
+              localStorage.removeItem("rustel.hasLocalSamples");
+            } catch {}
+          }
+          resolve();
+        };
+        count.onerror = () => resolve();
+      };
       tx.onerror = () => resolve();
       tx.onabort = () => resolve();
     } catch {

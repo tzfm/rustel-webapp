@@ -12,6 +12,8 @@ import type { RawLintDiag } from "../protocol.ts";
 import { editDistance } from "./edit-distance.ts";
 import type { OverlayMetrics } from "./editor.ts";
 
+import { appliedBanks, type SoundLibrary } from "./sound-library.ts";
+
 export type DiagnosticSeverity = "error" | "warning";
 
 export interface LintDiagnostic {
@@ -25,6 +27,7 @@ export interface LintDiagnostic {
 }
 
 export interface LintCatalog {
+  library?: SoundLibrary;
   sounds: ReadonlySet<string>;
   soundList: readonly string[];
   banks: ReadonlySet<string>;
@@ -649,7 +652,35 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
     if (!sc.isSoleArg) continue;
     const { callee, isMethod, stmtId, contentStart, contentEnd } = sc;
 
-    if (checkSoundsBase && !bankStmts.has(stmtId) && (callee === "s" || callee === "sound")) {
+    if (checkSoundsBase && (callee === "s" || callee === "sound")) {
+      const banks = appliedBanks(text, contentEnd + 1);
+      const library = catalog.library;
+      if (banks.length && library) {
+        if (text.slice(contentStart, contentEnd).includes("..")) continue;
+        forEachMiniWord(text, contentStart, contentEnd, (word, from, to) => {
+          if (library.synths.has(word.toLowerCase())) return;
+          for (const bank of banks) {
+            if (!catalog.banks.has(bank.toLowerCase())) continue;
+            const entry = library.sound(bank, word);
+            const index = /^:(\d+)/.exec(text.slice(to, contentEnd))?.[1];
+            if (entry && (index === undefined || Number(index) < entry.count)) continue;
+            const { line, col } = offsetToLineCol(starts, from);
+            diags.push({
+              severity: entry ? "warning" : "error",
+              message: entry
+                ? `${bank} plays ${word}:${Number(index) % entry.count} for ${word}:${index}`
+                : `bank "${bank}" has no sample "${word}"`,
+              line,
+              column: col,
+              from,
+              to,
+              source: "lint",
+            });
+          }
+        });
+        continue;
+      }
+      if (bankStmts.has(stmtId)) continue;
       forEachMiniWord(text, contentStart, contentEnd, (word, from, to) => {
         const low = word.toLowerCase();
         if (catalog.sounds.has(low)) return;

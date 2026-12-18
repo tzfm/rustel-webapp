@@ -18,6 +18,8 @@ import {
 import { dirname, join, relative, sep } from "node:path";
 import { build, transform } from "esbuild";
 
+import { sampleBanks } from "./sample-banks.ts";
+
 export const root = join(import.meta.dirname, "..");
 export const DEFAULT_APP_ORIGIN = "http://127.0.0.1:8080";
 export const DEFAULT_ENGINE_ORIGIN = "http://localhost:8081";
@@ -654,20 +656,13 @@ export async function bundle(options: Options): Promise<void> {
     if (existsSync(scalesPath)) {
       copyFileSync(scalesPath, join(engine, "scales.json.gz"));
     }
+    writeFileSync(
+      join(engine, "sample-banks.json"),
+      JSON.stringify(await sampleBanks(coreDir, join(root, "target", "sample-manifests"))),
+    );
     const gmFontsPath = join(coreDir, "../runtime/assets/gm-fonts.json");
     if (existsSync(gmFontsPath)) {
       copyFileSync(gmFontsPath, join(engine, "gm-fonts.json"));
-    }
-    const sampleBanksPath = join(coreDir, "../runtime/assets/sample-banks.json");
-    if (existsSync(sampleBanksPath)) {
-      const parsed = JSON.parse(readFileSync(sampleBanksPath, "utf8")) as {
-        sources: unknown;
-        inline: unknown;
-      };
-      writeFileSync(
-        join(engine, "sample-banks.json"),
-        JSON.stringify({ sources: parsed.sources, inline: parsed.inline }),
-      );
     }
     const refItems = buildReferenceJson(coreDir);
     writeFileSync(join(app, "reference.json"), JSON.stringify(refItems));

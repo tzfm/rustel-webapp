@@ -2608,7 +2608,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         exLoaded.fnTokens > 5 &&
         exLoaded.inlineStyles === 0 &&
         exPreviewing.barVisible &&
-        /(queuing over score|loading |joining in |playing over score)/.test(exPreviewing.barText) &&
+        /(queuing over score|loading |playing over score)/.test(exPreviewing.barText) &&
         exPreviewing.barProgW > 0 &&
         exPreviewing.cardProgW > 0 &&
         exPreviewing.edVal === scoreBeforeEx &&
@@ -2640,10 +2640,10 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       }),
     );
 
-    // Whole-score language switching + Rustel Studio-parity pre-eval live linting:
-    // Stop first so ZERO evaluation occurs, switch Strudel score -> Tidal, and verify live error squiggles + header/footer/problems badge light up BEFORE evaluate!
+    // The arrow function is valid in the editor's default language and invalid in Tidal.
     await clickCenter(page, page.locator("#stop"));
     await page.waitForTimeout(200);
+    await setEditorText(page, 's("bd").every(2, x => x.fast(2))');
     await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
     await page.waitForTimeout(120);
     await page.locator('.menu-item[data-action="lang:tidal"]').click();

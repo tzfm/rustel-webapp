@@ -31,6 +31,7 @@ export interface Bank {
 }
 
 interface PinnedSource {
+  manifest?: Record<string, unknown>;
   name: string;
   url: string;
   base: string | null;
@@ -40,6 +41,7 @@ interface PinnedSource {
 }
 
 interface SampleBanksPin {
+  synths?: string[];
   sources: PinnedSource[];
   inline?: {
     base: string;
@@ -788,11 +790,14 @@ export function createSampleCatalog(
     if (!force && prev && (prev.status === "ready" || prev.status === "cached")) return;
     loadedDefaults.set(src.url, { status: "loading", count: prev?.count ?? 0 });
     try {
-      const { json, cached } = await fetchJsonManifest(src.url, {
-        expectedSha: src.sha256,
-        force,
-        cache: true,
-      });
+      const { json, cached } =
+        src.manifest && !force
+          ? { json: src.manifest, cached: false }
+          : await fetchJsonManifest(src.url, {
+              expectedSha: src.sha256,
+              force,
+              cache: true,
+            });
       if (src.base === null) {
         const pairs: [string, string][] = [];
         collectBankAliasPairs(json, pairs);
@@ -1135,32 +1140,32 @@ export function createSampleCatalog(
       out.push(entry);
     };
     for (const [name, count] of localNames) {
-      push({ name, count, kind: "local", category: "mine", origin: "local", shownCount: count });
+      push({ name, count, kind: "local", category: "mine", origin: "local" });
     }
     for (const [name, bank] of scoreLayer.banks) {
       push({
         name,
-        count: bank.urls.length,
+        count: bank.shownCount,
         kind: "sample",
         category: "score",
         origin: "score",
         import: bank.import,
-        shownCount: bank.shownCount,
         pitched: bank.pitched,
       });
     }
     for (const [name, bank] of globalLayer.banks) {
       push({
         name,
-        count: bank.urls.length,
+        count: bank.shownCount,
         kind: "sample",
         category: "mine",
         origin: "global",
         import: bank.import,
-        shownCount: bank.shownCount,
         pitched: bank.pitched,
       });
     }
+    for (const name of pin?.synths ?? [])
+      push({ name, count: 1, kind: "synth", category: "synth" });
     for (const [name, files] of gmFonts) {
       push({
         name,
@@ -1168,18 +1173,16 @@ export function createSampleCatalog(
         kind: "gm",
         category: "gm",
         origin: "gm",
-        shownCount: files.length,
         pitched: true,
       });
     }
     for (const [name, bank] of defaultLayer.banks) {
       push({
         name,
-        count: bank.urls.length,
+        count: bank.shownCount,
         kind: "sample",
         category: bank.category ?? "other",
         origin: "default",
-        shownCount: bank.shownCount,
         pitched: bank.pitched,
       });
     }
@@ -1266,10 +1269,13 @@ export function createSampleCatalog(
       localNames.set(sound, Math.max(localNames.get(sound) ?? 0, variant + 1));
       emitDiff(true);
     },
-    removeLocal(sound: string): boolean {
-      const removed = localNames.delete(sound);
-      if (removed) emitDiff(true);
-      return removed;
+    removeLocal(sound: string, variant?: number): number {
+      const count = localNames.get(sound) ?? 0;
+      if (!count || (variant !== undefined && (variant < 0 || variant >= count))) return 0;
+      if (variant === undefined || count === 1) localNames.delete(sound);
+      else localNames.set(sound, count - 1);
+      emitDiff(true);
+      return count;
     },
     clearLocal() {
       if (localNames.size === 0) return;

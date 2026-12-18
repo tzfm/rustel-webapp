@@ -20,7 +20,6 @@ import type {
 import {
   type AuditionReq,
   type BrowserTab,
-  BUILTIN_SYNTHS,
   type RefItem,
   StudioBrowser,
   type TheoryChord,
@@ -101,6 +100,7 @@ import type {
   UserPrefs,
 } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
+import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
 export type {
@@ -375,7 +375,6 @@ export interface ToolsHost {
   getActiveSceneName(): string;
   getTelemetry(): Telemetry | null;
   getLogs(): readonly string[];
-  getLocalSounds(): string[];
   getMixerState(): {
     master: number;
     savedMaster?: number;
@@ -2038,10 +2037,6 @@ export class StudioTools {
   private exPreviewTitle = "";
   private exPreviewKind: "music" | "hydra" = "music";
   private exPreviewStartGen = 0;
-  private exPreviewStartFrame = 0;
-  private exPreviewStartedAt = 0;
-  private exPreviewLanded = false;
-  private exCountInTarget: number | null = null;
   private readonly exLoadingSamples = new Set<string>();
   private readonly exLoadedSamples = new Set<string>();
   private readonly exFailedSamples = new Set<string>();
@@ -2141,9 +2136,6 @@ export class StudioTools {
   private knobsEvalTimer: ReturnType<typeof setTimeout> | undefined;
   private finishingPerf = false;
   private examplesPromise: Promise<ExampleEntry[]> | null = null;
-  private lastSampleCatalog: SampleCatalogEntry[] = [];
-  private intelOnReady: ((cat: { lint: LintCatalog; complete: CompletionCatalog }) => void) | null =
-    null;
   private samplesTabRefresh: (() => void) | null = null;
   private editorChangeTimer: ReturnType<typeof setTimeout> | undefined;
   private lastEditorChangeMs = 0;
@@ -2170,13 +2162,7 @@ export class StudioTools {
   private knobEditing = false;
   private knobSelfMutating = false;
   private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
-  private intelSounds: {
-    soundSet: Set<string>;
-    soundList: string[];
-    soundEntries: { name: string; kind: string }[];
-    bankSet: Set<string>;
-    bankList: string[];
-  } | null = null;
+  private onCatalogReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void;
   private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
   private sinkSeq = 0;
   private previousSheetFocus: HTMLElement | null = null;
@@ -2246,11 +2232,10 @@ export class StudioTools {
     const stopAud = () => host.sendFrame((id) => ({ type: "auditionStop", id }));
     this.piano = new PianoSynth((text, chord) => host.onPianoStatus(text, chord), sendAud, stopAud);
     this.browser = new StudioBrowser({
-      getLocalSounds: () => host.getLocalSounds(),
       onAudition: sendAud,
       onAuditionStop: stopAud,
       onAuditionGain: (gain) => host.sendFrame((id) => ({ type: "auditionGain", id, gain })),
-      onFetchSampleCatalog: () => host.onFetchSampleCatalog(),
+      onRemoveSample: (sound, variant) => void this.removeLocalSample(sound, variant),
       onLoadCatalog: () =>
         this.ensureIntelligenceCatalogAsync().then((cat) => ({
           refs: cat.complete.refs,
@@ -2259,8 +2244,6 @@ export class StudioTools {
         })),
       onInsertItem: (item, keep) => host.onInsertItem(item, keep),
       onUploadFiles: (files) => host.onUploadFiles(files),
-      onClearSamples: () => host.onClearSamples(),
-      onRemoveLocalSample: (sound) => void this.removeLocalSample(sound),
       onOpenSampleSources: () => {
         this.settingsTab = "samples";
         this.openSheet("settings");
@@ -2981,9 +2964,9 @@ export class StudioTools {
   }
 
   completions(text: string, caret: number, auto = false) {
-    if (!this.intelCatalog) return null;
+    if (!this.intelCatalog) return;
     const result = computeCompletions(text, caret, this.intelCatalog.complete, 14, auto);
-    if (!result) return null;
+    if (!result) return this.library.entries.length ? null : undefined;
     return {
       ...result,
       render: (menu: HTMLElement) => this.completionMenu.render(menu, result.items, this.browser),
@@ -2998,6 +2981,7 @@ export class StudioTools {
   ensureIntelligenceCatalog(
     onReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void,
   ): { lint: LintCatalog; complete: CompletionCatalog } | null {
+    this.onCatalogReady = onReady;
     if (this.intelCatalog !== null) return this.intelCatalog;
     void this.ensureIntelligenceCatalogAsync(onReady);
     return null;
@@ -3014,7 +2998,7 @@ export class StudioTools {
       if (onReady) void this.intelPromise.then(onReady);
       return this.intelPromise;
     }
-    const samplePromise = this.host.onFetchSampleCatalog().catch(() => [] as SampleCatalogEntry[]);
+    this.onSoundsUpdated();
     this.intelPromise = Promise.all([
       fetch("reference.json")
         .then((r) => (r.ok ? (r.json() as Promise<RefItem[]>) : []))
@@ -3080,11 +3064,6 @@ export class StudioTools {
           for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
-      const soundSet = new Set<string>();
-      const soundList: string[] = [];
-      const soundEntries: { name: string; kind: string }[] = [];
-      const bankList: string[] = [];
-      const bankSet = new Set<string>();
       const scales = theory.scales ?? [];
       const chords = theory.chords ?? [];
       const scaleSet = new Set<string>();
@@ -3108,10 +3087,7 @@ export class StudioTools {
 
       const catalog = {
         lint: {
-          sounds: soundSet,
-          soundList,
-          banks: bankSet,
-          bankList,
+          ...this.soundLint(),
           scales: scaleSet,
           scaleList,
           chords: chordSet,
@@ -3120,25 +3096,17 @@ export class StudioTools {
         complete: {
           refs,
           refByName,
-          sounds: soundEntries,
-          banks: bankList,
+          library: this.library,
+          sounds: this.library.entries,
+          banks: [...this.library.banks.values()],
           scales,
           chords,
         },
       };
       this.intelCatalog = catalog;
-      this.intelSounds = { soundSet, soundList, soundEntries, bankSet, bankList };
-      if (onReady) this.intelOnReady = onReady;
-      this.rebuildIntelSounds();
       this.browser.setCatalogData(refs, scales, chords);
       onReady?.(catalog);
 
-      void samplePromise.then((samples) => {
-        if (samples.length === 0) return;
-        this.lastSampleCatalog = samples;
-        this.rebuildIntelSounds();
-        this.intelOnReady?.(catalog);
-      });
       return catalog;
     });
     return this.intelPromise;
@@ -3150,108 +3118,23 @@ export class StudioTools {
     name: string,
     bytes: ArrayBuffer,
   ): Promise<void> {
-    await uploadAndPersistSample(
-      this.host.askFrame,
-      this.host.getLocalSounds(),
+    await uploadAndPersistSample(this.host.askFrame, sound, variant, name, bytes);
+    this.onSoundsUpdated();
+  }
+
+  private async removeLocalSample(sound: string, variant?: number): Promise<void> {
+    const reply = await this.host.askFrame((id) => ({
+      type: "removeLocalSample",
+      id,
       sound,
       variant,
-      name,
-      bytes,
-    );
-    this.onSoundsUpdated();
-  }
-
-  private async removeLocalSample(sound: string): Promise<void> {
-    const clean = await removeLocalSampleBank(
-      this.host.askFrame,
-      this.host.getLocalSounds(),
-      sound,
-    );
-    this.onSoundsUpdated();
-    this.host.onToast(`Removed local bank "${clean}"`);
-  }
-
-  private rebuildIntelSounds(): void {
-    const sounds = this.intelSounds;
-    if (!sounds) return;
-    const { soundSet, soundList, soundEntries, bankSet, bankList } = sounds;
-    soundSet.clear();
-    soundList.length = 0;
-    soundEntries.length = 0;
-    bankSet.clear();
-    bankList.length = 0;
-    const pushSound = (name: string, kind: string) => {
-      const low = name.toLowerCase();
-      if (soundSet.has(low)) return;
-      soundSet.add(low);
-      soundList.push(low);
-      soundEntries.push({ name, kind });
-      if (kind === "sample" || kind === "local") {
-        const sep = name.indexOf("_");
-        if (sep > 0) {
-          const bank = name.slice(0, sep);
-          const bankLow = bank.toLowerCase();
-          if (bankLow !== "gm" && !bankSet.has(bankLow)) {
-            bankSet.add(bankLow);
-            bankList.push(bank);
-          }
-        }
-      }
-    };
-    const synths = [...BUILTIN_SYNTHS, "sin", "saw", "sqr", "tri"];
-    for (const local of this.host.getLocalSounds()) pushSound(local, "local");
-    for (const s of synths) pushSound(s, "synth");
-    if (this.lastSampleCatalog.length > 0) {
-      for (const s of this.lastSampleCatalog) pushSound(s.name, s.kind);
-    } else {
-      for (const base of [
-        "bd",
-        "sd",
-        "hh",
-        "cp",
-        "oh",
-        "cb",
-        "cr",
-        "lt",
-        "mt",
-        "ht",
-        "rim",
-        "perc",
-        "piano",
-        "casio",
-        "arpy",
-        "pluck",
-        "bass",
-        "gtr",
-        "talkit",
-        "speak",
-        "user",
-      ]) {
-        pushSound(base, "sample");
-      }
+    }));
+    if (reply.type !== "done") {
+      this.host.onToast("Could not remove the sample");
+      return;
     }
-    for (const gm of GM_PROGRAM_MAP) pushSound(gm, "gm");
-    if (bankList.length === 0) {
-      for (const b of [
-        "RolandTR909",
-        "RolandTR808",
-        "RolandTR707",
-        "AkaiLinn",
-        "RhythmAce",
-        "KorgDDM110",
-        "ViscoSpaceDrum",
-        "BossDR110",
-        "BossDR55",
-        "LinnDrum",
-        "OberheimDMX",
-        "YamahaRX5",
-        "CasioRZ1",
-      ]) {
-        bankSet.add(b.toLowerCase());
-        bankList.push(b);
-      }
-    }
-    bankList.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    await deleteLocalSampleBank(sound, variant);
+    this.onSoundsUpdated();
   }
 
   /** Rustel Studio `Ctrl+D` behavior: looks up the function under or enclosing the caret,
@@ -3840,9 +3723,7 @@ export class StudioTools {
     if (this.isPanelActive("reference")) {
       this.browser.onTelemetry(t.auditionPeak ?? 0);
     }
-    if (this.exPreviewId !== null) {
-      this.syncExampleProgress(t);
-    }
+    this.scheduleExampleProgress();
     if (this.isPanelActive("mixer")) {
       const now = performance.now();
       this.mixerPeaks[0] = Math.min(2, Math.max(0, t.peak));
@@ -3942,24 +3823,38 @@ export class StudioTools {
     this.deviceDock.refresh();
   }
 
-  onSoundsUpdated(): void {
-    this.rebuildIntelSounds();
-    if (this.intelCatalog) this.intelOnReady?.(this.intelCatalog);
-    this.browser.onSoundsUpdated(this.lastSampleCatalog);
-    this.samplesTabRefresh?.();
+  private library = new SoundLibrary([]);
+  private catalogRequest = 0;
+
+  private soundLint() {
+    const library = this.library;
+    return {
+      library,
+      sounds: library.names,
+      soundList: [...library.names],
+      banks: new Set(library.banks.keys()),
+      bankList: [...library.banks.values()],
+    };
   }
 
-  onCatalogChanged(): void {
-    void this.host
-      .onFetchSampleCatalog()
-      .then((samples) => {
-        if (samples.length > 0) this.lastSampleCatalog = samples;
-        this.rebuildIntelSounds();
-        if (this.intelCatalog) this.intelOnReady?.(this.intelCatalog);
-        this.browser.onSoundsUpdated(this.lastSampleCatalog);
-        this.samplesTabRefresh?.();
-      })
-      .catch(() => {});
+  onSoundsUpdated(): void {
+    this.samplesTabRefresh?.();
+    const request = ++this.catalogRequest;
+    void this.host.onFetchSampleCatalog().then((entries) => {
+      if (!entries.length || request !== this.catalogRequest) return;
+      this.library = new SoundLibrary(entries);
+      this.browser.setSounds(this.library.entries);
+      if (this.intelCatalog) {
+        const lint = this.soundLint();
+        Object.assign(this.intelCatalog.lint, lint);
+        Object.assign(this.intelCatalog.complete, {
+          library: this.library,
+          sounds: this.library.entries,
+          banks: lint.bankList,
+        });
+        this.onCatalogReady?.(this.intelCatalog);
+      }
+    });
   }
 
   onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
@@ -5388,18 +5283,13 @@ export class StudioTools {
       this.exLoadingSamples.delete(key);
       this.exFailedSamples.add(key);
     }
-    this.syncExampleProgress(this.host.getTelemetry());
+    this.scheduleExampleProgress();
   }
 
   private resetExampleProgressTracking(): void {
     cancelAnimationFrame(this.exProgRaf);
     this.exProgRaf = 0;
-    const t = this.host.getTelemetry();
-    this.exPreviewStartGen = t?.generation ?? 0;
-    this.exPreviewStartFrame = t?.frame ?? 0;
-    this.exPreviewStartedAt = performance.now();
-    this.exPreviewLanded = false;
-    this.exCountInTarget = null;
+    this.exPreviewStartGen = this.host.getTelemetry()?.generation ?? 0;
     this.exLoadingSamples.clear();
     this.exLoadedSamples.clear();
     this.exFailedSamples.clear();
@@ -5440,8 +5330,8 @@ export class StudioTools {
       return;
     }
 
-    if (prog.phase === "samples" || prog.phase === "countin") {
-      ctx.fillStyle = prog.phase === "samples" ? warn : accent;
+    if (prog.phase === "samples") {
+      ctx.fillStyle = warn;
       ctx.fillRect(0, 0, Math.round(w * prog.fraction), h);
     } else if (prog.phase === "playing" && prog.beatPos >= 0) {
       const px = Math.round(w * prog.beatPos);
@@ -5455,7 +5345,7 @@ export class StudioTools {
       ctx.fillRect(0, 0, w, h);
     }
 
-    if (prog.phase === "countin" || prog.phase === "playing") {
+    if (prog.phase === "playing") {
       ctx.fillStyle = cs.getPropertyValue("--bg").trim() || "#0d1117";
       for (let b = 1; b < 4; b += 1) {
         ctx.fillRect(Math.round((w * b) / 4), 0, Math.max(1, Math.round(dpr)), h);
@@ -5463,20 +5353,12 @@ export class StudioTools {
     }
   }
 
-  private scheduleExampleProgressAnim(): void {
+  private scheduleExampleProgress(): void {
     if (this.exProgRaf !== 0 || this.exPreviewId === null) return;
-    const step = (now: number) => {
+    this.exProgRaf = requestAnimationFrame((now) => {
       this.exProgRaf = 0;
-      if (this.exPreviewId === null) return;
       this.syncExampleProgress(this.host.getTelemetry(), now);
-      if (
-        this.exLastProg !== null &&
-        (this.exLastProg.fraction < 0 || this.exLastProg.phase === "loading")
-      ) {
-        this.exProgRaf = requestAnimationFrame(step);
-      }
-    };
-    this.exProgRaf = requestAnimationFrame(step);
+    });
   }
 
   private syncExampleProgress(t: Telemetry | null, nowMs = performance.now()): void {
@@ -5488,23 +5370,17 @@ export class StudioTools {
       playing: t?.playing === true,
       generation: t?.generation ?? 0,
       startGen: this.exPreviewStartGen,
-      frame: t?.frame ?? 0,
-      startFrame: this.exPreviewStartFrame,
       cycle: t?.cycle ?? null,
-      elapsedMs: nowMs - this.exPreviewStartedAt,
       loadingSamples: [...this.exLoadingSamples],
       loadedCount: this.exLoadedSamples.size,
       failedCount: this.exFailedSamples.size,
-      landed: this.exPreviewLanded,
-      countInTarget: this.exCountInTarget,
     });
-    this.exPreviewLanded = prog.nextLanded;
-    this.exCountInTarget = prog.nextCountInTarget;
     this.exLastProg = prog;
 
     if (this.exProgBarLabelEl !== null) {
       const icon = prog.phase === "playing" || prog.phase === "hydra" ? "▶" : "◌";
-      this.exProgBarLabelEl.textContent = `${icon} ${this.exPreviewTitle} · ${prog.label}`;
+      const text = `${icon} ${this.exPreviewTitle} · ${prog.label}`;
+      if (this.exProgBarLabelEl.textContent !== text) this.exProgBarLabelEl.textContent = text;
     }
     this.paintProgressCanvas(this.exProgBarCanvas, prog, nowMs);
 
@@ -5518,9 +5394,7 @@ export class StudioTools {
         this.paintProgressCanvas(cardCv, prog, nowMs);
       }
     }
-    if (prog.fraction < 0 || prog.phase === "loading") {
-      this.scheduleExampleProgressAnim();
-    }
+    if (prog.fraction < 0) this.scheduleExampleProgress();
   }
 
   private renderColoredExampleCode(pre: HTMLElement, code: string): void {
@@ -7717,7 +7591,6 @@ export type AskFrameFn = (
 
 export interface FileIngestHost {
   askFrame: AskFrameFn;
-  localSounds: string[];
   sanitizeSet(raw: unknown): StoredSet | null;
   onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
   onLoadSet(set: StoredSet): void;
@@ -7727,7 +7600,10 @@ export interface FileIngestHost {
   onError(text: string): void;
 }
 
-export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHost): Promise<void> {
+export async function ingestFilesIntoStudio(
+  files: Iterable<File>,
+  host: FileIngestHost,
+): Promise<void> {
   const audioFiles: File[] = [];
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
@@ -7782,14 +7658,7 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
   for (const item of planned) {
     try {
       const bytes = await item.file.arrayBuffer();
-      await uploadAndPersistSample(
-        host.askFrame,
-        host.localSounds,
-        item.sound,
-        item.variant,
-        item.file.name,
-        bytes,
-      );
+      await uploadAndPersistSample(host.askFrame, item.sound, item.variant, item.file.name, bytes);
       host.onSoundsUpdated();
       loadedBanks.add(item.sound);
       if (planned.length <= 4) {
@@ -7813,7 +7682,6 @@ export async function ingestFilesIntoStudio(files: FileList, host: FileIngestHos
 
 export async function uploadAndPersistSample(
   askFrame: AskFrameFn,
-  localSounds: string[],
   sound: string,
   variant: number,
   name: string,
@@ -7834,28 +7702,13 @@ export async function uploadAndPersistSample(
     throw new Error(`Sample upload failed: ${detail}`);
   }
   const clean = cleanBankName(sound);
-  if (!localSounds.includes(clean)) localSounds.push(clean);
-  void persistLocalSample(clean, variant, name, copy);
-  return clean;
-}
-
-export async function removeLocalSampleBank(
-  askFrame: AskFrameFn,
-  localSounds: string[],
-  sound: string,
-): Promise<string> {
-  const clean = cleanBankName(sound);
-  await askFrame((id) => ({ type: "removeLocalSample", id, sound: clean })).catch(() => {});
-  const idx = localSounds.indexOf(clean);
-  if (idx >= 0) localSounds.splice(idx, 1);
-  await removePersistedLocalBank(clean, localSounds.length);
+  await persistLocalSample(clean, variant, name, copy);
   return clean;
 }
 
 export async function hydrateSamples(
   askFrame: AskFrameFn,
   sendFrame: (build: (id: number) => ToFrame) => void,
-  localSounds: string[],
   onUpdated: () => void,
 ): Promise<void> {
   const sources = loadSampleSources();
@@ -7863,10 +7716,7 @@ export async function hydrateSamples(
     sendFrame((id) => ({ type: "setSampleSources", id, sources }));
   }
   if (localStorage.getItem("rustel.hasLocalSamples") === "1") {
-    await restorePersistedSamples(askFrame, (names) => {
-      for (const n of names) if (!localSounds.includes(n)) localSounds.push(n);
-      onUpdated();
-    });
+    await restorePersistedSamples(askFrame, onUpdated);
   }
 }
 
@@ -7880,15 +7730,6 @@ export async function persistLocalSample(
   try {
     localStorage.setItem("rustel.hasLocalSamples", "1");
   } catch {}
-}
-
-export async function removePersistedLocalBank(sound: string, remaining: number): Promise<void> {
-  await deleteLocalSampleBank(cleanBankName(sound));
-  if (remaining <= 0) {
-    try {
-      localStorage.removeItem("rustel.hasLocalSamples");
-    } catch {}
-  }
 }
 
 export async function restorePersistedSamples(

@@ -871,12 +871,14 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         return;
       case "removeLocalSample": {
         const clean = message.sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local";
-        pendingLocalRaw = pendingLocalRaw.filter(
-          (item) => (item.sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local") !== clean,
-        );
-        if (sSamples?.current) sSamples.current.removeLocal(clean);
-        else if (catalogMgr) catalogMgr.removeLocal(clean);
-        else if (sharedCatalog) sharedCatalog.removeLocal(clean);
+        const mgr = await getSampleMgr();
+        mgr.removeLocal(clean, message.variant);
+        pendingLocalRaw = pendingLocalRaw.filter((item) => {
+          if (item.sound !== clean) return true;
+          if (message.variant === undefined || item.variant === message.variant) return false;
+          if (item.variant > message.variant) item.variant--;
+          return true;
+        });
         doneMsg(message.id);
         return;
       }

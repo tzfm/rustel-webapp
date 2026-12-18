@@ -13,6 +13,13 @@ import { editDistance } from "./edit-distance.ts";
 import type { EditorHoverTip } from "./editor.ts";
 import type { LintDiagnostic } from "./lint.ts";
 
+import {
+  appliedBanks,
+  receiverPattern,
+  type SoundChoice,
+  type SoundLibrary,
+} from "./sound-library.ts";
+
 export type CompletionKind = "fn" | "sound" | "bank" | "scale" | "chord" | "color" | "local";
 
 export interface CompletionItem {
@@ -33,9 +40,10 @@ export interface CompletionResult {
 }
 
 export interface CompletionCatalog {
+  library?: SoundLibrary;
   refs: readonly RefItem[];
   refByName: ReadonlyMap<string, RefItem>;
-  sounds: readonly { name: string; kind: string }[];
+  sounds: readonly SoundChoice[];
   banks: readonly string[];
   scales: readonly TheoryScale[];
   chords: readonly TheoryChord[];
@@ -680,7 +688,7 @@ export function computeCompletions(
   const needsQuotes = emptyCall && lexCtx === null;
   if (needsQuotes) {
     const role = argumentRole(text, caret - 1);
-    if (role === "sound" || role === "chord" || role === "scale") {
+    if (role === "sound" || role === "bank" || role === "chord" || role === "scale") {
       lexCtx = { role, strStart: caret, strText: "" };
     }
   }
@@ -789,8 +797,12 @@ export function computeCompletions(
     const q0 = prefix.length > 0 ? prefix.charCodeAt(0) : 0;
 
     if (strCtx.role === "sound") {
+      const close = needsQuotes ? caret - 1 : text.indexOf(text[strCtx.strStart - 1], caret);
+      const banks = close < 0 ? [] : appliedBanks(text, close + 1);
+      const sounds =
+        banks.length && catalog.library ? catalog.library.choices(banks) : catalog.sounds;
       const top = rankMusic(
-        catalog.sounds,
+        sounds,
         (snd) => snd.name,
         prefix,
         maxItems,
@@ -799,17 +811,24 @@ export function computeCompletions(
           insert: snd.name,
           kind: "sound",
           detail: snd.kind,
-          preview: { kind: "sound", sound: snd },
+          preview: {
+            kind: "sound",
+            sound: snd.source ? { name: snd.source, kind: "sample" } : snd,
+          },
         }),
       );
       return finish(replaceFrom, top);
     }
     const top: TopEntry[] = [];
     if (strCtx.role === "bank") {
-      const { lowered, masks } = getLowered(catalog.banks, (b) => b);
-      for (let i = 0; i < catalog.banks.length; i += 1) {
+      const banks =
+        catalog.library?.compatible(
+          receiverPattern(text, strCtx.strStart - (needsQuotes ? 0 : 1)),
+        ) ?? catalog.banks;
+      const { lowered, masks } = getLowered(banks, (b) => b);
+      for (let i = 0; i < banks.length; i += 1) {
         if (qMask !== 0 && (masks[i] & qMask) !== qMask) continue;
-        const b = catalog.banks[i];
+        const b = banks[i];
         const cutoff = top.length >= maxItems ? top[maxItems - 1].score : 0;
         const s = prefix === "" ? 50 : fuzzyScoreWithLower(prefix, q0, lowered[i], b, cutoff);
         if (s > 0 && canEnterTopK(top, maxItems, s, b, true)) {
@@ -837,10 +856,7 @@ export function computeCompletions(
       }
     }
 
-    if (auto && prefix !== "" && top.length === 1 && top[0].item.insert.toLowerCase() === prefix) {
-      return null;
-    }
-    return finishTopK(replaceFrom, caret, top);
+    return finish(replaceFrom, top);
   }
 
   if (!autoCode) return null;
@@ -986,7 +1002,6 @@ export function computeCompletions(
     collect(true);
   }
 
-  if (auto && top.length === 1 && top[0].item.label.toLowerCase() === qLower) return null;
   return finishTopK(start, caret, top);
 }
 

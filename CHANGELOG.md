@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Match the desktop Studio sample library, shorthands, aliases, grouped browser, and five-layer lookup precedence. Cache verified manifests in `localStorage`, downloaded audio in the Cache API, and local files or folders in IndexedDB, and manage sources and caches in Settings > Samples.
+- Browse the same sounds and banks as Studio. The editor suggests compatible banks and flags missing samples.
 - Autocomplete suggests spelling corrections. Tap play or press Ctrl+Shift+Space to preview a sound, chord or scale before you insert it.
 - Keep panel sizes after a reload. Use View > Reset Layout to return to one editor without closing scores.
 - Raise the local-sample PCM limit to 64 MiB, keeping downloads at 16 MiB: an 87 s stereo 44.1 kHz local take is 29.2 MiB (30.6 MB) decoded and now loads and plays. The resident cap stays 64 MiB, and an oversize file reports its decoded size.

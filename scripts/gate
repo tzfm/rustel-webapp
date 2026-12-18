@@ -48,7 +48,7 @@ for (const [path, expected] of wanted) {
 # The dev tools come from the lock file. The stamp node_modules/.lock detects a change.
 install_node_modules() {
     if ! cmp -s package-lock.json node_modules/.lock; then
-        npm ci --ignore-scripts
+        npm ci --ignore-scripts || return 1
         cp package-lock.json node_modules/.lock
     fi
 }

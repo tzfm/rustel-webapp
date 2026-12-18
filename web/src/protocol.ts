@@ -85,11 +85,10 @@ export type SampleCategory =
 export interface SampleCatalogEntry {
   name: string;
   count: number;
-  kind: "local" | "sample" | "gm";
-  category?: SampleCategory;
+  kind: "local" | "sample" | "gm" | "synth";
+  category: SampleCategory;
   origin?: "local" | "score" | "global" | "gm" | "default";
   import?: string;
-  shownCount?: number;
   pitched?: boolean;
 }
 
@@ -166,7 +165,7 @@ export type ToFrame =
   | { type: "getSampleCatalog"; id: number }
   | { type: "setSampleSources"; id: number; sources: SampleSourceConfig[] }
   | { type: "refreshSampleSources"; id: number; spec?: string }
-  | { type: "removeLocalSample"; id: number; sound: string }
+  | { type: "removeLocalSample"; id: number; sound: string; variant?: number }
   | { type: "clearSampleCache"; id: number }
   | { type: "getSampleSources"; id: number }
   | {

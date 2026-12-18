@@ -56,17 +56,21 @@ export interface EditorCompletionItem {
   detail?: string;
 }
 
+// undefined waits for the catalog. null has no matches.
 export type CompletionProvider = (
   text: string,
   caret: number,
   auto?: boolean,
-) => {
-  replaceFrom: number;
-  replaceTo: number;
-  items: readonly EditorCompletionItem[];
-  render(menu: HTMLElement): void;
-  onClose?(): void;
-} | null;
+) =>
+  | {
+      replaceFrom: number;
+      replaceTo: number;
+      items: readonly EditorCompletionItem[];
+      render(menu: HTMLElement): void;
+      onClose?(): void;
+    }
+  | null
+  | undefined;
 
 export interface EditorOptions {
   parent: HTMLElement;
@@ -172,6 +176,7 @@ export interface Editor {
   jumpToLine(line: number, column?: number): void;
   toggleComment(): void;
   openAutocomplete(): void;
+  retryAutocomplete(): void;
   closeAutocomplete?(): void;
   setAutoSuggest(on: boolean): void;
   refreshTheme(): void;
@@ -612,11 +617,9 @@ export function createEditor(options: EditorOptions): Editor {
   let activeBracket: { a: number; b: number; matched: boolean } | null = null;
   let tabFocusMode = false;
   let escapeArmed = false;
-  let acMatches: readonly EditorCompletionItem[] = [];
+  // undefined waits for the sound catalog. null closes the menu.
+  let completion: ReturnType<CompletionProvider> = null;
   let acIndex = 0;
-  let acPrefixStart = 0;
-  let acPrefixEnd = 0;
-  let acOnClose: (() => void) | null = null;
   let acAuto = false;
   let acPicked = false;
   let autoSuggest = true;
@@ -631,6 +634,12 @@ export function createEditor(options: EditorOptions): Editor {
     input.selectionDirection === "backward" ? input.selectionStart : input.selectionEnd;
   const setSel = (a: number, b = a, dir?: "forward" | "backward" | "none") =>
     input.setSelectionRange(a, b, dir);
+
+  function selectInDocument(from: number, to: number): number {
+    const start = clamp(from, 0, docText.length);
+    setSel(start, clamp(to, start, docText.length));
+    return start;
+  }
 
   const undoStack: Snapshot[] = [];
   const redoStack: Snapshot[] = [];
@@ -824,8 +833,7 @@ export function createEditor(options: EditorOptions): Editor {
     const prev = docText;
     docText = snap.text;
     input.value = docText;
-    const s = clamp(snap.start, 0, docText.length);
-    setSel(s, clamp(snap.end, s, docText.length));
+    selectInDocument(snap.start, snap.end);
     lastCoalesceKey = "";
     emitDiffEdit(prev, docText, true);
   }
@@ -843,12 +851,10 @@ export function createEditor(options: EditorOptions): Editor {
   ): void {
     const insert = normNl(rawInsert);
     const caretA = nextA ?? from + insert.length;
-    const caretB = nextB ?? caretA;
     pushUndo(snapNow(), coalesceKey);
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
-    const a = clamp(caretA, 0, docText.length);
-    setSel(a, clamp(caretB, a, docText.length));
+    selectInDocument(caretA, nextB ?? caretA);
     if (from !== to || insert.length > 0) closeAutocomplete();
     finishEdit(from, to, insert.length, scroll);
   }
@@ -1097,7 +1103,9 @@ export function createEditor(options: EditorOptions): Editor {
     const walkText = (node: Node): [Node, number] | null => {
       if (node.nodeType === 3) {
         const n = node.textContent?.length ?? 0;
-        if (targetCol <= cur + n) return [node, Math.max(0, targetCol - cur)];
+        if (targetCol < cur + n || (!preferAfter && targetCol === cur + n)) {
+          return [node, Math.max(0, targetCol - cur)];
+        }
         cur += n;
         return null;
       }
@@ -2204,14 +2212,12 @@ export function createEditor(options: EditorOptions): Editor {
 
   function closeAutocomplete(): void {
     acY = 0;
-    const onClose = acOnClose;
-    acOnClose = null;
-    if (acMatches.length > 0) {
-      acMatches = [];
-      acEl.classList.remove("ed-ac-open");
-      acEl.replaceChildren();
-    }
-    onClose?.();
+    const previous = completion;
+    completion = null;
+    if (!previous) return;
+    acEl.classList.remove("ed-ac-open");
+    acEl.replaceChildren();
+    previous.onClose?.();
   }
 
   function openAutocomplete(auto = false): void {
@@ -2220,34 +2226,33 @@ export function createEditor(options: EditorOptions): Editor {
       caret === input.selectionEnd && completionProvider !== null
         ? completionProvider(docText, caret, auto)
         : null;
-    if (provided === null || provided.items.length === 0) {
+    acAuto = auto;
+    if (!provided?.items.length) {
       closeAutocomplete();
+      if (provided === undefined) completion = undefined;
       return;
     }
-    acPrefixStart = provided.replaceFrom;
-    acPrefixEnd = provided.replaceTo;
-    acMatches = provided.items;
-    acOnClose = provided.onClose ?? null;
+    completion = provided;
     acIndex = 0;
-    acAuto = auto;
     acPicked = !auto;
     provided.render(acEl);
     acEl.classList.add("ed-ac-open");
     acEl.scrollTop = 0;
     const acW = acEl.offsetWidth || 240;
     const acH = Math.min(
-      acEl.offsetHeight || acMatches.length * 24 + 8,
+      acEl.offsetHeight || provided.items.length * 24 + 8,
       208,
       Math.max(48, (cachedVpH || viewport.clientHeight || 260) - 12),
     );
-    const [x, y] = placeFloat(acPrefixStart, acW, acH, false);
+    const [x, y] = placeFloat(provided.replaceFrom, acW, acH, false);
     acStyle.cssText = `left:${x}px;top:${y}px`;
   }
 
   function acceptAutocomplete(index: number): void {
-    const entry = acMatches[index];
+    if (!completion) return;
+    const entry = completion.items[index];
     if (entry === undefined) return;
-    insertAt(acPrefixStart, acPrefixEnd, entry.insert, entry.cursorBack);
+    insertAt(completion.replaceFrom, completion.replaceTo, entry.insert, entry.cursorBack);
     if (autoSuggest && entry.cursorBack) openAutocomplete(true);
   }
 
@@ -2397,7 +2402,7 @@ export function createEditor(options: EditorOptions): Editor {
     resetCaretBlink();
     emitDiffEdit(prev, docText);
     if (isComp) return;
-    if (acMatches.length > 0) openAutocomplete(acAuto);
+    if (completion) openAutocomplete(acAuto);
     else if (
       autoSuggest &&
       (next.length > prev.length || ie?.data || ie?.inputType === "deleteContentBackward")
@@ -2411,7 +2416,7 @@ export function createEditor(options: EditorOptions): Editor {
     const { key, ctrlKey, altKey: alt, shiftKey: shift, code } = event;
     const mod = ctrlKey || event.metaKey;
     if (!/^(Shift|Control|Alt|Meta)$/.test(key)) clearHover();
-    if (acMatches.length > 0) {
+    if (completion) {
       if (ctrlKey && shift && (key === " " || code === "Space")) {
         event.preventDefault();
         acEl.children[acIndex]?.querySelector("button")?.click();
@@ -2422,7 +2427,7 @@ export function createEditor(options: EditorOptions): Editor {
         event.preventDefault();
         acPicked = true;
         acEl.children[acIndex]?.classList.remove("ed-ac-sel");
-        acIndex = (acIndex + step + acMatches.length) % acMatches.length;
+        acIndex = (acIndex + step + completion.items.length) % completion.items.length;
         const sel = acEl.children[acIndex] as HTMLElement | undefined;
         if (sel !== undefined) {
           sel.classList.add("ed-ac-sel");
@@ -2771,7 +2776,16 @@ export function createEditor(options: EditorOptions): Editor {
   on(input, "keyup", () => {
     syncCursorIfMoved(true);
   });
-  on(input, "click", () => {
+  on(input, "click", (e) => {
+    // Mobile browsers snap taps to word edges. Keep native range selection.
+    if (
+      touchNative &&
+      e.detail === 1 &&
+      !composing &&
+      input.selectionStart === input.selectionEnd
+    ) {
+      setSel(offsetFromPoint(e.clientX, e.clientY));
+    }
     closeAutocomplete();
     updateCursorVisuals();
   });
@@ -3030,8 +3044,7 @@ export function createEditor(options: EditorOptions): Editor {
     },
     offsetFromPoint,
     selectRange(from, to) {
-      const a = clamp(from, 0, docText.length);
-      setSel(a, clamp(to, a, docText.length));
+      const a = selectInDocument(from, to);
       updateCursorVisuals();
       centerLine(findLineIndex(lineStarts, a));
     },
@@ -3045,6 +3058,10 @@ export function createEditor(options: EditorOptions): Editor {
     },
     toggleComment: toggleLineComment,
     openAutocomplete,
+    retryAutocomplete() {
+      if (completion === undefined && (!acAuto || (isFocused() && autoSuggest)))
+        openAutocomplete(acAuto);
+    },
     closeAutocomplete,
     setAutoSuggest(on) {
       autoSuggest = on;

@@ -2387,13 +2387,18 @@
 }
 
 .var-stepper {
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 3px;
 }
 
 .var-lbl {
-  min-width: 42px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
   text-align: center;
   font-size: 11px;
   color: var(--accent);
@@ -2557,11 +2562,15 @@
 }
 
 .b-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--fg);
   font-weight: 600;
   white-space: nowrap;
 }
 
+.b-group .b-name,
 .b-row.is-selected .b-name {
   color: var(--accent);
 }
@@ -3951,11 +3960,34 @@ button.metric-chip {
 }
 
 @media (max-width: 760px), (pointer: coarse) {
+  /* Keep the error above the action bar without bringing back the meters. */
+  html.is-kbd .mobile-bar {
+    order: 1;
+  }
+  html.is-kbd .studio-footer:not([hidden]):has(.err-btn:not([hidden])) {
+    display: flex;
+    padding-block: 0;
+  }
+  html.is-kbd .studio-footer :is(.f1-right, .footer-row2, .mini-scope, .master-dock),
+  html.is-kbd .f1-left > :not(.err-btn) {
+    display: none;
+  }
+  html.is-kbd .err-btn:not([hidden]) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: 32px;
+    line-height: 16px;
+  }
   html.is-kbd .doc-detail {
     display: block;
     overflow-y: auto;
   }
   html.is-kbd .side-dock .browser-tabs,
+  html.is-kbd .side-dock .aud-bar,
+  html.is-kbd .side-dock .browser-preview,
   html.is-kbd .side-dock .knob-hint,
   html.is-kbd .side-dock .doc-card,
   html.is-dock-kbd .menu-row,
@@ -4467,61 +4499,6 @@ button.metric-chip {
     min-height: 30px;
     touch-action: manipulation;
   }
-}
-
-.b-sec,
-.b-fam {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 3px 6px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-  background: var(--surface);
-  border: 0;
-  border-top: 1px solid var(--rule);
-  cursor: pointer;
-}
-
-.b-sec:first-child {
-  border-top: 0;
-}
-
-.b-sec:hover,
-.b-fam:hover {
-  color: var(--fg);
-  background: var(--overlay);
-}
-
-.b-fam {
-  padding-left: 14px;
-  background: var(--bg);
-}
-
-.b-row.is-child {
-  padding-left: 22px;
-}
-
-.b-del {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  color: var(--muted);
-  border: 1px solid transparent;
-  background: transparent;
-  cursor: pointer;
-  font-weight: 700;
-}
-
-.b-row:hover .b-del,
-.b-row.is-selected .b-del {
-  color: var(--muted);
-  border-color: var(--rule);
-}
-
-.b-del:hover {
-  color: var(--editor-error, #ff6b6b);
-  border-color: var(--editor-error, #ff6b6b);
 }
 
 .samples-add-form {

@@ -696,9 +696,9 @@ export function tokenizeExampleCode(code: string): ExampleCodeSpan[] {
   return out;
 }
 
-// ── Live Example Preview Progress (Loading, Samples, Count-In, Cycle Bar) ─────
+// ── Live Example Preview Progress (Loading, Samples, Cycle Bar) ─────
 
-export type PreviewPhase = "loading" | "audio-locked" | "samples" | "countin" | "playing" | "hydra";
+export type PreviewPhase = "loading" | "audio-locked" | "samples" | "playing" | "hydra";
 
 export interface PreviewProgressInput {
   kind: "music" | "hydra";
@@ -707,15 +707,10 @@ export interface PreviewProgressInput {
   playing: boolean;
   generation: number;
   startGen: number;
-  frame: number;
-  startFrame: number;
   cycle: number | null;
-  elapsedMs: number;
   loadingSamples: readonly string[];
   loadedCount: number;
   failedCount: number;
-  landed: boolean;
-  countInTarget: number | null;
 }
 
 export interface PreviewProgressState {
@@ -726,8 +721,6 @@ export interface PreviewProgressState {
   fraction: number;
   /** 0..1 bar playhead once playing, or -1 otherwise. */
   beatPos: number;
-  nextLanded: boolean;
-  nextCountInTarget: number | null;
 }
 
 export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgressState {
@@ -738,8 +731,6 @@ export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgre
       btnText: "■ stop",
       fraction: 1,
       beatPos: -1,
-      nextLanded: true,
-      nextCountInTarget: null,
     };
   }
   if (inp.audio !== null && inp.audio !== "running") {
@@ -749,12 +740,12 @@ export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgre
       btnText: "◌ unlock…",
       fraction: -1,
       beatPos: -1,
-      nextLanded: false,
-      nextCountInTarget: null,
     };
   }
+  // The audio renderer changes generation at takeover, even in the middle of a cycle.
+  const playing = inp.playing && inp.generation !== inp.startGen;
   const loadingCount = inp.loadingSamples.length;
-  if (loadingCount > 0) {
+  if (!playing && loadingCount > 0) {
     const total = inp.loadedCount + loadingCount;
     const rawName = inp.loadingSamples[0] ?? "";
     const shortName = rawName.split(":")[0] || rawName;
@@ -772,74 +763,27 @@ export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgre
       btnText,
       fraction,
       beatPos: -1,
-      nextLanded: inp.landed,
-      nextCountInTarget: inp.countInTarget,
     };
   }
 
-  const cutOver = inp.layered
-    ? inp.generation > inp.startGen || inp.elapsedMs >= 1800
-    : inp.playing &&
-      (inp.generation > inp.startGen || inp.frame > inp.startFrame || inp.elapsedMs >= 1800);
-
-  if (!cutOver) {
+  if (!playing) {
     return {
       phase: "loading",
       label: inp.layered ? "queuing over score…" : "starting preview…",
       btnText: "◌ loading…",
       fraction: -1,
       beatPos: -1,
-      nextLanded: false,
-      nextCountInTarget: null,
     };
   }
 
-  let landed = inp.landed;
-  let target = inp.countInTarget;
-  if (!landed && inp.playing && inp.cycle !== null && Number.isFinite(inp.cycle)) {
-    const cyc = inp.cycle;
-    const frac = ((cyc % 1) + 1) % 1;
-    if (target === null) {
-      if (frac <= 0.03 || frac >= 0.98) {
-        landed = true;
-      } else {
-        target = Math.ceil(cyc);
-      }
-    }
-    if (!landed && target !== null) {
-      if (cyc >= target) {
-        landed = true;
-      } else {
-        const rem = Math.max(0, target - cyc);
-        const beats = Math.max(1, Math.min(4, Math.ceil(rem * 4)));
-        return {
-          phase: "countin",
-          label: `joining in ${beats}…`,
-          btnText: `■ in ${beats}`,
-          fraction: Math.max(0.06, Math.min(0.98, 1 - rem)),
-          beatPos: -1,
-          nextLanded: false,
-          nextCountInTarget: target,
-        };
-      }
-    }
-  } else if (!landed) {
-    landed = true;
-  }
-
-  const beatPos =
-    inp.playing && inp.cycle !== null && Number.isFinite(inp.cycle)
-      ? ((inp.cycle % 1) + 1) % 1
-      : -1;
+  const beatPos = inp.cycle !== null && Number.isFinite(inp.cycle) ? ((inp.cycle % 1) + 1) % 1 : -1;
   const failPrefix = inp.failedCount > 0 ? `${inp.failedCount} sound failed · ` : "";
-  const mode = inp.layered ? "playing over score" : "standalone";
+  const mode = inp.layered ? "playing over score" : "playing";
   return {
     phase: "playing",
-    label: `${failPrefix}${mode}`,
+    label: `${failPrefix}${mode}${loadingCount ? ` · loading ${loadingCount}` : ""}`,
     btnText: "■ stop",
     fraction: 1,
     beatPos,
-    nextLanded: true,
-    nextCountInTarget: target,
   };
 }
