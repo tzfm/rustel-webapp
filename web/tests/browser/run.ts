@@ -1056,7 +1056,10 @@ async function scores(result: Result): Promise<void> {
   let vimWorked = false;
   if (vimBtn !== null) {
     vimBtn.click();
-    await sleep(120);
+    // vim.js loads on demand. Its controller writes VIM NORMAL in the editor bar.
+    const vimReady = () =>
+      root.querySelector(".ed-bar")?.lastElementChild?.textContent === "VIM NORMAL";
+    for (let waited = 0; waited < 3000 && !vimReady(); waited += 50) await sleep(50);
     const before = editorText(root);
     const inputEl = root.querySelector(".ed-input") as HTMLTextAreaElement;
     inputEl.setSelectionRange(0, 0);
