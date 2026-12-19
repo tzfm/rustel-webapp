@@ -4,6 +4,7 @@
 
 - `.superdirt()` with no ports now uses the default ports, as the docs show. Before, it stopped the score.
 - `getCps()`, `clearHydra()`, `preload()` and a standalone `theme()` now run. Before, the score stopped with `is not defined`.
+- Add `base(n, b, d)`, the digits of a number in any base. Before, the score stopped with `base is not defined`.
 - Csound, VST, KabelSalat, talkit and `websocket()` calls now stop with a message that says they run only in native rustel. Before, the message was `is not defined`.
 - Browse the same sounds and banks as Studio. The editor suggests compatible banks and flags missing samples.
 - Autocomplete suggests spelling corrections. Tap play or press Ctrl+Shift+Space to preview a sound, chord or scale before you insert it.
