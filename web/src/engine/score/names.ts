@@ -134,6 +134,11 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   // Records a sample pack URL or map for the frame loader and resolves immediately
   // so synchronous score evaluation never blocks on network I/O.
   scope.samples = (source?: unknown, baseUrl?: unknown) => {
+    // A source is an address or a shorthand such as `github:`. A path such as
+    // `./drums` is no source: the browser reads no folder.
+    if (typeof source === "string" && !source.includes(":")) {
+      throw new TypeError(`samples() URL is invalid: sample source "${source}" names no scheme`);
+    }
     effects.samples += 1;
     let clean: unknown = typeof source === "string" ? source : undefined;
     if (clean === undefined && source && typeof source === "object" && !Array.isArray(source)) {
