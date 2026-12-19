@@ -1464,7 +1464,9 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
     toolsInstance?.setDetachedCps(reply.cps);
   }
   if (evaluatedText !== undefined) {
-    scoreHasHydra = /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText);
+    scoreHasHydra =
+      /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText) &&
+      !/^\s*clearHydra\(/m.test(evaluatedText);
     stageHydra?.syncScore(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
     if (highlightTracker !== null && toolsMod !== null) {

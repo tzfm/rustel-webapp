@@ -3,6 +3,7 @@
 // error metadata and Chrome V8 stack frames for source error locations.
 
 import type { Position, WidgetInfo } from "../protocol.ts";
+import type { SampleRequest } from "./samples.ts";
 import type { PatternObject } from "./score/binding.ts";
 import type { SampleSpec } from "./score/names.ts";
 import { type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
@@ -23,6 +24,7 @@ export type Outcome =
       miniLocations: [number, number][];
       cps?: number;
       sampleSpecs: SampleSpec[];
+      preload: SampleRequest[];
       transpiled: Transpiled;
     }
   | { ok: false; error: string; position?: Position };
@@ -185,7 +187,7 @@ export function createEvaluator(
       return refused(messageOf(error), pre ? undefined : errorPlace(error, transpiled, getTp()));
     }
 
-    const { cps, sampleSpecs } = host.names.effects;
+    const { cps, sampleSpecs, preload } = host.names.effects;
     if (cps !== undefined) player.setCps(cps, frame());
     const failure = player.setScore(pattern.handle, frame());
     host.binding.endScore(failure === null);
@@ -196,6 +198,7 @@ export function createEvaluator(
       miniLocations: transpiled.mini_locations ?? [],
       cps,
       sampleSpecs: [...sampleSpecs],
+      preload,
       transpiled,
     };
   };

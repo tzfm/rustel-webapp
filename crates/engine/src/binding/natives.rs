@@ -192,6 +192,8 @@ const BASE: &[Native] = &[
     native!("print", METHOD, 0, Late, same),
     native!("setSteps", METHOD, 1, Late, set_steps),
     native!("theme", METHOD, 0, Late, same),
+    // Standalone `theme()` changes nothing here, as the method does.
+    native!("theme", GLOBAL, 1, Late, |_| Ok(silence())),
     native!("fontFamily", METHOD, 0, Late, same),
     native!("fontSize", METHOD, 0, Late, same),
     native!("markcss", METHOD, 0, Late, same),
