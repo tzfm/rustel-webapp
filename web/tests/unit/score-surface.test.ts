@@ -217,6 +217,16 @@ describe("the output methods", () => {
     assert.throws(() => base.vst("x"), { message: /^vst\(\) runs only in native rustel/ });
     assert.throws(() => scope.websocket("ws://127.0.0.1:8080"), { message: /opens no socket/ });
   });
+
+  test("superdirt reads a default for each port left out", async () => {
+    const { scope, lines } = await open();
+    const base = () => scope.n(scope.m("0 1", 0)) as unknown as Pattern;
+    assert.equal(lines(base().superdirt()), lines(base().superdirt(57120)));
+    assert.match(lines(base().superdirt()), /57120/);
+    assert.throws(() => base().superdirt(1, 2, 3), {
+      message: ".superdirt() accepts at most oscPort and busPort",
+    });
+  });
 });
 
 describe("a score start", () => {
