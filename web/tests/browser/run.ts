@@ -1064,8 +1064,17 @@ async function scores(result: Result): Promise<void> {
     const afterX = editorText(root);
     press(root, "u", null);
     const afterUndo = editorText(root);
+    // One Escape closes an open list and leaves Insert.
+    const method = UPDATE.indexOf(".s(") + 2;
+    inputEl.setSelectionRange(method, method);
+    press(root, "i", null);
+    press(root, " ", "ctrlKey");
+    const listOpen = root.querySelector(".ed-ac-open") !== null;
+    press(root, "Escape", null);
+    const mode = document.getElementById("vim-badge")?.textContent;
     vimBtn.click();
-    vimWorked = afterX === before.slice(1) && afterUndo === before;
+    vimWorked =
+      afterX === before.slice(1) && afterUndo === before && listOpen && mode === "VIM NORMAL";
   }
 
   // The keys of the editor. The score is UPDATE, and the session stays silent.
