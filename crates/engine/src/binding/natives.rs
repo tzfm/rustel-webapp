@@ -76,6 +76,7 @@ pub static TABLE: LazyLock<Vec<Native>> = LazyLock::new(|| {
         crate::binding::pick::OTHERS,
         crate::binding::stepwise::TABLE,
         crate::binding::generators::TABLE,
+        crate::binding::native_only::TABLE,
     ]
     .concat()
 });
