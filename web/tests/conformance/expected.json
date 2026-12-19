@@ -4,44 +4,44 @@
     "reason": "pow of the wasm target gives another last digit: same haps and context, other digest"
   },
   "corpus/kabelsalat/contemplatron": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/delaymod": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/detunedsawchords": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/distortedguitar": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/insectbuzzing": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/karplus": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/latenight": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "corpus/kabelsalat/meltinggameboy": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "docs/kabelsalat/modulated-saw-envelopes": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "docs/kabelsalat/nested-saw-feedback": {
-    "class": "missing",
-    "reason": "worklet (Kabelsalat DSP graph) is not installed"
+    "class": "unsupported",
+    "reason": "K and worklet run only in native rustel"
   },
   "docs/learn-xen/tune": {
     "class": "error",

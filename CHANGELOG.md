@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Csound, VST, KabelSalat, talkit and `websocket()` calls now stop with a message that says they run only in native rustel. Before, the message was `is not defined`.
 - Browse the same sounds and banks as Studio. The editor suggests compatible banks and flags missing samples.
 - Autocomplete suggests spelling corrections. Tap play or press Ctrl+Shift+Space to preview a sound, chord or scale before you insert it.
 - Keep panel sizes after a reload. Use View > Reset Layout to return to one editor without closing scores.

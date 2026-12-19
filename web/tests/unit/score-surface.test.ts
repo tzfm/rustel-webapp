@@ -206,6 +206,17 @@ describe("the output methods", () => {
       message: /port in SINGLE quotes/,
     });
   });
+
+  test("a native-only name refuses with its reason", async () => {
+    const { scope } = await open();
+    const base = scope.n(scope.m("0 1", 0)) as unknown as Pattern;
+    assert.throws(() => scope.loadCSound("instr a\nendin"), {
+      name: "TypeError",
+      message: "loadCSound() runs only in native rustel: the web app has no Csound.",
+    });
+    assert.throws(() => base.vst("x"), { message: /^vst\(\) runs only in native rustel/ });
+    assert.throws(() => scope.websocket("ws://127.0.0.1:8080"), { message: /opens no socket/ });
+  });
 });
 
 describe("a score start", () => {

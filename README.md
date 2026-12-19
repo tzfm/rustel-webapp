@@ -67,6 +67,19 @@ Toggle Vim mode from the toolbar or type `:w`, `:stop`, `:bpm 120`, `:cps 0.5`,
 - Cross-origin sandbox with Worker CSP `default-src 'none'`, global lockdown,
   and standby Worker recovery on hang, trap, or death.
 
+## Native rustel only
+
+These calls stop the score with a message that names the reason. Run the score
+with native rustel to use them.
+
+| Call | Reason |
+| --- | --- |
+| `loadCSound`, `loadOrc` | The web app has no Csound. |
+| `.vst()`, `.vsti()` | The web app hosts no VST3 plugin. |
+| `K()`, `worklet()` | The web app has no KabelSalat graph engine. |
+| `talkit()` | The web app has no talkit voice. |
+| `websocket()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
+
 ## How the page is built
 
 ```text
