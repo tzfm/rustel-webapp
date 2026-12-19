@@ -42,6 +42,10 @@ Open `http://127.0.0.1:8080/` in Firefox or Chrome.
 Toggle Vim mode from the toolbar or type `:w`, `:stop`, `:bpm 120`, `:cps 0.5`,
 `:theme nord`, `:viz spectrum`, `:share`, or `:export 8` in command mode.
 
+Export (Ctrl+Shift+X) renders the master to a WAV file, for a length in seconds
+or cycles. MP3, MIDI, stems, and a length that runs until silence are in native
+rustel only.
+
 ## Features
 
 - Full rustel v0.1.10 pattern engine with `register`, callbacks, modulators,
