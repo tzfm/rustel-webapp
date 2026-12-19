@@ -799,6 +799,13 @@ pub extern "C" fn engine_set_cps(cps: f64, frame: f64) {
     }
 }
 
+/// The tempo that plays, in cycles per second. `getCps()` reads it when the
+/// score stages no tempo of its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_cps() -> f64 {
+    engine().map_or(DEFAULT_CPS, |engine| engine.cps)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_play(frame: f64) {
     if let Some(engine) = engine() {
