@@ -21,6 +21,8 @@ export interface VimBuffer {
   replace(from: number, to: number, insert: string, nextCaret: number): void;
   indentAfter(text: string, start: number, end: number): string;
   matchBracket(offset: number): { a: number; b: number; matched: boolean } | null;
+  /** Comments the lines from `from` to `to`, or uncomments them when all are comments. */
+  toggleComment(from: number, to: number): void;
   undo(): void;
   redo(): void;
   onPlay(): void;
@@ -31,7 +33,22 @@ export interface VimBuffer {
 interface NormalState {
   mode: "normal";
   count: string;
-  op: "" | "d" | "c" | "y" | ">" | "<" | "g" | "r" | "f" | "F" | "t" | "T" | "i_obj" | "a_obj";
+  op:
+    | ""
+    | "d"
+    | "c"
+    | "y"
+    | ">"
+    | "<"
+    | "g"
+    | "gc"
+    | "r"
+    | "f"
+    | "F"
+    | "t"
+    | "T"
+    | "i_obj"
+    | "a_obj";
   opCount: string;
   objOp: "" | "d" | "c" | "y";
 }
@@ -660,7 +677,7 @@ export class VimController {
   }
 
   private applyOperator(
-    op: "d" | "c" | "y" | ">" | "<",
+    op: "d" | "c" | "y" | ">" | "<" | "gc",
     buf: VimBuffer,
     from: number,
     to: number,
@@ -683,6 +700,12 @@ export class VimController {
     }
     if (op === "<") {
       indentLines(buf, start, end, true);
+      return;
+    }
+    if (op === "gc") {
+      buf.toggleComment(start, end);
+      const pos = this.clampNormal(buf.text(), start);
+      buf.setSelection(pos, pos);
       return;
     }
     this.register = text.slice(start, end);
@@ -790,6 +813,11 @@ export class VimController {
     if (st.op === "g") {
       const objOp = st.objOp;
       this.state = normalState();
+      // `gc` comments: `gcc` the line, `gc` with a motion the lines it covers.
+      if (key === "c" && objOp === "") {
+        this.state = { ...normalState(), count: st.count, op: "gc" };
+        return;
+      }
       if (key === "g") {
         const line = Math.max(0, (Number(st.count) || 1) - 1);
         const dest = offsetOfLineCol(text, line, 0);
@@ -811,11 +839,18 @@ export class VimController {
 
     const totalCount = (Number(st.count) || 1) * (Number(st.opCount) || 1);
 
-    // Operator-pending mode (d, c, y, >, <)
-    if (st.op === "d" || st.op === "c" || st.op === "y" || st.op === ">" || st.op === "<") {
+    // Operator-pending mode (d, c, y, >, <, gc)
+    if (
+      st.op === "d" ||
+      st.op === "c" ||
+      st.op === "y" ||
+      st.op === ">" ||
+      st.op === "<" ||
+      st.op === "gc"
+    ) {
       const op = st.op;
-      if (key === op) {
-        // Linewise dd / cc / yy / >> / <<
+      if (key === op || (op === "gc" && key === "c")) {
+        // Linewise dd / cc / yy / >> / << / gcc
         const exec = (b: VimBuffer, n: number) => {
           const t = b.text();
           const { line } = lineCol(t, b.caret());

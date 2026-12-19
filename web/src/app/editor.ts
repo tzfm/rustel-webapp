@@ -868,6 +868,10 @@ export function createEditor(options: EditorOptions): Editor {
     replace: replaceRange,
     indentAfter,
     matchBracket: (offset) => matchBracketCached(docText, cached, lineStarts, offset),
+    toggleComment(from, to) {
+      setSel(from, to);
+      toggleLineComment();
+    },
     undo: doUndo,
     redo: doRedo,
     onPlay: options.onPlay,

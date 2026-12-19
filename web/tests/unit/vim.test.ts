@@ -7,6 +7,7 @@ function makeBuf(initial: string, pos = 0) {
   let doc = initial;
   let selA = pos;
   let selB = pos;
+  const comments: [number, number][] = [];
   const buf: VimBuffer = {
     text: () => doc,
     indentAfter,
@@ -22,13 +23,16 @@ function makeBuf(initial: string, pos = 0) {
       selB = nextCaret;
     },
     matchBracket: () => null,
+    toggleComment(from: number, to: number) {
+      comments.push([from, to]);
+    },
     undo() {},
     redo() {},
     onPlay() {},
     onStop() {},
     onCommand: () => null,
   };
-  return { buf, getDoc: () => doc, getSel: () => [selA, selB] as [number, number] };
+  return { buf, comments, getDoc: () => doc, getSel: () => [selA, selB] as [number, number] };
 }
 
 function key(k: string, opts: Partial<KeyboardEvent> = {}) {
@@ -58,6 +62,20 @@ describe("VimController audit invariants", () => {
     vim.handleKeyDown(key("o").ev, buf);
     assert.equal(getDoc(), `${lane}\n  \n  .seg(16)`);
     assert.equal(buf.caret(), lane.length + 3);
+  });
+
+  test("gcc comments the line and leaves no c pending", () => {
+    const { buf, comments, getDoc } = makeBuf('$: s("bd")\n$: s("hh")\n$: s("sd")', 2);
+    const vim = new VimController(() => {});
+    vim.setEnabled(true, buf);
+    for (const k of "gcc") vim.handleKeyDown(key(k).ev, buf);
+    assert.deepEqual(comments, [[0, 11]]);
+    assert.equal(vim.status().pending, "");
+    for (const k of "2gcc") vim.handleKeyDown(key(k).ev, buf);
+    assert.deepEqual(comments[1], [0, 22]);
+    for (const k of "gcj") vim.handleKeyDown(key(k).ev, buf);
+    assert.deepEqual(comments[2], [0, 22]);
+    assert.equal(getDoc(), '$: s("bd")\n$: s("hh")\n$: s("sd")');
   });
 
   test("i starts insert mode in an empty score", () => {
