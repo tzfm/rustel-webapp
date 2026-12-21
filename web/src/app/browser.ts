@@ -64,6 +64,7 @@ export interface BrowserHost {
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
   onUploadFiles(files: FileList): void;
   onRemoveSample(sound: string, variant: number): void;
+  onOpenSampleSources(): void;
 }
 
 const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const;
@@ -307,6 +308,7 @@ export class StudioBrowser {
     this.soundRows = entries.map((item) => ({
       ...item,
       pitched:
+        item.pitched ||
         item.kind === "gm" ||
         item.name === "piano" ||
         (item.kind === "synth" &&
@@ -707,7 +709,12 @@ export class StudioBrowser {
       nextV.addEventListener("click", () => this.stepVariant(1));
       varWrap.append(prevV, vLbl, nextV);
 
-      topRow.append(fileLabel, remove, varWrap);
+      const sources = document.createElement("button");
+      sources.type = "button";
+      sources.className = "tui-act";
+      sources.textContent = "sources";
+      sources.addEventListener("click", () => this.host.onOpenSampleSources());
+      topRow.append(fileLabel, sources, remove, varWrap);
 
       const waveCv = document.createElement("canvas");
       waveCv.className = "wave-canvas";

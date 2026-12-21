@@ -115,6 +115,8 @@ export interface Binding {
   Pattern: new (
     handle: number,
   ) => PatternObject;
+  /** Reads the true internal handle of a live pattern without touching own properties. */
+  handleOf: (value: PatternObject) => number;
   tape: Tape;
   installList: () => InstallRow[];
   callCombinator: (
@@ -187,9 +189,8 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   if (imports.length !== 1 || imports[0] !== "binding.host_call") {
     throw new Error(`the module must import binding.host_call only, not ${imports.join(", ")}`);
   }
-  const functions: (ScoreFunction | undefined)[] = []; // callback id to score function
-  const fnGens: number[] = [];
-  const freeFnIds: number[] = [];
+  const functions = new Map<number, { fn: ScoreFunction; gen: number }>();
+  let nextFnId = 0;
   const ids = new Map<ScoreFunction, number>();
   let currentGen = 0;
   let committedGen = 0;
@@ -204,18 +205,28 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   let tape: Tape;
   let wasm: Exports;
 
+  // Store handles out of band so score code cannot forge handles or plant throwing getters.
+  const handles = new WeakMap<PatternObject, number>();
+  const shared = new WeakSet<PatternObject>();
+
   class Pattern implements PatternObject {
-    handle: number;
     constructor(handle: number) {
-      this.handle = handle;
-      collector.register(this, handle, this);
+      const unsigned = handle >>> 0;
+      handles.set(this, unsigned);
+      if (unsigned !== FAILED) collector.register(this, unsigned, this);
+    }
+
+    get handle(): number {
+      return handles.get(this) ?? FAILED;
     }
 
     free(): void {
-      if (this.handle === FAILED) return;
+      if (shared.has(this)) return;
+      const current = handles.get(this) ?? FAILED;
+      if (current === FAILED) return;
       collector.unregister(this);
-      wasm.bind_free(this.handle);
-      this.handle = FAILED;
+      wasm.bind_free(current);
+      handles.set(this, FAILED);
     }
   }
 
@@ -224,31 +235,32 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   // collector ran. Freeing twice is harmless.
   const collector = new Registry<number>((handle) => wasm.bind_free(handle));
 
-  function patternOf(value: unknown): PatternObject {
-    if (!(value instanceof Pattern) || value.handle === FAILED) {
+  function rawHandleOf(value: unknown): number {
+    const handle = value instanceof Pattern ? (handles.get(value) ?? FAILED) : FAILED;
+    if (handle === FAILED) {
       throw new TypeError("expected a live pattern");
     }
-    return value;
+    return handle;
   }
 
   const hooks = {
-    handleOf: (value: unknown) => (value instanceof Pattern ? patternOf(value).handle : undefined),
+    handleOf: (value: unknown) => (value instanceof Pattern ? rawHandleOf(value) : undefined),
     wrap: (handle: number) => new Pattern(handle),
     functionAt(id: number) {
-      const found = functions[id];
+      const found = functions.get(id);
       if (found === undefined) throw new RangeError(`no function with id ${id}`);
-      return found;
+      return found.fn;
     },
     idOf(value: ScoreFunction) {
       let id = ids.get(value);
       if (id !== undefined) {
-        const ownerGen = fnGens[id];
-        if (ownerGen !== currentGen) currentRefs.add(ownerGen);
+        const ownerGen = functions.get(id)?.gen;
+        if (ownerGen !== undefined && ownerGen !== currentGen) currentRefs.add(ownerGen);
         return id;
       }
-      id = freeFnIds.pop() ?? functions.length;
-      functions[id] = value;
-      fnGens[id] = currentGen;
+      if (nextFnId >= FAILED) throw new RangeError("callback table full");
+      id = nextFnId++;
+      functions.set(id, { fn: value, gen: currentGen });
       ids.set(value, id);
       liveGens.add(currentGen);
       return id;
@@ -317,7 +329,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   }
 
   function receiverOf(receiver: PatternObject | null): number {
-    return receiver === null ? NO_RECEIVER : patternOf(receiver).handle;
+    return receiver === null ? NO_RECEIVER : rawHandleOf(receiver);
   }
 
   const callPat = (call: () => number) => made(guarded(call));
@@ -337,12 +349,10 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   function reclaim(): void {
     for (const g of liveGens) {
       if (g === committedGen || committedRefs.has(g) || isPinned(g)) continue;
-      for (let i = 0; i < functions.length; i += 1) {
-        const fn = functions[i];
-        if (fn !== undefined && fnGens[i] === g) {
-          ids.delete(fn);
-          functions[i] = undefined;
-          freeFnIds.push(i);
+      for (const [id, entry] of functions) {
+        if (entry.gen === g) {
+          ids.delete(entry.fn);
+          functions.delete(id);
         }
       }
       wasm.bind_reclaim_gen(g);
@@ -353,6 +363,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   return {
     exports: instance.exports,
     Pattern,
+    handleOf: rawHandleOf,
     tape,
     installList() {
       const cells = guarded(() => wasm.bind_install_list()) >>> 0;
@@ -396,10 +407,15 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
       const cells = tape.write(args);
       return callPat(() => wasm.bind_call_native(index, receiverOf(receiver), cells));
     },
-    read: (index) => callPat(() => wasm.bind_read(index)),
+    read(index) {
+      const pattern = callPat(() => wasm.bind_read(index));
+      shared.add(pattern);
+      collector.unregister(pattern);
+      return pattern;
+    },
     queryState(pattern, state) {
       const cells = tape.write([state]);
-      return readBack(() => wasm.bind_query_state(patternOf(pattern).handle, cells)) as unknown[];
+      return readBack(() => wasm.bind_query_state(rawHandleOf(pattern), cells)) as unknown[];
     },
     patternFromQuery(query, steps) {
       const cells = tape.write([steps]);
@@ -452,7 +468,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
         throw new TypeError(lastError());
     },
     query(pattern, begin, end) {
-      const count = guarded(() => wasm.bind_query(patternOf(pattern).handle, begin, end)) >>> 0;
+      const count = guarded(() => wasm.bind_query(rawHandleOf(pattern), begin, end)) >>> 0;
       if (count === FAILED) throw new TypeError(lastError());
       // Copy the lines first: the message of a throw shares the scratch buffer.
       const bytes = tape.scratchBytes(wasm.bind_scratch_len()).slice();

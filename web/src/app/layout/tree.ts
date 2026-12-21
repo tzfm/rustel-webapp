@@ -72,7 +72,7 @@ export function createInitialTree(sceneIds: readonly number[], activeSceneId: nu
   const tabs = sceneIds.map(sceneTab);
   const activeId = tabs.some((t) => t.sceneId === activeSceneId)
     ? `scene:${activeSceneId}`
-    : (tabs[0]?.id ?? "scene:1");
+    : (tabs[0]?.id ?? `scene:${activeSceneId}`);
   return {
     type: "leaf",
     id: "g1",
@@ -326,29 +326,40 @@ export function reconcileScenes(
   fallbackActiveSceneId: number,
   targetLeafId?: string,
 ): LayoutNode {
+  if (validSceneIds.length === 0) {
+    return createInitialTree(validSceneIds, fallbackActiveSceneId);
+  }
   const valid = new Set(validSceneIds);
   let next = root;
-  for (const tab of allTabs(next)) {
-    if (tab.kind === "scene" && (tab.sceneId === undefined || !valid.has(tab.sceneId))) {
-      next = removeTab(next, tab.id);
-    }
-  }
   const presentScenes = new Set(
     allTabs(next)
       .filter((t) => t.kind === "scene" && t.sceneId !== undefined)
       .map((t) => t.sceneId as number),
   );
+  const leavesBefore = listLeaves(next);
+  const survives = (leaf: LeafNode): boolean =>
+    leaf.tabs.some((t) => t.kind !== "scene" || (t.sceneId !== undefined && valid.has(t.sceneId)));
+  const requested = targetLeafId !== undefined ? findLeaf(next, targetLeafId) : null;
   const targetLeaf =
-    (targetLeafId !== undefined ? findLeaf(next, targetLeafId) : null) ?? listLeaves(next)[0];
+    (requested !== null && survives(requested) ? requested : null) ??
+    leavesBefore.find(survives) ??
+    requested ??
+    leavesBefore[0];
   if (targetLeaf === undefined) {
     return createInitialTree(validSceneIds, fallbackActiveSceneId);
   }
+  // Insert missing valid scenes before pruning invalid ones so a sole-tab leaf stays replaceable.
   for (const sid of validSceneIds) {
     if (!presentScenes.has(sid)) {
+      presentScenes.add(sid);
       next = addTabToLeaf(next, targetLeaf.id, sceneTab(sid));
     }
   }
-  // If every remaining scene tab was removed leaving an empty sole leaf, reset.
+  for (const tab of allTabs(next)) {
+    if (tab.kind === "scene" && (tab.sceneId === undefined || !valid.has(tab.sceneId))) {
+      next = removeTab(next, tab.id);
+    }
+  }
   const leaves = listLeaves(next);
   if (leaves.every((l) => l.tabs.length === 0)) {
     return createInitialTree(validSceneIds, fallbackActiveSceneId);
@@ -356,7 +367,7 @@ export function reconcileScenes(
   return next;
 }
 
-const VALID_PANELS = new Set<PanelTabId>([
+export const VALID_PANELS = new Set<PanelTabId>([
   "reference",
   "knobs",
   "outline",

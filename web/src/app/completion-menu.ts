@@ -72,14 +72,32 @@ function setAction(button: HTMLButtonElement, label: string, muted: boolean): vo
 export class CompletionMenu {
   // A cached sound may send no load events. Never retain a dismissed menu.
   private active?: { sound: string; button: WeakRef<HTMLButtonElement> };
+  private previewing = false;
+  private readonly stopAudition?: () => void;
 
-  onSampleStatus(sound: string, variant: number, state: SampleStatusEvent["state"]): void {
-    if (!this.active || this.active.sound !== sound || variant !== 0) return;
+  constructor(stopAudition?: () => void) {
+    this.stopAudition = stopAudition;
+  }
+
+  onClose(stopAudition?: () => void): void {
+    const active = this.active;
+    const shouldStop = this.previewing || active !== undefined;
+    this.active = undefined;
+    this.previewing = false;
+    active?.button.deref()?.removeAttribute("aria-busy");
+    if (shouldStop) (stopAudition ?? this.stopAudition)?.();
+  }
+
+  onSampleStatus(sound: string, _variant: number, state: SampleStatusEvent["state"]): void {
+    if (!this.active || this.active.sound !== sound) return;
     const button = this.active.button.deref();
     button?.setAttribute("aria-busy", String(state === "loading"));
     button?.removeAttribute("data-playing");
     button?.toggleAttribute("data-failed", state === "failed");
-    if (state === "failed" || state === "evicted") this.active = undefined;
+    if (state === "failed" || state === "evicted") {
+      this.active = undefined;
+      if (state === "failed") this.previewing = false;
+    }
   }
 
   onPeak(peak: number): void {
@@ -116,6 +134,7 @@ export class CompletionMenu {
         setAction(button, entry.label, browser.previewMuted);
         button.setAttribute("aria-keyshortcuts", "Control+Shift+Space");
         // A touch can end without a click while the keyboard is open.
+        // Keep focus in the score and let pointerdown reach the menu blur guard.
         let tapped = false;
         button.onpointerdown = (event) => {
           tapped = false;
@@ -155,6 +174,7 @@ export class CompletionMenu {
               ? browser.auditionSound(preview.sound)
               : browser.auditionTheory(preview.kind, preview.semis, rootMidi(preview.root));
           this.active = { sound, button: new WeakRef(button) };
+          this.previewing = true;
         };
         row.append(button);
       }

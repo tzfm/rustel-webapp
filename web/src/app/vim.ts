@@ -81,6 +81,10 @@ interface Repeatable {
   run: (buf: VimBuffer, count: number) => void;
 }
 
+const MAX_COUNT_DIGITS = 6;
+const MAX_COUNT = 1_000_000;
+const MAX_REPEAT_LEN = 1024 * 1024;
+
 function normalState(): NormalState {
   return { mode: "normal", count: "", op: "", opCount: "", objOp: "" };
 }
@@ -157,10 +161,10 @@ function charClass(ch: string): number {
   return 2;
 }
 
-function nextWord(text: string, offset: number, big: boolean): number {
+function nextWord(text: string, offset: number, big: boolean, forOperator = false): number {
   let i = offset;
   const n = text.length;
-  if (i >= n) return n;
+  if (i >= n) return forOperator ? n : Math.max(0, n - 1);
   if (big) {
     while (i < n && !/\s/.test(text[i])) i += 1;
   } else {
@@ -170,7 +174,7 @@ function nextWord(text: string, offset: number, big: boolean): number {
     }
   }
   while (i < n && /\s/.test(text[i])) i += 1;
-  return Math.min(i, Math.max(0, n - 1));
+  return forOperator ? i : Math.min(i, Math.max(0, n - 1));
 }
 
 function prevWord(text: string, offset: number, big: boolean): number {
@@ -186,8 +190,9 @@ function prevWord(text: string, offset: number, big: boolean): number {
 }
 
 function endWord(text: string, offset: number, big: boolean): number {
-  let i = Math.min(text.length - 1, offset + 1);
   const n = text.length;
+  if (n === 0) return 0;
+  let i = Math.min(n - 1, offset + 1);
   while (i < n && /\s/.test(text[i])) i += 1;
   if (i >= n) return Math.max(0, n - 1);
   if (big) {
@@ -343,6 +348,17 @@ export class VimController {
     this.onChange();
   }
 
+  reset(buf: VimBuffer): void {
+    if (!this.enabled) return;
+    this.state = normalState();
+    this.message = "";
+    this.desiredCol = null;
+    const pos = this.clampNormal(buf.text(), buf.caret());
+    const [a, b] = buf.selection();
+    if (a !== pos || b !== pos) buf.setSelection(pos, pos);
+    this.onChange();
+  }
+
   status(): VimStatus {
     let pending = "";
     let commandLine = "";
@@ -373,7 +389,9 @@ export class VimController {
       event.preventDefault();
       if (this.state.mode === "insert") {
         const text = buf.text();
-        const pos = this.clampNormal(text, stepChar(text, buf.caret(), -1, 0));
+        const caret = buf.caret();
+        const { start } = lineBounds(text, caret);
+        const pos = this.clampNormal(text, stepChar(text, caret, -1, start));
         this.desiredCol = null;
         buf.setSelection(pos, pos);
       } else if (this.state.mode === "visual" || this.state.mode === "visual-line") {
@@ -395,11 +413,6 @@ export class VimController {
       else this.handleSearchKey(event, buf);
       this.onChange();
       return true;
-    }
-
-    // Allow Tab accessibility exit when in clean Normal mode.
-    if (event.key === "Tab" && this.state.mode === "normal" && this.state.op === "") {
-      return false;
     }
 
     if (event.key === "Shift" || event.key === "Control" || event.key === "CapsLock") {
@@ -536,6 +549,7 @@ export class VimController {
     key: string,
     count: number,
     forOperator: boolean,
+    hasCount = false,
   ): { to: number; inclusive: boolean; linewise: boolean } | null {
     if (key === "h" || key === "ArrowLeft") {
       this.desiredCol = null;
@@ -571,31 +585,43 @@ export class VimController {
       const { start, end } = lineBounds(text, caret);
       return {
         to: forOperator ? end : stepChar(text, end, -1, start),
-        inclusive: true,
+        inclusive: !forOperator,
         linewise: false,
       };
     }
     if (key === "w" || key === "W") {
       this.desiredCol = null;
       let at = caret;
-      for (let i = 0; i < count; i += 1) at = nextWord(text, at, key === "W");
+      for (let i = 0; i < count; i += 1) {
+        const next = nextWord(text, at, key === "W", forOperator);
+        if (next === at) break;
+        at = next;
+      }
       return { to: at, inclusive: false, linewise: false };
     }
     if (key === "b" || key === "B") {
       this.desiredCol = null;
       let at = caret;
-      for (let i = 0; i < count; i += 1) at = prevWord(text, at, key === "B");
+      for (let i = 0; i < count; i += 1) {
+        const next = prevWord(text, at, key === "B");
+        if (next === at) break;
+        at = next;
+      }
       return { to: at, inclusive: false, linewise: false };
     }
     if (key === "e" || key === "E") {
       this.desiredCol = null;
       let at = caret;
-      for (let i = 0; i < count; i += 1) at = endWord(text, at, key === "E");
+      for (let i = 0; i < count; i += 1) {
+        const next = endWord(text, at, key === "E");
+        if (next === at) break;
+        at = next;
+      }
       return { to: at, inclusive: true, linewise: false };
     }
     if (key === "G") {
       this.desiredCol = null;
-      if (count > 1) {
+      if (hasCount) {
         return { to: offsetOfLineCol(text, count - 1, 0), inclusive: false, linewise: true };
       }
       const lines = text.split("\n").length;
@@ -604,7 +630,7 @@ export class VimController {
     if (key === "%") {
       this.desiredCol = null;
       const match = buf.matchBracket(caret);
-      if (match?.matched) {
+      if (match?.matched && (match.a === caret || match.b === caret)) {
         const dest = match.a === caret ? match.b : match.a;
         return { to: dest, inclusive: true, linewise: false };
       }
@@ -613,16 +639,18 @@ export class VimController {
     if (key === "{" || key === "}") {
       this.desiredCol = null;
       const lines = text.split("\n");
+      const lastLine = Math.max(0, lines.length - 1);
       let { line } = lineCol(text, caret);
       const step = key === "}" ? 1 : -1;
       for (let i = 0; i < count; i += 1) {
-        line += step;
-        while (line > 0 && line < lines.length - 1 && lines[line].trim() !== "") {
+        const prev = line;
+        line = Math.max(0, Math.min(lastLine, line + step));
+        while (line > 0 && line < lastLine && lines[line].trim() !== "") {
           line += step;
         }
+        if (line === prev) break;
       }
-      const clamped = Math.max(0, Math.min(lines.length - 1, line));
-      return { to: offsetOfLineCol(text, clamped, 0), inclusive: false, linewise: true };
+      return { to: offsetOfLineCol(text, line, 0), inclusive: false, linewise: true };
     }
     if (key === ";" || key === ",") {
       if (this.lastFind === null) return null;
@@ -686,10 +714,12 @@ export class VimController {
     const text = buf.text();
     let start = Math.min(from, to);
     let end = Math.max(from, to);
+    let regStart = start;
     if (linewise) {
       start = lineBounds(text, start).start;
       const last = lineBounds(text, Math.max(start, end)).end;
       end = last < text.length ? last + 1 : last;
+      regStart = start;
       if (end === text.length && start > 0 && text[start - 1] === "\n" && op === "d") {
         start -= 1;
       }
@@ -708,7 +738,8 @@ export class VimController {
       buf.setSelection(pos, pos);
       return;
     }
-    this.register = text.slice(start, end);
+    const rawReg = text.slice(regStart, end);
+    this.register = linewise && !rawReg.endsWith("\n") ? `${rawReg}\n` : rawReg;
     this.registerLinewise = linewise;
     if (op === "y") {
       const pos = this.clampNormal(text, start);
@@ -752,16 +783,24 @@ export class VimController {
 
     // Waiting for single character (r, f, F, t, T)
     if (st.op === "r") {
-      if (key.length === 1 && caret < text.length && text[caret] !== "\n") {
+      if (Array.from(key).length === 1 && caret < text.length && text[caret] !== "\n") {
         const ch = key;
         const exec = (b: VimBuffer, n: number) => {
           const cur = b.caret();
           const t = b.text();
           const { end } = lineBounds(t, cur);
-          const span = Math.min(n, end - cur);
-          if (span > 0) b.replace(cur, cur + span, ch.repeat(span), cur + span - 1);
+          let p = cur;
+          let replaced = 0;
+          while (replaced < n && p < end) {
+            p = stepChar(t, p, 1, end);
+            replaced += 1;
+          }
+          if (replaced > 0) {
+            const ins = ch.repeat(replaced);
+            b.replace(cur, p, ins, cur + ins.length - ch.length);
+          }
         };
-        const count = Number(st.count) || 1;
+        const count = Math.min(MAX_COUNT, Number(st.count) || 1);
         exec(buf, count);
         this.lastEdit = { run: exec };
       }
@@ -772,7 +811,7 @@ export class VimController {
     if (st.op === "f" || st.op === "F" || st.op === "t" || st.op === "T") {
       if (key.length === 1) {
         const kind = st.op;
-        const count = (Number(st.count) || 1) * (Number(st.opCount) || 1);
+        const count = Math.min(MAX_COUNT, (Number(st.count) || 1) * (Number(st.opCount) || 1));
         this.lastFind = { kind, ch: key };
         const dest = this.findCharOnLine(text, caret, kind, key, count);
         if (dest !== null) {
@@ -798,12 +837,14 @@ export class VimController {
         const range = textObjectRange(text, caret, key, around);
         if (range !== null) {
           this.applyOperator(op, buf, range[0], range[1], false);
-          this.lastEdit = {
-            run: (b) => {
-              const r = textObjectRange(b.text(), b.caret(), key, around);
-              if (r !== null) this.applyOperator(op, b, r[0], r[1], false);
-            },
-          };
+          if (op !== "y" && op !== "c") {
+            this.lastEdit = {
+              run: (b) => {
+                const r = textObjectRange(b.text(), b.caret(), key, around);
+                if (r !== null) this.applyOperator(op, b, r[0], r[1], false);
+              },
+            };
+          }
         }
       }
       return;
@@ -819,7 +860,7 @@ export class VimController {
         return;
       }
       if (key === "g") {
-        const line = Math.max(0, (Number(st.count) || 1) - 1);
+        const line = Math.max(0, (Number(st.opCount || st.count) || 1) - 1);
         const dest = offsetOfLineCol(text, line, 0);
         if (objOp !== "") {
           this.applyOperator(objOp, buf, caret, dest, true);
@@ -830,14 +871,18 @@ export class VimController {
       return;
     }
 
-    // Numeric count prefix (0 starts line motion if no count yet)
-    if ((key >= "1" && key <= "9") || (key === "0" && (st.count !== "" || st.opCount !== ""))) {
-      if (st.op === "") st.count += key;
-      else st.opCount += key;
+    // Numeric count prefix (0 starts line motion if active count is empty).
+    const activeCount = st.op === "" ? st.count : st.opCount;
+    if ((key >= "1" && key <= "9") || (key === "0" && activeCount !== "")) {
+      if (activeCount.length < MAX_COUNT_DIGITS) {
+        if (st.op === "") st.count += key;
+        else st.opCount += key;
+      }
       return;
     }
 
-    const totalCount = (Number(st.count) || 1) * (Number(st.opCount) || 1);
+    const hasCount = st.count !== "" || st.opCount !== "";
+    const totalCount = Math.min(MAX_COUNT, (Number(st.count) || 1) * (Number(st.opCount) || 1));
 
     // Operator-pending mode (d, c, y, >, <, gc)
     if (
@@ -864,7 +909,7 @@ export class VimController {
         };
         this.state = normalState();
         exec(buf, totalCount);
-        if (op !== "y") this.lastEdit = { run: exec };
+        if (op !== "y" && op !== "c") this.lastEdit = { run: exec };
         return;
       }
       if ((key === "i" || key === "a") && (op === "d" || op === "c" || op === "y")) {
@@ -880,18 +925,19 @@ export class VimController {
         st.op = key;
         return;
       }
-      const motion = this.computeMotion(buf, text, caret, key, totalCount, true);
+      const motion = this.computeMotion(buf, text, caret, key, totalCount, true, hasCount);
       this.state = normalState();
       if (motion !== null) {
         const from = Math.min(caret, motion.to);
-        const to = Math.max(caret, motion.to) + (motion.inclusive && motion.to >= caret ? 1 : 0);
+        const hi = Math.max(caret, motion.to);
+        const to = motion.inclusive ? stepChar(text, hi, 1, text.length) : hi;
         this.applyOperator(op, buf, from, Math.min(to, text.length), motion.linewise);
       }
       return;
     }
 
     // Motions in clean Normal mode
-    const motion = this.computeMotion(buf, text, caret, key, totalCount, false);
+    const motion = this.computeMotion(buf, text, caret, key, totalCount, false, hasCount);
     if (motion !== null) {
       buf.setSelection(motion.to, motion.to);
       this.state = normalState();
@@ -989,7 +1035,7 @@ export class VimController {
       }
       case "S": {
         const { start, end } = lineBounds(text, caret);
-        this.register = text.slice(start, end);
+        this.register = `${text.slice(start, end)}\n`;
         this.registerLinewise = true;
         buf.replace(start, end, "", start);
         this.state = { mode: "insert" };
@@ -1025,7 +1071,8 @@ export class VimController {
         const exec = (b: VimBuffer, n: number) => {
           const t = b.text();
           const c = b.caret();
-          const content = rep.repeat(n);
+          const copies = Math.min(n, Math.max(1, Math.floor(MAX_REPEAT_LEN / rep.length)));
+          const content = rep.repeat(copies);
           if (lw) {
             const { start, end } = lineBounds(t, c);
             const clean = content.endsWith("\n") ? content.slice(0, -1) : content;
@@ -1036,8 +1083,9 @@ export class VimController {
             }
           } else {
             const { end } = lineBounds(t, c);
-            const at = after ? Math.min(end, c + 1) : c;
-            b.replace(at, at, content, Math.max(at, at + content.length - 1));
+            const at = after ? stepChar(t, c, 1, end) : c;
+            const nextCaret = at + stepChar(content, content.length, -1, 0);
+            b.replace(at, at, content, nextCaret);
           }
         };
         exec(buf, totalCount);
@@ -1058,18 +1106,23 @@ export class VimController {
           const end = stepChar(text, caret, 1, text.length);
           const ch = text.slice(caret, end);
           const flipped = ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase();
-          buf.replace(caret, end, flipped, this.clampNormal(text, caret + flipped.length));
+          const nextText = text.slice(0, caret) + flipped + text.slice(end);
+          buf.replace(caret, end, flipped, this.clampNormal(nextText, caret + flipped.length));
         }
         this.state = normalState();
         return;
       }
       case "u":
-        for (let i = 0; i < totalCount; i += 1) buf.undo();
+        for (let i = 0; i < totalCount; i += 1) {
+          const before = buf.text();
+          buf.undo();
+          if (buf.text() === before) break;
+        }
         this.state = normalState();
         return;
       case ".":
-        if (this.lastEdit !== null) this.lastEdit.run(buf, totalCount);
         this.state = normalState();
+        if (this.lastEdit !== null) this.lastEdit.run(buf, totalCount);
         return;
       case "v":
         this.state = { mode: "visual", anchor: caret, head: caret, pendingObj: "" };

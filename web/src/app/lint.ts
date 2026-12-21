@@ -162,7 +162,7 @@ function scanScore(text: string, diags: LintDiagnostic[]): ScanResult {
   const len = text.length;
   const starts = [0];
   const stack: { ch: number; pos: number }[] = [];
-  const tmplBraceDepths: number[] = [];
+  const tmplBraceDepths: { depth: number; open: number }[] = [];
   const stringCalls: StringCall[] = [];
   const sliderCalls: RawCallArg[] = [];
   const orbitCalls: RawCallArg[] = [];
@@ -185,7 +185,7 @@ function scanScore(text: string, diags: LintDiagnostic[]): ScanResult {
       }
       if (q === 96 && ch === 36 && i + 1 < len && text.charCodeAt(i + 1) === 123) {
         hasInterp = true;
-        tmplBraceDepths.push(stack.length);
+        tmplBraceDepths.push({ depth: stack.length, open });
         stack.push({ ch: 123, pos: i + 1 });
         i += 2;
         regexAllowed = true;
@@ -316,6 +316,10 @@ function scanScore(text: string, diags: LintDiagnostic[]): ScanResult {
           const rc = text.charCodeAt(i);
           if (rc === 10) break;
           if (rc === 92) {
+            if (i + 1 < len && text.charCodeAt(i + 1) === 10) {
+              i += 1;
+              break;
+            }
             i += 2;
             continue;
           }
@@ -405,11 +409,11 @@ function scanScore(text: string, diags: LintDiagnostic[]): ScanResult {
         if (
           c === 125 &&
           tmplBraceDepths.length > 0 &&
-          tmplBraceDepths[tmplBraceDepths.length - 1] === stack.length
+          tmplBraceDepths[tmplBraceDepths.length - 1].depth === stack.length
         ) {
-          tmplBraceDepths.pop();
+          const tmpl = tmplBraceDepths.pop() as { depth: number; open: number };
           i += 1;
-          scanString(-1, 96, true);
+          scanString(tmpl.open, 96, true);
           continue;
         }
       } else {
@@ -573,10 +577,10 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
   // slider(val, min, max, step) validation
   for (let i = 0; i < sliderCalls.length; i += 1) {
     const sc = sliderCalls[i];
-    const args = sc.arg.split(",");
-    if (args.length >= 3) {
-      const min = Number(args[1].trim());
-      const max = Number(args[2].trim());
+    const args = sc.arg.split(",").map((a) => a.trim());
+    if (args.length >= 3 && args[1] !== "" && args[2] !== "") {
+      const min = Number(args[1]);
+      const max = Number(args[2]);
       if (Number.isFinite(min) && Number.isFinite(max) && min >= max) {
         const lc = offsetToLineCol(starts, sc.start);
         diags.push({
@@ -589,20 +593,20 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
           source: "lint",
         });
       }
-      if (args.length >= 4) {
-        const step = Number(args[3].trim());
-        if (Number.isFinite(step) && step <= 0) {
-          const lc = offsetToLineCol(starts, sc.start);
-          diags.push({
-            severity: "warning",
-            message: `slider step (${step}) must be greater than 0`,
-            line: lc.line,
-            column: lc.col,
-            from: sc.start,
-            to: sc.end,
-            source: "lint",
-          });
-        }
+    }
+    if (args.length >= 4 && args[3] !== "") {
+      const step = Number(args[3]);
+      if (Number.isFinite(step) && step <= 0) {
+        const lc = offsetToLineCol(starts, sc.start);
+        diags.push({
+          severity: "warning",
+          message: `slider step (${step}) must be greater than 0`,
+          line: lc.line,
+          column: lc.col,
+          from: sc.start,
+          to: sc.end,
+          source: "lint",
+        });
       }
     }
   }
@@ -715,6 +719,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       });
     } else if (checkScales && isMethod && callee === "scale") {
       const rawContent = text.slice(contentStart, contentEnd);
+      const lead = rawContent.length - rawContent.trimStart().length;
       const content = rawContent.trim();
       if (content.length === 0 || /[<>[\],]/.test(content)) continue;
       const openQuote = text[contentStart - 1];
@@ -722,15 +727,15 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       const rawScale = (colon >= 0 ? content.slice(colon + 1) : content).trim();
       const scaleName = rawScale.replaceAll(":", " ").replace(/\s+/g, " ").toLowerCase();
       if (scaleName.length === 0) continue;
+      const scaleFrom = contentStart + lead + (colon >= 0 ? colon + 1 : 0);
       if (openQuote !== "'" && /\s/.test(rawScale) && catalog.scales.has(scaleName)) {
-        const from = contentStart + (colon >= 0 ? colon + 1 : 0);
-        const lc = offsetToLineCol(starts, from);
+        const lc = offsetToLineCol(starts, scaleFrom);
         diags.push({
           severity: "warning",
           message: `scale name "${rawScale}" cannot contain spaces — use "${rawScale.replace(/\s+/g, ":")}"`,
           line: lc.line,
           column: lc.col,
-          from,
+          from: scaleFrom,
           to: contentEnd,
           source: "lint",
         });
@@ -738,7 +743,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       }
       if (catalog.scales.has(scaleName)) continue;
       const hint = cachedSuggest("sc", scaleName, catalog.scaleList);
-      const from = contentStart + (colon >= 0 ? colon + 1 : 0);
+      const from = scaleFrom;
       const to = contentEnd;
       const lc = offsetToLineCol(starts, from);
       diags.push({

@@ -76,6 +76,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   let codeLines = 0;
   let hover = false;
   let dragging = false;
+  let activePointerId: number | null = null;
   let grabOffset = 0;
   let cachedW = canvas.clientWidth;
   let cachedH = canvas.clientHeight;
@@ -204,8 +205,15 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   ): HTMLCanvasElement | null => {
     const lines = host.getLines();
     const total = Math.min(Math.max(1, lines.length), MAX_LINES);
+    const codeH = total * LINE_H;
+    const mapDpr = Math.min(dpr, 16384 / Math.max(1, codeH));
     const rebuild =
-      codeDirty || !codeCanvas || !codeCtx || codeW !== w || codeDpr !== dpr || codeLines !== total;
+      codeDirty ||
+      !codeCanvas ||
+      !codeCtx ||
+      codeW !== w ||
+      codeDpr !== mapDpr ||
+      codeLines !== total;
     if (!rebuild && dirtyLines.size === 0) return codeCanvas;
     if (codeCanvas === null) {
       codeCanvas = document.createElement("canvas");
@@ -215,17 +223,16 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     if (c === null) return null;
     const maxX = w - 3;
     if (rebuild) {
-      const codeH = total * LINE_H;
-      const pw = Math.max(1, Math.round(w * dpr));
-      const ph = Math.max(1, Math.round(codeH * dpr));
+      const pw = Math.max(1, Math.round(w * mapDpr));
+      const ph = Math.max(1, Math.min(16384, Math.round(codeH * mapDpr)));
       if (codeCanvas.width !== pw || codeCanvas.height !== ph) {
         codeCanvas.width = pw;
         codeCanvas.height = ph;
       }
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.setTransform(mapDpr, 0, 0, mapDpr, 0, 0);
       c.clearRect(0, 0, w, codeH);
     } else {
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.setTransform(mapDpr, 0, 0, mapDpr, 0, 0);
     }
     c.globalAlpha = 0.88;
     if (rebuild) {
@@ -235,7 +242,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
       flushBuckets(c);
       codeDirty = false;
       codeW = w;
-      codeDpr = dpr;
+      codeDpr = mapDpr;
       codeLines = total;
     } else {
       for (const ln of dirtyLines) {
@@ -302,7 +309,10 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     const thumbH = lay[3];
     const bitmap = ensureBitmap(w, dpr, fg, toks);
     if (bitmap !== null && mapH > 0) {
-      ctx.drawImage(bitmap, 0, srcY * dpr, w * dpr, mapH * dpr, 0, 0, w, mapH);
+      const sy = Math.min(bitmap.height, srcY * codeDpr);
+      const sw = Math.min(bitmap.width, w * codeDpr);
+      const sh = Math.min(bitmap.height - sy, mapH * codeDpr);
+      if (sw > 0 && sh > 0) ctx.drawImage(bitmap, 0, sy, sw, sh, 0, 0, w, mapH);
     }
 
     const curY = host.getActiveLine() * LINE_H - srcY;
@@ -352,7 +362,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     if (!dragging) draw();
   };
   const onDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || dragging) return;
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     cachedW = Math.round(rect.width) || 68;
@@ -368,6 +378,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     dragThumbRange = lay[4];
     dragMaxScroll = lay[5];
     dragging = true;
+    activePointerId = e.pointerId;
     if (localY >= thumbY && localY <= thumbY + thumbH) {
       grabOffset = localY - thumbY;
     } else {
@@ -380,11 +391,12 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
     draw();
   };
   const onMove = (e: PointerEvent) => {
-    if (dragging) scrollTo(e.clientY);
+    if (dragging && e.pointerId === activePointerId) scrollTo(e.clientY);
   };
   const onEnd = (e: PointerEvent) => {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== activePointerId) return;
     dragging = false;
+    activePointerId = null;
     try {
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
     } catch {}
@@ -403,6 +415,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
   canvas.addEventListener("pointermove", onMove);
   canvas.addEventListener("pointerup", onEnd);
   canvas.addEventListener("pointercancel", onEnd);
+  canvas.addEventListener("lostpointercapture", onEnd);
   canvas.addEventListener("wheel", onWheel, { passive: false });
 
   return {
@@ -427,6 +440,7 @@ export function createEditorMinimap(host: MinimapHost): MinimapController {
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onEnd);
       canvas.removeEventListener("pointercancel", onEnd);
+      canvas.removeEventListener("lostpointercapture", onEnd);
       canvas.removeEventListener("wheel", onWheel);
       if (codeCanvas !== null) {
         codeCanvas.width = 0;

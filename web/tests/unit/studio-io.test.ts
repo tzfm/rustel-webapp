@@ -412,8 +412,10 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       };
       replayer.open(timed, false);
       replayer.seek(2500);
-      assert.deepEqual(appliedEvals, ['s("bd sd")']);
+      assert.deepEqual(appliedEvals, []);
       assert.deepEqual(appliedLanes, ["clear:", "mute:0"]);
+      replayer.play();
+      assert.deepEqual(appliedEvals, ['s("bd sd")']);
       replayer.seek(3600);
       assert.ok(stopped >= 1);
       replayer.close();
@@ -421,5 +423,29 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
       else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
+  });
+
+  test("a replay keeps its last state playing after its end, until it closes", (t) => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
+    let stopped = 0;
+    const toasts: string[] = [];
+    const replayer = new PerformanceReplayer({
+      onApplyEval() {},
+      onApplySlider() {},
+      onApplyMixer() {},
+      onApplyLane() {},
+      onApplyStop: () => {
+        stopped += 1;
+      },
+      onDownloadTape() {},
+      onToast: (message) => toasts.push(message),
+    });
+    const cues = [{ tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' }];
+    replayer.open({ id: 1, name: "take", createdAt: 0, durationMs: 1000, cues });
+    t.mock.timers.tick(1500);
+    assert.equal(stopped, 0);
+    assert.match(toasts.at(-1) ?? "", /plays on/);
+    replayer.close();
+    assert.equal(stopped, 1);
   });
 });

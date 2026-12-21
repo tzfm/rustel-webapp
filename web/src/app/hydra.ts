@@ -446,8 +446,10 @@ export class HydraEngine {
       this.ro = new ResizeObserver((entries) => {
         const cr = entries[0]?.contentRect;
         if (cr) {
+          const wasZero = this.cachedW <= 0 || this.cachedH <= 0;
           this.cachedW = Math.round(cr.width);
           this.cachedH = Math.round(cr.height);
+          if (wasZero && this.cachedW > 0 && this.cachedH > 0) this.renderFrame();
         }
       });
       this.ro.observe(canvas);
@@ -643,7 +645,7 @@ export class HydraEngine {
   }
 
   private renderFrame(audioTap?: Float32Array): void {
-    if (this.ro === null && (this.cachedW <= 0 || this.cachedH <= 0)) {
+    if (this.cachedW <= 0 || this.cachedH <= 0) {
       this.cachedW = this.canvas.clientWidth;
       this.cachedH = this.canvas.clientHeight;
     }
@@ -761,8 +763,14 @@ export class HydraEngine {
         this.gl.deleteProgram(this.program);
         this.program = null;
       }
+      if (!this.gl.isContextLost()) {
+        this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+      }
     }
+    this.camVideo = null;
     this.gl = null;
     this.ctx2d = null;
+    this.canvas.width = 0;
+    this.canvas.height = 0;
   }
 }

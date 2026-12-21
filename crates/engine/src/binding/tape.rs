@@ -818,12 +818,7 @@ impl<'a> Writer<'a> {
                 }
                 (OBJECT, words(members.len() as u32, 0))
             }
-            Value::Pattern(inner) => {
-                if self.at >= self.tape.len() {
-                    return Err("value is larger than the tape".into());
-                }
-                (PATTERN, words(table.insert(inner.pattern().clone()), 0))
-            }
+            Value::Pattern(inner) => (PATTERN, words(table.insert(inner.pattern().clone()), 0)),
             // A function with a callback id is the function of the host. A
             // native function has none, and the host sees its name.
             Value::Function(function) => match function.callback_id() {
@@ -906,5 +901,23 @@ pub fn to_value(arg: &Arg, identity: &mut u64) -> Value {
             ("stateful".to_owned(), Value::Bool(false)),
         ]),
         Arg::State(state) => to_value(&state.controls, identity),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::table::Table;
+    use rustel_core::{silence, value::PatternValue};
+
+    #[test]
+    fn writer_writes_pattern_into_final_tape_cell() {
+        let mut tape = [Cell::default(); 1];
+        let mut atoms = Atoms::default();
+        let mut table = Table::default();
+        let mut writer = Writer::new(&mut tape, &mut atoms);
+        let value = Value::Pattern(Box::new(PatternValue::new(1, silence())));
+        assert!(writer.value(&value, &mut table).is_ok());
+        assert_eq!(writer.cells(), 1);
     }
 }

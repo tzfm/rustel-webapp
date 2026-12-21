@@ -272,6 +272,10 @@ export class MidiBridge {
       inputs.push({ id: input.id, name });
       input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(name, event);
     }
+    if (this.clockOutPlaying) {
+      if (this.resolveClockOut() === null) this.stopClockOut(false);
+      else if (this.clockOutTimer === undefined) this.startClockOut();
+    }
     this.cb.onStateChange(this.state, outputs, inputs);
   }
 
@@ -376,7 +380,12 @@ export class MidiBridge {
       const ch = Math.max(0, Math.min(15, (midi.ch - 1) | 0));
       const deltaMs = (ev.f - nowFrame) * invSrMs;
       const onTime = nowMs + (deltaMs > 0 ? deltaMs : 0);
-      if (midi.ccn !== undefined && midi.ccv !== undefined) {
+      if (
+        midi.ccn !== undefined &&
+        midi.ccv !== undefined &&
+        Number.isFinite(midi.ccn) &&
+        Number.isFinite(midi.ccv)
+      ) {
         const ccn = Math.max(0, Math.min(127, Math.round(midi.ccn)));
         const rawCv = midi.ccv <= 1 ? midi.ccv * 127 : midi.ccv;
         const ccv = Math.max(0, Math.min(127, Math.round(rawCv)));
@@ -390,7 +399,7 @@ export class MidiBridge {
           // Ignore disconnected or invalid-timestamp device errors.
         }
       }
-      if (midi.n !== undefined) {
+      if (midi.n !== undefined && Number.isFinite(midi.n) && Number.isFinite(midi.v)) {
         const note = Math.max(0, Math.min(127, Math.round(midi.n)));
         const vel = Math.max(1, Math.min(127, Math.round(midi.v * 127)));
         const rawDur = ev.d * invSrMs;

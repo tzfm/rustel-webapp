@@ -73,7 +73,7 @@ export interface SceneItem {
 
 export function wrapScoreLanguage(text: string, lang?: ScoreLanguage): string {
   if (!lang || lang === "strudel") return text;
-  const body = text.replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+  const body = text.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
   return `${lang}\`\n${body}\n\``;
 }
 
@@ -208,41 +208,59 @@ export const defaultSet = (text: string): StoredSet => ({
   scenes: [{ id: 1, name: "demo", text, savedText: text }],
 });
 
+const isStr = (v: unknown): v is string => typeof v === "string";
+
+export function sanitizeStoredSet(raw: unknown, fallbackName = "web"): StoredSet | null {
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = raw as Partial<StoredSet>;
+  if (!Array.isArray(parsed.scenes)) return null;
+  const seen = new Set<number>();
+  const scenes: SceneItem[] = [];
+  let maxId = 1;
+  for (const item of parsed.scenes) {
+    if (!item || typeof item !== "object") continue;
+    const s = item as Partial<SceneItem>;
+    const id = s.id;
+    if (
+      !Number.isSafeInteger(id) ||
+      (id as number) < 0 ||
+      seen.has(id as number) ||
+      !isStr(s.name) ||
+      !isStr(s.text)
+    ) {
+      continue;
+    }
+    const nid = id as number;
+    seen.add(nid);
+    if (nid > maxId) maxId = nid;
+    scenes.push({
+      id: nid,
+      name: s.name,
+      text: s.text,
+      savedText: isStr(s.savedText) ? s.savedText : s.text,
+      ...(s.rewind === true ? { rewind: true } : {}),
+      ...(s.lang === "mondo" || s.lang === "tidal" ? { lang: s.lang } : {}),
+    });
+  }
+  if (!scenes.length) return null;
+  const activeId = seen.has(parsed.activeId as number) ? (parsed.activeId as number) : scenes[0].id;
+  const nextId =
+    Number.isSafeInteger(parsed.nextId) && (parsed.nextId as number) > maxId
+      ? (parsed.nextId as number)
+      : maxId + 1;
+  return {
+    setName: isStr(parsed.setName) && parsed.setName ? parsed.setName : fallbackName,
+    activeId,
+    nextId,
+    scenes,
+  };
+}
+
 export function loadStoredSet(fallbackText: string): StoredSet {
   try {
     const raw = localStorage.getItem(STORAGE_SCENES);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<StoredSet>;
-      if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
-        const scenes: SceneItem[] = parsed.scenes
-          .filter(
-            (s): s is SceneItem =>
-              typeof s?.id === "number" &&
-              typeof s?.name === "string" &&
-              typeof s?.text === "string",
-          )
-          .map((s) => ({
-            id: s.id,
-            name: s.name,
-            text: s.text,
-            savedText: typeof s.savedText === "string" ? s.savedText : s.text,
-            ...(s.rewind ? { rewind: true } : {}),
-            ...(s.lang === "mondo" || s.lang === "tidal" ? { lang: s.lang } : {}),
-          }));
-        if (scenes.length > 0) {
-          const activeId = scenes.some((s) => s.id === parsed.activeId)
-            ? (parsed.activeId as number)
-            : scenes[0].id;
-          const maxId = Math.max(...scenes.map((s) => s.id), 1);
-          return {
-            setName: typeof parsed.setName === "string" && parsed.setName ? parsed.setName : "web",
-            activeId,
-            nextId: Math.max(parsed.nextId ?? maxId + 1, maxId + 1),
-            scenes,
-          };
-        }
-      }
-    }
+    const loaded = raw ? sanitizeStoredSet(JSON.parse(raw)) : null;
+    if (loaded) return loaded;
   } catch {
     // Fall through to single-scene default.
   }

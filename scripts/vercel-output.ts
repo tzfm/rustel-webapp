@@ -14,6 +14,7 @@ interface HeaderSpec {
   embed: HeaderMap;
   engine: HeaderMap;
   engineWorker: HeaderMap;
+  stretchWorker: HeaderMap;
 }
 
 interface Route {
@@ -55,6 +56,7 @@ const appHeaders = fillHeaders(spec.app, appOrigin, engineOrigin);
 const embedHeaders = fillHeaders(spec.embed, appOrigin, engineOrigin);
 const engineHeaders = fillHeaders(spec.engine, appOrigin, engineOrigin);
 const workerHeaders = fillHeaders(spec.engineWorker, appOrigin, engineOrigin);
+const stretchWorkerHeaders = fillHeaders(spec.stretchWorker, appOrigin, engineOrigin);
 
 const EMBED_ASSET_PATTERN =
   "(?:embed(?:/|\\.html|\\.js|\\.css|-app\\.js|-widgets\\.js)?|editor\\.js|chunk-[^/]+\\.js|style\\.css|icon\\.svg)";
@@ -67,7 +69,11 @@ stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
   },
   {
     src: "^/manifest\\.webmanifest$",
-    headers: { ...appHeaders, "Content-Type": "application/manifest+json; charset=utf-8" },
+    headers: {
+      ...appHeaders,
+      "Content-Type": "application/manifest+json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
     continue: true,
   },
   {
@@ -89,9 +95,14 @@ stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
     headers: { ...workerHeaders, "Cache-Control": "no-store" },
     continue: true,
   },
-  { src: "^/(?!worker\\.js$).*$", headers: engineHeaders, continue: true },
   {
-    src: "^/(?:worklet\\.js|frame\\.html|frame\\.js|frame\\.css)$",
+    src: "^/stretch-worker\\.js$",
+    headers: { ...stretchWorkerHeaders, "Cache-Control": "no-store" },
+    continue: true,
+  },
+  { src: "^/(?!(?:worker|stretch-worker)\\.js$).*$", headers: engineHeaders, continue: true },
+  {
+    src: "^/(?:worklet\\.js|samples\\.js|frame\\.html|frame\\.js|frame\\.css|sample-banks\\.json|gm-fonts\\.json|scales\\.json\\.gz|[^/]+\\.wasm)$",
     headers: { "Cache-Control": "no-store" },
     continue: true,
   },

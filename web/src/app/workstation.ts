@@ -5,7 +5,7 @@
 // - Dock drag-out (side/bottom headers -> split-tree) & drag-in
 // - Activity rail, 1-click Layout Presets (Code / Studio / Visual / Live), and localStorage persistence
 
-import type { Editor } from "./editor.ts";
+import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
 import { formatScore } from "./format.ts";
 import { compactLayout, type PanelBounds, panelBounds } from "./layout/dimensions.ts";
 import {
@@ -38,7 +38,7 @@ import {
   reconcileScenes,
   removeTab,
 } from "./layout/tree.ts";
-import type { ScoreLanguage } from "./share.ts";
+import type { SceneItem, ScoreLanguage } from "./share.ts";
 
 export type { LayoutPresetId, PanelTabId };
 
@@ -255,13 +255,17 @@ export class Workstation {
     this.restoring = true;
     const seq = ++this.restoreSeq;
     const { sidePanel, bottomPanel } = this.layout;
-    await Promise.all([
-      this.host.getSidePanel() !== sidePanel && this.host.onToggleSide(sidePanel),
-      this.host.getBottomPanel() !== bottomPanel && this.host.onToggleBottom(bottomPanel),
-    ]);
-    if (seq !== this.restoreSeq) return;
-    this.restoring = false;
-    this.syncDockSplitters();
+    try {
+      await Promise.all([
+        this.host.getSidePanel() !== sidePanel && this.host.onToggleSide(sidePanel),
+        this.host.getBottomPanel() !== bottomPanel && this.host.onToggleBottom(bottomPanel),
+      ]);
+    } finally {
+      if (seq === this.restoreSeq) {
+        this.restoring = false;
+        this.syncDockSplitters();
+      }
+    }
   }
 
   private describeTab(tab: LayoutTab): TabMeta {
@@ -423,13 +427,18 @@ export class Workstation {
         const dragged = readDraggedTab(e);
         endExternalDrag();
         if (dragged?.kind !== "panel" || !dragged.panelId) return;
+        const ok =
+          target === "side" ? SIDE_PANELS.has(dragged.panelId) : BOTTOM_PANELS.has(dragged.panelId);
+        if (!ok) return;
         e.preventDefault();
         e.stopPropagation();
         this.dock.removePanelTab(dragged.panelId);
-        if (target === "side" && SIDE_PANELS.has(dragged.panelId)) {
-          this.host.onToggleSide(dragged.panelId as "knobs" | "outline" | "reference");
-        } else if (target === "bottom" && BOTTOM_PANELS.has(dragged.panelId)) {
-          this.host.onToggleBottom(
+        if (target === "side") {
+          if (this.host.getSidePanel() !== dragged.panelId) {
+            void this.host.onToggleSide(dragged.panelId as "knobs" | "outline" | "reference");
+          }
+        } else if (this.host.getBottomPanel() !== dragged.panelId) {
+          void this.host.onToggleBottom(
             dragged.panelId as "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
           );
         }
@@ -531,7 +540,7 @@ export class Workstation {
   private installLayout(): void {
     this.restoring = true;
     this.dock.setTree(this.layout.tree, "g1");
-    void this.restorePanels();
+    void this.restorePanels().catch(() => {});
   }
 
   syncScenes(): void {
@@ -672,6 +681,9 @@ export class Workstation {
   }
 
   formatActive(): void {
+    const activeId = this.host.getActiveSceneId();
+    const lang = this.host.getScenes().find((s) => s.id === activeId)?.lang ?? "strudel";
+    if (lang !== "strudel") return;
     const ed = this.host.getEditor?.();
     if (!ed) return;
     const prev = ed.text();
@@ -1383,4 +1395,88 @@ export function createWorkstation(host: WorkstationHost): Workstation {
     else window.addEventListener("load", registerSw, { once: true });
   }
   return new Workstation(host);
+}
+
+export function mountLazyPanelTab(
+  panelId: PanelTabId,
+  container: HTMLElement,
+  tabId: string | undefined,
+  ensureTools: () => Promise<{
+    mountPanelTab(
+      panelId: PanelTabId,
+      container: HTMLElement,
+      onChange: () => void,
+      tabId?: string,
+    ): () => void;
+  }>,
+  getWs: () => Workstation | null,
+  syncVisualConfig: () => void,
+): () => void {
+  let disposed = false;
+  let innerCleanup: (() => void) | null = null;
+  const loading = document.createElement("p");
+  loading.className = "panel-muted";
+  loading.textContent = "Loading panel...";
+  container.replaceChildren(loading);
+  void ensureTools().then((tools) => {
+    if (disposed) return;
+    innerCleanup = tools.mountPanelTab(
+      panelId,
+      container,
+      () => {
+        syncVisualConfig();
+        getWs()?.refreshLabels();
+      },
+      tabId,
+    );
+    getWs()?.refreshLabels();
+    getWs()?.syncDockSplitters();
+  });
+  return () => {
+    disposed = true;
+    innerCleanup?.();
+  };
+}
+
+export function mountScenePane(
+  sceneId: number,
+  container: HTMLElement,
+  scene: SceneItem | undefined,
+  factory: typeof CreateEditorFn | null,
+  editors: Map<number, Editor>,
+  vim: boolean,
+  completions: CompletionProvider,
+  onPlay: (id: number, rewind?: boolean) => void,
+  onStop: () => void,
+  onChange: (scene: SceneItem, text: string) => void,
+  onDropInsert: (ed: Editor, offset: number, raw: string) => void,
+  applyPrefs: (ed: Editor) => void,
+  onFlush: () => void,
+): () => void {
+  const wrap = document.createElement("div");
+  wrap.className = "editor";
+  container.replaceChildren(wrap);
+  if (!scene || factory === null) return () => wrap.remove();
+  const secondary = factory({
+    parent: wrap,
+    text: scene.text,
+    label: scene.name,
+    onPlay: (rewind) => onPlay(scene.id, rewind),
+    onStop,
+    onChange: (text) => onChange(scene, text),
+    onDropInsert: (offset, raw) => onDropInsert(secondary, offset, raw),
+  });
+  editors.set(sceneId, secondary);
+  applyPrefs(secondary);
+  secondary.setVimEnabled(vim);
+  secondary.setCompletionProvider(completions);
+  return () => {
+    if (editors.get(sceneId) === secondary) {
+      scene.text = secondary.text();
+      onFlush();
+      editors.delete(sceneId);
+    }
+    secondary.destroy?.();
+    wrap.remove();
+  };
 }

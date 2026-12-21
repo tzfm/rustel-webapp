@@ -167,7 +167,10 @@ export function handOver(bridge: Bridge, from: number, to: number, spins = HAND_
   Atom.store(bridge.words, PRODUCER, to);
   for (const sequence of [CONTROL_SEQ, POSITION_SEQ]) {
     if ((Atom.load(bridge.words, sequence) & 1) !== 0) {
-      if (sequence === POSITION_SEQ) Atom.store(bridge.words, POSITION + P_CPS, 0);
+      if (sequence === POSITION_SEQ) {
+        Atom.store(bridge.words, POSITION + P_CPS, 0);
+        Atom.store(bridge.words, POSITION + P_CPS + 1, 0);
+      }
       Atom.add(bridge.words, sequence, 1);
     }
   }
@@ -272,7 +275,7 @@ export function lockRead(
   if ((before & 1) !== 0) return false;
   const len = into.length;
   for (let index = 0; index < len; index += 1) {
-    into[index] = words[at + index];
+    into[index] = Atom.load(words, at + index);
   }
   return Atom.load(words, sequence) === before;
 }

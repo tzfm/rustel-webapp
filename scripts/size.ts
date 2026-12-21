@@ -38,7 +38,7 @@ const LAZY = new Set([
   "app/icon-512.png",
   "engine/scales.json.gz",
   "engine/gm-fonts.json",
-  "engine/banks.json",
+  "engine/sample-banks.json",
   "engine/samples.js",
   "engine/stretch-worker.js",
   "engine/stretch.wasm",
@@ -51,8 +51,18 @@ function files(dir: string): string[] {
   );
 }
 
+// The build id is a hash of the build, so its bytes compress differently on
+// each build. A fixed stand-in of the same length keeps the measure of a file
+// the same for the same content.
+const buildId = readFileSync(join(dist, "app/index.html"), "utf8").match(/data-v="(\w+)"/)?.[1];
+const BUILD_ID_STAND_IN = "0123456789ab";
+
 function brotli(path: string): number {
-  const data = readFileSync(path);
+  const raw = readFileSync(path);
+  const data =
+    buildId !== undefined && raw.includes(buildId)
+      ? Buffer.from(raw.toString("utf8").replaceAll(buildId, BUILD_ID_STAND_IN))
+      : raw;
   const params = {
     [constants.BROTLI_PARAM_QUALITY]: 11,
     [constants.BROTLI_PARAM_SIZE_HINT]: data.length,

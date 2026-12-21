@@ -17,6 +17,26 @@ import {
   packRgba32,
 } from "./visuals.ts";
 
+const VIZ_CSS =
+  ".ed-viz-slot,.ed-gutter-pad{box-sizing:border-box;height:60px;margin:2px 0 4px}" +
+  ".is-pianoroll,.is-punchcard{height:76px}" +
+  ".is-spiral,.is-pitchwheel{height:96px}" +
+  ".is-wordfall{height:44px}" +
+  ".ed-viz-canvas{pointer-events:none;display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}";
+let vizSheet: CSSStyleSheet | undefined;
+const adoptedVizRoots = new WeakSet<object>();
+function adoptVizSheet(el: Element): void {
+  if (typeof CSSStyleSheet !== "function" || typeof el.getRootNode !== "function") return;
+  const root = el.getRootNode() as ShadowRoot | null;
+  if (!root || !("adoptedStyleSheets" in root) || adoptedVizRoots.has(root)) return;
+  adoptedVizRoots.add(root);
+  if (!vizSheet) {
+    vizSheet = new CSSStyleSheet();
+    vizSheet.replaceSync(VIZ_CSS);
+  }
+  root.adoptedStyleSheets = [...root.adoptedStyleSheets, vizSheet];
+}
+
 export type InlineVizKind =
   | "scope"
   | "tscope"
@@ -100,6 +120,7 @@ const MIDI_NOTE_NAMES: readonly string[] = Array.from(
 
 function pushBucket3(
   buckets: Map<string, number[]>,
+  fallback: number[],
   key: string,
   a: number,
   b: number,
@@ -107,7 +128,10 @@ function pushBucket3(
 ): void {
   let buf = buckets.get(key);
   if (buf === undefined) {
-    if (buckets.size >= 32) buckets.clear();
+    if (buckets.size >= 32) {
+      fallback.push(a, b, c);
+      return;
+    }
     buf = [];
     buckets.set(key, buf);
   }
@@ -446,17 +470,14 @@ export class InlineVizManager {
     const maxByte = map === null ? sourceText.length : map.length - 1;
     const nextInline: InlineWidgetEntry[] = [];
     const nextStage: InlineWidgetEntry[] = [];
-    let lo = 0;
-    let hi = 0;
-    let tap = false;
 
     for (let i = 0; i < rawWidgets.length; i += 1) {
       const w = rawWidgets[i];
       const info = classifyVisualWidget(w.widget_type);
       if (info === null) continue;
       const { kind, inline, wholeStack } = info;
-      const bFrom = Math.max(0, Math.min(w.call_from || w.from, maxByte));
-      const bTo = Math.max(0, Math.min(w.call_to || w.to, maxByte));
+      const bFrom = Math.max(0, Math.min(w.call_from ?? w.from, maxByte));
+      const bTo = Math.max(0, Math.min(w.call_to ?? w.to, maxByte));
       const startOffset = map === null ? bFrom : map[bFrom];
       const endOffset = map === null ? bTo : map[bTo];
       const line = lineOfOffset(sourceText, Math.max(0, endOffset - 1));
@@ -467,13 +488,6 @@ export class InlineVizManager {
         w.visual_slot <= 62
           ? w.visual_slot
           : null;
-      if (AUDIO_KINDS.has(kind)) {
-        tap = true;
-        if (slot !== null) {
-          if (slot < 32) lo |= 1 << slot;
-          else hi |= 1 << (slot - 32);
-        }
-      }
       const opts = parseWidgetOptions(w.options);
       const prefix = inline ? "_" : "";
       const entry: InlineWidgetEntry = {
@@ -520,9 +534,7 @@ export class InlineVizManager {
     this.stageWidgets = nextStage;
     this.occupiedLines.clear();
     for (let i = 0; i < nextInline.length; i += 1) this.occupiedLines.add(nextInline[i].line);
-    this.maskLo = lo >>> 0;
-    this.maskHi = hi >>> 0;
-    this.needsTap = tap;
+    this.syncAudioMask();
   }
 
   hasWidgets(): boolean {
@@ -601,22 +613,52 @@ export class InlineVizManager {
     return { kept, changed };
   }
 
+  private syncAudioMask(): void {
+    let lo = 0;
+    let hi = 0;
+    let tap = false;
+    const add = (list: readonly InlineWidgetEntry[]) => {
+      for (let i = 0; i < list.length; i += 1) {
+        const w = list[i];
+        if (!AUDIO_KINDS.has(w.kind)) continue;
+        tap = true;
+        if (w.slot !== null) {
+          if (w.slot < 32) lo |= 1 << w.slot;
+          else hi |= 1 << (w.slot - 32);
+        }
+      }
+    };
+    add(this.widgets);
+    add(this.stageWidgets);
+    this.maskLo = lo >>> 0;
+    this.maskHi = hi >>> 0;
+    this.needsTap = tap;
+  }
+
   /** Remaps widget line numbers live on edits and removes widgets whose call was edited away or commented out. */
   onEdit(from: number, to: number, insertLen: number, newText: string): boolean {
     if (this.widgets.length === 0 && this.stageWidgets.length === 0) return false;
     let changed = false;
+    let removed = false;
     if (this.widgets.length > 0) {
       const res = this.remapList(this.widgets, from, to, insertLen, newText, true);
-      if (res.kept.length !== this.widgets.length) this.widgets = res.kept;
+      if (res.kept.length !== this.widgets.length) {
+        this.widgets = res.kept;
+        removed = true;
+      }
       if (res.changed) changed = true;
       this.occupiedLines.clear();
       for (let i = 0; i < this.widgets.length; i += 1) this.occupiedLines.add(this.widgets[i].line);
     }
     if (this.stageWidgets.length > 0) {
       const res = this.remapList(this.stageWidgets, from, to, insertLen, newText, false);
-      if (res.kept.length !== this.stageWidgets.length) this.stageWidgets = res.kept;
+      if (res.kept.length !== this.stageWidgets.length) {
+        this.stageWidgets = res.kept;
+        removed = true;
+      }
       if (res.changed) changed = true;
     }
+    if (removed) this.syncAudioMask();
     return changed;
   }
 
@@ -929,6 +971,7 @@ export class InlineVizManager {
   }
 
   private paintBlockCanvas(cv: HTMLCanvasElement, w: InlineWidgetEntry, rawDpr: number): void {
+    adoptVizSheet(cv);
     let sz = this.canvasSizes.get(cv);
     if (sz === undefined) {
       sz = { w: cv.clientWidth, h: cv.clientHeight };
@@ -1230,7 +1273,7 @@ export class InlineVizManager {
     let peak = 0;
     for (let i = 0; i < len; i += 1) {
       const a = Math.abs(tap[trigger + i]);
-      if (a > peak) peak = a;
+      if (Number.isFinite(a) && a > peak) peak = a;
     }
     let gain = entry.scale;
     if (entry.fit) {
@@ -1514,7 +1557,10 @@ export class InlineVizManager {
     if (buckets.size === 0) return;
     for (const [color, buf] of buckets) {
       const len = buf.length;
-      if (len === 0) continue;
+      if (len === 0) {
+        buckets.delete(color);
+        continue;
+      }
       if (!alphaSet) {
         ctx.globalAlpha = alpha;
         alphaSet = true;
@@ -1558,7 +1604,10 @@ export class InlineVizManager {
     if (buckets.size === 0) return;
     for (const [color, buf] of buckets) {
       const len = buf.length;
-      if (len === 0) continue;
+      if (len === 0) {
+        buckets.delete(color);
+        continue;
+      }
       if (!styled) {
         ctx.globalAlpha = alpha;
         ctx.lineWidth = lineWidth;
@@ -1694,6 +1743,7 @@ export class InlineVizManager {
         } else {
           pushBucket3(
             active ? this.activeBuckets : this.idleBuckets,
+            active ? defAct : defIdle,
             this.normalizeColor(ev.c, accent),
             bx,
             by,
@@ -1714,6 +1764,7 @@ export class InlineVizManager {
         } else {
           pushBucket3(
             active ? this.activeBuckets : this.idleBuckets,
+            active ? defAct : defIdle,
             this.normalizeColor(ev.c, accent),
             bx,
             by,
@@ -1805,6 +1856,7 @@ export class InlineVizManager {
       } else {
         pushBucket3(
           active ? this.activeBuckets : this.idleBuckets,
+          active ? defAct : defIdle,
           this.normalizeColor(ev.c, accent),
           bx,
           by,
@@ -1874,6 +1926,7 @@ export class InlineVizManager {
       } else {
         pushBucket3(
           active ? this.activeBuckets : this.idleBuckets,
+          active ? defAct : defIdle,
           this.normalizeColor(ev.c, accent),
           er,
           a0,

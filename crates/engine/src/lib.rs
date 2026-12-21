@@ -112,6 +112,7 @@ struct Engine {
     trace_scratch: Vec<ScheduleTraceEvent>,
     trace_json: String,
     last_query_error: Option<String>,
+    last_voice_refusal: Option<String>,
     scratch: Vec<u8>,
     text: Box<[u8]>,
     error: Box<[u8]>,
@@ -187,13 +188,17 @@ fn audio_event(
     generation_base: u64,
     catalog: &SampleCatalog,
 ) -> Result<WireEvent, VoiceError> {
+    let event_cps = event
+        .cps
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(cps);
     let onset = resolve_hap_value(
         &event.value,
         event.onset_id,
-        event.duration.to_f64() / cps,
+        event.duration.to_f64() / event_cps,
         event.target_time,
         sample_rate,
-        cps,
+        event_cps,
         catalog,
     )?;
     let mut record = AudioEvent {
@@ -248,9 +253,11 @@ impl Engine {
     fn adopt(&mut self, pattern: Pattern, frame: f64) -> i32 {
         self.layout.error_len.set(0);
         self.last_query_error = None;
+        self.last_voice_refusal = None;
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.pattern = pattern;
+        self.catalog.reset_stretched_usage();
         if self.state.is_playing() {
             self.take_over(whole_frame(frame));
         }
@@ -301,6 +308,7 @@ impl Engine {
         self.pending_dirty = false;
         self.held.clear();
         self.last_query_error = None;
+        self.last_voice_refusal = None;
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.state = PlaybackState::Playing {
@@ -310,16 +318,22 @@ impl Engine {
         };
     }
 
+    fn tempo_diverged(&self) -> bool {
+        self.cps != self.scheduler.cps()
+            || (self.scheduler.cycle_at_time(self.anchor.0) - self.anchor.1).abs() > 1e-6
+    }
+
     fn take_over(&mut self, frame: u64) {
         let takeover = frame.saturating_add(LEAD_FRAMES);
         let edge = onset_frame_edge(takeover, self.sample_rate);
-        if self.cps != self.scheduler.cps() {
+        if self.tempo_diverged() {
             self.anchor = (edge, self.scheduler.cycle_at_time(edge));
         }
         self.cut_over(takeover, edge);
     }
 
     fn cut_over(&mut self, takeover: u64, edge: f64) {
+        self.catalog.reset_stretched_usage();
         self.generation =
             self.scheduler
                 .replace_pattern(self.pattern.clone(), edge, Some(self.cps));
@@ -340,8 +354,8 @@ impl Engine {
         };
     }
 
-    fn queried_secs(&self) -> f64 {
-        self.anchor.0 + (self.scheduler.scheduled_to_cycle() - self.anchor.1) / self.cps
+    fn queried_secs(&self, now: f64) -> f64 {
+        now + self.scheduler.horizon_remaining(now)
     }
 
     fn adopt_position(&mut self, frame: u64) -> i32 {
@@ -460,14 +474,14 @@ impl Engine {
         let horizon = self.horizon_secs;
         let refill_batch = REFILL_BATCH_SECS.min(horizon * 0.25);
         let through = now + reach;
-        if !self.needs_fill && reach >= horizon && self.queried_secs() >= through - refill_batch {
+        if !self.needs_fill && reach >= horizon && self.queried_secs(now) >= through - refill_batch
+        {
             return;
         }
         self.needs_fill = false;
         self.clock.set(now);
         self.scheduler.set_horizon(reach);
-        let max_slice_cycles = (FILL_SLICE_SECS * self.cps).max(0.001);
-        let base_cap = if self.queried_secs() < now + 0.15 {
+        let base_cap = if self.queried_secs(now) < now + 0.15 {
             INITIAL_FILL_EVENT_CAP
         } else {
             CATCHUP_FILL_EVENT_CAP
@@ -490,8 +504,9 @@ impl Engine {
         let mut hit_cap = false;
         rustel_core::with_callback_host(&binding::host::HOST, || {
             loop {
-                let remaining = through - self.queried_secs();
+                let remaining = through - self.queried_secs(now);
                 tick_status = if remaining > FILL_SLICE_SECS * 2.0 {
+                    let max_slice_cycles = (FILL_SLICE_SECS * self.scheduler.cps()).max(0.001);
                     self.scheduler
                         .tick_with_max_span_cycles(&self.clock, max_slice_cycles)
                 } else {
@@ -503,7 +518,7 @@ impl Engine {
                 } else {
                     events.append(&mut batch);
                 }
-                if tick_status != TickStatus::Filled || self.queried_secs() >= through - 1e-6 {
+                if tick_status != TickStatus::Filled || self.queried_secs(now) >= through - 1e-6 {
                     break;
                 }
                 if events.len() >= event_cap {
@@ -560,7 +575,7 @@ impl Engine {
         } else {
             self.trace_json.clear();
         }
-        let queried_reach = self.queried_secs().min(through);
+        let queried_reach = self.queried_secs(now).min(through);
         let queried = (queried_reach * f64::from(self.sample_rate)).floor() as u64;
         self.state = PlaybackState::Playing {
             takeover_frame,
@@ -604,14 +619,30 @@ impl Engine {
                         self.pending.push_back(record);
                     }
                 }
-                Err(_) => self
-                    .layout
-                    .refused
-                    .set(self.layout.refused.get().wrapping_add(1)),
+                Err(error) => {
+                    self.layout
+                        .refused
+                        .set(self.layout.refused.get().wrapping_add(1));
+                    if let VoiceError::InvalidControl(message) = error {
+                        self.note_voice_refusal(frame, message);
+                    }
+                }
             }
         }
         drop(iter);
         self.events_scratch = events;
+    }
+
+    /// Logs why a voice plays no sound, as `unsupported fmwave4: bogus`. The
+    /// same reason logs one time until the score changes or stops.
+    fn note_voice_refusal(&mut self, frame: u64, message: String) {
+        if !self.traces_enabled || self.last_voice_refusal.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        let generation = self.engine_generation();
+        let line = format!("[voice refused] {message}");
+        trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
+        self.last_voice_refusal = Some(message);
     }
 
     fn publish(&mut self) {
@@ -642,10 +673,26 @@ impl Engine {
         let low = |value: u64| value as u32;
         let high = |value: u64| (value >> 32) as u32;
         let generation = self.engine_generation();
+        let sched_cps = self.scheduler.cps();
+        let (anchor_sec, anchor_cyc, anchor_cps) = if self.state.is_playing()
+            && sched_cps.is_finite()
+            && sched_cps > 0.0
+            && self.tempo_diverged()
+        {
+            let now = self.turned as f64 / f64::from(self.sample_rate);
+            let cyc = self.scheduler.cycle_at_time(now);
+            if cyc.is_finite() {
+                (now, cyc, sched_cps)
+            } else {
+                (self.anchor.0, self.anchor.1, self.cps)
+            }
+        } else {
+            (self.anchor.0, self.anchor.1, self.cps)
+        };
         let (second, cycle, cps) = (
-            self.anchor.0.to_bits(),
-            self.anchor.1.to_bits(),
-            self.cps.to_bits(),
+            anchor_sec.to_bits(),
+            anchor_cyc.to_bits(),
+            anchor_cps.to_bits(),
         );
         self.position = [
             low(generation),
@@ -713,6 +760,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         trace_scratch: Vec::with_capacity(64),
         trace_json: String::new(),
         last_query_error: None,
+        last_voice_refusal: None,
         scratch: Vec::new(),
         text: vec![0; TEXT_CAPACITY].into_boxed_slice(),
         error: vec![0; ERROR_CAPACITY].into_boxed_slice(),
@@ -823,6 +871,7 @@ pub extern "C" fn engine_stop() {
         engine.held.clear();
         engine.trace_json.clear();
         engine.last_query_error = None;
+        engine.last_voice_refusal = None;
         engine.slider_requery_frame = None;
         engine.slider_requery_pending = false;
     }
@@ -986,7 +1035,7 @@ pub extern "C" fn engine_register_sample(
         } else {
             0.0
         },
-        duration_secs: f64::from(duration_secs.max(0.01)),
+        duration_secs: samples::sanitize_duration_secs(f64::from(duration_secs)),
         transpose: if transpose.is_finite() {
             f64::from(transpose)
         } else {
@@ -1070,7 +1119,7 @@ pub extern "C" fn engine_push_font_zone(
         key_lo: f64::from(key_lo),
         key_hi: f64::from(key_hi),
         base_detune: f64::from(base_detune),
-        duration_secs: f64::from(duration_secs.max(0.01)),
+        duration_secs: samples::sanitize_duration_secs(f64::from(duration_secs)),
         loop_secs: (has_loop != 0).then_some((f64::from(loop_start), f64::from(loop_end))),
     });
 }
@@ -1296,7 +1345,8 @@ pub extern "C" fn engine_audition(
         0.85
     });
 
-    let had_requests_before = engine.catalog.has_pending_requests();
+    engine.catalog.clear_failed(sound);
+    let requests_before = engine.catalog.pending_request_count();
     let mut queued = 0i32;
     let mut any_muted_sample = false;
 
@@ -1358,8 +1408,7 @@ pub extern "C" fn engine_audition(
         queued += 1;
     }
 
-    if queued == 0
-        && (any_muted_sample || (!had_requests_before && engine.catalog.has_pending_requests()))
+    if queued == 0 && (any_muted_sample || engine.catalog.pending_request_count() > requests_before)
     {
         return 2;
     }
@@ -1406,6 +1455,31 @@ mod tests {
     use std::sync::Mutex;
 
     static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_voice_with_a_bad_control_logs_why_one_time() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_init(48_000).is_null());
+        engine_set_traces(1);
+        let voice = OrderedMap::from_entries([
+            ("s".to_string(), Value::Str("sine".into())),
+            ("fmi".to_string(), Value::F64(2.0)),
+            ("fmwave".to_string(), Value::Str("bogus".into())),
+        ]);
+        let score = rustel_core::fastcat(vec![pure(Value::Object(voice)); 4]);
+        assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
+        engine_play(0.0);
+        let mut logs = String::new();
+        for turn in 0..20u64 {
+            assert_eq!(engine_turn((turn * 4800) as f64, RECORD_CAPACITY as u32), 0);
+            logs.push_str(&engine().unwrap().trace_json);
+        }
+        assert_eq!(
+            logs.matches("[voice refused] unsupported fmwave: bogus")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn a_long_message_is_cut_on_a_character_boundary() {
@@ -1728,5 +1802,98 @@ mod tests {
         let count = engine_turn(4800.0, RECORD_CAPACITY as u32);
         assert_eq!(count, 0, "muted lane 0 must emit zero upcoming events");
         engine_clear_lane_controls();
+    }
+
+    #[test]
+    fn pattern_driven_cps_schedules_continuously_and_publishes_diverged_tempo() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
+        engine_set_cps(0.5, 0.0);
+        let note_steps = rustel_mini::mini("c3 e3 g3 c4").unwrap();
+        let notes = control("note").standalone(&note_steps);
+        let stacked = control("cps").apply(&notes, Some(pure(Value::F64(2.0))));
+        let handle = binding::state::keep(stacked);
+        assert!(engine_set_score(handle, 0.0) >= 0);
+        engine_play(0.0);
+
+        let mut onsets = Vec::new();
+        for turn in 0..500u64 {
+            let frame = turn * 480;
+            let n = engine_turn(frame as f64, RECORD_CAPACITY as u32) as usize;
+            let recs = unsafe { std::slice::from_raw_parts(layout.records.cast::<WireEvent>(), n) };
+            for r in recs {
+                if r.target_frame < 48_000 * 6 {
+                    onsets.push((r.target_frame, r.duration_secs));
+                }
+            }
+        }
+        // At 2 cps and 4 notes per cycle (8 notes/s), 6 s emits ~48 onsets with ~0.125 s duration.
+        assert!(
+            onsets.len() >= 40,
+            "expected continuous scheduling at 2 cps, got {} onsets",
+            onsets.len()
+        );
+        // Check onsets after the initial transition onset so the tempo change has landed.
+        let settled: Vec<_> = onsets
+            .iter()
+            .copied()
+            .filter(|&(f, _)| f > 48_000)
+            .collect();
+        assert!(
+            settled.len() >= 30 && settled.iter().all(|&(_, d)| (d - 0.125).abs() < 0.01),
+            "expected duration_secs ~0.125 at 2 cps, got {:?}",
+            &onsets[..onsets.len().min(6)]
+        );
+        engine_position();
+        let pos = unsafe { std::slice::from_raw_parts(layout.position, POSITION_WORDS) };
+        let pub_cps = f64::from_bits(u64::from(pos[8]) | (u64::from(pos[9]) << 32));
+        assert!(
+            (pub_cps - 2.0).abs() < 1e-6,
+            "expected 2.0 cps, got {pub_cps}"
+        );
+    }
+
+    #[test]
+    fn audition_retries_failed_note_keyed_sample_and_preserves_short_duration() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_init(48_000).is_null());
+        let eng = engine().unwrap();
+        eng.catalog.set_note_keys("piano", vec![48.0, 60.0]);
+        eng.catalog.set_state("piano", 1, Some(SlotState::Failed));
+
+        let sound = b"piano";
+        let notes = b"60";
+        let ptr = engine_scratch((sound.len() + notes.len()) as u32);
+        unsafe {
+            ptr::copy_nonoverlapping(sound.as_ptr(), ptr, sound.len());
+            ptr::copy_nonoverlapping(notes.as_ptr(), ptr.add(sound.len()), notes.len());
+        }
+        let rc = engine_audition(
+            sound.len() as u32,
+            notes.len() as u32,
+            u32::MAX,
+            0.0,
+            200.0,
+            0.8,
+            1,
+            0.0,
+        );
+        assert_eq!(rc, 2);
+        let req_len = engine_take_sample_requests() as usize;
+        assert!(req_len > 0);
+        let req = unsafe { std::slice::from_raw_parts(engine_scratch_ptr(), req_len) };
+        assert_eq!(req, b"[[\"piano\",1]]");
+
+        // Sub-10ms sample duration stays intact.
+        let name = b"click";
+        let ptr = engine_scratch(name.len() as u32);
+        unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len()) };
+        engine_register_sample(name.len() as u32, 0, 5, 0.002, 0.0, 0.0, 0.0, 0, 0, 0.0);
+        let eng = engine().unwrap();
+        assert!(matches!(
+            rustel_voice::SampleLookup::resolve(&eng.catalog, "click", 0.0, 36.0),
+            rustel_voice::SampleResolution::Found { duration_secs, .. }
+                if (duration_secs - 0.002).abs() < 1e-5
+        ));
     }
 }

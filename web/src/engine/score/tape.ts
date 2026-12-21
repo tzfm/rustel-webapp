@@ -85,6 +85,8 @@ export interface TapeHooks {
 }
 
 export interface Tape {
+  /** True while `write` is walking a value. */
+  isWriting: () => boolean;
   /** Write `value` at the start of the tape. Returns the cell count. */
   write: (value: unknown) => number;
   /** Read the value at `address`, `cells` cells long. */
@@ -178,7 +180,9 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
 
   // A string the module knows and this side does not: ask for its text, once.
   function fetchName(atom: number): string {
-    const name = scratchText(wasm.bind_atom_name(atom));
+    const length = wasm.bind_atom_name(atom) >>> 0;
+    if (length === 0xffffffff) throw new RangeError("unknown atom");
+    const name = scratchText(length);
     learn(name, atom);
     return name;
   }
@@ -315,6 +319,7 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
       case "function": {
         const tag = hooks.tagOf(value as ScoreFunction);
         const id = hooks.idOf(value as ScoreFunction);
+        view();
         if (tag === undefined) {
           u32[word] = FUNC | head;
           u32[word + 1] = key;
@@ -323,13 +328,16 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
         }
         // The head cell holds the id and the child count. The children are
         // the name, then the collected arguments.
-        u32[word + 2] = id;
-        u32[word + 3] = tag.args.length + 1;
-        writeCell(tag.name, 0, 0, depth + 1);
-        for (const bound of tag.args) writeCell(bound, 0, 0, depth + 1);
+        const args = tag.args;
+        const name = tag.name;
+        const argLen = args.length;
+        writeCell(name, 0, 0, depth + 1);
+        for (const bound of args) writeCell(bound, 0, 0, depth + 1);
         view();
         u32[word] = REF | head;
         u32[word + 1] = key;
+        u32[word + 2] = id;
+        u32[word + 3] = argLen + 1;
         return;
       }
       case "object": {
@@ -348,6 +356,7 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
         }
         const handle = hooks.handleOf(value);
         if (handle !== undefined) {
+          view();
           u32[word] = PATTERN | head;
           u32[word + 1] = key;
           u32[word + 2] = handle;
@@ -357,7 +366,11 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
         let count = 0;
         if (Array.isArray(value)) {
           count = value.length;
-          for (let index = 0; index < count; index += 1) writeCell(value[index], 0, 0, depth + 1);
+          for (let index = 0; index < count; index += 1) {
+            const item = value[index];
+            view();
+            writeCell(item, 0, 0, depth + 1);
+          }
         } else {
           tag = OBJECT;
           const members = value as Record<string, unknown>;
@@ -365,8 +378,9 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
           for (const name in members) {
             if (!Object.hasOwn(members, name)) continue;
             const atom = atomOf(name);
+            const member = members[name];
             view();
-            writeCell(members[name], KEYED, atom, depth + 1);
+            writeCell(member, KEYED, atom, depth + 1);
             count += 1;
           }
         }
@@ -391,7 +405,9 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     depth: number,
   ): void {
     const numerator = value.s * value.n;
-    if (numerator >= I64_MIN && numerator <= I64_MAX && value.d <= I64_MAX) {
+    const denominator = value.d;
+    view();
+    if (numerator >= I64_MIN && numerator <= I64_MAX && denominator <= I64_MAX) {
       const first = at;
       if (first + 32 > end) throw new RangeError("value is larger than the tape");
       at = first + 32;
@@ -402,15 +418,15 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
       u8[first] = I64;
       i64[(first >> 3) + 1] = numerator;
       u8[first + 16] = I64;
-      i64[(first >> 3) + 3] = value.d;
+      i64[(first >> 3) + 3] = denominator;
       return;
     }
-    u32[word + 2] = 1;
-    u32[word + 3] = 0;
-    writeCell(`${numerator}/${value.d}`, 0, 0, depth + 1);
+    writeCell(`${numerator}/${denominator}`, 0, 0, depth + 1);
     view();
     u32[word] = FRAC | head;
     u32[word + 1] = key;
+    u32[word + 2] = 1;
+    u32[word + 3] = 0;
   }
 
   // A span, a hap or a state: a head cell, then the fields in order.
@@ -457,6 +473,7 @@ export function createTape(wasm: TapeExports, hooks: TapeHooks): Tape {
     atomCount: () => names.length,
     syncAtoms,
     atom: atomOf,
+    isWriting: () => writing,
     write(value) {
       if (writing) throw new RangeError("re-entrant");
       writing = true;

@@ -83,8 +83,9 @@ export function installLanguages(
   const silence = (): unknown => scope.silence;
 
   function wrapHandle(handle: number): PatternObject {
-    if (handle === NONE) throw new TypeError(binding.lastError());
-    return new binding.Pattern(handle);
+    const unsigned = handle >>> 0;
+    if (unsigned === NONE) throw new TypeError(binding.lastError());
+    return new binding.Pattern(unsigned);
   }
 
   function makeLane(name: string): Fn {
@@ -340,7 +341,8 @@ export function installLanguages(
   function withSpan(val: unknown, start: number | null, end: number | null): unknown {
     if (start === null || end === null || !(val instanceof binding.Pattern)) return val;
     if (!exports.bind_with_span) return val;
-    return wrapHandle(exports.bind_with_span(val.handle, start, end));
+    if (binding.tape.isWriting()) throw new RangeError("re-entrant");
+    return wrapHandle(exports.bind_with_span(binding.handleOf(val), start, end));
   }
 
   function mondoLib(name: string): unknown {
@@ -364,12 +366,21 @@ export function installLanguages(
       case ":":
         return (friend: unknown, pat: unknown) => {
           if (!exports.bind_mondo_tail) throw new Error("mondo: no :");
-          return wrapHandle(exports.bind_mondo_tail(reify(friend).handle, reify(pat).handle));
+          if (binding.tape.isWriting()) throw new RangeError("re-entrant");
+          return wrapHandle(
+            exports.bind_mondo_tail(binding.handleOf(reify(friend)), binding.handleOf(reify(pat))),
+          );
         };
       case "..":
         return (maxVal: unknown, minVal: unknown) => {
           if (!exports.bind_mondo_range) throw new Error("mondo: no ..");
-          return wrapHandle(exports.bind_mondo_range(reify(maxVal).handle, reify(minVal).handle));
+          if (binding.tape.isWriting()) throw new RangeError("re-entrant");
+          return wrapHandle(
+            exports.bind_mondo_range(
+              binding.handleOf(reify(maxVal)),
+              binding.handleOf(reify(minVal)),
+            ),
+          );
         };
       case "def":
         return silence;
