@@ -7851,7 +7851,7 @@ export async function runExportWav(
 }
 
 const TIP_CSS =
-  ".ed-tip{display:none;position:absolute;left:10px;top:24px;z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:.78rem;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}" +
+  ".ed-tip{display:none;position:absolute;left:10px;top:24px;z-index:12;max-width:min(28rem,calc(100% - 20px));padding:4px 8px;background:var(--surface);color:var(--editor-fg);border:1px solid var(--editor-error);font-size:12px;line-height:1.35;white-space:pre-wrap;word-break:break-word;cursor:pointer}" +
   ".ed-tip-open{display:block}" +
   ".ed-tip:hover{border-color:var(--editor-fg)}" +
   ".ed-tip-warn{border-color:var(--warn)}" +

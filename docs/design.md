@@ -138,6 +138,20 @@ modes, numeric counts, operators (`d`, `c`, `y`, `>`, `<`), text objects
 and studio ex commands (`:w`, `:stop`, `:bpm`, `:cps`, `:theme`, `:viz`,
 `:share`, `:export`).
 
+## Font sizes
+
+Each area uses one scale, in whole pixels. The root size is 13 px, so a `rem`
+size is not the browser default.
+
+| Size | Use |
+| --- | --- |
+| 10 px | Marks: tags, group titles, mixer levels |
+| 11 px | Second text: hints, keys, details, small buttons, code in cards |
+| 12 px | Main text: rows, labels, controls, inputs, autocomplete |
+| 13 px | Score editor and sheet titles |
+| 14 px | Labels and title of the settings sheet on a desktop |
+| 16 px | Score editor and inputs on a touch screen, so iOS does not zoom |
+
 ## Headers
 
 Both sites send the headers in `headers.json`. `/worker.js` on the engine site

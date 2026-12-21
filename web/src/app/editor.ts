@@ -226,7 +226,7 @@ const SHEET_CSS =
   ".ef-bar .ed-viewport::after{bottom:auto;height:3px;background:var(--accent);box-shadow:0 0 12px var(--accent);animation:ed-br .3s ease-out}" +
   ".ed-no-gutter .ed-gutters{display:none}" +
   ".ed-viewport{position:relative;flex:1 1 auto;min-height:0;display:flex;overflow:hidden}" +
-  ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;overscroll-behavior:contain;font-size:var(--editor-font-size,.9375rem);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
+  ".ed-scroller{position:relative;z-index:2;flex:1 1 auto;overflow:auto;overflow-anchor:none;overscroll-behavior:contain;font-size:var(--editor-font-size,13px);line-height:1.45;tab-size:2;min-height:0;scrollbar-color:var(--rule) transparent;scrollbar-width:thin}" +
   ".ed-scroller::-webkit-scrollbar{width:8px;height:8px}" +
   ".ed-scroller::-webkit-scrollbar-track,.ed-scroller::-webkit-scrollbar-corner{background:none}" +
   ".ed-scroller::-webkit-scrollbar-thumb{background:var(--rule);border:2px solid transparent;background-clip:content-box}" +
@@ -264,7 +264,7 @@ const SHEET_CSS =
   ".ed-mismatch{background:var(--editor-mismatch)}" +
   ".score-error{background:var(--editor-error-bg);text-decoration:underline wavy var(--editor-error);text-underline-offset:3px}" +
   ".score-error-tick{display:inline-block;height:1.2em;vertical-align:text-bottom;border-left:2px solid var(--editor-error)}" +
-  ".ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;align-items:center;justify-content:space-between;gap:.75rem;padding:2px 10px;font-size:.75rem;background:var(--surface);color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}" +
+  ".ed-bar{display:none;position:absolute;left:0;right:0;bottom:0;z-index:6;align-items:center;justify-content:space-between;gap:10px;padding:2px 10px;font-size:12px;background:var(--surface);color:var(--editor-gutter-fg);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}" +
   ".ed-bar-open{display:flex}" +
   ".ed-bar-doc{overflow:hidden;text-overflow:ellipsis;color:var(--editor-fg);opacity:.86}" +
   ".ed-vim-badge{font-weight:700;color:var(--editor-fg)}" +
@@ -1392,7 +1392,7 @@ export function createEditor(options: EditorOptions): Editor {
   function measureMetrics(): { charW: number; lineH: number; padX: number; padY: number } {
     if (cachedMetrics !== null) return cachedMetrics;
     const cs = getComputedStyle(scroller);
-    const fontSize = Number.parseFloat(cs.fontSize) || 15;
+    const fontSize = Number.parseFloat(cs.fontSize) || 13;
     const lineH = Number.parseFloat(cs.lineHeight) || fontSize * 1.45;
     let charW = fontSize * 0.6;
     if (hlCtx !== null) {

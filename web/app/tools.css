@@ -1217,6 +1217,7 @@
 .tui-act,
 .file-btn {
   padding: 1px 6px;
+  font-size: 12px;
   color: var(--fg);
   background: var(--surface);
   border: 1px solid var(--rule);
@@ -1793,7 +1794,7 @@
 
 .ms-btn {
   padding: 1px 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--fg);
   background: var(--surface);
   border: 1px solid var(--rule);
@@ -1976,7 +1977,7 @@
 
 .help-key {
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--warn);
   background: var(--bg);
   border: 1px solid var(--border);
@@ -2566,6 +2567,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--fg);
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -3147,16 +3149,18 @@
   .sheet-box.is-settings .settings-lbl {
     font-size: 14px;
   }
-  .sheet-box.is-settings .settings-hint {
-    font-size: 12.5px;
+  .sheet-box.is-settings .settings-hint,
+  .sheet-box.is-settings .samples-stats,
+  .sheet-box.is-settings .dd-cam-status {
+    font-size: 12px;
   }
   .sheet-box.is-settings .settings-toggle,
   .sheet-box.is-settings .knob-seg-btn {
-    font-size: 12.5px;
+    font-size: 12px;
     padding: 4px 10px;
   }
   .sheet-box.is-settings .act-sel {
-    font-size: 13px;
+    font-size: 12px;
     padding: 6px 10px;
   }
 }
@@ -3624,7 +3628,7 @@ html.is-kbd .lane-bar,
     min-width: 28px;
     min-height: 28px;
     padding: 0 9px;
-    font-size: 13px;
+    font-size: 12px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3880,6 +3884,7 @@ button.metric-chip {
   .panel-search,
   .log-search,
   .sheet-input,
+  input.samples-add-input,
   .knob-val-input,
   .browser-search,
   .act-sel {

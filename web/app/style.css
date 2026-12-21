@@ -903,16 +903,12 @@ input:focus-visible {
   }
   .menu-trigger {
     padding: 1px 4px;
-    font-size: 11px;
   }
   .state-word,
   .scene-crumb,
   .orbit-chips,
   #midi-chip {
     display: none;
-  }
-  .hdr-tempo {
-    font-size: 11px;
   }
   .master-canvas {
     width: 82px;
