@@ -6,6 +6,7 @@
 - `H()` with a JavaScript callback now stops with a message, as in native rustel. Before, the web app took it with no warning.
 - `getCps()`, `clearHydra()`, `preload()` and a standalone `theme()` now run. Before, the score stopped with `is not defined`.
 - Add `base(n, b, d)`, the digits of a number in any base. Before, the score stopped with `base is not defined`.
+- A voice with a bad control, as `fmwave4("bogus")`, now logs why it plays no sound and counts as a warning. Before, the lane went silent with no message.
 - The editor checks chords with a dash or a caret, as `C-add9` and `C^7`, against every voicing dictionary. Before, it flagged `C-add9` and missed the unknown `F-mM7`.
 - `samples()` with a folder path, as `./drums`, now stops with a message. Before, the web app ignored it with no warning.
 - With Vim keys, one Escape closes the completion list and returns to Normal. Before, it took two.
