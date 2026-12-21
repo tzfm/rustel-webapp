@@ -112,6 +112,7 @@ struct Engine {
     trace_scratch: Vec<ScheduleTraceEvent>,
     trace_json: String,
     last_query_error: Option<String>,
+    last_voice_refusal: Option<String>,
     scratch: Vec<u8>,
     text: Box<[u8]>,
     error: Box<[u8]>,
@@ -252,6 +253,7 @@ impl Engine {
     fn adopt(&mut self, pattern: Pattern, frame: f64) -> i32 {
         self.layout.error_len.set(0);
         self.last_query_error = None;
+        self.last_voice_refusal = None;
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.pattern = pattern;
@@ -306,6 +308,7 @@ impl Engine {
         self.pending_dirty = false;
         self.held.clear();
         self.last_query_error = None;
+        self.last_voice_refusal = None;
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.state = PlaybackState::Playing {
@@ -616,14 +619,30 @@ impl Engine {
                         self.pending.push_back(record);
                     }
                 }
-                Err(_) => self
-                    .layout
-                    .refused
-                    .set(self.layout.refused.get().wrapping_add(1)),
+                Err(error) => {
+                    self.layout
+                        .refused
+                        .set(self.layout.refused.get().wrapping_add(1));
+                    if let VoiceError::InvalidControl(message) = error {
+                        self.note_voice_refusal(frame, message);
+                    }
+                }
             }
         }
         drop(iter);
         self.events_scratch = events;
+    }
+
+    /// Logs why a voice plays no sound, as `unsupported fmwave4: bogus`. The
+    /// same reason logs one time until the score changes or stops.
+    fn note_voice_refusal(&mut self, frame: u64, message: String) {
+        if !self.traces_enabled || self.last_voice_refusal.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        let generation = self.engine_generation();
+        let line = format!("[voice refused] {message}");
+        trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
+        self.last_voice_refusal = Some(message);
     }
 
     fn publish(&mut self) {
@@ -741,6 +760,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         trace_scratch: Vec::with_capacity(64),
         trace_json: String::new(),
         last_query_error: None,
+        last_voice_refusal: None,
         scratch: Vec::new(),
         text: vec![0; TEXT_CAPACITY].into_boxed_slice(),
         error: vec![0; ERROR_CAPACITY].into_boxed_slice(),
@@ -851,6 +871,7 @@ pub extern "C" fn engine_stop() {
         engine.held.clear();
         engine.trace_json.clear();
         engine.last_query_error = None;
+        engine.last_voice_refusal = None;
         engine.slider_requery_frame = None;
         engine.slider_requery_pending = false;
     }
@@ -1434,6 +1455,31 @@ mod tests {
     use std::sync::Mutex;
 
     static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_voice_with_a_bad_control_logs_why_one_time() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_init(48_000).is_null());
+        engine_set_traces(1);
+        let voice = OrderedMap::from_entries([
+            ("s".to_string(), Value::Str("sine".into())),
+            ("fmi".to_string(), Value::F64(2.0)),
+            ("fmwave".to_string(), Value::Str("bogus".into())),
+        ]);
+        let score = rustel_core::fastcat(vec![pure(Value::Object(voice)); 4]);
+        assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
+        engine_play(0.0);
+        let mut logs = String::new();
+        for turn in 0..20u64 {
+            assert_eq!(engine_turn((turn * 4800) as f64, RECORD_CAPACITY as u32), 0);
+            logs.push_str(&engine().unwrap().trace_json);
+        }
+        assert_eq!(
+            logs.matches("[voice refused] unsupported fmwave: bogus")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn a_long_message_is_cut_on_a_character_boundary() {

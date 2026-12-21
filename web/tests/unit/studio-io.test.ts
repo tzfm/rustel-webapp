@@ -424,4 +424,28 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
   });
+
+  test("a replay keeps its last state playing after its end, until it closes", (t) => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
+    let stopped = 0;
+    const toasts: string[] = [];
+    const replayer = new PerformanceReplayer({
+      onApplyEval() {},
+      onApplySlider() {},
+      onApplyMixer() {},
+      onApplyLane() {},
+      onApplyStop: () => {
+        stopped += 1;
+      },
+      onDownloadTape() {},
+      onToast: (message) => toasts.push(message),
+    });
+    const cues = [{ tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' }];
+    replayer.open({ id: 1, name: "take", createdAt: 0, durationMs: 1000, cues });
+    t.mock.timers.tick(1500);
+    assert.equal(stopped, 0);
+    assert.match(toasts.at(-1) ?? "", /plays on/);
+    replayer.close();
+    assert.equal(stopped, 1);
+  });
 });

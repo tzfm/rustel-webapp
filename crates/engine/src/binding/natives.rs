@@ -206,6 +206,7 @@ const BASE: &[Native] = &[
         .receiver()?
         .sort_haps_by_part_pattern())),
     native!("reify", GLOBAL, 1, Early, |call| reify_direct(call.arg(0))),
+    native!("H", GLOBAL, 1, Late, hydra_signal),
     native!("filterHaps", METHOD, 1, Late, |call| filter_with(
         call, true
     )),
@@ -413,6 +414,22 @@ fn visual(call: &Call) -> Result<Pattern, String> {
         || receiver.clone(),
         |slot| receiver.with_ui_visual_slot(slot),
     ))
+}
+
+/// `H` (`install/hydra.rs`): Hydra reads the pattern while it draws, after
+/// the score has run, so the engine must answer it alone.
+fn hydra_signal(call: &Call) -> Result<Pattern, String> {
+    let pattern = reify_bridged(call.arg(0))?;
+    if pattern.is_pure() && pattern.reachable_callbacks().is_empty() {
+        return Ok(pattern);
+    }
+    Err(
+        "H(...) needs a pattern the engine can query on its own, because its values are \
+         read while the window is drawing, long after the score has finished. This one \
+         calls back into JavaScript; build it from mini-notation, signals and numbers \
+         instead"
+            .into(),
+    )
 }
 
 /// The `arp` closure of `install/pattern_bindings.rs`: one argument is the

@@ -423,6 +423,7 @@ describe("score callback and registered body reclamation", () => {
       `src(s0).out()`,
       `await initHydra()\ns0.initCam()\nsrc(s0).out()`,
       `osc(10, 0.1, 0.8).kaleid(4).out()`,
+      `osc(20, 0.05, H(sine.range(2, 8))).out()`,
       `await initHydra()\ns0.initCam()\nsrc(s0).out()\nnote("c3 e3").s("sawtooth")`,
     ]) {
       const res = await evaluate(score);
@@ -433,6 +434,8 @@ describe("score callback and registered body reclamation", () => {
       );
     }
     assert.equal(queryLast(0, 1).count, 2);
+    const callback = refusal(await evaluate("osc(20, 0.05, H(sine.fmap((v) => v * 2))).out()"));
+    assert.match(callback.error, /^H\(\.\.\.\) needs a pattern the engine can query on its own/);
   });
 });
 

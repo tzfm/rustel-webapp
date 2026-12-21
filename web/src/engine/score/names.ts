@@ -260,7 +260,6 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     } else if (orig === undefined) scope[fn] = hydraSelf;
   }
   for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) scope[buf] ??= hydraChain;
-  scope.H ??= (p: unknown) => p;
   scope.a ??= hydraAudio;
 
   function applyList(list: unknown[], label: string, pat: unknown): unknown {
