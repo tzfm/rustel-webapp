@@ -496,8 +496,8 @@ export class PerformanceReplayer {
     if (this.posMs >= tape.durationMs) {
       this.playing = false;
       this.stopTimers();
-      this.host.onApplyStop();
-      this.host.onToast(`Finished replaying "${tape.name}"`);
+      // The final state plays until you stop or close the replay.
+      this.host.onToast(`Finished replaying "${tape.name}". The last state plays on.`);
     }
     this.syncUi();
   }

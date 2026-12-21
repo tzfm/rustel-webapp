@@ -11,6 +11,7 @@
 - `samples()` with a folder path, as `./drums`, now stops with a message. Before, the web app ignored it with no warning.
 - With Vim keys, one Escape closes the completion list and returns to Normal. Before, it took two.
 - Csound, VST, KabelSalat, talkit and `websocket()` calls now stop with a message that says they run only in native rustel. Before, the message was `is not defined`.
+- A replay keeps its last state playing at its end, until you stop or close it. Before, the sound stopped at the end.
 - Browse the same sounds and banks as Studio. The editor suggests compatible banks and flags missing samples.
 - Autocomplete suggests spelling corrections. Tap play or press Ctrl+Shift+Space to preview a sound, chord or scale before you insert it.
 - Keep panel sizes after a reload. Use View > Reset Layout to return to one editor without closing scores.
