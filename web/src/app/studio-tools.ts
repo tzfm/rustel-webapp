@@ -6,6 +6,7 @@
 //
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
+import { dropOffline } from "../offline-reset.ts";
 import type {
   FromFrame,
   RawLintDiag,
@@ -137,6 +138,14 @@ export {
   resolveHoverTarget,
   StudioMenuBar,
   VisualEngine,
+};
+
+/** Limits for the offline samples, by their name in `:offline`. */
+const AUDIO_CACHE_LIMITS: Record<string, number> = {
+  off: 0,
+  "256m": 256 * 1024 ** 2,
+  "1g": 1024 ** 3,
+  max: Infinity,
 };
 
 /** `theory.json`: the scales and chords to list, and every other chord spelling. */
@@ -2935,6 +2944,14 @@ export class StudioTools {
       if (isMobileTools()) return null;
       ctx.toggleZen();
       return "zen";
+    }
+    if (verb === "offline" && arg === "reset") {
+      void this.resetOffline();
+      return "resetting offline data...";
+    }
+    if (verb === "offline" && arg !== undefined && Object.hasOwn(AUDIO_CACHE_LIMITS, arg)) {
+      void this.setAudioCacheLimit(AUDIO_CACHE_LIMITS[arg]);
+      return `offline samples ${arg}`;
     }
     if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
     if (verb === "share") {
@@ -7204,17 +7221,8 @@ export class StudioTools {
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
       refreshBtn.className = "tui-act";
-      refreshBtn.textContent = "[clear app cache & reload]";
-      refreshBtn.addEventListener("click", () => {
-        void Promise.all([
-          typeof caches !== "undefined"
-            ? caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k))))
-            : Promise.resolve(),
-          navigator.serviceWorker
-            ?.getRegistrations?.()
-            .then((rs) => Promise.all(rs.map((r) => r.unregister()))) ?? Promise.resolve(),
-        ]).finally(() => location.reload());
-      });
+      refreshBtn.textContent = "[reset offline data & reload]";
+      refreshBtn.addEventListener("click", () => void this.resetOffline());
       acts.append(copyDiagBtn, refreshBtn);
       body.append(p1, p2, acts);
     }
@@ -7225,6 +7233,28 @@ export class StudioTools {
     this.modalHost.append(backdrop);
     if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
   }
+
+  /** Sets the most audio to keep, and asks the browser not to evict the offline files. */
+  private async setAudioCacheLimit(bytes: number): Promise<void> {
+    void navigator.storage?.persist().catch(() => {});
+    await this.host.askFrame((id) => ({ type: "setAudioCacheLimit", id, bytes })).catch(() => {});
+    this.samplesTabRefresh?.();
+  }
+
+  /** Deletes the offline files of the app and the engine, then loads each from the network. Scores and settings stay. */
+  private async resetOffline(): Promise<void> {
+    try {
+      const probe = await fetch("sw.js", { cache: "no-store" });
+      if (!probe.ok) throw new Error(String(probe.status));
+    } catch {
+      this.host.onToast("You are offline. A reset needs the network.");
+      return;
+    }
+    await this.host.askFrame((id) => ({ type: "dropOffline", id })).catch(() => {});
+    await dropOffline().catch(() => {});
+    location.reload();
+  }
+
   private buildSamplesSettingsTab(panel: HTMLElement): void {
     const bar = document.createElement("div");
     bar.className = "samples-bar";
@@ -7275,10 +7305,41 @@ export class StudioTools {
     addBtn.textContent = "+ add source";
     form.append(input, addBtn);
 
+    const offline = document.createElement("div");
+    offline.className = "settings-row";
+    const offlineInfo = document.createElement("div");
+    offlineInfo.className = "settings-info";
+    const offlineLbl = document.createElement("label");
+    offlineLbl.className = "settings-lbl";
+    offlineLbl.htmlFor = "audio-cache-limit";
+    offlineLbl.textContent = "Offline samples";
+    const offlineHint = document.createElement("div");
+    offlineHint.className = "settings-hint";
+    offlineHint.textContent = "Space for played samples. The app itself always works offline";
+    offlineInfo.append(offlineLbl, offlineHint);
+    const limitSel = document.createElement("select");
+    limitSel.id = "audio-cache-limit";
+    limitSel.className = "act-sel";
+    for (const [name, bytes] of Object.entries(AUDIO_CACHE_LIMITS)) {
+      limitSel.append(new Option(name, String(bytes)));
+    }
+    limitSel.addEventListener("change", () => void this.setAudioCacheLimit(Number(limitSel.value)));
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "tui-act";
+    resetBtn.textContent = "reset offline data";
+    resetBtn.title =
+      "Deletes the offline app, engine and samples, then reloads. Scores and settings stay";
+    resetBtn.addEventListener("click", () => void this.resetOffline());
+    const offlineActs = document.createElement("div");
+    offlineActs.className = "samples-actions";
+    offlineActs.append(limitSel, resetBtn);
+    offline.append(offlineInfo, offlineActs);
+
     const userSec = document.createElement("div");
     const localSec = document.createElement("div");
     const shippedSec = document.createElement("div");
-    panel.append(bar, form, userSec, localSec, shippedSec);
+    panel.append(bar, offline, form, userSec, localSec, shippedSec);
 
     const makeSecTitle = (text: string) => {
       const h = document.createElement("div");
@@ -7333,6 +7394,7 @@ export class StudioTools {
 
     let seq = 0;
     const renderData = (sources: readonly SampleSourceReport[], stats: SampleCacheStats) => {
+      limitSel.value = String(stats.audioLimit);
       statsEl.textContent = `cache: ${stats.manifests} lists (${formatBytes(stats.manifestBytes)}) · ${stats.audioFiles} audio (${formatBytes(stats.audioBytes)}) · ${formatBytes(stats.residentBytes)} ram`;
 
       const userRows = sources.filter((s) => !s.shipped);

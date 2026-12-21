@@ -102,7 +102,7 @@ stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
   },
   { src: "^/(?!(?:worker|stretch-worker)\\.js$).*$", headers: engineHeaders, continue: true },
   {
-    src: "^/(?:worklet\\.js|samples\\.js|frame\\.html|frame\\.js|frame\\.css|sample-banks\\.json|gm-fonts\\.json|scales\\.json\\.gz|[^/]+\\.wasm)$",
+    src: "^/(?:sw\\.js|worklet\\.js|samples\\.js|frame\\.html|frame\\.js|frame\\.css|sample-banks\\.json|gm-fonts\\.json|scales\\.json\\.gz|[^/]+\\.wasm)$",
     headers: { "Cache-Control": "no-store" },
     continue: true,
   },

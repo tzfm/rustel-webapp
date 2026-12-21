@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The web app now plays with no network. The engine and each played sample stay in the browser, up to a limit in Settings > Samples or `:offline`. An update downloads in the background and a reload applies it, so the page no longer reloads during a set. `:offline reset` clears the offline data.
 - `.superdirt()` with no ports now uses the default ports, as the docs show. Before, it stopped the score.
 - `H()` with a JavaScript callback now stops with a message, as in native rustel. Before, the web app took it with no warning.
 - `getCps()`, `clearHydra()`, `preload()` and a standalone `theme()` now run. Before, the score stopped with `is not defined`.

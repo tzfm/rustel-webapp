@@ -36,6 +36,7 @@ const LAZY = new Set([
   "app/sw.js",
   "app/icon-192.png",
   "app/icon-512.png",
+  "engine/sw.js",
   "engine/scales.json.gz",
   "engine/gm-fonts.json",
   "engine/sample-banks.json",

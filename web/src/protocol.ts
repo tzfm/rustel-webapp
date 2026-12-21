@@ -115,6 +115,8 @@ export interface SampleCacheStats {
   manifestBytes: number;
   audioFiles: number;
   audioBytes: number;
+  /** The most bytes of audio to keep. 0 keeps none and `Infinity` sets no limit. */
+  audioLimit: number;
   residentBytes: number;
   localBanks: { name: string; count: number }[];
 }
@@ -167,6 +169,8 @@ export type ToFrame =
   | { type: "refreshSampleSources"; id: number; spec?: string }
   | { type: "removeLocalSample"; id: number; sound: string; variant?: number }
   | { type: "clearSampleCache"; id: number }
+  | { type: "setAudioCacheLimit"; id: number; bytes: number }
+  | { type: "dropOffline"; id: number }
   | { type: "getSampleSources"; id: number }
   | {
       type: "restoreLocalSamples";

@@ -11,16 +11,17 @@ import {
   type SampleSourceConfig,
   type SampleSourceReport,
 } from "../protocol.ts";
+import { audioCacheLimit, audioCacheStats, clearAudioCache, fetchAudio } from "./audio-cache.ts";
 import { errText } from "./bridge.ts";
 import {
   createSampleCatalog,
   decoder,
-  fetchCapped,
   isAllowedSampleUrl,
   manifestCacheStats,
   type SampleCatalog,
 } from "./sample-catalog.ts";
 
+export { setAudioCacheLimit } from "./audio-cache.ts";
 export {
   createSampleCatalog,
   decoder,
@@ -45,83 +46,11 @@ const CHUNK_FLOATS = 16_384;
 const MAX_SLOT_ID = 2047;
 /** The active and standby score workers each admit 64 stretch requests. */
 const MAX_OUTSTANDING_STRETCHES = 2 * 64;
-const AUDIO_CACHE_NAME = "rustel-samples-v1";
-const AUDIO_CACHE_MAX_ENTRIES = 512;
 
 export interface LocalSampleRaw {
   sound: string;
   variant: number;
   bytes: ArrayBuffer;
-}
-
-function hasCacheApi(): boolean {
-  try {
-    return typeof caches !== "undefined" && typeof caches.open === "function";
-  } catch {
-    return false;
-  }
-}
-
-async function fetchAudioWithCache(url: string, maxBytes: number): Promise<Uint8Array> {
-  let cache: Cache | undefined;
-  try {
-    cache = await caches.open(AUDIO_CACHE_NAME);
-    const hit = await cache.match(url);
-    if (hit) {
-      const buf = await hit.arrayBuffer();
-      if (buf.byteLength <= maxBytes) return new Uint8Array(buf);
-      void cache.delete(url).catch(() => {});
-    }
-  } catch {
-    cache = undefined;
-  }
-  const bytes = await fetchCapped(url, maxBytes);
-  if (cache) {
-    const target = cache;
-    const copy = bytes.slice();
-    void target
-      .keys()
-      .then((keys) => (keys.length >= AUDIO_CACHE_MAX_ENTRIES ? target.delete(keys[0]) : undefined))
-      .then(() =>
-        target.put(
-          url,
-          new Response(copy, { headers: { "content-length": String(copy.byteLength) } }),
-        ),
-      )
-      .catch(() => {});
-  }
-  return bytes;
-}
-
-/** Fetches remote audio, bypassing Cache API synchronously when unavailable. */
-function fetchAudio(url: string, maxBytes: number): Promise<Uint8Array> {
-  return hasCacheApi() ? fetchAudioWithCache(url, maxBytes) : fetchCapped(url, maxBytes);
-}
-
-async function clearAudioCache(): Promise<void> {
-  if (!hasCacheApi()) return;
-  try {
-    await caches.delete(AUDIO_CACHE_NAME);
-  } catch {}
-}
-
-async function audioCacheStats(): Promise<{ audioFiles: number; audioBytes: number }> {
-  if (!hasCacheApi()) return { audioFiles: 0, audioBytes: 0 };
-  try {
-    const has = await caches.has(AUDIO_CACHE_NAME);
-    if (!has) return { audioFiles: 0, audioBytes: 0 };
-    const cache = await caches.open(AUDIO_CACHE_NAME);
-    const keys = await cache.keys();
-    let audioBytes = 0;
-    for (const req of keys) {
-      const res = await cache.match(req);
-      const len = Number(res?.headers.get("content-length") ?? 0);
-      if (Number.isFinite(len) && len > 0) audioBytes += len;
-    }
-    return { audioFiles: keys.length, audioBytes };
-  } catch {
-    return { audioFiles: 0, audioBytes: 0 };
-  }
 }
 
 export type SampleSlotState = "absent" | "loading" | "ready" | "failed";
@@ -1139,6 +1068,7 @@ export class SampleManager {
         manifestBytes: m.manifestBytes,
         audioFiles: a.audioFiles,
         audioBytes: a.audioBytes,
+        audioLimit: audioCacheLimit(),
         residentBytes,
         localBanks: catalog.localBanks(),
       };
