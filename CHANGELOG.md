@@ -7,6 +7,7 @@
 - Add `base(n, b, d)`, the digits of a number in any base. Before, the score stopped with `base is not defined`.
 - The editor checks chords with a dash or a caret, as `C-add9` and `C^7`, against every voicing dictionary. Before, it flagged `C-add9` and missed the unknown `F-mM7`.
 - `samples()` with a folder path, as `./drums`, now stops with a message. Before, the web app ignored it with no warning.
+- With Vim keys, one Escape closes the completion list and returns to Normal. Before, it took two.
 - Csound, VST, KabelSalat, talkit and `websocket()` calls now stop with a message that says they run only in native rustel. Before, the message was `is not defined`.
 - Browse the same sounds and banks as Studio. The editor suggests compatible banks and flags missing samples.
 - Autocomplete suggests spelling corrections. Tap play or press Ctrl+Shift+Space to preview a sound, chord or scale before you insert it.

@@ -2424,9 +2424,12 @@ export function createEditor(options: EditorOptions): Editor {
       }
       if (key === "Enter") closeAutocomplete();
       if (key === "Escape") {
-        event.preventDefault();
         closeAutocomplete();
-        return;
+        // Under Vim the same Escape also leaves Insert.
+        if (!vim?.isEnabled()) {
+          event.preventDefault();
+          return;
+        }
       }
     }
 
