@@ -123,6 +123,17 @@ describe("a callback", () => {
   });
 });
 
+describe("base", () => {
+  test("gives the last digits of each number in one step", async () => {
+    const { scope, lines } = await open();
+    assert.equal(
+      lines(scope.base(scope.m("7175 543", 0), 10, 3)),
+      lines(scope.m("[1 7 5] [5 4 3]", 0)),
+    );
+    assert.equal(lines(scope.base(5, 2)), lines(scope.m("1 0 1", 0)));
+  });
+});
+
 describe("the pick family", () => {
   /** The value of every hap, in the order of the lines. */
   const values = (lines: string): string[] =>

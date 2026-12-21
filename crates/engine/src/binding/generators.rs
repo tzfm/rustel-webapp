@@ -1,4 +1,4 @@
-//! Generators and small tools: the binary patterns, `morph`, `into`,
+//! Generators and small tools: the binary patterns, `base`, `morph`, `into`,
 //! `timeline`, and the dictionaries handed to the engine.
 //!
 //! Source: `install/generators/patterns.rs`, `install/native_surface`,
@@ -7,9 +7,10 @@
 use crate::binding::install::{GLOBAL, METHOD};
 use crate::binding::json::stringify;
 use crate::binding::natives::{Call, Effect, Native, Phase, ValueNative, run_pattern};
-use crate::binding::reify::{registry, reify_bridged, reify_list_element};
+use crate::binding::reify::{registry, reify_bridged, reify_list_element, sequence_args};
 use crate::binding::tape::Arg;
 use rustel_core::compose::{ComposeOp, compose, default_alignment};
+use rustel_core::ops::PatOps;
 use rustel_core::value::FunctionRef;
 use rustel_core::{Pattern, QueryLimit, Value, pure};
 use rustel_fraction::Fraction;
@@ -155,6 +156,101 @@ fn binary_l(call: &Call) -> Result<Pattern, String> {
     Ok(binary_list(reify_bridged(call.arg(0))?, bits))
 }
 
+/// The last `places` digits. A falsy `places` keeps all.
+fn sliced_digits(mut digits: Vec<Value>, places: &Value) -> Vec<Value> {
+    if !places.js_truthy() {
+        return digits;
+    }
+    let places = js_to_number(places);
+    if (digits.len() as f64).partial_cmp(&places) != Some(std::cmp::Ordering::Greater) {
+        return digits;
+    }
+    let start = (-places).trunc();
+    let index = if start.is_infinite() && start.is_sign_negative() {
+        0
+    } else if start < 0.0 {
+        (digits.len() as f64 + start).max(0.0) as usize
+    } else if start.is_nan() {
+        0
+    } else {
+        (start as usize).min(digits.len())
+    };
+    digits.drain(..index);
+    digits
+}
+
+/// The digits of one number, most significant first, as one cycle.
+///
+/// Source: `digit_pattern` (`install/generators/patterns.rs`).
+fn digit_pattern<P: PatOps>(number: &Value, radix: &Value, places: &Value) -> P {
+    let mut number = js_to_number(number);
+    let radix = js_to_number(radix);
+    let mut digits = Vec::new();
+    while number > 0.0 {
+        if digits.len() as u64 == rustel_core::MAX_STEPWISE_ENTRIES {
+            return P::pat_query_limit(rustel_core::QueryLimit::StepwiseExpansion {
+                operation: "base",
+                minimum_entries: rustel_core::MAX_STEPWISE_ENTRIES + 1,
+                limit: rustel_core::MAX_STEPWISE_ENTRIES,
+            });
+        }
+        if let Err(limit) = rustel_core::charge_stepwise_entries("base", 1) {
+            return P::pat_query_limit(limit);
+        }
+        if digits.try_reserve(1).is_err() {
+            return P::pat_query_limit(rustel_core::QueryLimit::HostMemory);
+        }
+        digits.push(Value::F64(number % radix));
+        number = (number / radix).floor();
+    }
+    digits.reverse();
+    let digits = sliced_digits(digits, places);
+    if digits.is_empty() {
+        P::pat_silence()
+    } else {
+        P::pat_fastcat(digits.into_iter().map(P::pat_pure).collect())
+    }
+}
+
+fn base_inner<P: PatOps>(number: P, radix: P, places: P) -> P {
+    places.squeeze_bind(move |places| {
+        let places = places.clone();
+        let number = number.clone();
+        radix.squeeze_bind(move |radix| {
+            let radix = radix.clone();
+            let places = places.clone();
+            number.squeeze_bind(move |number| digit_pattern::<P>(number, &radix, &places))
+        })
+    })
+}
+
+fn base_pattern(number: Pattern, radix: Pattern, places: Pattern) -> Pattern {
+    match (
+        number.as_pure_pattern(),
+        radix.as_pure_pattern(),
+        places.as_pure_pattern(),
+    ) {
+        (Some(number), Some(radix), Some(places)) => {
+            base_inner(number, radix, places).pattern().clone()
+        }
+        _ => base_inner(number, radix, places),
+    }
+}
+
+/// `base(n, b, d)`: the digits of `n` in base `b`, one cycle for each number.
+/// `d` keeps the last `d` digits, and 0 keeps all. A list is a sequence.
+///
+/// Source: `base_function` (`install/generators/patterns.rs`).
+fn base(call: &Call) -> Result<Pattern, String> {
+    let number = match call.arg(0) {
+        list @ Arg::List(_) => sequence_args(std::slice::from_ref(list))?,
+        other => reify_bridged(other)?,
+    };
+    let radix = reify_bridged(&argument_or(call.arg(1), 10.0))?;
+    let places = reify_bridged(&argument_or(call.arg(2), 0.0))?;
+    Ok(base_pattern(number, radix, places))
+}
+
 fn append(left: &Value, right: &Value) -> Value {
     let mut values = match rustel_core::materialize_js_value(left) {
         Value::List(values) => values.to_vec(),
@@ -290,6 +386,7 @@ pub const TABLE: &[Native] = &[
     native!("binary", GLOBAL, 1, Early, binary),
     native!("binaryNL", GLOBAL, 1, Early, binary_nl),
     native!("binaryL", GLOBAL, 1, Early, binary_l),
+    native!("base", GLOBAL, 1, Early, base),
     native!("morph", GLOBAL, 3, Late, morph),
     native!("into", METHOD, 2, Late, |call| unjoin(call, true)),
     native!("unjoin", METHOD, 1, Late, |call| unjoin(call, false)),

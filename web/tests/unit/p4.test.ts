@@ -350,7 +350,7 @@ describe("P4 background linter", () => {
     bankList: ["RolandTR909", "RolandTR808"],
     scales: new Set(["major", "minor", "phrygian", "dorian"]),
     scaleList: ["major", "minor", "phrygian", "dorian"],
-    chords: new Set(["maj7", "m7", "7", "dim"]),
+    chords: new Set(["maj7", "m7", "7", "dim", "-7"]),
     chordList: ["maj7", "m7", "7", "dim"],
   };
 
@@ -386,6 +386,7 @@ describe("P4 background linter", () => {
       '/* s("also_ignored").orbit(99) */',
       's("bd").bank("rolandtr908")',
       'chord("Cmj7")',
+      'chord("<C-7 F-m7>")',
       's("bd") /* unclosed',
     ].join("\n");
     const cDiags = lintScore(commented, catalog);
@@ -393,6 +394,8 @@ describe("P4 background linter", () => {
     assert.ok(!cDiags.some((d) => d.message.includes("also_ignored")));
     assert.ok(cDiags.some((d) => d.message.includes('unknown bank "rolandtr908"')));
     assert.ok(cDiags.some((d) => d.message.includes('unknown chord "Cmj7"')));
+    assert.ok(cDiags.some((d) => d.message.includes('unknown chord "F-m7"')));
+    assert.ok(!cDiags.some((d) => /"(C-7|m7)"/.test(d.message)));
     assert.ok(cDiags.some((d) => d.message.includes("unclosed block comment")));
   });
 

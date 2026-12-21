@@ -1056,7 +1056,10 @@ async function scores(result: Result): Promise<void> {
   let vimWorked = false;
   if (vimBtn !== null) {
     vimBtn.click();
-    await sleep(120);
+    // vim.js loads on demand. Its controller writes VIM NORMAL in the editor bar.
+    const vimReady = () =>
+      root.querySelector(".ed-bar")?.lastElementChild?.textContent === "VIM NORMAL";
+    for (let waited = 0; waited < 3000 && !vimReady(); waited += 50) await sleep(50);
     const before = editorText(root);
     const inputEl = root.querySelector(".ed-input") as HTMLTextAreaElement;
     inputEl.setSelectionRange(0, 0);
@@ -1064,8 +1067,17 @@ async function scores(result: Result): Promise<void> {
     const afterX = editorText(root);
     press(root, "u", null);
     const afterUndo = editorText(root);
+    // One Escape closes an open list and leaves Insert.
+    const method = UPDATE.indexOf(".s(") + 2;
+    inputEl.setSelectionRange(method, method);
+    press(root, "i", null);
+    press(root, " ", "ctrlKey");
+    const listOpen = root.querySelector(".ed-ac-open") !== null;
+    press(root, "Escape", null);
+    const mode = document.getElementById("vim-badge")?.textContent;
     vimBtn.click();
-    vimWorked = afterX === before.slice(1) && afterUndo === before;
+    vimWorked =
+      afterX === before.slice(1) && afterUndo === before && listOpen && mode === "VIM NORMAL";
   }
 
   // The keys of the editor. The score is UPDATE, and the session stays silent.
