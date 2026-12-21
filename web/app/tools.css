@@ -4500,3 +4500,50 @@ button.metric-chip {
     touch-action: manipulation;
   }
 }
+
+.samples-add-form {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.samples-add-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--rule);
+}
+
+.samples-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.samples-stats {
+  flex: 1 1 auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.samples-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.samples-shipped-mark {
+  color: var(--accent);
+  margin-right: 4px;
+}
+
+.samples-status-failed {
+  color: var(--editor-error, #ff6b6b);
+}

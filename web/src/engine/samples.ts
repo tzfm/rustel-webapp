@@ -4,11 +4,30 @@
 // releases AudioBuffers immediately, streams PCM in <=256 KiB chunks to the
 // AudioWorklet, and enforces a 64 MiB LRU resident memory ceiling.
 
-import { BUNDLED_STRETCH_VARIANT, type SampleCatalogEntry } from "../protocol.ts";
+import {
+  BUNDLED_STRETCH_VARIANT,
+  type SampleCacheStats,
+  type SampleCatalogEntry,
+  type SampleSourceConfig,
+  type SampleSourceReport,
+} from "../protocol.ts";
 import { errText } from "./bridge.ts";
-import { createSampleCatalog, decoder, fetchCapped, isAllowedSampleUrl } from "./sample-catalog.ts";
+import {
+  createSampleCatalog,
+  decoder,
+  fetchCapped,
+  isAllowedSampleUrl,
+  manifestCacheStats,
+  type SampleCatalog,
+} from "./sample-catalog.ts";
 
-export { decoder, isAllowedSampleUrl, resolvePackShorthand } from "./sample-catalog.ts";
+export {
+  createSampleCatalog,
+  decoder,
+  isAllowedSampleUrl,
+  resolvePackShorthand,
+  type SampleCatalog,
+} from "./sample-catalog.ts";
 
 import type { SampleSpec } from "./score/names.ts";
 
@@ -26,6 +45,84 @@ const CHUNK_FLOATS = 16_384;
 const MAX_SLOT_ID = 2047;
 /** The active and standby score workers each admit 64 stretch requests. */
 const MAX_OUTSTANDING_STRETCHES = 2 * 64;
+const AUDIO_CACHE_NAME = "rustel-samples-v1";
+const AUDIO_CACHE_MAX_ENTRIES = 512;
+
+export interface LocalSampleRaw {
+  sound: string;
+  variant: number;
+  bytes: ArrayBuffer;
+}
+
+function hasCacheApi(): boolean {
+  try {
+    return typeof caches !== "undefined" && typeof caches.open === "function";
+  } catch {
+    return false;
+  }
+}
+
+async function fetchAudioWithCache(url: string, maxBytes: number): Promise<Uint8Array> {
+  let cache: Cache | undefined;
+  try {
+    cache = await caches.open(AUDIO_CACHE_NAME);
+    const hit = await cache.match(url);
+    if (hit) {
+      const buf = await hit.arrayBuffer();
+      if (buf.byteLength <= maxBytes) return new Uint8Array(buf);
+      void cache.delete(url).catch(() => {});
+    }
+  } catch {
+    cache = undefined;
+  }
+  const bytes = await fetchCapped(url, maxBytes);
+  if (cache) {
+    const target = cache;
+    const copy = bytes.slice();
+    void target
+      .keys()
+      .then((keys) => (keys.length >= AUDIO_CACHE_MAX_ENTRIES ? target.delete(keys[0]) : undefined))
+      .then(() =>
+        target.put(
+          url,
+          new Response(copy, { headers: { "content-length": String(copy.byteLength) } }),
+        ),
+      )
+      .catch(() => {});
+  }
+  return bytes;
+}
+
+/** Fetches remote audio, bypassing Cache API synchronously when unavailable. */
+function fetchAudio(url: string, maxBytes: number): Promise<Uint8Array> {
+  return hasCacheApi() ? fetchAudioWithCache(url, maxBytes) : fetchCapped(url, maxBytes);
+}
+
+async function clearAudioCache(): Promise<void> {
+  if (!hasCacheApi()) return;
+  try {
+    await caches.delete(AUDIO_CACHE_NAME);
+  } catch {}
+}
+
+async function audioCacheStats(): Promise<{ audioFiles: number; audioBytes: number }> {
+  if (!hasCacheApi()) return { audioFiles: 0, audioBytes: 0 };
+  try {
+    const has = await caches.has(AUDIO_CACHE_NAME);
+    if (!has) return { audioFiles: 0, audioBytes: 0 };
+    const cache = await caches.open(AUDIO_CACHE_NAME);
+    const keys = await cache.keys();
+    let audioBytes = 0;
+    for (const req of keys) {
+      const res = await cache.match(req);
+      const len = Number(res?.headers.get("content-length") ?? 0);
+      if (Number.isFinite(len) && len > 0) audioBytes += len;
+    }
+    return { audioFiles: keys.length, audioBytes };
+  } catch {
+    return { audioFiles: 0, audioBytes: 0 };
+  }
+}
 
 export type SampleSlotState = "absent" | "loading" | "ready" | "failed";
 
@@ -163,6 +260,7 @@ export interface SampleManagerCallbacks {
     variant: number,
     state: "loading" | "ready" | "failed" | "evicted",
     detail?: string,
+    stretch?: boolean,
   ): void;
   onWaveform?(sound: string, variant: number, peaks: number[], durationSecs: number): void;
 }
@@ -259,26 +357,41 @@ function parseWebAudioFontZones(text: string): RawFontZone[] {
 }
 
 export class SampleManager {
+  readonly catalog: SampleCatalog;
   syncWorker: () => void;
   variants: () => [string, number][];
-  registerSpecs: (specs: readonly SampleSpec[]) => Promise<boolean>;
+  registerSpecs: (specs: readonly SampleSpec[]) => Promise<void>;
+  setScoreSpecs: (specs: readonly SampleSpec[], aliases?: readonly unknown[]) => Promise<void>;
+  setGlobalSources: (sources: readonly SampleSourceConfig[]) => Promise<void>;
+  refreshSources: (spec?: string) => Promise<void>;
+  sourceReports: () => Promise<SampleSourceReport[]>;
   requestBatch: (items: readonly SampleRequest[]) => void;
   offline: (
     items: readonly SampleRequest[],
     specs?: readonly SampleSpec[],
+    aliases?: readonly unknown[],
   ) => Promise<OfflineSamplesResult>;
   getCatalog: () => Promise<SampleCatalogEntry[]>;
   emitCachedWaveform: (sound: string, variant: number) => void;
   installLocalFile: (sound: string, variant: number, bytes: ArrayBuffer) => Promise<void>;
-  removeLocal: (sound: string, variant: number) => void;
+  removeLocal: (sound: string, variant?: number) => void;
+  exportLocalRaw: () => LocalSampleRaw[];
+  restoreLocalRaw: (items: readonly LocalSampleRaw[]) => void;
+  clearCache: () => Promise<void>;
+  cacheStats: () => Promise<SampleCacheStats>;
   clearAll: () => void;
 
   constructor(
     cb: SampleManagerCallbacks,
-    catalog = createSampleCatalog(cb.notifyWorkersVariantsBatch),
+    catalog: SampleCatalog = createSampleCatalog(cb.notifyWorkersVariantsBatch),
   ) {
+    this.catalog = catalog;
     const { resolveSource } = catalog;
     this.registerSpecs = catalog.registerSpecs;
+    this.setScoreSpecs = catalog.setScoreSpecs;
+    this.setGlobalSources = catalog.setGlobalSources;
+    this.refreshSources = catalog.refreshSources;
+    this.sourceReports = catalog.sourceReports;
     this.getCatalog = catalog.entries;
     const states = new Map<string, SampleSlotState>();
     const resident = new Map<string, ResidentEntry>();
@@ -326,11 +439,12 @@ export class SampleManager {
       if (oldest.stretch !== undefined) {
         const { ratio, begin, end } = oldest.stretch;
         cb.notifyWorkersStretchState?.(oldest.sound, oldest.variant, ratio, begin, end, "absent");
+        cb.onStatus(oldest.sound, oldest.variant, "evicted", undefined, true);
       } else {
         states.set(oldest.key, "absent");
         cb.notifyWorkersState(oldest.sound, oldest.variant, "absent");
+        cb.onStatus(oldest.sound, oldest.variant, "evicted");
       }
-      cb.onStatus(oldest.sound, oldest.variant, "evicted");
       return true;
     };
 
@@ -425,6 +539,14 @@ export class SampleManager {
 
     const decodeOne = async (raw: ArrayBuffer, limit: number) => {
       const buf = await cb.decode(raw);
+      const channels = Math.min(2, Math.max(1, buf.numberOfChannels));
+      const estimatedBytes = buf.length * channels * 4;
+      if (estimatedBytes > limit) {
+        const kind = limit === MAX_LOCAL_BYTES ? "local" : "download";
+        throw new Error(
+          `sample is ${(estimatedBytes / (1024 * 1024)).toFixed(1)} MiB decoded, over the ${limit / (1024 * 1024)} MiB ${kind} limit`,
+        );
+      }
       const { pcm, channels: ch } = extractInterleaved(buf);
       if (pcm.byteLength > limit) {
         const kind = limit === MAX_LOCAL_BYTES ? "local" : "download";
@@ -481,7 +603,6 @@ export class SampleManager {
         current,
         (ids) => {
           onInstalled?.();
-          discardStretches(sound, variant);
           const meta: ReadySampleMeta = {
             sound,
             variant,
@@ -506,55 +627,60 @@ export class SampleManager {
 
     const decodeFontUrl = async (url: string): Promise<StagedZone[]> => {
       const rawZones = parseWebAudioFontZones(
-        decoder.decode(await fetchCapped(url, MAX_FETCH_BYTES)),
+        decoder.decode(await fetchAudio(url, MAX_FETCH_BYTES)),
       );
       const fin = (v: unknown): v is number => Number.isFinite(v);
       const num = (v: unknown, fallback = 0) => (fin(v) ? v : fallback);
-      const decodedZones = await Promise.all(
-        rawZones.map(async (z): Promise<StagedZone | null> => {
-          if (!fin(z.originalPitch) || !fin(z.keyRangeLow) || !fin(z.keyRangeHigh)) return null;
-          const zoneRate = Math.max(1, num(z.sampleRate, 44_100));
-          const loopStartRaw = num(z.loopStart);
-          const loopEndRaw = num(z.loopEnd);
-          const rawStr = z.file ?? z.sample;
-          if (typeof rawStr !== "string" || !rawStr) return null;
-          let d: { pcm: Float32Array; ch: number; sr: number; ds: number };
-          try {
-            const b = decodeBase64Bytes(rawStr);
-            if (typeof z.file === "string") {
-              d = await decodeOne(b.buffer as ArrayBuffer, MAX_DOWNLOAD_BYTES);
-            } else {
-              const srcN = b.byteLength >> 1;
-              const toRate = cb.targetSampleRate || zoneRate;
-              const dstN = Math.max(1, Math.round((srcN * toRate) / zoneRate));
-              if (!srcN || dstN * 4 > MAX_DOWNLOAD_BYTES) return null;
-              const i16 = new Int16Array(b.buffer, b.byteOffset, srcN);
-              const pcm = new Float32Array(dstN);
-              const step = srcN / dstN;
-              const last = srcN - 1;
-              for (let f = 0; f < dstN; f += 1) {
-                const p = f * step;
-                const i0 = p < last ? p | 0 : last;
-                pcm[f] = (i16[i0] + (i16[i0 < last ? i0 + 1 : last] - i16[i0]) * (p - i0)) / 32_768;
-              }
-              d = { pcm, ch: 1, sr: toRate, ds: srcN / zoneRate };
+      const staged: StagedZone[] = [];
+      let runningBytes = 0;
+      for (const z of rawZones) {
+        if (!fin(z.originalPitch) || !fin(z.keyRangeLow) || !fin(z.keyRangeHigh)) continue;
+        const zoneRate = Math.max(1000, num(z.sampleRate, 44_100));
+        const loopStartRaw = num(z.loopStart);
+        const loopEndRaw = num(z.loopEnd);
+        const rawStr = z.file ?? z.sample;
+        if (typeof rawStr !== "string" || !rawStr) continue;
+        let d: { pcm: Float32Array; ch: number; sr: number; ds: number };
+        try {
+          const b = decodeBase64Bytes(rawStr);
+          if (typeof z.file === "string") {
+            const remaining = MAX_RESIDENT_BYTES - runningBytes;
+            if (remaining <= 0) throw new Error("size limit");
+            d = await decodeOne(b.buffer as ArrayBuffer, Math.min(MAX_DOWNLOAD_BYTES, remaining));
+          } else {
+            const srcN = b.byteLength >> 1;
+            const toRate = cb.targetSampleRate || zoneRate;
+            const dstN = Math.max(1, Math.round((srcN * toRate) / zoneRate));
+            if (!srcN || dstN * 4 > MAX_DOWNLOAD_BYTES) continue;
+            if (runningBytes + dstN * 4 > MAX_RESIDENT_BYTES) throw new Error("size limit");
+            const i16 = new Int16Array(b.buffer, b.byteOffset, srcN);
+            const pcm = new Float32Array(dstN);
+            const step = srcN / dstN;
+            const last = srcN - 1;
+            for (let f = 0; f < dstN; f += 1) {
+              const p = f * step;
+              const i0 = p < last ? p | 0 : last;
+              pcm[f] = (i16[i0] + (i16[i0 < last ? i0 + 1 : last] - i16[i0]) * (p - i0)) / 32_768;
             }
-          } catch {
-            return null;
+            d = { pcm, ch: 1, sr: toRate, ds: srcN / zoneRate };
           }
-          const hl = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
-          return {
-            lo: z.keyRangeLow,
-            hi: z.keyRangeHigh,
-            bd: z.originalPitch - 100 * num(z.coarseTune) - num(z.fineTune),
-            ls: hl ? loopStartRaw / zoneRate : 0,
-            le: hl ? loopEndRaw / zoneRate : 0,
-            hl,
-            ...d,
-          };
-        }),
-      );
-      const staged = decodedZones.filter((x): x is StagedZone => x !== null);
+        } catch (err) {
+          if (err instanceof Error && err.message === "size limit") throw err;
+          continue;
+        }
+        runningBytes += d.pcm.byteLength;
+        if (runningBytes > MAX_RESIDENT_BYTES) throw new Error("size limit");
+        const hl = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
+        staged.push({
+          lo: z.keyRangeLow,
+          hi: z.keyRangeHigh,
+          bd: z.originalPitch - 100 * num(z.coarseTune) - num(z.fineTune),
+          ls: hl ? loopStartRaw / zoneRate : 0,
+          le: hl ? loopEndRaw / zoneRate : 0,
+          hl,
+          ...d,
+        });
+      }
       if (staged.length === 0) throw new Error("bad soundfont zones");
       return staged;
     };
@@ -592,6 +718,7 @@ export class SampleManager {
         return;
       }
       const [isFont, variant, url] = src;
+      if (variant !== rawVariant) cb.notifyWorkersState(sound, rawVariant, "absent");
       const current = () => !localRaw.has(`${sound}:${variant}`);
       if (!current()) return;
       const key = beginLoad(sound, variant, url);
@@ -613,7 +740,7 @@ export class SampleManager {
             cb.onStatus(sound, variant, "ready", `${zones.length} zones`);
           });
         } else {
-          const bytes = await fetchCapped(url, MAX_FETCH_BYTES);
+          const bytes = await fetchAudio(url, MAX_FETCH_BYTES);
           if (myEpoch === epoch) {
             await installDecoded(
               sound,
@@ -671,7 +798,7 @@ export class SampleManager {
           } else {
             const src = await resolveSource(sound, variant);
             if (!src || src[0]) throw new Error("the source is not available");
-            data = (await fetchCapped(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer;
+            data = (await fetchAudio(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer;
           }
           if (!current()) return;
           const limit = raw === undefined ? MAX_DOWNLOAD_BYTES : MAX_LOCAL_BYTES;
@@ -684,9 +811,13 @@ export class SampleManager {
         if (!body?.pcm.length) throw new Error("the stretch failed");
         const bytes = body.pcm.byteLength;
         const ds = body.pcm.length / body.ch / body.sr;
-        evictToFit(bytes);
+        const parentKey = variant === BUNDLED_STRETCH_VARIANT ? undefined : `${sound}:${variant}`;
+        evictToFit(bytes, parentKey);
+        if (residentBytes + bytes > MAX_RESIDENT_BYTES) {
+          throw new Error("stretch exceeds resident sample limit");
+        }
         id = allocateSlotId();
-        while (id === null && evictOldest()) id = allocateSlotId();
+        while (id === null && evictOldest(parentKey)) id = allocateSlotId();
         if (id === null) throw new Error("sample bank full");
         const ok = await cb.installToWorklet(id, body.sr, body.ch, body.pcm, CHUNK_FLOATS);
         if (!current()) return;
@@ -698,12 +829,12 @@ export class SampleManager {
         residentBytes += bytes;
         outstanding.delete(key);
         cb.notifyWorkersStretchReady?.(meta);
-        evictToFit(0);
+        evictToFit(0, parentKey);
       } catch (error) {
         if (current()) {
           request.failed = true;
           notifyStretch(request, "failed");
-          cb.onStatus(sound, variant, "failed", errText(error));
+          cb.onStatus(sound, variant, "failed", errText(error), true);
         }
       } finally {
         if (id !== null && myEpoch === epoch) releaseSlotIds([id]);
@@ -780,9 +911,11 @@ export class SampleManager {
     this.offline = async (
       items: readonly SampleRequest[],
       specs?: readonly SampleSpec[],
+      aliases?: readonly unknown[],
     ): Promise<OfflineSamplesResult> => {
       const before = catalog.size;
-      if (specs?.length) await this.registerSpecs(specs);
+      if (aliases?.length) await this.setScoreSpecs(specs ?? [], aliases);
+      else if (specs?.length) await this.registerSpecs(specs);
       const samples: OfflineSamplePcm[] = [];
       const fonts: OfflineFontPcm[] = [];
       const stretches: OfflineStretch[] = [];
@@ -812,7 +945,7 @@ export class SampleManager {
               if (src && isAllowedSampleUrl(src[2])) {
                 [font, variant] = src;
                 if (font) zones = await decodeFontUrl(src[2]);
-                else bytes = (await fetchCapped(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer;
+                else bytes = (await fetchAudio(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer;
               }
             }
             if (bytes) {
@@ -859,7 +992,8 @@ export class SampleManager {
         samples,
         fonts,
         stretches,
-        variants: specs?.length || catalog.size !== before ? catalog.variants() : [],
+        variants:
+          specs?.length || aliases?.length || catalog.size !== before ? catalog.variants() : [],
       };
     };
 
@@ -868,12 +1002,33 @@ export class SampleManager {
       if (cached !== undefined) cb.onWaveform?.(sound, variant, cached[0], cached[1]);
     };
 
+    const cleanSoundName = (sound: string): string =>
+      sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local";
+
+    const storeLocalRaw = (clean: string, v: number, raw: ArrayBuffer | null): void => {
+      const lk = `${clean}:${v}`;
+      localRawBytes -= localRaw.get(lk)?.byteLength ?? 0;
+      localRaw.delete(lk);
+      if (raw) {
+        for (const [key, prior] of localRaw) {
+          if (localRawBytes + raw.byteLength <= MAX_LOCAL_BYTES) break;
+          if (prior) {
+            localRawBytes -= prior.byteLength;
+            localRaw.set(key, null);
+          }
+        }
+        localRawBytes += raw.byteLength;
+      }
+      localRaw.set(lk, raw);
+      catalog.registerLocal(clean, v);
+    };
+
     this.installLocalFile = async (
       sound: string,
       variant: number,
       bytes: ArrayBuffer,
     ): Promise<void> => {
-      const clean = sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local";
+      const clean = cleanSoundName(sound);
       const v = Math.max(0, variant | 0);
       const lk = `${clean}:${v}`;
       const myEpoch = epoch;
@@ -891,20 +1046,8 @@ export class SampleManager {
           myEpoch,
           current,
           () => {
-            localRawBytes -= localRaw.get(lk)?.byteLength ?? 0;
-            localRaw.delete(lk);
-            if (raw) {
-              for (const [key, prior] of localRaw) {
-                if (localRawBytes + raw.byteLength <= MAX_LOCAL_BYTES) break;
-                if (prior) {
-                  localRawBytes -= prior.byteLength;
-                  localRaw.set(key, null);
-                }
-              }
-              localRawBytes += raw.byteLength;
-            }
-            localRaw.set(lk, raw);
-            catalog.registerLocal(clean, v);
+            discardStretches(clean, v);
+            storeLocalRaw(clean, v, raw);
           },
         );
       } finally {
@@ -913,22 +1056,92 @@ export class SampleManager {
     };
 
     this.removeLocal = (sound, variant) => {
-      const count = catalog.removeLocal(sound, variant);
-      if (!count) return;
-      localRawBytes -= localRaw.get(`${sound}:${variant}`)?.byteLength ?? 0;
-      // Later takes move down one slot. Reload only those slots on demand.
-      for (let i = variant; i < count; i++) {
-        const key = `${sound}:${i}`;
-        uploads.delete(key);
-        discardStretches(sound, i);
-        const old = resident.get(key);
-        if (old) dropResident(key, old);
-        waveforms.delete(key);
-        states.delete(key);
-        if (i + 1 < count) localRaw.set(key, localRaw.get(`${sound}:${i + 1}`) ?? null);
+      const clean = cleanSoundName(sound);
+      const count = catalog.removeLocal(clean, variant);
+      // Close the gap in the bank and reload shifted takes on demand.
+      for (let i = variant ?? 0; i < count; i++) {
+        const key = `${clean}:${i}`;
+        if (variant === undefined || i === variant)
+          localRawBytes -= localRaw.get(key)?.byteLength ?? 0;
+        if (variant !== undefined && i + 1 < count)
+          localRaw.set(key, localRaw.get(`${clean}:${i + 1}`) ?? null);
         else localRaw.delete(key);
-        cb.notifyWorkersState(sound, i, "absent");
+        uploads.delete(key);
+        loads.delete(key);
+        waveforms.delete(key);
+        discardStretches(clean, i);
+        const res = resident.get(key);
+        if (res) dropResident(key, res);
+        states.delete(key);
+        cb.notifyWorkersState(clean, i, "absent");
       }
+    };
+
+    this.exportLocalRaw = (): LocalSampleRaw[] => {
+      const out: LocalSampleRaw[] = [];
+      for (const [key, buf] of localRaw) {
+        if (!buf) continue;
+        const sep = key.lastIndexOf(":");
+        if (sep <= 0) continue;
+        out.push({
+          sound: key.slice(0, sep),
+          variant: Number(key.slice(sep + 1)) | 0,
+          bytes: buf.slice(0),
+        });
+      }
+      return out;
+    };
+
+    this.restoreLocalRaw = (items: readonly LocalSampleRaw[]): void => {
+      for (const item of items) {
+        const clean = cleanSoundName(item.sound);
+        const v = Math.max(0, item.variant | 0);
+        const raw = item.bytes.byteLength <= MAX_LOCAL_BYTES ? item.bytes : null;
+        storeLocalRaw(clean, v, raw);
+      }
+    };
+
+    this.clearCache = async (): Promise<void> => {
+      catalog.clearRemoteCache();
+      for (const [key, job] of outstanding) {
+        outstanding.delete(key);
+        stretchQueue.delete(key);
+        notifyStretch(job, "absent");
+      }
+      for (const [key, entry] of [...resident.entries()]) {
+        if (entry.stretch !== undefined) {
+          dropResident(key, entry);
+          notifyStretch({ sound: entry.sound, variant: entry.variant, ...entry.stretch }, "absent");
+        } else if (!localRaw.has(key)) {
+          dropResident(key, entry);
+          states.set(key, "absent");
+          cb.notifyWorkersState(entry.sound, entry.variant, "absent");
+          waveforms.delete(key);
+        }
+      }
+      for (const [key, st] of [...states.entries()]) {
+        if (st === "failed" && !localRaw.has(key)) {
+          states.delete(key);
+          const sep = key.lastIndexOf(":");
+          if (sep > 0)
+            cb.notifyWorkersState(key.slice(0, sep), Number(key.slice(sep + 1)) | 0, "absent");
+        }
+      }
+      loads.clear();
+      await clearAudioCache();
+    };
+
+    this.cacheStats = async (): Promise<SampleCacheStats> => {
+      const m = manifestCacheStats();
+      const a = await audioCacheStats();
+      return {
+        manifests: m.manifests,
+        manifestBytes: m.manifestBytes,
+        audioFiles: a.audioFiles,
+        audioBytes: a.audioBytes,
+        residentBytes,
+        localBanks: catalog.localBanks(),
+      };
     };
 
     this.clearAll = (): void => {
@@ -953,6 +1166,7 @@ export class SampleManager {
       nextSlotId = 1;
       freeSlotIds = [];
       cb.clearWorkletSamples();
+      void clearAudioCache();
     };
   }
 }

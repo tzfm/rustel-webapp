@@ -124,6 +124,11 @@ export class StudioRecorder {
   private fallbackProc: ScriptProcessorNode | null = null;
   private fallbackChunks: Float32Array[] = [];
   private fallbackSr = 48_000;
+  private stoppingTake = false;
+  private sampleSeq = 0;
+  private samplePending = false;
+  private stoppingSample = false;
+  private disposed = false;
 
   constructor(callbacks: StudioRecorderCallbacks) {
     this.cb = callbacks;
@@ -142,7 +147,7 @@ export class StudioRecorder {
     if (this.state.mode !== "take") return;
     if (sampleRate > 0) this.takeSampleRate = sampleRate;
     if (this.takeFloats + pcm.length > MAX_TAKE_FLOATS) {
-      void this.stopTake(true);
+      if (!this.stoppingTake) void this.stopTake(true);
       return;
     }
     this.takeChunks.push(pcm);
@@ -150,7 +155,13 @@ export class StudioRecorder {
   }
 
   async startTake(): Promise<boolean> {
-    if (this.state.mode !== "idle") {
+    if (
+      this.state.mode !== "idle" ||
+      this.stoppingTake ||
+      this.samplePending ||
+      this.stoppingSample ||
+      this.disposed
+    ) {
       this.cb.onError("Finish the current recording first.");
       return false;
     }
@@ -160,31 +171,48 @@ export class StudioRecorder {
     this.cb.onStateChange(this.state);
     try {
       await this.cb.setEngineRec(true);
+      if (this.disposed) {
+        this.state = { mode: "idle" };
+        return false;
+      }
       return true;
     } catch (e) {
       this.state = { mode: "idle" };
-      this.cb.onStateChange(this.state);
-      this.cb.onError(
-        `Could not start live recording: ${e instanceof Error ? e.message : String(e)}`,
-      );
+      if (!this.disposed) {
+        this.cb.onStateChange(this.state);
+        this.cb.onError(
+          `Could not start live recording: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
       return false;
     }
   }
 
   async stopTake(trim: boolean): Promise<RecordedTake | null> {
-    if (this.state.mode !== "take") return null;
+    if (this.state.mode !== "take" || this.stoppingTake) return null;
+    this.stoppingTake = true;
+    let chunks: Float32Array[] = [];
+    let total = 0;
+    let sr = this.takeSampleRate;
+    let stillActive = false;
     try {
-      await this.cb.setEngineRec(false);
-    } catch {}
-    // Allow final flushed worklet chunk to arrive across the iframe channel.
-    await new Promise((r) => setTimeout(r, 120));
-    const chunks = this.takeChunks;
-    const total = this.takeFloats;
-    const sr = this.takeSampleRate;
-    this.takeChunks = [];
-    this.takeFloats = 0;
-    this.state = { mode: "idle" };
-    this.cb.onStateChange(this.state);
+      try {
+        await this.cb.setEngineRec(false);
+      } catch {}
+      // Allow final flushed worklet chunk to arrive across the iframe channel.
+      await new Promise((r) => setTimeout(r, 120));
+      stillActive = this.state.mode === "take" && !this.disposed;
+      chunks = this.takeChunks;
+      total = this.takeFloats;
+      sr = this.takeSampleRate;
+      this.takeChunks = [];
+      this.takeFloats = 0;
+      this.state = { mode: "idle" };
+    } finally {
+      this.stoppingTake = false;
+    }
+    if (!this.disposed) this.cb.onStateChange(this.state);
+    if (!stillActive) return null;
     if (total === 0) {
       this.cb.onError("Recorded take was empty (start playback while recording).");
       return null;
@@ -200,7 +228,13 @@ export class StudioRecorder {
   }
 
   async startSample(deviceId: string, rawInput: boolean): Promise<boolean> {
-    if (this.state.mode !== "idle") {
+    if (
+      this.state.mode !== "idle" ||
+      this.stoppingTake ||
+      this.samplePending ||
+      this.stoppingSample ||
+      this.disposed
+    ) {
       this.cb.onError("Finish the current recording first.");
       return false;
     }
@@ -208,6 +242,12 @@ export class StudioRecorder {
       this.cb.onError("Microphone recording is not available in this browser.");
       return false;
     }
+    const token = ++this.sampleSeq;
+    this.samplePending = true;
+    let stream: MediaStream | null = null;
+    let ctx: AudioContext | null = null;
+    let rec: MediaRecorder | null = null;
+    let proc: ScriptProcessorNode | null = null;
     try {
       const audio: MediaTrackConstraints = {
         echoCancellation: !rawInput,
@@ -215,48 +255,63 @@ export class StudioRecorder {
         autoGainControl: !rawInput,
       };
       if (deviceId) audio.deviceId = { ideal: deviceId };
-      const stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
-      this.micStream = stream;
-      const ctx = new AudioContext({ latencyHint: "interactive" });
-      this.micCtx = ctx;
-      this.fallbackSr = ctx.sampleRate;
+      stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
+      if (token !== this.sampleSeq || this.disposed || this.state.mode !== "idle") {
+        this.closeMicResources(null, null, stream, null);
+        return false;
+      }
+      ctx = new AudioContext({ latencyHint: "interactive" });
+      const sr = ctx.sampleRate;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       src.connect(analyser);
-      this.micAnalyser = analyser;
-      this.micAnalyserBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      const blobs: Blob[] = [];
+      const fallbackChunks: Float32Array[] = [];
 
       if (typeof MediaRecorder !== "undefined") {
-        this.mediaBlobs = [];
-        const rec = new MediaRecorder(stream);
+        rec = new MediaRecorder(stream);
         rec.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) this.mediaBlobs.push(ev.data);
+          if (ev.data && ev.data.size > 0) blobs.push(ev.data);
         };
         rec.start(200);
-        this.mediaRec = rec;
       } else {
         // Fallback for browsers without MediaRecorder
-        this.fallbackChunks = [];
-        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        proc = ctx.createScriptProcessor(4096, 1, 1);
         proc.onaudioprocess = (ev) => {
-          this.fallbackChunks.push(ev.inputBuffer.getChannelData(0).slice());
+          fallbackChunks.push(ev.inputBuffer.getChannelData(0).slice());
         };
         src.connect(proc);
         proc.connect(ctx.destination);
-        this.fallbackProc = proc;
       }
+
+      this.micStream = stream;
+      this.micCtx = ctx;
+      this.micAnalyser = analyser;
+      this.micAnalyserBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      this.mediaRec = rec;
+      this.mediaBlobs = blobs;
+      this.fallbackProc = proc;
+      this.fallbackChunks = fallbackChunks;
+      this.fallbackSr = sr;
+      this.samplePending = false;
 
       this.state = { mode: "sample", startedAt: Date.now() };
       this.cb.onStateChange(this.state);
       this.pumpMicMeter();
       return true;
     } catch (e) {
-      this.teardownMic();
-      this.state = { mode: "idle" };
-      this.cb.onStateChange(this.state);
-      this.cb.onError(`Microphone access failed: ${e instanceof Error ? e.message : String(e)}`);
+      this.samplePending = false;
+      this.closeMicResources(rec, proc, stream, ctx);
+      if (token === this.sampleSeq && !this.disposed) {
+        this.teardownMic();
+        this.state = { mode: "idle" };
+        this.cb.onStateChange(this.state);
+        this.cb.onError(`Microphone access failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
       return false;
+    } finally {
+      if (token === this.sampleSeq) this.samplePending = false;
     }
   }
 
@@ -277,32 +332,52 @@ export class StudioRecorder {
   }
 
   async stopSample(trim: boolean): Promise<RecordedTake | null> {
-    if (this.state.mode !== "sample") return null;
+    if (this.state.mode !== "sample" || this.stoppingSample) return null;
+    this.stoppingSample = true;
+    const token = ++this.sampleSeq;
     if (this.micMeterRaf && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.micMeterRaf);
     }
     this.micMeterRaf = 0;
     this.cb.onInputLevel?.(0);
+
+    // Detach capture references so a subsequent session cannot collide.
     const rec = this.mediaRec;
-    const ctx = this.micCtx;
+    const blobs = this.mediaBlobs;
+    const proc = this.fallbackProc;
     const fallbackChunks = this.fallbackChunks;
     const fallbackSr = this.fallbackSr;
-    this.state = { mode: "idle" };
-    this.cb.onStateChange(this.state);
+    const stream = this.micStream;
+    const ctx = this.micCtx;
+    this.mediaRec = null;
+    this.mediaBlobs = [];
+    this.fallbackProc = null;
+    this.fallbackChunks = [];
+    this.micAnalyser = null;
+    this.micAnalyserBuf = null;
+    this.micStream = null;
+    this.micCtx = null;
+    try {
+      proc?.disconnect();
+    } catch {}
 
     let pcm: Float32Array | null = null;
     let sr = fallbackSr;
     let ch = 1;
+    let decodeFailed = false;
 
     try {
       if (rec !== null) {
         const blob = await new Promise<Blob>((resolve) => {
-          rec.onstop = () =>
-            resolve(new Blob(this.mediaBlobs, { type: rec.mimeType || "audio/webm" }));
+          const finish = () => resolve(new Blob(blobs, { type: rec.mimeType || "audio/webm" }));
+          rec.onstop = finish;
+          rec.onerror = finish;
           if (rec.state !== "inactive") rec.stop();
-          else resolve(new Blob(this.mediaBlobs, { type: rec.mimeType || "audio/webm" }));
+          else finish();
         });
+        if (token !== this.sampleSeq || this.disposed) return null;
         const buf = await blob.arrayBuffer();
+        if (token !== this.sampleSeq || this.disposed) return null;
         if (buf.byteLength > 0 && ctx !== null) {
           const decoded = await ctx.decodeAudioData(buf);
           sr = decoded.sampleRate;
@@ -331,13 +406,20 @@ export class StudioRecorder {
         }
       }
     } catch (e) {
-      this.cb.onError(
-        `Could not decode recorded sample: ${e instanceof Error ? e.message : String(e)}`,
-      );
+      decodeFailed = true;
+      if (!this.disposed) {
+        this.cb.onError(
+          `Could not decode recorded sample: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
     } finally {
-      this.teardownMic();
+      this.closeMicResources(rec, proc, stream, ctx);
+      this.stoppingSample = false;
+      this.state = { mode: "idle" };
+      if (!this.disposed) this.cb.onStateChange(this.state);
     }
 
+    if (token !== this.sampleSeq || this.disposed || decodeFailed) return null;
     if (pcm === null || pcm.length === 0) {
       this.cb.onError("Recorded sample was empty.");
       return null;
@@ -346,26 +428,49 @@ export class StudioRecorder {
     return this.commitRecording("sample", finalPcm, sr, ch);
   }
 
+  private closeMicResources(
+    rec: MediaRecorder | null,
+    proc: ScriptProcessorNode | null,
+    stream: MediaStream | null,
+    ctx: AudioContext | null,
+  ): void {
+    if (rec !== null) {
+      rec.ondataavailable = null;
+      rec.onstop = null;
+      rec.onerror = null;
+      try {
+        if (rec.state !== "inactive") rec.stop();
+      } catch {}
+    }
+    try {
+      proc?.disconnect();
+    } catch {}
+    if (stream !== null) {
+      for (const track of stream.getTracks()) track.stop();
+    }
+    if (ctx !== null) {
+      void ctx.close().catch(() => {});
+    }
+  }
+
   private teardownMic(): void {
     if (this.micMeterRaf && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.micMeterRaf);
     }
     this.micMeterRaf = 0;
+    const rec = this.mediaRec;
+    const proc = this.fallbackProc;
+    const stream = this.micStream;
+    const ctx = this.micCtx;
     this.mediaRec = null;
     this.mediaBlobs = [];
-    this.fallbackProc?.disconnect();
     this.fallbackProc = null;
     this.fallbackChunks = [];
     this.micAnalyser = null;
     this.micAnalyserBuf = null;
-    if (this.micStream !== null) {
-      for (const track of this.micStream.getTracks()) track.stop();
-      this.micStream = null;
-    }
-    if (this.micCtx !== null) {
-      void this.micCtx.close().catch(() => {});
-      this.micCtx = null;
-    }
+    this.micStream = null;
+    this.micCtx = null;
+    this.closeMicResources(rec, proc, stream, ctx);
   }
 
   private async commitRecording(
@@ -405,6 +510,10 @@ export class StudioRecorder {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.sampleSeq += 1;
+    this.samplePending = false;
+    this.state = { mode: "idle" };
     this.teardownMic();
     this.takeChunks = [];
     this.takeFloats = 0;

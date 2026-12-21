@@ -7,9 +7,27 @@
 const MAX_INLINE_CALL = 38;
 const EXPAND_CALLS = new Set(["stack", "cat", "seq", "slowcat", "fastcat", "arrange", "layers"]);
 
+const REGEX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "of",
+  "await",
+  "yield",
+  "else",
+]);
+const REGEX_BEFORE = "([{:;,=!?&|^~+-*%<>/";
+const ASI_SEMI_NEXT = "[(`+-/";
+
 interface ScanState {
   quote: "" | '"' | "'" | "`";
   blockComment: boolean;
+  regexAllowed: boolean;
+  tmplDepths: number[];
 }
 
 function isIdentStart(c: number): boolean {
@@ -21,10 +39,40 @@ function isIdentCont(c: number): boolean {
   return isIdentStart(c) || (c >= 48 && c <= 57);
 }
 
-/** Finds the matching closing bracket index for `open` at `from`, skipping strings & comments. */
+function scanRegexEnd(src: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n") return i;
+    if (ch === "\\") {
+      if (i + 1 < src.length && src[i + 1] === "\n") return i + 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) {
+      i += 1;
+      while (i < src.length) {
+        const low = src.charCodeAt(i) | 32;
+        if (low < 97 || low > 122) break;
+        i += 1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return src.length;
+}
+
+/** Finds the matching closing bracket index for `open` at `from`, skipping strings, regexes, and comments. */
 function findMatchingClose(src: string, from: number, open: string, close: string): number {
   let depth = 0;
+  let braceDepth = 0;
   let quote: "" | '"' | "'" | "`" = "";
+  let regexAllowed = true;
+  const tmplDepths: number[] = [];
   let i = from;
   while (i < src.length) {
     const ch = src[i];
@@ -33,7 +81,19 @@ function findMatchingClose(src: string, from: number, open: string, close: strin
         i += 2;
         continue;
       }
-      if (ch === quote) quote = "";
+      if (quote === "`" && ch === "$" && src[i + 1] === "{") {
+        tmplDepths.push(braceDepth);
+        braceDepth += 1;
+        if (open === "{") depth += 1;
+        quote = "";
+        regexAllowed = true;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = "";
+        regexAllowed = false;
+      }
       i += 1;
       continue;
     }
@@ -49,15 +109,50 @@ function findMatchingClose(src: string, from: number, open: string, close: strin
       i = end + 2;
       continue;
     }
+    if (ch === "/" && regexAllowed) {
+      i = scanRegexEnd(src, i);
+      regexAllowed = false;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
       i += 1;
       continue;
     }
+    const cc = src.charCodeAt(i);
+    if (isIdentStart(cc)) {
+      let j = i + 1;
+      while (j < src.length && isIdentCont(src.charCodeAt(j))) j += 1;
+      regexAllowed = REGEX_KEYWORDS.has(src.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (cc >= 48 && cc <= 57) {
+      while (i < src.length && (isIdentCont(src.charCodeAt(i)) || src[i] === ".")) i += 1;
+      regexAllowed = false;
+      continue;
+    }
+    if (ch === "{") braceDepth += 1;
+    else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1] === braceDepth) {
+        tmplDepths.pop();
+        quote = "`";
+        if (close === "}") {
+          depth -= 1;
+          if (depth === 0) return i;
+        }
+        i += 1;
+        continue;
+      }
+    }
     if (ch === open) depth += 1;
     else if (ch === close) {
       depth -= 1;
       if (depth === 0) return i;
+    }
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      regexAllowed = REGEX_BEFORE.includes(ch);
     }
     i += 1;
   }
@@ -70,6 +165,8 @@ function splitTopCommas(src: string): string[] | null {
   let start = 0;
   let depth = 0;
   let quote: "" | '"' | "'" | "`" = "";
+  let regexAllowed = true;
+  const tmplDepths: number[] = [];
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
@@ -78,21 +175,62 @@ function splitTopCommas(src: string): string[] | null {
         i += 2;
         continue;
       }
-      if (ch === quote) quote = "";
+      if (quote === "`" && ch === "$" && src[i + 1] === "{") {
+        tmplDepths.push(depth);
+        depth += 1;
+        quote = "";
+        regexAllowed = true;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = "";
+        regexAllowed = false;
+      }
       i += 1;
       continue;
     }
     if (ch === "/" && (src[i + 1] === "/" || src[i + 1] === "*")) return null;
+    if (ch === "/" && regexAllowed) {
+      i = scanRegexEnd(src, i);
+      regexAllowed = false;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
       i += 1;
       continue;
     }
-    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
-    else if (ch === "," && depth === 0) {
+    const cc = src.charCodeAt(i);
+    if (isIdentStart(cc)) {
+      let j = i + 1;
+      while (j < src.length && isIdentCont(src.charCodeAt(j))) j += 1;
+      regexAllowed = REGEX_KEYWORDS.has(src.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (cc >= 48 && cc <= 57) {
+      while (i < src.length && (isIdentCont(src.charCodeAt(i)) || src[i] === ".")) i += 1;
+      regexAllowed = false;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+      regexAllowed = true;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+      if (ch === "}" && tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1] === depth) {
+        tmplDepths.pop();
+        quote = "`";
+      } else {
+        regexAllowed = false;
+      }
+    } else if (ch === "," && depth === 0) {
       parts.push(src.slice(start, i));
       start = i + 1;
+      regexAllowed = true;
+    } else if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      regexAllowed = REGEX_BEFORE.includes(ch);
     }
     i += 1;
   }
@@ -114,6 +252,8 @@ function hasChainedMethod(expr: string): boolean {
   let depth = 0;
   let quote: "" | '"' | "'" | "`" = "";
   let lastSig = "";
+  let regexAllowed = true;
+  const tmplDepths: number[] = [];
   for (let i = 0; i < expr.length; i += 1) {
     const ch = expr[i];
     if (quote !== "") {
@@ -121,9 +261,19 @@ function hasChainedMethod(expr: string): boolean {
         i += 1;
         continue;
       }
+      if (quote === "`" && ch === "$" && expr[i + 1] === "{") {
+        tmplDepths.push(depth);
+        depth += 1;
+        quote = "";
+        lastSig = "{";
+        regexAllowed = true;
+        i += 1;
+        continue;
+      }
       if (ch === quote) {
         lastSig = quote;
         quote = "";
+        regexAllowed = false;
       }
       continue;
     }
@@ -139,18 +289,48 @@ function hasChainedMethod(expr: string): boolean {
       i = end + 1;
       continue;
     }
+    if (ch === "/" && regexAllowed) {
+      i = scanRegexEnd(expr, i) - 1;
+      lastSig = "/";
+      regexAllowed = false;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
+      continue;
+    }
+    const cc = expr.charCodeAt(i);
+    if (isIdentStart(cc)) {
+      let j = i + 1;
+      while (j < expr.length && isIdentCont(expr.charCodeAt(j))) j += 1;
+      regexAllowed = REGEX_KEYWORDS.has(expr.slice(i, j));
+      lastSig = expr[j - 1];
+      i = j - 1;
+      continue;
+    }
+    if (cc >= 48 && cc <= 57) {
+      let j = i + 1;
+      while (j < expr.length && (isIdentCont(expr.charCodeAt(j)) || expr[j] === ".")) j += 1;
+      regexAllowed = false;
+      lastSig = "0";
+      i = j - 1;
       continue;
     }
     if (ch === "(" || ch === "[" || ch === "{") {
       depth += 1;
       lastSig = ch;
+      regexAllowed = true;
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "}") {
       depth = Math.max(0, depth - 1);
       lastSig = ch;
+      if (ch === "}" && tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1] === depth) {
+        tmplDepths.pop();
+        quote = "`";
+      } else {
+        regexAllowed = false;
+      }
       continue;
     }
     if (
@@ -161,7 +341,10 @@ function hasChainedMethod(expr: string): boolean {
     ) {
       return true;
     }
-    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") lastSig = ch;
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      lastSig = ch;
+      regexAllowed = REGEX_BEFORE.includes(ch);
+    }
   }
   return false;
 }
@@ -172,6 +355,8 @@ function formatExpr(src: string, baseIndent: string): string {
   let depth = 0;
   let quote: "" | '"' | "'" | "`" = "";
   let lastSig = "";
+  let regexAllowed = true;
+  const tmplDepths: number[] = [];
   let chainIndent = `${baseIndent}  `;
   let groupClose = -1;
   let i = 0;
@@ -186,10 +371,21 @@ function formatExpr(src: string, baseIndent: string): string {
         i += 2;
         continue;
       }
+      if (quote === "`" && ch === "$" && src[i + 1] === "{") {
+        tmplDepths.push(depth);
+        depth += 1;
+        quote = "";
+        lastSig = "{";
+        regexAllowed = true;
+        out += "${";
+        i += 2;
+        continue;
+      }
       out += ch;
       if (ch === quote) {
         lastSig = quote;
         quote = "";
+        regexAllowed = false;
       }
       i += 1;
       continue;
@@ -219,10 +415,40 @@ function formatExpr(src: string, baseIndent: string): string {
       continue;
     }
 
+    if (ch === "/" && regexAllowed) {
+      const end = scanRegexEnd(src, i);
+      out += src.slice(i, end);
+      lastSig = "/";
+      regexAllowed = false;
+      i = end;
+      continue;
+    }
+
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
       out += ch;
       i += 1;
+      continue;
+    }
+
+    const cc = src.charCodeAt(i);
+    if (isIdentStart(cc)) {
+      let j = i + 1;
+      while (j < src.length && isIdentCont(src.charCodeAt(j))) j += 1;
+      const word = src.slice(i, j);
+      out += word;
+      lastSig = word[word.length - 1];
+      regexAllowed = REGEX_KEYWORDS.has(word);
+      i = j;
+      continue;
+    }
+    if (cc >= 48 && cc <= 57) {
+      let j = i + 1;
+      while (j < src.length && (isIdentCont(src.charCodeAt(j)) || src[j] === ".")) j += 1;
+      out += src.slice(i, j);
+      lastSig = "0";
+      regexAllowed = false;
+      i = j;
       continue;
     }
 
@@ -239,6 +465,7 @@ function formatExpr(src: string, baseIndent: string): string {
           if (args === null || !inner.trim() || /\n[ \t]*\n/.test(inner)) {
             out += src.slice(i, closeIdx + 1);
             lastSig = ")";
+            regexAllowed = false;
             i = closeIdx + 1;
             continue;
           }
@@ -254,6 +481,7 @@ function formatExpr(src: string, baseIndent: string): string {
             const formattedArgs = trimmedArgs.map((a) => `${argIndent}${formatExpr(a, argIndent)}`);
             out += `(\n${formattedArgs.join(",\n")}${trailingComma ? "," : ""}\n${baseIndent})`;
             lastSig = ")";
+            regexAllowed = false;
             i = closeIdx + 1;
             continue;
           }
@@ -261,6 +489,7 @@ function formatExpr(src: string, baseIndent: string): string {
       }
       depth += 1;
       lastSig = ch;
+      regexAllowed = true;
       out += ch;
       i += 1;
       continue;
@@ -269,6 +498,7 @@ function formatExpr(src: string, baseIndent: string): string {
     if (ch === "[" || ch === "{") {
       depth += 1;
       lastSig = ch;
+      regexAllowed = true;
       out += ch;
       i += 1;
       continue;
@@ -277,6 +507,12 @@ function formatExpr(src: string, baseIndent: string): string {
     if (ch === ")" || ch === "]" || ch === "}") {
       depth = Math.max(0, depth - 1);
       lastSig = ch;
+      if (ch === "}" && tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1] === depth) {
+        tmplDepths.pop();
+        quote = "`";
+      } else {
+        regexAllowed = false;
+      }
       out += ch;
       i += 1;
       continue;
@@ -292,6 +528,7 @@ function formatExpr(src: string, baseIndent: string): string {
         out += " ";
       }
       lastSig = ",";
+      regexAllowed = true;
       i = j;
       continue;
     }
@@ -315,12 +552,16 @@ function formatExpr(src: string, baseIndent: string): string {
       groupClose = -1;
       out += ".";
       lastSig = ".";
+      regexAllowed = false;
       i += 1;
       continue;
     }
 
     out += ch;
-    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") lastSig = ch;
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      lastSig = ch;
+      regexAllowed = REGEX_BEFORE.includes(ch);
+    }
     i += 1;
   }
 
@@ -332,7 +573,7 @@ function formatExpr(src: string, baseIndent: string): string {
 function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string }[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: { kind: "blank" | "code"; raw: string }[] = [];
-  const state: ScanState = { quote: "", blockComment: false };
+  const state: ScanState = { quote: "", blockComment: false, regexAllowed: true, tmplDepths: [] };
   let depth = 0;
   let buf: string[] = [];
 
@@ -370,6 +611,7 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
 
     if (depth === 0 && state.quote === "" && !state.blockComment && !isChainCont) {
       flush();
+      state.regexAllowed = true;
     }
 
     if (isLineComment) {
@@ -378,7 +620,7 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
       continue;
     }
 
-    // Only split statements outside strings, comments and nested expressions.
+    // Only split statements outside strings, regexes, comments, and nested expressions.
     let start = 0;
     for (let i = 0; i < line.length; i += 1) {
       const ch = line[i];
@@ -394,7 +636,18 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
           i += 1;
           continue;
         }
-        if (ch === state.quote) state.quote = "";
+        if (state.quote === "`" && ch === "$" && line[i + 1] === "{") {
+          state.tmplDepths.push(depth);
+          depth += 1;
+          state.quote = "";
+          state.regexAllowed = true;
+          i += 1;
+          continue;
+        }
+        if (ch === state.quote) {
+          state.quote = "";
+          state.regexAllowed = false;
+        }
         continue;
       }
       if (ch === "/" && line[i + 1] === "/") break;
@@ -403,19 +656,56 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
         i += 1;
         continue;
       }
+      if (ch === "/" && state.regexAllowed) {
+        i = scanRegexEnd(line, i) - 1;
+        state.regexAllowed = false;
+        continue;
+      }
       if (ch === '"' || ch === "'" || ch === "`") {
         state.quote = ch;
         continue;
       }
-      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-      else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
-      else if (ch === ";" && depth === 0) {
+      const cc = line.charCodeAt(i);
+      if (isIdentStart(cc)) {
+        let j = i + 1;
+        while (j < line.length && isIdentCont(line.charCodeAt(j))) j += 1;
+        state.regexAllowed = REGEX_KEYWORDS.has(line.slice(i, j));
+        i = j - 1;
+        continue;
+      }
+      if (cc >= 48 && cc <= 57) {
+        let j = i + 1;
+        while (j < line.length && (isIdentCont(line.charCodeAt(j)) || line[j] === ".")) j += 1;
+        state.regexAllowed = false;
+        i = j - 1;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") {
+        depth += 1;
+        state.regexAllowed = true;
+      } else if (ch === ")" || ch === "]" || ch === "}") {
+        depth = Math.max(0, depth - 1);
+        if (
+          ch === "}" &&
+          state.tmplDepths.length > 0 &&
+          state.tmplDepths[state.tmplDepths.length - 1] === depth
+        ) {
+          state.tmplDepths.pop();
+          state.quote = "`";
+        } else {
+          state.regexAllowed = false;
+        }
+      } else if (ch === ";" && depth === 0) {
+        state.regexAllowed = true;
         const rest = line.slice(i + 1).trimStart();
         if (rest && !rest.startsWith("//")) {
-          buf.push(line.slice(start, i).trimEnd());
+          const keep = ASI_SEMI_NEXT.includes(rest[0]);
+          buf.push(line.slice(start, keep ? i + 1 : i).trimEnd());
           flush();
           start = line.length - rest.length;
         }
+      } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
+        state.regexAllowed = REGEX_BEFORE.includes(ch);
       }
     }
     buf.push(line.slice(start));

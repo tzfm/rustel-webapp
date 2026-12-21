@@ -48,7 +48,7 @@ for (const [path, expected] of wanted) {
 # The dev tools come from the lock file. The stamp node_modules/.lock detects a change.
 install_node_modules() {
     if ! cmp -s package-lock.json node_modules/.lock; then
-        npm ci --ignore-scripts
+        npm ci --ignore-scripts || return 1
         cp package-lock.json node_modules/.lock
     fi
 }
@@ -79,6 +79,7 @@ step "unit tests" node --test web/tests/unit/*.test.ts
 step "conformance" node web/tests/conformance/run.ts
 step "build" node scripts/build.ts
 step "size" node scripts/size.ts
+step "vercel output" node scripts/vercel-output.ts
 step "paths in dist" check_dist
 step "browser test" node scripts/browser-test.ts
 

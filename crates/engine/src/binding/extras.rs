@@ -38,9 +38,12 @@ impl Callable {
     pub fn call(&self, args: &[Pattern], receiver: Pattern) -> Pattern {
         match self {
             Callable::Registered(registration) => registration.call(args, receiver),
-            Callable::Body { body, .. } => {
+            Callable::Body { arity, body } => {
                 let mut all = args.to_vec();
                 all.push(receiver);
+                if all.len() < *arity {
+                    return rustel_core::silence();
+                }
                 body(&all)
             }
         }

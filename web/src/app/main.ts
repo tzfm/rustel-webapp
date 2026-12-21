@@ -7,7 +7,6 @@ import {
   type Bench,
   type FromFrame,
   type Position,
-  type RawLintDiag,
   type Recovered,
   type Refusal,
   recoveryText,
@@ -30,6 +29,7 @@ import {
   type ScoreLanguage,
   type StoredSet,
   sanitizeSceneName,
+  sanitizeStoredSet,
   savePrefs,
   saveStoredSet,
   type ThemeId,
@@ -67,6 +67,13 @@ const MAX_LOGS = 200;
 type AppPhase = "booting" | "ready" | "playing" | "broken";
 
 const el = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
+const lsGet = (k: string): string | null => {
+  try {
+    return localStorage.getItem(k);
+  } catch {
+    return null;
+  }
+};
 
 const appRoot = el("app");
 const menuRow = el("menu-row");
@@ -163,6 +170,7 @@ let primarySceneId = 1;
 let setLoaded = false;
 let setDirty = false;
 let evalSeq = 0;
+let stopSeq = 0;
 let statusSeq = 0;
 let lastEvalText = "";
 let cancelHashSyncFn: (() => void) | null = null;
@@ -286,7 +294,7 @@ const frameUrl = `${ENGINE_ORIGIN}/frame.html`;
 const frame = document.createElement("iframe");
 frame.id = "engine";
 frame.title = "audio engine";
-frame.allow = "cross-origin-isolated; autoplay";
+frame.allow = "cross-origin-isolated; autoplay; speaker-selection";
 frame.src = frameUrl;
 frame.className = "engine-parked";
 let frameLoaded = false;
@@ -339,7 +347,11 @@ function syncEngineFramePlacement(): void {
 let nextId = 1;
 const waiting = new Map<number, (reply: FromFrame) => void>();
 
-function ask(build: (id: number) => ToFrame, transfer?: Transferable[]): Promise<FromFrame> {
+function ask(
+  build: (id: number) => ToFrame,
+  transfer?: Transferable[],
+  timeoutMs = ANSWER_MS,
+): Promise<FromFrame> {
   const reason = broken.get();
   if (reason !== null) return Promise.reject(new Error(reason));
   const id = nextId++;
@@ -347,7 +359,7 @@ function ask(build: (id: number) => ToFrame, transfer?: Transferable[]): Promise
     const timer = setTimeout(() => {
       waiting.delete(id);
       reject(new Error("The engine frame does not answer."));
-    }, ANSWER_MS);
+    }, timeoutMs);
     waiting.set(id, (reply) => {
       clearTimeout(timer);
       resolve(reply);
@@ -401,9 +413,12 @@ const masterDock = new MasterDockMeter(
   masterLufsEl,
   prefs.masterGain,
   (gain) => {
-    prefs.masterGain = gain;
+    const muted = masterDock.isMuted();
+    prefs.masterMuted = muted;
+    if (!muted) prefs.masterGain = gain;
     savePrefs(prefs);
     pushMixerToEngine();
+    toolsInstance?.refreshMixer();
   },
 );
 applyThemeDom(prefs.theme);
@@ -445,12 +460,18 @@ function ensureStageHydra(): void {
   cv.setAttribute("aria-hidden", "true");
   stageWrap.insertBefore(cv, vizCanvas);
   stageHydraCanvas = cv;
-  void import("./hydra.ts").then(({ HydraEngine: Cls }) => {
-    stageHydra = new Cls(cv);
-    stageHydra.syncScore(hydraSrc());
-    stageHydra.setWebcamVideo(activeWebcamVideo);
-    if (previewHydra) stageHydra.render();
-  });
+  void import("./hydra.ts")
+    .then(({ HydraEngine: Cls }) => {
+      if (stageHydraCanvas !== cv) return;
+      stageHydra = new Cls(cv);
+      stageHydra.syncScore(hydraSrc());
+      stageHydra.setWebcamVideo(activeWebcamVideo);
+      if (previewHydra) stageHydra.render();
+    })
+    .catch(() => {
+      cv.remove();
+      if (stageHydraCanvas === cv) stageHydraCanvas = null;
+    });
 }
 
 function syncVizVisibility(): void {
@@ -520,48 +541,24 @@ let lintTimer: ReturnType<typeof setTimeout> | undefined;
 let workstationInstance: Workstation | null = null;
 let createEditorFactory: typeof CreateEditorFn | null = null;
 
-let lintSeq = 0;
-
 function runLintNow(): void {
   lintTimer = undefined;
   if (editor === undefined || toolsMod === null) return;
-  const mod = toolsMod;
-  const text = editor.text();
-  const lang = activeScene().lang ?? "strudel";
-  const seq = ++lintSeq;
-  const apply = (wasm?: readonly RawLintDiag[]) => {
-    if (editor === undefined) return;
-    const res = mod.lintAndSyncChip(
-      text,
-      intelCatalog?.lint ?? null,
-      errorText.get(),
-      errorPos.get(),
-      problemsChip,
-      lang,
-      wasm,
-    );
-    activeDiagnostics = res.diags;
-    toolsInstance?.setDiagnostics(activeDiagnostics);
-    editor.setOverlayPainter(
-      activeDiagnostics.length > 0
-        ? (m) => mod.paintDiagnosticSquiggles(m, activeDiagnostics)
-        : null,
-    );
-    lintErr.set(res.summary);
-  };
-  if (lang === "strudel") apply();
-  void ask((id) => ({ type: "lint", id, text, lang: mod.LANG_IDS[lang] }))
-    .then((r) => {
-      if (
-        r.type === "linted" &&
-        seq === lintSeq &&
-        editor?.text() === text &&
-        (activeScene().lang ?? "strudel") === lang
-      ) {
-        apply(r.diags);
-      }
-    })
-    .catch(() => {});
+  toolsMod.runLintForEditor(
+    () => editor?.text(),
+    () => (sceneById(primarySceneId) ?? activeScene()).lang ?? "strudel",
+    intelCatalog?.lint ?? null,
+    errorText.get(),
+    errorPos.get(),
+    problemsChip,
+    ask,
+    (diags, painter, summary) => {
+      activeDiagnostics = diags;
+      toolsInstance?.setDiagnostics(diags);
+      editor?.setOverlayPainter(painter);
+      lintErr.set(summary);
+    },
+  );
 }
 
 const MOBILE_LINT_MS = 1000;
@@ -705,6 +702,7 @@ function ensureTools(): Promise<StudioTools> {
           getLogs: () => logs,
           getMixerState: () => ({
             master: masterDock.getGain(),
+            savedMaster: masterDock.getSavedGain(),
             orbits: orbitGains,
             muted: orbitMuted,
             solo: orbitSolo,
@@ -779,7 +777,7 @@ function ensureTools(): Promise<StudioTools> {
             }
             orbitSolo = solo;
             masterDock.setGain(master, false);
-            prefs.masterGain = master;
+            if (!masterDock.isMuted()) prefs.masterGain = master;
             savePrefs(prefs);
             pushMixerToEngine();
             toolsInstance?.onPerfMixer(master, orbitGains, orbitMuted, orbitSolo);
@@ -798,8 +796,9 @@ function ensureTools(): Promise<StudioTools> {
             else if (action === "stop" && phase.get() === "playing") void stopScore();
           },
           isPlaying: () => phase.get() === "playing",
+          isPlayingActiveScene: () => phase.get() === "playing" && set.activeId === playingSceneId,
           sendFrame: sendFireAndForget,
-          uploadSample: uploadSampleToEngine,
+          askFrame: ask,
           setRecChunkSink(fn) {
             recChunkSink.fn = fn;
           },
@@ -878,8 +877,9 @@ function ensureTools(): Promise<StudioTools> {
 if (prefs.showMetrics) void ensureTools();
 
 function clearSampleCache(): void {
-  sendFireAndForget((id) => ({ type: "clearSamples", id }));
-  appendLog("Cleared loaded sample cache.");
+  sendFireAndForget((id) => ({ type: "clearSampleCache", id }));
+  toolsInstance?.onSoundsUpdated();
+  appendLog("Cleared cached remote samples.");
   showToast("Sample cache cleared");
 }
 
@@ -894,16 +894,20 @@ function jumpToError(): void {
   if (pos) editor?.jumpToLine(pos.line, pos.column);
 }
 
+let sideDockSeq = 0;
+let bottomDockSeq = 0;
 async function toggleDock(
   side: boolean,
   panel: SidePanelId | BottomPanelId,
   subTab?: "ref" | "sounds",
 ): Promise<void> {
+  const seq = side ? ++sideDockSeq : ++bottomDockSeq;
   if (panel === "closed") {
     if (side) toolsInstance?.setSidePanel("closed");
     else toolsInstance?.setBottomPanel("closed");
   } else {
     const t = await ensureTools();
+    if (seq !== (side ? sideDockSeq : bottomDockSeq)) return;
     const cur = side ? t.getSidePanel() : t.getBottomPanel();
     const next = cur === panel && (!subTab || subTab === t.getBrowserTab()) ? "closed" : panel;
     if (next !== "closed") workstationInstance?.ensurePanelNotInTree(next);
@@ -922,7 +926,10 @@ const toolsCssBoot = loadToolsStylesheet();
 async function initWorkstation(): Promise<void> {
   if (workstationInstance !== null) return;
   let restoring = true;
-  const [{ createWorkstation }] = await Promise.all([workstationMod, toolsCssBoot]);
+  const [{ createWorkstation, mountLazyPanelTab, mountScenePane }] = await Promise.all([
+    workstationMod,
+    toolsCssBoot,
+  ]);
   workstationInstance = createWorkstation({
     splitRoot,
     stageWrap,
@@ -994,82 +1001,52 @@ async function initWorkstation(): Promise<void> {
       return true;
     },
     onDropFiles: (files) => void ingestFiles(files),
-    mountSecondaryScene(sceneId, container) {
-      const scene = sceneById(sceneId);
-      const wrap = document.createElement("div");
-      wrap.className = "editor";
-      container.replaceChildren(wrap);
-      if (!scene || createEditorFactory === null) return () => wrap.remove();
-      const secondary = createEditorFactory({
-        parent: wrap,
-        text: scene.text,
-        label: scene.name,
-        onPlay(rewind) {
-          set.activeId = scene.id;
+    mountSecondaryScene: (sceneId, container) =>
+      mountScenePane(
+        sceneId,
+        container,
+        sceneById(sceneId),
+        createEditorFactory,
+        secondaryEditors,
+        prefs.vim && !isMobileViewport(),
+        provideCompletions,
+        (id, rewind) => {
+          set.activeId = id;
           sendScore(rewind);
         },
-        onStop: stopScore,
-        onChange(text) {
+        stopScore,
+        (scene, text) => {
           clearStaleHash();
           set.activeId = scene.id;
-          const flipped = setSceneText(scene, text);
+          if (setSceneText(scene, text)) workstationInstance?.refreshLabels();
           if (scene.id === primarySceneId && editor && editor.text() !== text) editor.setText(text);
-          if (flipped) workstationInstance?.refreshLabels();
           scheduleAutoSave();
           scheduleAutoEval(scene.id);
         },
-        onDropInsert(offset, rawPayload) {
-          applyDropInsert(secondary, offset, rawPayload);
-        },
-      });
-      secondaryEditors.set(sceneId, secondary);
-      applyEditorPrefs(secondary);
-      secondary.setVimEnabled(prefs.vim && !isMobileViewport());
-      secondary.setCompletionProvider(provideCompletions);
-      return () => {
-        if (secondaryEditors.get(sceneId) === secondary) {
-          scene.text = secondary.text();
-          flushSet();
-          secondaryEditors.delete(sceneId);
-        }
-        secondary.destroy?.();
-        wrap.remove();
-      };
-    },
-    mountPanelTab(panelId, container, tabId) {
-      let disposed = false;
-      let innerCleanup: (() => void) | null = null;
-      const loading = document.createElement("p");
-      loading.className = "panel-muted";
-      loading.textContent = "Loading panel...";
-      container.replaceChildren(loading);
-      void ensureTools().then((tools) => {
-        if (disposed) return;
-        innerCleanup = tools.mountPanelTab(
-          panelId,
-          container,
-          () => {
-            syncVisualConfig();
-            workstationInstance?.refreshLabels();
-          },
-          tabId,
-        );
-        workstationInstance?.refreshLabels();
-        workstationInstance?.syncDockSplitters();
-      });
-      return () => {
-        disposed = true;
-        innerCleanup?.();
-      };
-    },
+        applyDropInsert,
+        applyEditorPrefs,
+        flushSet,
+      ),
+    mountPanelTab: (panelId, container, tabId) =>
+      mountLazyPanelTab(
+        panelId,
+        container,
+        tabId,
+        ensureTools,
+        () => workstationInstance,
+        syncVisualConfig,
+      ),
     getVisualsTabLabel: (tabId) => toolsInstance?.getVisualsTabLabel(tabId) ?? "visuals",
   });
-  await workstationInstance.restored;
-  restoring = false;
+  try {
+    await workstationInstance.restored;
+  } finally {
+    restoring = false;
+  }
   workstationInstance.focusScene(set.activeId);
 }
 
-const openSheet = (sheet: SheetId, focusField?: "theme"): Promise<void> =>
+const openSheet = (sheet: SheetId, focusField?: "theme" | "samples"): Promise<void> =>
   ensureTools().then((t) => t.openSheet(sheet, focusField));
 
 // ── Multi-Scene Tab Strip ────────────────────────────────────────────────────
@@ -1108,8 +1085,14 @@ function syncEditorWidgets(showForScene = primarySceneId === playingSceneId): vo
   if (showForScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
 }
 
+const clearErr = (): void => {
+  errorText.set("");
+  errorPos.set(null);
+};
+
 function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
   primarySceneId = scene.id;
+  clearErr();
   editor?.setText(scene.text);
   editor?.setMiniLocations(sceneMiniLocations.get(scene.id) ?? null);
   if (!keepHighlights) editor?.setHighlights([]);
@@ -1187,7 +1170,9 @@ function closeScene(id: number): void {
   if (set.activeId === id) {
     const next = set.scenes[Math.max(0, idx - 1)];
     set.activeId = next.id;
-    loadSceneIntoEditor(next, next.id === playingSceneId);
+    if (workstationInstance === null || id === primarySceneId) {
+      loadSceneIntoEditor(next, next.id === playingSceneId);
+    }
   }
   setDirty = !saveStoredSet(set);
   if (wasPlaying) {
@@ -1291,6 +1276,11 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
   switch (data.type) {
     case "frameReady":
       markFrameLoaded();
+      if (lsGet("rustel.sampleSources.v1") || lsGet("rustel.hasLocalSamples")) {
+        void loadToolsMod().then((m) =>
+          m.hydrateSamples(ask, sendFireAndForget, () => toolsInstance?.onSoundsUpdated()),
+        );
+      }
       break;
     case "audioGesture":
       audioState.set(data.state);
@@ -1375,10 +1365,11 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       }
       break;
     }
-    case "samplesChanged":
+    case "catalogChanged":
       toolsInstance?.onSoundsUpdated();
       break;
     case "sampleStatus": {
+      if (data.stretch) break;
       const { sound, variant, state, detail } = data;
       toolsInstance?.onSampleStatus(sound, variant, state);
       if (state !== "loading") {
@@ -1466,9 +1457,10 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
   }
   if (evaluatedText !== undefined) {
     scoreHasHydra =
-      /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText) &&
+      (stageHydra?.syncScore(evaluatedText) ??
+        toolsMod?.hasHydraCalls(evaluatedText) ??
+        /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText)) &&
       !/^\s*clearHydra\(/m.test(evaluatedText);
-    stageHydra?.syncScore(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
     if (highlightTracker !== null && toolsMod !== null) {
       highlightTracker.setGeneration(reply.generation, evaluatedText);
@@ -1546,11 +1538,18 @@ async function runScore(
   clearAutoEval();
   previewScore = previewHydra = null;
   const seq = ++evalSeq;
+  const myStop = stopSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
   const code = wrapScoreLanguage(text, cur.lang);
   const reply = await ask((id) => ({ type, id, text: code }));
-  if (reply.type === "done" && type === "play" && phase.get() !== "broken") {
+  if (
+    reply.type === "done" &&
+    type === "play" &&
+    stopSeq === myStop &&
+    sceneById(cur.id) !== undefined &&
+    phase.get() !== "broken"
+  ) {
     playingSceneId = cur.id;
     phase.set("playing");
   }
@@ -1607,26 +1606,30 @@ async function stop(): Promise<void> {
   clearAutoEval();
   previewScore = previewHydra = null;
   evalSeq += 1;
+  stopSeq += 1;
   lastEvalText = "";
   clearTimeout(bannerTimer);
   showUnlockBanner = false;
-  handleDone(await ask((id) => ({ type: "stop", id })));
-  playingSceneId = null;
-  scoreHasHydra = false;
-  phase.set("ready");
-  pendingTraces.length = 0;
-  pendingHighlightGen = null;
-  highlightTracker?.clear();
-  forViz((v) => v.clear());
-  toolsInstance?.clearDetachedVisuals();
-  editor?.setHighlights([]);
-  toolsInstance?.midiPanic();
-  toolsInstance?.onPerfStop();
-  lastDotClass = "";
-  lastTempoText = formatTempoText(currentCps.get(), 0);
-  tempoEl.textContent = lastTempoText;
-  syncEngineFramePlacement();
-  renderSceneTabs();
+  try {
+    handleDone(await ask((id) => ({ type: "stop", id })));
+  } finally {
+    playingSceneId = null;
+    scoreHasHydra = false;
+    if (phase.get() !== "broken") phase.set("ready");
+    pendingTraces.length = 0;
+    pendingHighlightGen = null;
+    highlightTracker?.clear();
+    forViz((v) => v.clear());
+    toolsInstance?.clearDetachedVisuals();
+    editor?.setHighlights([]);
+    toolsInstance?.midiPanic();
+    toolsInstance?.onPerfStop();
+    lastDotClass = "";
+    lastTempoText = formatTempoText(currentCps.get(), 0);
+    tempoEl.textContent = lastTempoText;
+    syncEngineFramePlacement();
+    renderSceneTabs();
+  }
 }
 
 async function allocations(): Promise<number> {
@@ -1700,9 +1703,11 @@ function sendScore(rewind = false): void {
 const stopScore = (): Promise<void> => show(stop());
 
 const focusedText = (): string => mustEditor().text();
-
-const saveFile = (name: string, data: BlobPart, mime: string) =>
+const wrappedText = (text = focusedText()): string => wrapScoreLanguage(text, activeScene().lang);
+const saveFile = (name: string, data: BlobPart, mime: string, note = `Exported ${name}`) => {
   void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
+  showToast(note);
+};
 
 async function exportWav(
   seconds = 8,
@@ -1715,16 +1720,11 @@ async function exportWav(
     await (await loadToolsMod()).runExportWav(
       seconds,
       filename,
-      () =>
-        ask((id) => ({
-          type: "exportWav",
-          id,
-          text: wrapScoreLanguage(focusedText(), activeScene().lang),
-          seconds,
-          limiter,
-        })),
+      wrappedText(),
+      limiter,
+      ask,
       (r) => {
-        throw failureOf(r as FromFrame);
+        throw failureOf(r);
       },
       showToast,
     );
@@ -1737,24 +1737,13 @@ async function exportWav(
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
   const text = focusedText();
-  const label = extractScoreTitle(text) ?? activeScene().name;
-  const msg = await loadToolsMod()
-    .then((m) => m.shareScore(text, label, asMarkdown))
-    .catch(() => "Could not build share URL");
-  showToast(msg);
-}
-
-async function uploadSampleToEngine(
-  sound: string,
-  variant: number,
-  name: string,
-  bytes: ArrayBuffer,
-): Promise<void> {
-  try {
-    await ask((id) => ({ type: "uploadSample", id, sound, variant, name, bytes }), [bytes]);
-  } catch (error) {
-    throw new Error(`Sample upload failed: ${describe(error as Refusal)}`);
-  }
+  showToast(
+    await loadToolsMod()
+      .then((m) =>
+        m.shareScore(wrappedText(text), extractScoreTitle(text) ?? activeScene().name, asMarkdown),
+      )
+      .catch(() => "Could not build share URL"),
+  );
 }
 
 async function ingestFiles(files: FileList): Promise<void> {
@@ -1762,30 +1751,21 @@ async function ingestFiles(files: FileList): Promise<void> {
   const picked = [...files];
   const { ingestFilesIntoStudio } = await loadToolsMod();
   await ingestFilesIntoStudio(picked, {
+    askFrame: ask,
+    sanitizeSet: sanitizeStoredSet,
     onCreateScene: createScene,
-    onLoadSet(setName, scenes) {
+    onLoadSet(clean) {
       clearAutoEval();
       clearStaleHash();
       if (playingSceneId !== null) void stopScore();
-      set = {
-        setName,
-        activeId: scenes[0].id,
-        nextId: Math.max(...scenes.map((s) => s.id), 1) + 1,
-        scenes: scenes.map((s) => ({
-          id: s.id,
-          name: s.name,
-          text: s.text,
-          savedText: s.text,
-          ...(s.lang && s.lang !== "strudel" ? { lang: s.lang } : {}),
-        })),
-      };
+      set = clean;
       sceneMiniLocations.clear();
       loadSceneIntoEditor(activeScene());
       saveStoredSet(set);
       renderSceneTabs(true);
       showToast(`Loaded set "${set.setName}"`);
     },
-    onUploadSample: uploadSampleToEngine,
+    onSoundsUpdated: () => toolsInstance?.onSoundsUpdated(),
     onLog: appendLog,
     onToast: showToast,
     onError: (msg) => errorText.set(msg),
@@ -1863,18 +1843,10 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.highlights !== undefined && !prefs.highlights) {
     editor?.setHighlights([]);
   }
-  if (
-    hasAny(
-      "limiterOn",
-      "limiterCeilingDb",
-      "limiterChar",
-      "limiterBypass",
-      "limiterMakeup",
-      "masterMuted",
-    )
-  ) {
+  const mix = hasAny("limiterOn", "limiterChar", "limiterBypass", "limiterMakeup", "masterMuted");
+  if (mix || hasAny("limiterCeilingDb")) {
     pushMixerToEngine();
-    if (patch.limiterOn !== undefined) toolsInstance?.refreshMixer();
+    if (mix) toolsInstance?.refreshMixer();
   }
 }
 
@@ -1900,7 +1872,6 @@ const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
   "view:lanes": "laneControls",
   "opt:autoeval": "autoEvaluate",
   "opt:intellisense": "intellisense",
-  "opt:limiter": "limiterOn",
   "chrome:header": "showHeader",
   "chrome:footer": "showFooter",
   "chrome:scope": "showScope",
@@ -1925,14 +1896,20 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-set": () => pickSet.click(),
   "file:export-scene": () => {
     const cur = activeScene();
-    const ext = cur.lang ?? "strudel";
-    saveFile(`${cur.name}.${ext}`, editor?.text() ?? cur.text, "text/plain");
-    showToast(`Exported ${cur.name}.${ext}`);
+    saveFile(
+      `${cur.name}.${cur.lang ?? "strudel"}`,
+      activeEditor()?.text() ?? cur.text,
+      "text/plain",
+    );
   },
   "file:export-set": () => {
-    if (editor !== undefined) activeScene().text = editor.text();
-    saveFile(`${set.setName}.rustel-set.json`, JSON.stringify(set, null, 2), "application/json");
-    showToast(`Exported set "${set.setName}"`);
+    syncAllEditors();
+    saveFile(
+      `${set.setName}.rustel-set.json`,
+      JSON.stringify(set, null, 2),
+      "application/json",
+      `Exported set "${set.setName}"`,
+    );
   },
   "file:share": () => void copyShareLink(false),
   "file:share-md": () => void copyShareLink(true),
@@ -1992,7 +1969,9 @@ const ACTIONS: Record<string, () => void> = {
 };
 
 function handleAction(action: string): void {
-  if (action in ACTIONS) ACTIONS[action]();
+  if (action === "opt:limiter") {
+    updatePrefs({ limiterOn: !(prefs.limiterOn && !prefs.limiterBypass), limiterBypass: false });
+  } else if (action in ACTIONS) ACTIONS[action]();
   else if (action in FLIP_ACTIONS) flipPref(FLIP_ACTIONS[action]);
   else if (action in SHEET_ACTIONS) void openSheet(SHEET_ACTIONS[action]);
   else if (action.startsWith("theme:")) commitTheme(action.slice(6) as ThemeId);
@@ -2006,8 +1985,7 @@ function handleAction(action: string): void {
     const cur = activeScene();
     const lang = action.slice(5) as ScoreLanguage;
     cur.lang = lang === "strudel" ? undefined : lang;
-    errorText.set("");
-    errorPos.set(null);
+    clearErr();
     saveStoredSet(set);
     renderSceneTabs();
     scheduleLint(0);
@@ -2074,10 +2052,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   const fallbackText = editorHost.textContent ?? "";
   set = loadStoredSet(fallbackText);
   setLoaded = true;
-  let selfHash = "";
-  try {
-    selfHash = localStorage.getItem("rustel.selfHash") ?? "";
-  } catch {}
+  const selfHash = lsGet("rustel.selfHash") ?? "";
   if (location.hash.length > 1 && location.hash !== selfHash) {
     const ok = await loadToolsMod()
       .then((m) =>
@@ -2132,7 +2107,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
         inlineVizInstance?.onEdit(from, to, insertLen, txt)
       ) {
         created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
-        syncVizVisibility();
+        syncVisualConfig();
       }
     },
     onHover(offset) {
@@ -2219,19 +2194,22 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   return created;
 });
 editorHost.addEventListener("focusin", () => void ensureTools(), { once: true });
+const syncAllEditors = (): void => {
+  if (editor !== undefined) {
+    const p = sceneById(primarySceneId);
+    if (p) p.text = editor.text();
+  }
+  for (const [sid, sec] of secondaryEditors) {
+    const s = sceneById(sid);
+    if (s) s.text = sec.text();
+  }
+};
 const flushSet = (refreshUi = false, force = false): void => {
   clearTimeout(saveTimer);
   saveTimer = undefined;
   saveDirtyAt = 0;
   if (!setLoaded || (!setDirty && !force)) return;
-  if (editor !== undefined) {
-    const pScene = sceneById(primarySceneId);
-    if (pScene) pScene.text = editor.text();
-  }
-  for (const [sid, sec] of secondaryEditors) {
-    const sScene = sceneById(sid);
-    if (sScene) sScene.text = sec.text();
-  }
+  syncAllEditors();
   let clearedDirty = false;
   if (prefs.autoSave) {
     for (const s of set.scenes) {

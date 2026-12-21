@@ -116,7 +116,6 @@ export class MasterDockMeter {
   private holdEnd = 0;
   private clipEnd = 0;
   private lastDraw = 0;
-  private dragging = false;
   private rested = false;
   private lastM0 = -1;
   private lastM1 = -1;
@@ -169,7 +168,8 @@ export class MasterDockMeter {
     this.lufsEl = lufsEl;
     this.onGain = onGain;
     this.palette = readPalette();
-    this.gain = Math.max(0, Math.min(2.0, initialGain));
+    this.gain = Math.max(0, Math.min(2.0, Number.isFinite(initialGain) ? initialGain : 1.0));
+    this.savedGain = this.gain > 1e-4 ? this.gain : 1.0;
     this.dbEl.textContent = formatGainDb(this.gain);
 
     this.bind();
@@ -189,6 +189,10 @@ export class MasterDockMeter {
     return this.muted ? 0 : this.gain;
   }
 
+  getSavedGain(): number {
+    return this.muted ? this.savedGain : this.gain;
+  }
+
   isMuted(): boolean {
     return this.muted;
   }
@@ -199,12 +203,15 @@ export class MasterDockMeter {
   }
 
   setGain(gain: number, notify = false): void {
+    if (!Number.isFinite(gain)) return;
     const clamped = Math.max(0, Math.min(2.0, gain));
-    this.gain = clamped;
     if (clamped > 0) {
       this.muted = false;
       this.savedGain = clamped;
+    } else if (!this.muted && this.gain > 1e-4) {
+      this.savedGain = this.gain;
     }
+    this.gain = clamped;
     this.syncGain();
     if (notify) this.onGain(this.getGain());
   }
@@ -288,31 +295,39 @@ export class MasterDockMeter {
   }
 
   private bind(): void {
+    const cv = this.canvas;
     let left = 0;
     let width = 0;
+    let ptrId: number | null = null;
     const apply = (x: number) => {
       if (width > 0) this.setGain(dbToLinear(travelToDb((x - left) / width)), true);
     };
     const end = (e: PointerEvent) => {
-      if (!this.dragging) return;
-      this.dragging = false;
-      this.canvas.releasePointerCapture(e.pointerId);
+      if (e.pointerId !== ptrId) return;
+      ptrId = null;
+      try {
+        cv.releasePointerCapture?.(e.pointerId);
+      } catch {}
     };
 
-    this.canvas.addEventListener("pointerdown", (e) => {
+    cv.addEventListener("pointerdown", (e) => {
+      if ((e.button ?? 0) !== 0 || ptrId !== null) return;
       e.preventDefault();
-      const r = this.canvas.getBoundingClientRect();
+      const r = cv.getBoundingClientRect();
       left = r.left;
       width = r.width;
-      this.dragging = true;
-      this.canvas.setPointerCapture(e.pointerId);
+      ptrId = e.pointerId;
+      try {
+        cv.setPointerCapture(e.pointerId);
+      } catch {}
       apply(e.clientX);
     });
-    this.canvas.addEventListener("pointermove", (e) => {
-      if (this.dragging) apply(e.clientX);
+    cv.addEventListener("pointermove", (e) => {
+      if (e.pointerId === ptrId) apply(e.clientX);
     });
-    this.canvas.addEventListener("pointerup", end);
-    this.canvas.addEventListener("pointercancel", end);
+    cv.addEventListener("pointerup", end);
+    cv.addEventListener("pointercancel", end);
+    cv.addEventListener("lostpointercapture", end);
     this.canvas.addEventListener("dblclick", () => {
       this.setGain(1.0, true);
     });
