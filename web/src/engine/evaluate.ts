@@ -3,6 +3,7 @@
 // error metadata and Chrome V8 stack frames for source error locations.
 
 import type { Position, WidgetInfo } from "../protocol.ts";
+import type { SampleRequest } from "./samples.ts";
 import type { SampleSpec } from "./score/names.ts";
 import { type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
 import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
@@ -23,6 +24,7 @@ export type Outcome =
       cps?: number;
       sampleSpecs: SampleSpec[];
       bankAliases?: unknown[];
+      preload: SampleRequest[];
       transpiled: Transpiled;
     }
   | { ok: false; error: string; position?: Position };
@@ -182,7 +184,7 @@ export function createEvaluator(
         transpiled.awaits,
         transpiled.registrations,
       );
-      const { cps, sampleSpecs, bankAliases } = host.names.effects;
+      const { cps, sampleSpecs, bankAliases, preload } = host.names.effects;
       if (cps !== undefined) player.setCps(cps, frame());
       const failure = player.setScore(host.binding.handleOf(pattern), frame());
       host.binding.endScore(failure === null);
@@ -194,6 +196,7 @@ export function createEvaluator(
         cps,
         sampleSpecs: [...sampleSpecs],
         bankAliases: bankAliases.length > 0 ? [...bankAliases] : undefined,
+        preload,
         transpiled,
       };
     } catch (error) {

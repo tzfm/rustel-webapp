@@ -542,6 +542,7 @@ async function evaluate(
     sb: readSliderBindings(),
     tp: outcome.transpiled,
   });
+  if (outcome.preload.length) send({ type: "sq", items: outcome.preload });
 }
 
 async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {

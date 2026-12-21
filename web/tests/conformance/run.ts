@@ -41,6 +41,8 @@ type Class = (typeof CLASSES)[number];
 
 /** The words of the binding in the refusal of a callback or a value. */
 const REFUSAL = "not supported by the binding";
+/** The words of a name which runs only in native rustel. */
+const NATIVE_ONLY = "runs only in native rustel";
 /** Scores a worker serves before the worker starts again: dropped instances free memory late. */
 const MAX_SERVED = 200;
 const WORKER_LIMIT = 12;
@@ -149,7 +151,7 @@ function tidy(text: string): string {
 function classify(name: string, outcome: Outcome, golden: Golden | undefined): Row {
   if (!outcome.ok) {
     if (outcome.missing !== undefined) return { name, class: "missing", detail: outcome.missing };
-    if (outcome.message.includes(REFUSAL)) {
+    if (outcome.message.includes(REFUSAL) || outcome.message.includes(NATIVE_ONLY)) {
       return { name, class: "unsupported", detail: refusal(outcome.message) };
     }
     return {
@@ -178,7 +180,7 @@ function classify(name: string, outcome: Outcome, golden: Golden | undefined): R
     };
   }
   if (outcome.thrown !== "") {
-    if (outcome.thrown.includes(REFUSAL)) {
+    if (outcome.thrown.includes(REFUSAL) || outcome.thrown.includes(NATIVE_ONLY)) {
       return { name, class: "unsupported", detail: refusal(outcome.thrown) };
     }
     return { name, class: "error", detail: tidy(`query: ${outcome.thrown}`).slice(0, 200) };

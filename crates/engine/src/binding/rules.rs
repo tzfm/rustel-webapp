@@ -23,6 +23,8 @@ fn expects(name: &str, inputs: usize, got: usize) -> String {
 ///   of nothing is silence and silences the chain.
 /// - Any other count must match the arity.
 /// - A bare `.osc()` stays argument free.
+/// - `.superdirt()` takes up to two ports and reads a default for each one left
+///   out, as the engine runtime does.
 /// - `midi` and `serial` check their arguments first (see [`device_checks`])
 ///   and then take any count of arguments, as the engine runtime does. No
 ///   device opens here: the registration gives the pattern its output tag.
@@ -37,19 +39,24 @@ pub fn combinator_method(
     if device {
         device_checks(name, args)?;
     }
+    let superdirt = name == "superdirt";
+    if superdirt && args.len() > 2 {
+        return Err(".superdirt() accepts at most oscPort and busPort".into());
+    }
+    let route = device || superdirt;
     let bare_osc = name == "osc" && args.is_empty();
     if !registration.takes_function() && args.iter().any(Arg::is_function) {
         return Err(format!(
             "Invalid argument: .{name}() does not accept a function"
         ));
     }
-    if !bare_osc && !device && expected == 1 && args.len() == 1 {
+    if !bare_osc && !route && expected == 1 && args.len() == 1 {
         let one = [reify_bridged(&args[0])?];
         return Ok(registration.call(&one, receiver));
     }
     let patterns = if bare_osc {
         Vec::new()
-    } else if device {
+    } else if route {
         args.iter()
             .map(reify_bridged)
             .collect::<Result<Vec<_>, _>>()?

@@ -58,7 +58,8 @@ const MINI_CALLEES = new Set([
   "cut",
   "orbit",
 ]);
-const CHORD_TOKEN_RE = /\b([A-Ga-g][#b]?)([^\s<>[\](),*@!/~-]*)/g;
+// A dash belongs to the symbol, as in `C-7`, so `F-mM7` is checked whole.
+const CHORD_TOKEN_RE = /\b([A-Ga-g][#b]?)([^\s<>[\](),*@!/~]*)/g;
 const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
 
 const lowerCache = new WeakMap<readonly string[], string[]>();

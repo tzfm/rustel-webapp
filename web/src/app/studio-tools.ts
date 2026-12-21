@@ -139,6 +139,13 @@ export {
   VisualEngine,
 };
 
+/** `theory.json`: the scales and chords to list, and every other chord spelling. */
+interface Theory {
+  scales?: TheoryScale[];
+  chords?: TheoryChord[];
+  spellings?: string[];
+}
+
 const isMobileTools = (): boolean =>
   typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
 
@@ -3004,12 +3011,8 @@ export class StudioTools {
         .then((r) => (r.ok ? (r.json() as Promise<RefItem[]>) : []))
         .catch(() => [] as RefItem[]),
       fetch("theory.json")
-        .then((r) =>
-          r.ok
-            ? (r.json() as Promise<{ scales?: TheoryScale[]; chords?: TheoryChord[] }>)
-            : ({} as { scales?: TheoryScale[]; chords?: TheoryChord[] }),
-        )
-        .catch(() => ({}) as { scales?: TheoryScale[]; chords?: TheoryChord[] }),
+        .then((r) => (r.ok ? (r.json() as Promise<Theory>) : ({} as Theory)))
+        .catch(() => ({}) as Theory),
     ]).then(([refs, theory]) => {
       const refByName = new Map<string, RefItem>();
       const registerRef = (key: string, item: RefItem) => {
@@ -3084,6 +3087,7 @@ export class StudioTools {
         chordSet.add(ch.symbol);
         chordList.push(ch.symbol);
       }
+      for (const symbol of theory.spellings ?? []) chordSet.add(symbol);
 
       const catalog = {
         lint: {

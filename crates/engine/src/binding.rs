@@ -22,6 +22,7 @@
 //! | `stepwise.rs` | `stepcat`, `tour`, `zip`, `polymeter`, `stepalt`. |
 //! | `extras.rs` | The compatibility registrations. |
 //! | `modulators.rs` | `lfo`, `env`, `bmod`, `modulate`. |
+//! | `native_only.rs` | The names which refuse: they run only in native rustel. |
 //! | `host.rs` | The callback host and the import. |
 //! | `exports.rs` | The `extern "C"` exports. |
 
@@ -32,6 +33,7 @@ pub mod host;
 pub mod install;
 pub mod json;
 pub mod modulators;
+pub mod native_only;
 pub mod natives;
 pub mod pick;
 pub mod registered;

@@ -1456,9 +1456,10 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
   }
   if (evaluatedText !== undefined) {
     scoreHasHydra =
-      stageHydra?.syncScore(evaluatedText) ??
-      toolsMod?.hasHydraCalls(evaluatedText) ??
-      /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText);
+      (stageHydra?.syncScore(evaluatedText) ??
+        toolsMod?.hasHydraCalls(evaluatedText) ??
+        /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText)) &&
+      !/^\s*clearHydra\(/m.test(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
     if (highlightTracker !== null && toolsMod !== null) {
       highlightTracker.setGeneration(reply.generation, evaluatedText);

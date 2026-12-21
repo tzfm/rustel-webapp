@@ -123,6 +123,17 @@ describe("a callback", () => {
   });
 });
 
+describe("base", () => {
+  test("gives the last digits of each number in one step", async () => {
+    const { scope, lines } = await open();
+    assert.equal(
+      lines(scope.base(scope.m("7175 543", 0), 10, 3)),
+      lines(scope.m("[1 7 5] [5 4 3]", 0)),
+    );
+    assert.equal(lines(scope.base(5, 2)), lines(scope.m("1 0 1", 0)));
+  });
+});
+
 describe("the pick family", () => {
   /** The value of every hap, in the order of the lines. */
   const values = (lines: string): string[] =>
@@ -204,6 +215,27 @@ describe("the output methods", () => {
     assert.throws(() => base().serial(1, 2, 3, 4, 5), { message: /accepts at most baud/ });
     assert.throws(() => base().serial(1, 2, 3, scope.m("p", 0)), {
       message: /port in SINGLE quotes/,
+    });
+  });
+
+  test("a native-only name refuses with its reason", async () => {
+    const { scope } = await open();
+    const base = scope.n(scope.m("0 1", 0)) as unknown as Pattern;
+    assert.throws(() => scope.loadCSound("instr a\nendin"), {
+      name: "TypeError",
+      message: "loadCSound() runs only in native rustel: the web app has no Csound.",
+    });
+    assert.throws(() => base.vst("x"), { message: /^vst\(\) runs only in native rustel/ });
+    assert.throws(() => scope.websocket("ws://127.0.0.1:8080"), { message: /opens no socket/ });
+  });
+
+  test("superdirt reads a default for each port left out", async () => {
+    const { scope, lines } = await open();
+    const base = () => scope.n(scope.m("0 1", 0)) as unknown as Pattern;
+    assert.equal(lines(base().superdirt()), lines(base().superdirt(57120)));
+    assert.match(lines(base().superdirt()), /57120/);
+    assert.throws(() => base().superdirt(1, 2, 3), {
+      message: ".superdirt() accepts at most oscPort and busPort",
     });
   });
 });

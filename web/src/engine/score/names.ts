@@ -1,6 +1,7 @@
-// Host-state score names: `.p`/`.q`/`all` lanes, tempo setters, gain curve,
-// `samples`, `midin`, and `setGainCurve`.
+// Host-state score names: `.p`/`.q`/`all` lanes, tempo setters and
+// `getCps`, gain curve, `samples`, `preload`, `midin`, and `setGainCurve`.
 
+import type { SampleRequest } from "../samples.ts";
 import type { Binding, PatternObject } from "./binding.ts";
 import { define, type Surface } from "./surface.ts";
 
@@ -9,6 +10,9 @@ export interface SampleSpec {
   source: unknown;
   baseUrl?: string;
 }
+
+/** A pattern, as `preload` reads its first cycle. */
+type Haps = { queryArc: (begin: number, end: number) => { value: unknown }[] };
 
 /** What a score asked of its host. A failed score changes nothing. */
 export interface Effects {
@@ -20,6 +24,8 @@ export interface Effects {
   sampleSpecs: SampleSpec[];
   /** Recorded `aliasBank(...)` arguments (URL string or alias map object). */
   bankAliases: unknown[];
+  /** Sounds to warm, from `preload`. */
+  preload: SampleRequest[];
 }
 
 export interface ScoreNames {
@@ -35,6 +41,7 @@ const TEMPO_VALUE_POLICY = "setCps and setCpm need a finite tempo above zero";
 interface HostExports {
   bind_midi_cc?: (cc: number, channel: number) => number;
   bind_with_lane?: (handle: number, lane: number) => number;
+  engine_cps?: () => number;
 }
 
 /**
@@ -45,7 +52,13 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const { scope, proto } = surface;
   const silence = scope.silence as PatternObject;
   const stack = scope.stack as (...patterns: unknown[]) => PatternObject;
-  const effects: Effects = { cps: undefined, samples: 0, sampleSpecs: [], bankAliases: [] };
+  const effects: Effects = {
+    cps: undefined,
+    samples: 0,
+    sampleSpecs: [],
+    bankAliases: [],
+    preload: [],
+  };
   let lanes: Record<string, PatternObject> = Object.create(null);
   let anonymous = 0;
   const allTransforms: unknown[] = [];
@@ -68,6 +81,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     effects.samples = 0;
     effects.sampleSpecs = [];
     effects.bankAliases = [];
+    effects.preload = [];
   }
 
   const FAILED = 0xffffffff;
@@ -130,6 +144,9 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   scope.setCps = scope.setcps = tempo(false, false);
   scope.cps = tempo(false, true);
   scope.setCpm = scope.setcpm = tempo(true, false);
+  // The tempo this score staged, else the tempo that plays.
+  scope.getCps = () =>
+    effects.cps ?? (binding?.exports as unknown as HostExports)?.engine_cps?.() ?? 0.5;
 
   scope.setGainCurve = (curve?: unknown) => {
     gainCurve = curve;
@@ -138,6 +155,11 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   // Records a sample pack URL or map for the frame loader and resolves immediately
   // so synchronous score evaluation never blocks on network I/O.
   scope.samples = (source?: unknown, baseUrl?: unknown) => {
+    // A source is an address or a shorthand such as `github:`. A path such as
+    // `./drums` is no source: the browser reads no folder.
+    if (typeof source === "string" && !source.includes(":")) {
+      throw new TypeError(`samples() URL is invalid: sample source "${source}" names no scheme`);
+    }
     effects.samples += 1;
     let clean: unknown = typeof source === "string" ? source : undefined;
     if (clean === undefined && source && typeof source === "object" && !Array.isArray(source)) {
@@ -165,6 +187,27 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
         effects.bankAliases.push(JSON.parse(JSON.stringify(source)));
       } catch {}
     }
+    return Promise.resolve();
+  };
+
+  // Records each sound to warm: a `name` or `name:variant` word, a list, or a
+  // pattern of them, as native rustel takes. Like `samples`, it resolves at
+  // once, so evaluation never waits on the network.
+  const warm = (item: unknown): void => {
+    // A mini-notation `hh:4` is the pair `["hh", 4]`.
+    if (Array.isArray(item) && typeof item[1] === "number") item = item.join(":");
+    if (Array.isArray(item)) item.forEach(warm);
+    else if (typeof (item as Haps)?.queryArc === "function") {
+      for (const hap of (item as Haps).queryArc(0, 1)) warm(hap.value);
+    } else {
+      for (const word of String(item ?? "").split(/\s+/)) {
+        const [sound, variant] = word.split(":");
+        if (sound) effects.preload.push([sound, Number(variant) || 0]);
+      }
+    }
+  };
+  scope.preload = (names?: unknown) => {
+    warm(names);
     return Promise.resolve();
   };
 
@@ -201,6 +244,9 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   scope.initHydra = () => {
     hydraActive = true;
     return Promise.resolve();
+  };
+  scope.clearHydra = () => {
+    hydraActive = false;
   };
   for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
     const orig = scope[fn];

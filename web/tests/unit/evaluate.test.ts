@@ -155,6 +155,46 @@ describe("the tempo of a score", () => {
     refusal(await evaluate("setcps(-1)\nnote('c3')"));
     assert.deepEqual(calls, []);
   });
+
+  test("getCps reads the tempo of the score, else the tempo that plays", async () => {
+    const { evaluate, queryLast } = await setup();
+    const decay = async (score: string) => {
+      assert.equal((await evaluate(score)).ok, true, score);
+      return /decay: ?([\d.]+)/.exec(new TextDecoder().decode(queryLast(0, 1).bytes))?.[1];
+    };
+    assert.equal(await decay("setcpm(60)\nnote('c3').decay(0.25 / getCps())"), "0.25");
+    assert.equal(await decay("note('c3').decay(0.25 / getCps())"), "0.5");
+  });
+});
+
+describe("a setup call of native rustel", () => {
+  test("theme, preload and clearHydra let the lanes play", async () => {
+    const { evaluate, queryLast } = await setup();
+    for (const setupCall of [
+      'theme("night")',
+      'await preload("bd sd")',
+      "await initHydra()\nclearHydra()",
+    ]) {
+      const out = await evaluate(`${setupCall}\n$: s("bd sd")`);
+      assert.equal(out.ok, true, setupCall);
+      assert.equal(queryLast(0, 1).count, 2, setupCall);
+    }
+  });
+
+  test("preload asks for each sound it names", async () => {
+    const { evaluate } = await setup();
+    const asked = async (score: string) => {
+      const out = await evaluate(`${score}\n$: s("bd")`);
+      return out.ok && out.preload;
+    };
+    const bdHh4 = [
+      ["bd", 0],
+      ["hh", 4],
+    ];
+    assert.deepEqual(await asked('await preload("bd hh:4")'), bdHh4);
+    assert.deepEqual(await asked("preload('bd hh:4')"), bdHh4);
+    assert.deepEqual(await asked("preload(['bd', 'hh:4'])"), bdHh4);
+  });
 });
 
 describe("the transpiler instance", () => {
@@ -393,5 +433,14 @@ describe("score callback and registered body reclamation", () => {
       );
     }
     assert.equal(queryLast(0, 1).count, 2);
+  });
+});
+
+describe("a sample source", () => {
+  test("is refused when it names no scheme, as native rustel refuses it", async () => {
+    const { evaluate } = await setup();
+    const path = refusal(await evaluate('samples("./drums")\n$: s("bd")'));
+    assert.equal(path.error, 'samples() URL is invalid: sample source "./drums" names no scheme');
+    assert.equal((await evaluate('samples("github:user/kit")\n$: s("bd")')).ok, true);
   });
 });
