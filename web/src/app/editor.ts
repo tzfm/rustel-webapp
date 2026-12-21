@@ -871,15 +871,12 @@ export function createEditor(options: EditorOptions): Editor {
     replace: replaceRange,
     indentAfter,
     matchBracket: (offset) => matchBracketCached(docText, cached, lineStarts, offset),
-    toggleComment(from, to) {
-      setSel(from, to);
-      toggleLineComment();
-    },
+    toggleComment: () => toggleLineComment(),
     undo: doUndo,
     redo: doRedo,
     onPlay: options.onPlay,
     onStop: options.onStop,
-    onCommand: (cmd) => options.onCommand?.(cmd) ?? null,
+    onCommand: (cmd) => options.onCommand?.(cmd),
   };
 
   let vim: VimController | null = null;

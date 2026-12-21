@@ -21,13 +21,13 @@ export interface VimBuffer {
   replace(from: number, to: number, insert: string, nextCaret: number): void;
   indentAfter(text: string, start: number, end: number): string;
   matchBracket(offset: number): { a: number; b: number; matched: boolean } | null;
-  /** Comments the lines from `from` to `to`, or uncomments them when all are comments. */
-  toggleComment(from: number, to: number): void;
+  /** Comments the selected lines, or uncomments them when all are comments. */
+  toggleComment(): void;
   undo(): void;
   redo(): void;
   onPlay(): void;
   onStop(): void;
-  onCommand(cmd: string): string | null;
+  onCommand(cmd: string): string | null | undefined;
 }
 
 interface NormalState {
@@ -733,7 +733,8 @@ export class VimController {
       return;
     }
     if (op === "gc") {
-      buf.toggleComment(start, end);
+      buf.setSelection(start, end);
+      buf.toggleComment();
       const pos = this.clampNormal(buf.text(), start);
       buf.setSelection(pos, pos);
       return;

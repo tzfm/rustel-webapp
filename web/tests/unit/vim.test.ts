@@ -23,8 +23,8 @@ function makeBuf(initial: string, pos = 0) {
       selB = nextCaret;
     },
     matchBracket: () => null,
-    toggleComment(from: number, to: number) {
-      comments.push([from, to]);
+    toggleComment() {
+      comments.push([selA, selB]);
     },
     undo() {},
     redo() {},
