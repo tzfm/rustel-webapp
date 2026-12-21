@@ -553,6 +553,27 @@ function walkHashedFiles(dir: string, rootDir: string, out: string[]): void {
   }
 }
 
+const isEmbedFile = (name: string): boolean => /^embed[.-]/.test(name);
+
+/** Adds the build to each URL of `names` in the scripts of `dir`, so an open page gets no file of a later build. */
+function stampUrls(dir: string, names: string[], buildId: string): void {
+  const files = names.map((name) => name.replaceAll(".", "\\.")).join("|");
+  const url = new RegExp(`(["'\`])((?:\\./)?(?:${files}))(["'\`?])`, "g");
+  for (const name of names.filter((name) => name.endsWith(".js"))) {
+    const path = join(dir, name);
+    const code = readFileSync(path, "utf8");
+    // An open template goes on with its own query.
+    const stamped = code
+      .replaceAll("__BUILD_ID__", buildId)
+      .replace(
+        url,
+        (_match, open: string, file: string, end: string) =>
+          `${open}${file}?v=${buildId}${end === "?" ? "&" : end}`,
+      );
+    writeFileSync(path, stamped);
+  }
+}
+
 export async function bundle(options: Options): Promise<void> {
   const app = join(options.outDir, "app");
   const engine = join(options.outDir, "engine");
@@ -685,7 +706,7 @@ export async function bundle(options: Options): Promise<void> {
   // Hash all emitted wasm, script, style, and json files plus templates before stamping buildId.
   const indexTemplate = readFileSync(join(root, "web/app/index.html"), "utf8");
   const frameTemplate = readFileSync(join(root, "web/engine/frame.html"), "utf8");
-  const swTemplate = readFileSync(join(root, "web/app/sw.js"), "utf8");
+  const swTemplate = readFileSync(join(root, "web/sw.js"), "utf8");
   const hashedFiles: string[] = [];
   walkHashedFiles(options.outDir, options.outDir, hashedFiles);
   hashedFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -702,24 +723,31 @@ export async function bundle(options: Options): Promise<void> {
     .update(indexTemplate)
     .update("\0web/engine/frame.html\0")
     .update(frameTemplate)
-    .update("\0web/app/sw.js\0")
+    .update("\0web/sw.js\0")
     .update(swTemplate)
     .update("\0");
   const buildId = hash.digest("hex").slice(0, 12);
-  const appChunks = readdirSync(app)
-    .filter((name) => name.startsWith("chunk-") && name.endsWith(".js"))
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const chunkEntries = appChunks.map((name) => `${JSON.stringify(`./${name}`)},`).join("\n  ");
   const indexHtml = indexTemplate
     .replaceAll("__ENGINE_ORIGIN__", options.engineOrigin)
     .replaceAll("__BUILD_ID__", buildId)
     .replace(/(<pre>[\s\S]*?<\/pre>)|>\s+</g, (_m, pre) => (pre ? pre : "><"));
   writeFileSync(join(app, "index.html"), indexHtml.trim());
   writeFileSync(join(engine, "frame.html"), frameTemplate.replaceAll("__BUILD_ID__", buildId));
-  writeFileSync(
-    join(app, "sw.js"),
-    swTemplate.replaceAll("/* __APP_CHUNKS__ */", chunkEntries).replaceAll("__BUILD_ID__", buildId),
-  );
+  const appFiles = readdirSync(app).filter((name) => name !== "index.html" && !isEmbedFile(name));
+  const engineFiles = readdirSync(engine).filter((name) => name !== "frame.html");
+  stampUrls(app, appFiles, buildId);
+  stampUrls(engine, engineFiles, buildId);
+  const writeSw = (dir: string, prefix: string, page: string, names: string[]) =>
+    writeFileSync(
+      join(dir, "sw.js"),
+      swTemplate
+        .replace("__BUILD_ID__", buildId)
+        .replace("__CACHE_PREFIX__", prefix)
+        .replace("__PAGE__", page)
+        .replace("__FILES__", JSON.stringify(names)),
+    );
+  writeSw(app, "rustel-app-", "index.html", appFiles);
+  writeSw(engine, "rustel-engine-", "frame.html", engineFiles);
 }
 
 interface BuiltExampleItem {

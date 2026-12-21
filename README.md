@@ -40,7 +40,8 @@ Open `http://127.0.0.1:8080/` in Firefox or Chrome.
 | Escape, then Tab | Leave the editor |
 
 Toggle Vim mode from the toolbar or type `:w`, `:stop`, `:bpm 120`, `:cps 0.5`,
-`:theme nord`, `:viz spectrum`, `:share`, or `:export 8` in command mode.
+`:theme nord`, `:viz spectrum`, `:share`, `:export 8`, or `:offline 256m` in
+command mode.
 
 Export (Ctrl+Shift+X) renders the master to a WAV file, for a length in seconds
 or cycles. MP3, MIDI, stems, and a length that runs until silence are in native
@@ -67,6 +68,8 @@ rustel only.
 - Web MIDI output (`.midi()`) and CC input (`midin()`).
 - Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
   examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
+- Works offline: the app, the engine and each played sample stay in the browser. A
+  reload applies an update.
 - The conformance suite compares 1,500 test scores with native rustel.
 - Cross-origin sandbox with Worker CSP `default-src 'none'`, global lockdown,
   and standby Worker recovery on hang, trap, or death.

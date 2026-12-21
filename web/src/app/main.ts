@@ -290,7 +290,8 @@ function syncChromeVisibility(): void {
 
 // ── Cross-Origin Engine Frame (with direct iOS Safari gesture unlock) ────────
 
-const frameUrl = `${ENGINE_ORIGIN}/frame.html`;
+// The build fills in its id. An embedded player names none, so its frame keeps no offline files.
+const frameUrl = `${ENGINE_ORIGIN}/frame.html?v=__BUILD_ID__`;
 const frame = document.createElement("iframe");
 frame.id = "engine";
 frame.title = "audio engine";
@@ -311,7 +312,7 @@ const loaded = new Promise<void>((resolve) => {
   frame.addEventListener("load", () => {
     setTimeout(() => {
       if (frameLoaded) return;
-      if (!frame.src.includes("?")) frame.src = `${frameUrl}?${Date.now()}`;
+      if (frame.src === frameUrl) frame.src += "&retry";
       else markFrameLoaded();
     }, 1500);
   });
@@ -879,7 +880,7 @@ if (prefs.showMetrics) void ensureTools();
 function clearSampleCache(): void {
   sendFireAndForget((id) => ({ type: "clearSampleCache", id }));
   toolsInstance?.onSoundsUpdated();
-  appendLog("Cleared cached remote samples.");
+  appendLog("Sample cache cleared");
   showToast("Sample cache cleared");
 }
 

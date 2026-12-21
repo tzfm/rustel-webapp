@@ -2,6 +2,8 @@
 // active/standby Workers, SampleManager, lazy Tune.js scale loader, and
 // sandboxed offline WAV export.
 
+import { keepOffline } from "../offline.ts";
+import { dropOffline } from "../offline-reset.ts";
 import type {
   FromFrame,
   RawLintDiag,
@@ -888,6 +890,16 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         doneMsg(message.id);
         return;
       }
+      case "setAudioCacheLimit":
+        await (await loadSamplesMod()).setAudioCacheLimit(message.bytes);
+        void navigator.storage?.persist().catch(noop);
+        doneMsg(message.id);
+        return;
+      case "dropOffline":
+        await (await getSampleMgr()).clearCache();
+        await dropOffline();
+        doneMsg(message.id);
+        return;
       case "getSampleSources": {
         const mgr = await getSampleMgr();
         await Promise.race([
@@ -1182,3 +1194,5 @@ addEventListener("message", (event: MessageEvent<ToFrame>) => {
   }
 });
 send({ type: "frameReady" });
+// The app names its build in the frame URL. An embedded player names none, and keeps no files.
+if (location.search.includes("v=")) keepOffline();

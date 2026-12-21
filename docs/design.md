@@ -98,6 +98,26 @@ rather than inside `engine.wasm`. When a score calls `tune(...)`, the frame
 fetches and decompresses `scales.json.gz` via `DecompressionStream("gzip")` and
 installs the table into both Workers.
 
+## Offline files and updates
+
+The app page and the engine frame are two origins, so each has a service worker.
+The build writes both from `web/sw.js`. A service worker stores each file of
+its origin when it installs, so the app opens, plays and exports with no
+network. An embedded player stores no files.
+
+The build adds its id to each file URL (`?v=`), and each build has its own
+cache. An open page thus gets the files of its own build after a deploy. The
+page looks for a new build when it loads, when it becomes visible and when the
+network returns. The new build downloads in the background, and a reload applies
+it. The page shows no prompt and never reloads by itself.
+
+The frame stores each remote audio file which a score loads, up to the limit in
+Settings > Samples (`web/src/engine/audio-cache.ts`). The limit is 1 GiB by
+default, and the oldest files make room for new ones. In Vim, `:offline off`,
+`:offline 256m`, `:offline 1g` and `:offline max` set the limit. `:offline reset`
+deletes the offline files of both origins and reloads. Scores, settings and
+local audio banks stay. A reset stops with a message when there is no network.
+
 ## Editor and Vim mode
 
 The editor (`web/src/app/editor.ts`) is built from scratch with zero runtime
