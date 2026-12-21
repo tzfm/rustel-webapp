@@ -9,6 +9,7 @@
 - A voice with a bad control, as `fmwave4("bogus")`, now logs why it plays no sound and counts as a warning. Before, the lane went silent with no message.
 - The editor checks chords with a dash or a caret, as `C-add9` and `C^7`, against every voicing dictionary. Before, it flagged `C-add9` and missed the unknown `F-mM7`.
 - `samples()` with a folder path, as `./drums`, now stops with a message. Before, the web app ignored it with no warning.
+- Vim `gcc` comments or uncomments the line, and `gc` with a motion does the same for the lines it covers. Before, `gcc` left a `c` pending, so the next `c` cleared the line.
 - With Vim keys, one Escape closes the completion list and returns to Normal. Before, it took two.
 - Csound, VST, KabelSalat, talkit and `websocket()` calls now stop with a message that says they run only in native rustel. Before, the message was `is not defined`.
 - A replay keeps its last state playing at its end, until you stop or close it. Before, the sound stopped at the end.
