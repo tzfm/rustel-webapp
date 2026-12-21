@@ -1365,7 +1365,7 @@ export class VisualEngine {
     ctx.rect(2, y1k - 6, 22, 12);
     ctx.rect(2, y100 - 6, 22, 12);
     ctx.fill();
-    ctx.font = "9px ui-monospace, monospace";
+    ctx.font = "10px ui-monospace, monospace";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillStyle = this.theme.fg;

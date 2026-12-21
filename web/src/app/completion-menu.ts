@@ -13,7 +13,7 @@ function styleMenu(menu: HTMLElement): void {
         max-height:min(208px,100% - 12px); min-width:min(16rem,100% - 12px);
         max-width:min(24rem,100% - 12px); overflow:auto; overscroll-behavior:contain;
         background:var(--surface); border:1px solid var(--border); border-radius:4px;
-        box-shadow:0 6px 18px rgba(0,0,0,.34); font-size:.8125rem;
+        box-shadow:0 6px 18px rgba(0,0,0,.34); font-size:12px;
       }
       .ed-ac-item {
         display:flex; align-items:center; gap:8px; padding:0 8px; min-height:26px;
@@ -21,7 +21,7 @@ function styleMenu(menu: HTMLElement): void {
       }
       .ed-ac-item span {white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
       .ed-ac-item span:first-child {flex:1 0 auto; max-width:68%}
-      .ed-ac-detail {font-size:.72rem; opacity:.72; max-width:13rem}
+      .ed-ac-detail {font-size:11px; opacity:.72; max-width:13rem}
       .ed-ac-sel {background:var(--focus); color:var(--accent-fg)}
       .ed-ac-sel .ed-ac-detail {opacity:.92}
       .ed-ac-item button {
@@ -37,7 +37,7 @@ function styleMenu(menu: HTMLElement): void {
       .ed-touch .ed-ac-item {min-height:44px}
       .ed-touch .ed-ac-item button {width:48px; height:44px}
       .ed-touch .ed-ac-open {width:min(21rem,100% - 12px)}
-      .ed-ac-item button[data-muted] {width:58px; font-size:.75rem}
+      .ed-ac-item button[data-muted] {width:58px; font-size:11px}
       .ed-ac-item button[data-muted]::before {content:"unmute"}
       .ed-ac-item button[aria-busy=true]::after {
         content:""; width:12px; height:12px; border:2px solid;
