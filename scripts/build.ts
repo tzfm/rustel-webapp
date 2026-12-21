@@ -95,7 +95,11 @@ function intervalToSemitone(token: string): number | null {
 }
 
 /** Extracts Rustel's pinned scale & chord voicing tables into lazy `theory.json`. */
-function buildTheoryJson(coreDir: string): { scales: TheoryScale[]; chords: TheoryChord[] } {
+function buildTheoryJson(coreDir: string): {
+  scales: TheoryScale[];
+  chords: TheoryChord[];
+  spellings: string[];
+} {
   const scales: TheoryScale[] = [];
   const scalesFile = join(coreDir, "src/tonaljs_scales.rs");
   if (existsSync(scalesFile)) {
@@ -116,6 +120,7 @@ function buildTheoryJson(coreDir: string): { scales: TheoryScale[]; chords: Theo
 
   const chords: TheoryChord[] = [];
   const seenChords = new Set<string>();
+  const spellings = new Set<string>();
   const voicingsFile = join(coreDir, "assets/voicing-dicts.json");
   if (existsSync(voicingsFile)) {
     const parsed = JSON.parse(readFileSync(voicingsFile, "utf8")) as {
@@ -170,8 +175,13 @@ function buildTheoryJson(coreDir: string): { scales: TheoryScale[]; chords: Theo
     };
     for (const p of priority) pushChord(p);
     for (const sym of [...pool.keys()].sort((a, b) => a.localeCompare(b))) pushChord(sym);
+    // Every other symbol a dictionary knows, as `-7` or `^7`. The editor
+    // accepts it in a chord but does not list it.
+    for (const d of Object.values(dicts)) {
+      for (const sym of Object.keys(d)) if (sym && !seenChords.has(sym)) spellings.add(sym);
+    }
   }
-  return { scales, chords };
+  return { scales, chords, spellings: [...spellings].sort() };
 }
 
 function locateRustelCoreDir(): string | null {

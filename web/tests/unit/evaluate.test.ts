@@ -438,3 +438,12 @@ describe("score callback and registered body reclamation", () => {
     assert.match(callback.error, /^H\(\.\.\.\) needs a pattern the engine can query on its own/);
   });
 });
+
+describe("a sample source", () => {
+  test("is refused when it names no scheme, as native rustel refuses it", async () => {
+    const { evaluate } = await setup();
+    const path = refusal(await evaluate('samples("./drums")\n$: s("bd")'));
+    assert.equal(path.error, 'samples() URL is invalid: sample source "./drums" names no scheme');
+    assert.equal((await evaluate('samples("github:user/kit")\n$: s("bd")')).ok, true);
+  });
+});
