@@ -440,12 +440,13 @@ export class PerformanceReplayer {
   }
 
   stop(silence = true): void {
-    const wasPlaying = this.playing;
+    // A replay at its end still plays its last state.
+    const sounding = this.playing || (this.tape !== null && this.posMs >= this.tape.durationMs);
     this.playing = false;
     this.posMs = 0;
     this.nextCueIdx = 0;
     this.stopTimers();
-    if (silence && wasPlaying) this.host.onApplyStop();
+    if (silence && sounding) this.host.onApplyStop();
     this.syncUi();
   }
 
