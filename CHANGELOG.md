@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `.superdirt()` with no ports now uses the default ports, as the docs show. Before, it stopped the score.
+- `H()` with a JavaScript callback now stops with a message, as in native rustel. Before, the web app took it with no warning.
 - `getCps()`, `clearHydra()`, `preload()` and a standalone `theme()` now run. Before, the score stopped with `is not defined`.
 - Add `base(n, b, d)`, the digits of a number in any base. Before, the score stopped with `base is not defined`.
 - The editor checks chords with a dash or a caret, as `C-add9` and `C^7`, against every voicing dictionary. Before, it flagged `C-add9` and missed the unknown `F-mM7`.
