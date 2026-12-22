@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 
 use rustel_audio::resample::converted_frames;
-use rustel_audio::time_stretch::{settled_ratio, stretched_region, stretched_region_frames};
+use rustel_audio::time_stretch::{settled_ratio, stretched_region};
 use rustel_audio::{BUNDLED_BD_SAMPLE_ID, DecodedSample, SampleBank, set_sample_pcm_ceiling};
 use rustel_web_wire::MAX_SAMPLE_FLOATS;
 
@@ -30,22 +30,19 @@ fn render(source: &DecodedSample, begin: f64, end: f64, ratio: f64, rate: u32) -
     if !(8_000..=384_000).contains(&rate) {
         return 0;
     }
-    let region = (begin, end);
     let Ok(ratio) = settled_ratio(ratio) else {
         return 0;
     };
-    let Ok(frames) = stretched_region_frames(source, region, ratio) else {
-        return 0;
-    };
-    let max_frames = MAX_SAMPLE_FLOATS / usize::from(source.channels());
-    if frames > max_frames || converted_frames(frames, source.sample_rate(), rate) > max_frames {
-        return 0;
-    }
+    // A stretch over the ceiling is refused before it renders.
     set_sample_pcm_ceiling(MAX_SAMPLE_FLOATS * size_of::<f32>());
-    let Ok(mut output) = stretched_region(source, region, ratio) else {
+    let Ok(mut output) = stretched_region(source, (begin, end), ratio) else {
         return 0;
     };
     if output.sample_rate() != rate {
+        let max_frames = MAX_SAMPLE_FLOATS / usize::from(output.channels());
+        if converted_frames(output.frames(), output.sample_rate(), rate) > max_frames {
+            return 0;
+        }
         let Ok(resampled) = output.resampled_to(rate) else {
             return 0;
         };
