@@ -564,6 +564,51 @@ describe("score callback and registered body reclamation", () => {
   });
 });
 
+describe("a Hydra sketch", () => {
+  const sketch = (code: string) => `await initHydra()\n${code}\n$: note("c3")`;
+
+  test("runs with Hydra's lists, numbers, clock and named functions", async () => {
+    const { evaluate } = await setup();
+    for (const code of [
+      "solid([0.8, 4].smooth(), [5, 3].ease('sin').offset(), [1, 20].fast(0.1).fit(0, 1)).out()",
+      "const x = mouse.x / width; const y = mouse.y / height",
+      "const w = width; const h = height",
+      "speed = 0.5; bpm = 120; fps = 12; time = 0",
+      "setFunction({ name: 'mine', type: 'src', glsl: '' }); mine().out()",
+      "setFunction({ name: 'tint', type: 'color', glsl: '' }); osc(10).tint().out()",
+    ]) {
+      const outcome = await evaluate(sketch(code));
+      assert.equal(outcome.ok, true, `${code}: ${JSON.stringify(outcome)}`);
+    }
+    // The next score does not have the source.
+    assert.equal(refusal(await evaluate(sketch("mine().out()"))).error, "mine is not defined");
+  });
+
+  test("is refused for a number that Hydra cannot draw", async () => {
+    const { evaluate } = await setup();
+    for (const [code, error] of [
+      ["osc(NaN).out()", /must be finite/],
+      ["osc(9).rotate([0, Infinity]).out()", /must be finite/],
+      ["osc([1, 'bad']).out()", /array entry must be a finite number/],
+      ["osc([1, 2].ease((x) => x)).out()", /cannot run at render time/],
+    ] as const) {
+      assert.match(refusal(await evaluate(sketch(code))).error, error, code);
+    }
+  });
+});
+
+describe("a name that only a callback reads", () => {
+  test("is refused with its place when nothing defines it, and the callback does not run", async () => {
+    const { evaluate, calls } = await setup();
+    const outcome = refusal(await evaluate('const é = () => a0();\nnote("c3")'));
+    assert.equal(outcome.error, "a0 is not defined");
+    assert.deepEqual(outcome.position, { line: 1, column: 17 });
+    assert.deepEqual(calls, []);
+    const known = 'const f = () => { throw typeof a0 + Math.sin(time) };\nnote("c3")';
+    assert.equal((await evaluate(known)).ok, true);
+  });
+});
+
 describe("a sample source", () => {
   test("is refused when it names no scheme, as native rustel refuses it", async () => {
     const { evaluate } = await setup();

@@ -40,6 +40,8 @@ export interface Transpiled {
   diagnostics: Diagnostic[];
   /** Sliders and inline visual painters. */
   widgets?: WidgetInfo[];
+  /** `[name, UTF-8 byte offset]` of each name the score reads and does not declare. */
+  reads: [string, number][];
   registrations: Hints;
 }
 

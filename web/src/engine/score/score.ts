@@ -32,6 +32,8 @@ export interface ScoreHost {
    * is not run. Resolves to the pattern the score names.
    */
   evaluate: (body: string, awaits: boolean, hints?: Hints) => Promise<PatternObject>;
+  /** True for a name of the surface and for a global that a score made. */
+  defines: (name: string) => boolean;
 }
 
 /** Keeps valid strict async parameter names via O(k log N) syntax checks. */
@@ -124,5 +126,7 @@ export async function openScoreHost(
     throw new TypeError("the score does not end in a pattern");
   }
 
-  return { binding, surface, names, evaluate };
+  const defines = (name: string) => paramMap.has(name) || name in globalThis;
+
+  return { binding, surface, names, evaluate, defines };
 }

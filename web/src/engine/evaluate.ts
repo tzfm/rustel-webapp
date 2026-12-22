@@ -186,6 +186,12 @@ export function createEvaluator(
         transpiled.awaits,
         transpiled.registrations,
       );
+      // A callback which did not run yet can read a name that nothing defines.
+      const unknown = transpiled.reads.find(([name]) => !host.defines(name));
+      if (unknown !== undefined) {
+        host.binding.endScore(false);
+        return refused(`${unknown[0]} is not defined`, placeOfByte(text, unknown[1]));
+      }
       const { cps, sampleSpecs, bankAliases, preload } = host.names.effects;
       const handle = host.binding.handleOf(pattern);
       let failure = player.check?.(handle, cps) ?? null;

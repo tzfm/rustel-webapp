@@ -65,6 +65,25 @@ pub struct Run {
     /// a last statement which is no expression adds a line. Empty when the
     /// score has diagnostics, since a refused score has nothing to run.
     pub body: String,
+    /// Each name the score reads and does not declare, with the byte offset of
+    /// its first read. The host refuses the names which it does not define.
+    pub reads: Vec<(String, usize)>,
+}
+
+/// The reads of a score, without those inside a KabelSalat graph: the graph
+/// compiler has names of its own.
+fn reads(source: &str, output: &TranspileOutput) -> Vec<(String, usize)> {
+    let mut reads: Vec<(String, usize)> = Vec::new();
+    for (name, span) in rustel_transpiler::unresolved_reads(source) {
+        let in_graph = output
+            .kabelsalat_calls
+            .iter()
+            .any(|call| call.stringified.contains(&span.start));
+        if !in_graph && reads.iter().all(|(known, _)| *known != name) {
+            reads.push((name, span.start));
+        }
+    }
+    reads
 }
 
 /// Transpiles one score as the script runtime does, then asks the question the
@@ -74,15 +93,19 @@ pub struct Run {
 pub fn run(source: &str) -> Run {
     let output = transpile(source);
     let awaits = rustel_transpiler::awaits_in_code(&output.output);
-    let body = if output.diagnostics.is_empty() {
-        rustel_transpiler::add_final_return_or_undefined(&output.output)
+    let (body, reads) = if output.diagnostics.is_empty() {
+        (
+            rustel_transpiler::add_final_return_or_undefined(&output.output),
+            reads(source, &output),
+        )
     } else {
-        String::new()
+        (String::new(), Vec::new())
     };
     Run {
         output,
         awaits,
         body,
+        reads,
     }
 }
 
@@ -125,6 +148,15 @@ pub fn encode_into(run: &Run, out: &mut String) {
     for (index, widget) in result.widgets.iter().enumerate() {
         comma(out, index);
         widget_json(out, widget);
+    }
+    out.push_str("],\"reads\":[");
+    for (index, (name, from)) in run.reads.iter().enumerate() {
+        comma(out, index);
+        out.push('[');
+        string(out, name);
+        out.push(',');
+        push_u64(out, *from as u64);
+        out.push(']');
     }
     out.push_str("],\"registrations\":");
     registrations_json(out, &result.registrations);
@@ -696,6 +728,7 @@ mod tests {
             output: result,
             awaits: true,
             body: "return s('a');".to_owned(),
+            reads: vec![("s".to_owned(), 0)],
         };
         assert_eq!(
             encode(&run),
@@ -706,7 +739,7 @@ mod tests {
                 r#""widgets":[{"from":1,"to":2,"call_from":0,"call_to":3,"index":0,"#,
                 r#""widget_type":"slider","id":"w0","visual_slot":null,"value":"5","min":null,"#,
                 r#""max":1.5,"step":null,"options":null,"label":"lpf","#,
-                r#""deferred_rendering":false,"frequency":true}],"#,
+                r#""deferred_rendering":false,"frequency":true}],"reads":[["s",0]],"#,
                 r#""registrations":{"names":["a"],"has_dynamic_names":false,"#,
                 r#""final_expression_is_registration":true}}"#
             )

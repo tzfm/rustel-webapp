@@ -38,6 +38,44 @@ export interface ScoreNames {
   finish: (returned: unknown) => unknown;
 }
 
+/** Refuses the numbers that Hydra cannot draw, in an argument or in a list. */
+function checkHydraArgument(arg: unknown): void {
+  const isList = Array.isArray(arg);
+  for (const value of isList ? arg : [arg]) {
+    if (typeof value === "number" ? !Number.isFinite(value) : isList) {
+      throw new TypeError(
+        typeof value === "number"
+          ? "a hydra numeric argument must be finite (NaN and Infinity are not supported)"
+          : "a hydra array entry must be a finite number",
+      );
+    }
+  }
+}
+
+/** Hydra's list calls. The page draws a list from the score text, so `fit` alone changes it here. */
+function hydraListCall(this: number[], setting: unknown): number[] {
+  if (typeof setting === "function") {
+    throw new TypeError(
+      "array .ease(fn) cannot run at render time here - use one of hydra's easing names, like .ease('sin')",
+    );
+  }
+  checkHydraArgument(setting);
+  return this;
+}
+
+function fitHydraList(this: number[], low = 0, high = 1): number[] {
+  const least = Math.min(...this);
+  const share = (high - low) / (Math.max(...this) - least);
+  return this.map((entry) => (entry - least) * share + low);
+}
+
+// The lockdown freezes the prototype, so the module defines the calls as it loads.
+for (const name of ["fast", "smooth", "offset", "ease", "fit"]) {
+  Object.defineProperty(Array.prototype, name, {
+    value: name === "fit" ? fitHydraList : hydraListCall,
+  });
+}
+
 interface HostExports {
   engine_cps?: () => number;
 }
@@ -62,6 +100,8 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const allTransforms: unknown[] = [];
   const eachTransforms: unknown[] = [];
   let hydraActive = false;
+  /** The sources that `setFunction` named. Each is a global until the next score. */
+  const hydraSources: string[] = [];
 
   let gainCurve: unknown;
 
@@ -74,6 +114,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   function reset(): void {
     clearLanes();
     hydraActive = false;
+    for (const name of hydraSources.splice(0)) Reflect.deleteProperty(globalThis, name);
     gainCurve = undefined;
     effects.cps = undefined;
     effects.samples = 0;
@@ -198,15 +239,11 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const hydraChain: Record<string, unknown> = new Proxy(Object.freeze(Object.create(null)), {
     get: (_, k) => (typeof k === "symbol" || k === "then" ? undefined : hydraSelf),
   });
-  const hydraSelf = () => {
+  const hydraSelf = (...args: unknown[]) => {
+    args.forEach(checkHydraArgument);
     hydraActive = true;
     return hydraChain;
   };
-  const noop = () => undefined;
-  const fft = Object.freeze([0, 0, 0, 0]);
-  const hydraAudio = new Proxy(Object.freeze({ fft }), {
-    get: (_, k) => (k === "fft" ? fft : typeof k === "symbol" || k === "then" ? undefined : noop),
-  });
   scope.initHydra = () => {
     hydraActive = true;
     return Promise.resolve();
@@ -214,17 +251,35 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   scope.clearHydra = () => {
     hydraActive = false;
   };
-  for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
+  const calls =
+    "osc noise voronoi gradient solid shape src render initCam " +
+    "setResolution update afterUpdate bpm fps";
+  for (const fn of calls.split(" ")) {
     const orig = library[fn];
     script[fn] = orig
       ? (...args: unknown[]) =>
           hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)
-            ? hydraSelf()
+            ? hydraSelf(...args)
             : orig(...args)
       : hydraSelf;
   }
   for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) script[buf] = hydraChain;
-  script.a = hydraAudio;
+  script.a = Object.create(hydraChain, { fft: { value: Object.freeze([0, 0, 0, 0]) } });
+  // The page draws, so a score reads the numbers of a still picture.
+  script.mouse = Object.freeze({ x: 0, y: 0 });
+  script.width = 640;
+  script.height = 360;
+  // The GLSL does not compile. A new transform leaves the chain, a new source draws nothing.
+  script.setFunction = ({ name, type }: { name?: unknown; type?: unknown } = {}) => {
+    if (typeof name !== "string") {
+      throw new TypeError("setFunction({ name, type, glsl }) needs an object with a name");
+    }
+    if (type === "src" && !(name in scope) && !(name in script) && !(name in globalThis)) {
+      (globalThis as Record<string, unknown>)[name] = hydraSelf;
+      hydraSources.push(name);
+    }
+    return silence;
+  };
 
   function applyList(list: unknown[], label: string, pat: unknown): unknown {
     let cur = pat;
