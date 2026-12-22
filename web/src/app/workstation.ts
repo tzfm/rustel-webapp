@@ -13,6 +13,7 @@ import type {
   EditorOptions,
 } from "./editor.ts";
 import { formatScore, formatSelection } from "./format.ts";
+import type { AskFrameFn } from "./ingest.ts";
 import { compactLayout, type PanelBounds, panelBounds } from "./layout/dimensions.ts";
 import {
   endExternalDrag,
@@ -47,7 +48,6 @@ import {
 } from "./layout/tree.ts";
 import { declaredLanguage, langFieldEdit, sceneTitle, scoreTitle } from "./metadata.ts";
 import type { SceneItem, ScoreLanguage, UserPrefs } from "./share.ts";
-import type { AskFrameFn } from "./studio-tools.ts";
 
 export type { LayoutPresetId, PanelTabId };
 export { sceneTitle };
