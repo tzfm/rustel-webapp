@@ -31,6 +31,10 @@ const KIND_PATTERN: u32 = 1;
 /// answer is any value. This is the call of a registered body.
 const KIND_BODY: u32 = 2;
 
+/// Writes the argument of a crossing. One type for all of them, so the module
+/// holds the code of a crossing one time.
+type Write<'a> = &'a mut dyn FnMut(&mut Writer, &mut Table) -> Result<(), String>;
+
 /// Score functions nest this deep at most, the limit of the engine's own
 /// re-entry guard. One level takes several KiB of stack.
 const MAX_DEPTH: u32 = 16;
@@ -84,13 +88,15 @@ thread_local! {
 
 impl CallbackHost for WebHost {
     fn call_value(&self, id: CallbackId, value: &Value) -> Result<Value, String> {
-        let answer = cross(KIND_VALUE, id, |writer, table| writer.value(value, table))?;
+        let answer = cross(KIND_VALUE, id, &mut |writer, table| {
+            writer.value(value, table)
+        })?;
         Ok(value_of(&answer))
     }
 
     fn call_pattern(&self, id: CallbackId, pattern: Pattern) -> Result<Pattern, String> {
-        let answer = cross(KIND_PATTERN, id, |writer, table| {
-            writer.push_pattern(pattern, table)
+        let answer = cross(KIND_PATTERN, id, &mut |writer, table| {
+            writer.push_pattern(pattern.clone(), table)
         })?;
         match answer {
             Arg::Pattern(pattern) => Ok(pattern),
@@ -103,7 +109,7 @@ impl CallbackHost for WebHost {
         // the score. The body gets the collected values and the receiver.
         let body = body_at(id);
         let function = body.as_ref().map_or(id, |(function, _)| *function as usize);
-        let answer = cross(KIND_BODY, function, |writer, table| {
+        let answer = cross(KIND_BODY, function, &mut |writer, table| {
             let values: Vec<&Value> = match (&arg, &body) {
                 (BindArg::Value(Value::List(values)), Some(_)) => values.iter().collect(),
                 (BindArg::Value(value), _) => vec![value],
@@ -145,7 +151,9 @@ impl CallbackHost for WebHost {
     }
 
     fn call_query(&self, id: CallbackId, state: &State) -> Result<Vec<Hap>, String> {
-        let answer = cross(KIND_VALUE, id, |writer, table| writer.state(state, table))?;
+        let answer = cross(KIND_VALUE, id, &mut |writer, table| {
+            writer.state(state, table)
+        })?;
         haps_of(&answer)
     }
 
@@ -161,9 +169,9 @@ impl CallbackHost for WebHost {
     ) -> Result<Vec<Pattern>, String> {
         let mut returned = Vec::with_capacity(patterns.len());
         for (pattern, index) in patterns {
-            returned.push(cross(KIND_BODY, id, |writer, table| {
+            returned.push(cross(KIND_BODY, id, &mut |writer, table| {
                 writer.list(2)?;
-                writer.push_pattern(pattern, table)?;
+                writer.push_pattern(pattern.clone(), table)?;
                 writer.number(index as f64)
             })?);
         }
@@ -173,7 +181,7 @@ impl CallbackHost for WebHost {
     /// `arpWith`: the function gets the haps of one chord as a list and
     /// answers a pattern or a value which reifies to one.
     fn call_haps(&self, id: CallbackId, haps: &[Hap]) -> Result<Pattern, String> {
-        let answer = cross(KIND_VALUE, id, |writer, table| {
+        let answer = cross(KIND_VALUE, id, &mut |writer, table| {
             writer.list(haps.len())?;
             haps.iter().try_for_each(|hap| writer.hap(hap, table))
         })?;
@@ -181,7 +189,7 @@ impl CallbackHost for WebHost {
     }
 
     fn call_hap_predicate(&self, id: CallbackId, hap: &Hap) -> Result<bool, String> {
-        let answer = cross(KIND_VALUE, id, |writer, table| writer.hap(hap, table))?;
+        let answer = cross(KIND_VALUE, id, &mut |writer, table| writer.hap(hap, table))?;
         Ok(answer.truthy())
     }
 
@@ -190,7 +198,7 @@ impl CallbackHost for WebHost {
         id: CallbackId,
         time: rustel_fraction::Fraction,
     ) -> Result<bool, String> {
-        let answer = cross(KIND_VALUE, id, |writer, _| writer.fraction(time))?;
+        let answer = cross(KIND_VALUE, id, &mut |writer, _| writer.fraction(time))?;
         Ok(answer.truthy())
     }
 
@@ -199,7 +207,7 @@ impl CallbackHost for WebHost {
         id: CallbackId,
         span: rustel_core::TimeSpan,
     ) -> Result<rustel_core::TimeSpan, String> {
-        let answer = cross(KIND_VALUE, id, |writer, _| writer.span(span))?;
+        let answer = cross(KIND_VALUE, id, &mut |writer, _| writer.span(span))?;
         match answer {
             Arg::Span(span) => Ok(span),
             _ => Err("withQuerySpan callback did not return a TimeSpan".into()),
@@ -251,11 +259,7 @@ fn haps_of(answer: &Arg) -> Result<Vec<Hap>, String> {
 }
 
 /// One crossing: write the argument, call the host, read the answer.
-fn cross(
-    kind: u32,
-    id: CallbackId,
-    write: impl FnOnce(&mut Writer, &mut crate::binding::table::Table) -> Result<(), String>,
-) -> Result<Arg, String> {
+fn cross(kind: u32, id: CallbackId, write: Write) -> Result<Arg, String> {
     if DEPTH.get() >= MAX_DEPTH {
         return Err("score functions nest too deep".into());
     }
@@ -369,28 +373,26 @@ pub fn live_bodies() -> u32 {
     BODIES.with_borrow(|store| store.live)
 }
 
-/// One argument of a call of a score function: a value or a pattern.
+/// One argument of a call of a score function.
 pub enum Item<'a> {
     Value(&'a Value),
     Pattern(&'a Pattern),
+    Hap(&'a Hap),
 }
 
 /// Call score function `function` with `items` and give back its answer.
 pub fn call_body(function: u32, items: &[Item]) -> Result<Arg, String> {
-    cross(
-        KIND_BODY,
-        function as usize,
-        |writer: &mut Writer, table: &mut Table| {
-            writer.list(items.len())?;
-            for item in items {
-                match item {
-                    Item::Value(value) => writer.value(value, table)?,
-                    Item::Pattern(pattern) => writer.push_pattern((*pattern).clone(), table)?,
-                }
+    cross(KIND_BODY, function as usize, &mut |writer, table| {
+        writer.list(items.len())?;
+        for item in items {
+            match item {
+                Item::Value(value) => writer.value(value, table)?,
+                Item::Pattern(pattern) => writer.push_pattern((*pattern).clone(), table)?,
+                Item::Hap(hap) => writer.hap(hap, table)?,
             }
-            Ok(())
-        },
-    )
+        }
+        Ok(())
+    })
 }
 
 /// Apply a score function from a pattern to a pattern.

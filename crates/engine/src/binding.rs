@@ -24,11 +24,13 @@
 //! | `modulators.rs` | `lfo`, `env`, `bmod`, `modulate`. |
 //! | `native_only.rs` | The names which refuse: they run only in native rustel. |
 //! | `host.rs` | The callback host and the import. |
+//! | `hooks.rs` | The functions a score puts on its events. |
 //! | `exports.rs` | The `extern "C"` exports. |
 
 pub mod exports;
 pub mod extras;
 pub mod generators;
+pub mod hooks;
 pub mod host;
 pub mod install;
 pub mod json;

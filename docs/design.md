@@ -44,6 +44,11 @@ The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
 is strictly `Copy` and verified at compile time to carry no owned heap pointers
 across separate wasm memories.
 
+The scheduler gives an event up to two seconds before its sound. The functions
+a score puts on its events (`onSchedule`, `onTrigger`, `onTriggerTime`) wait in
+`crates/engine/src/binding/hooks.rs` and run in the Worker close to the sound.
+What they print goes to the log of the page.
+
 The Worker runs startup in this order:
 
 1. Module imports capture every global the glue uses later before lockdown:

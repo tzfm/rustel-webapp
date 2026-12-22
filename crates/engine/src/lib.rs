@@ -99,6 +99,7 @@ struct Engine {
     generation_base: u64,
     pending: VecDeque<WireEvent>,
     pending_dirty: bool,
+    hooks: binding::hooks::Hooks,
     audition_pending: VecDeque<WireEvent>,
     audition_epoch: u64,
     audition_onset_id: u64,
@@ -258,6 +259,7 @@ impl Engine {
         self.last_voice_refusal = None;
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
+        self.hooks.clear();
         self.pattern = pattern;
         self.catalog.reset_stretched_usage();
         if self.state.is_playing() {
@@ -577,6 +579,8 @@ impl Engine {
         } else {
             self.trace_json.clear();
         }
+        // An event whose function takes the place of its sound has no voice.
+        events.retain(|event| event.is_part_update || !self.hooks.add(event, self.cps));
         let queried_reach = self.queried_secs(now).min(through);
         let queried = (queried_reach * f64::from(self.sample_rate)).floor() as u64;
         self.state = PlaybackState::Playing {
@@ -635,16 +639,6 @@ impl Engine {
         self.events_scratch = events;
     }
 
-    /// Takes the lines of the score for the log.
-    fn serve_score(&mut self, frame: u64) {
-        let generation = self.engine_generation();
-        for line in binding::state::take_log() {
-            if self.traces_enabled {
-                trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
-            }
-        }
-    }
-
     /// Logs why a voice plays no sound, as `unsupported fmwave4: bogus`. The
     /// same reason logs one time until the score changes or stops.
     fn note_voice_refusal(&mut self, frame: u64, message: String) {
@@ -672,6 +666,20 @@ impl Engine {
             0,
             0,
         ];
+    }
+
+    /// What a turn does for the functions of the score: it runs those which are
+    /// due, and takes the lines for the log.
+    fn serve_score(&mut self, frame: u64) {
+        let now = frame as f64 / f64::from(self.sample_rate);
+        let edge = onset_frame_edge(self.state.takeover_frame(), self.sample_rate);
+        self.hooks.run(now, self.generation, edge);
+        let generation = self.engine_generation();
+        for line in binding::state::take_log() {
+            if self.traces_enabled {
+                trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
+            }
+        }
     }
 
     fn refresh_position(&mut self) {
@@ -757,6 +765,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         generation_base: 0,
         pending: VecDeque::new(),
         pending_dirty: false,
+        hooks: binding::hooks::Hooks::default(),
         audition_pending: VecDeque::new(),
         audition_epoch: 1,
         audition_onset_id: 1 << 60,
@@ -896,6 +905,7 @@ pub extern "C" fn engine_stop() {
         engine.last_voice_refusal = None;
         engine.slider_requery_frame = None;
         engine.slider_requery_pending = false;
+        engine.hooks.clear();
     }
 }
 

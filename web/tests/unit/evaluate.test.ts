@@ -264,6 +264,17 @@ describe("a score which plays", () => {
     const { log } = await played("chord('CmM7').voicing()");
     assert.deepEqual(log, ['[query error] unknown chord "CmM7" in the ireal voicings']);
   });
+
+  test("calls a function of the score with each event, or in place of the sound", async () => {
+    const hook = (rest: string) =>
+      `s("bd sd").onTrigger((hap, now, cps, at) => console.log(hap.value.s, cps, at > now)${rest})`;
+    const beside = await played(hook(""));
+    assert.deepEqual(beside.log, ["bd 0.5 true", "sd 0.5 true"]);
+    assert.ok(beside.events > 0);
+    assert.deepEqual(await played(hook(", true")), { events: 0, log: beside.log });
+    const thrown = await played("s('bd*4').onTriggerTime(() => { throw new Error('no lamp') })");
+    assert.deepEqual(thrown.log, ["[query error] no lamp"]);
+  });
 });
 
 describe("the transpiler instance", () => {

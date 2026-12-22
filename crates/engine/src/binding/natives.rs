@@ -11,7 +11,10 @@ use crate::binding::reify::{
 use crate::binding::state::log;
 use crate::binding::tape::Arg;
 use rustel_core::value::FunctionRef;
-use rustel_core::{OrderedMap, Pattern, Value, fastcat, pure, silence, slowcat, stack};
+use rustel_core::{
+    OrderedMap, Pattern, ScheduleHook, ScheduleHookKind, Value, fastcat, pure, silence, slowcat,
+    stack,
+};
 use rustel_fraction::Fraction;
 use std::sync::LazyLock;
 
@@ -198,9 +201,18 @@ const BASE: &[Native] = &[
     native!("fontFamily", METHOD, 0, Late, same),
     native!("fontSize", METHOD, 0, Late, same),
     native!("markcss", METHOD, 0, Late, same),
-    native!("onSchedule", METHOD, 1, Late, same),
-    native!("onTrigger", METHOD, 1, Late, same),
-    native!("onTriggerTime", METHOD, 1, Late, same),
+    native!("onSchedule", METHOD, 1, Late, |call| on_event(
+        call,
+        ScheduleHookKind::Schedule
+    )),
+    native!("onTrigger", METHOD, 1, Late, |call| on_event(
+        call,
+        ScheduleHookKind::Trigger
+    )),
+    native!("onTriggerTime", METHOD, 1, Late, |call| on_event(
+        call,
+        ScheduleHookKind::TriggerTime
+    )),
     native!("__cpsLane", GLOBAL, 1, Late, cps_lane),
     native!("mini", GLOBAL, 0, Early, mini),
     native!("sortHapsByPart", METHOD, 0, Late, |call| Ok(call
@@ -389,6 +401,23 @@ fn fraction_of(arg: &Arg, message: &str) -> Result<Fraction, String> {
 /// `passthrough` (`install/compat/patterns.rs`): the pattern unchanged.
 fn same(call: &Call) -> Result<Pattern, String> {
     Ok(call.receiver()?.clone())
+}
+
+/// `onSchedule`, `onTrigger` and `onTriggerTime`: the scheduler calls the
+/// function of the score for each event it plays. A dominant hook takes the
+/// place of the sound. A call with no function changes nothing.
+///
+/// Source: `schedule_hook` (`install/native_surface/callbacks.rs`).
+fn on_event(call: &Call, kind: ScheduleHookKind) -> Result<Pattern, String> {
+    let pattern = call.receiver()?;
+    let Arg::Func(function) = call.arg(0) else {
+        return Ok(pattern.clone());
+    };
+    Ok(pattern.with_schedule_hook(ScheduleHook {
+        callback: function.id as usize,
+        kind,
+        dominant: kind != ScheduleHookKind::TriggerTime && matches!(call.arg(1), Arg::Bool(true)),
+    }))
 }
 
 fn set_steps(call: &Call) -> Result<Pattern, String> {
