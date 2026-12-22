@@ -24,11 +24,41 @@ export interface FileIngestHost {
   onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
   onLoadSet(set: StoredSet): void;
   onSoundsUpdated(): void;
-  onLog(line: string): void;
+  onLog(line: string, warn?: boolean): void;
   onToast(text: string): void;
-  onError(text: string): void;
 }
 
+/** The language of a score by the extension of its file. */
+const SCORE_LANGS = new Map<string, ScoreLanguage>([
+  ["strudel", "strudel"],
+  ["js", "strudel"],
+  ["txt", "strudel"],
+  ["mondo", "mondo"],
+  ["tidal", "tidal"],
+]);
+
+/** The reason in an answer which is not the one asked for. */
+function replyError(reply: FromFrame): Error {
+  return new Error(
+    reply.type === "failed" || reply.type === "fatal"
+      ? reply.error
+      : "The engine frame sent an unexpected answer.",
+  );
+}
+
+type Reporter = Pick<FileIngestHost, "onLog" | "onToast">;
+
+function report(host: Reporter, line: string, warn = false): void {
+  host.onLog(line, warn);
+  host.onToast(line);
+}
+
+/** Says what did not work, and why. The open score has no part in it, so it gets no error mark. */
+function reportFailure(host: Reporter, what: string, error: unknown): void {
+  report(host, `${what}: ${error instanceof Error ? error.message : String(error)}`, true);
+}
+
+/** Imports scores and MIDI files as scenes, a set as the set, and audio as samples. */
 export async function ingestFilesIntoStudio(
   files: Iterable<File>,
   host: FileIngestHost,
@@ -36,50 +66,30 @@ export async function ingestFilesIntoStudio(
   const audioFiles: File[] = [];
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
-      try {
+    const name = file.name.replace(/\.[^.]+$/, "") || "imported";
+    const lang = SCORE_LANGS.get(ext);
+    try {
+      if (lang !== undefined) {
         const text = (await file.text()).replace(/\r\n?/g, "\n");
-        const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
-        const lang: ScoreLanguage = ext === "mondo" || ext === "tidal" ? ext : "strudel";
-        host.onCreateScene(baseName, text, lang);
+        host.onCreateScene(name, text, lang);
         host.onToast(`Imported ${file.name}`);
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : String(err));
-      }
-      continue;
-    }
-    if (ext === "mid" || ext === "midi") {
-      try {
-        const bytes = await file.arrayBuffer();
-        const score = importMidiBytes(bytes, file.name);
-        const baseName = file.name.replace(/\.[^.]+$/, "") || "midi";
-        host.onCreateScene(baseName, score);
-        host.onLog(`Imported MIDI file "${file.name}" into scene "${baseName}".`);
-        host.onToast(`Imported MIDI: ${file.name}`);
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : String(err));
-      }
-      continue;
-    }
-    if (ext === "json") {
-      try {
-        const raw = JSON.parse(await file.text()) as unknown;
-        const clean = host.sanitizeSet(raw);
-        if (clean) {
-          for (const s of clean.scenes) {
-            s.text = s.text.replace(/\r\n?/g, "\n");
-            s.savedText = s.savedText.replace(/\r\n?/g, "\n");
-          }
-          host.onLoadSet(clean);
-        } else {
-          host.onError(`Set file "${file.name}" has no valid scenes.`);
+      } else if (ext === "mid" || ext === "midi") {
+        host.onCreateScene(name, importMidiBytes(await file.arrayBuffer(), file.name));
+        report(host, `Imported ${file.name}`);
+      } else if (ext === "json") {
+        const set = host.sanitizeSet(JSON.parse(await file.text()));
+        if (!set) throw new Error("the file is not a set with scenes");
+        for (const scene of set.scenes) {
+          scene.text = scene.text.replace(/\r\n?/g, "\n");
+          scene.savedText = scene.savedText.replace(/\r\n?/g, "\n");
         }
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : `Invalid JSON in "${file.name}".`);
+        host.onLoadSet(set);
+      } else {
+        audioFiles.push(file);
       }
-      continue;
+    } catch (error) {
+      reportFailure(host, `Could not import ${file.name}`, error);
     }
-    audioFiles.push(file);
   }
 
   const planned = planLocalAudioUploads(audioFiles);
@@ -96,16 +106,15 @@ export async function ingestFilesIntoStudio(
         );
       }
     } catch (error) {
-      host.onError(error instanceof Error ? error.message : String(error));
+      reportFailure(host, `Could not import ${item.file.name}`, error);
     }
   }
   if (loadedBanks.size === 1 && planned.length === 1) {
     const only = [...loadedBanks][0];
     host.onToast(`Sample loaded: s("${only}")`);
   } else if (loadedBanks.size > 0) {
-    const msg = `Loaded ${planned.length} audio files into ${loadedBanks.size} ${loadedBanks.size === 1 ? "bank" : "banks"}`;
-    host.onLog(msg);
-    host.onToast(msg);
+    const banks = `${loadedBanks.size} ${loadedBanks.size === 1 ? "bank" : "banks"}`;
+    report(host, `Loaded ${planned.length} audio files into ${banks}`);
   }
 }
 
@@ -123,13 +132,7 @@ export async function uploadAndPersistSample(
     [bytes],
     timeoutMs,
   );
-  if (reply.type !== "done") {
-    const detail =
-      reply.type === "failed" || reply.type === "fatal"
-        ? reply.error
-        : "The engine frame sent an unexpected answer.";
-    throw new Error(`Sample upload failed: ${detail}`);
-  }
+  if (reply.type !== "done") throw replyError(reply);
   const clean = cleanBankName(sound);
   await persistLocalSample(clean, variant, name, copy);
   return clean;

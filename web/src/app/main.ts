@@ -1770,7 +1770,6 @@ async function ingestFiles(files: FileList): Promise<void> {
     onSoundsUpdated: () => toolsInstance?.onSoundsUpdated(),
     onLog: appendLog,
     onToast: showToast,
-    onError: (msg) => errorText.set(msg),
   });
 }
 

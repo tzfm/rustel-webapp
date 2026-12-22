@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
+import { type FileIngestHost, ingestFilesIntoStudio } from "../../src/app/ingest.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
 import {
   dbToLinear,
@@ -13,6 +14,7 @@ import {
 } from "../../src/app/meter.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import { createEditorMinimap } from "../../src/app/minimap.ts";
+import { sanitizeStoredSet } from "../../src/app/share.ts";
 import {
   extractAllKnobs,
   extractKnobsAtCaret,
@@ -148,6 +150,41 @@ test("importMidiBytes converts a valid Type 0 SMF into a Strudel gm_* score", ()
   assert.ok(out.includes("setcpm(30.0000)"), out);
   assert.ok(out.includes('ch1: note("c4@4 ~@12").s("gm_fretless_bass").slow(1)'), out);
   assert.throws(() => importMidiBytes(new Uint8Array(16).buffer, "bad.mid"), /MThd/);
+});
+
+/** A host of the file import which keeps what the import does. */
+function importHost() {
+  const seen = {
+    scenes: [] as { name: string; text: string }[],
+    sets: 0,
+    log: [] as string[],
+    toasts: [] as string[],
+  };
+  const host: FileIngestHost = {
+    askFrame: async () => ({ type: "done", id: 1, generation: 0 }),
+    sanitizeSet: sanitizeStoredSet,
+    onCreateScene: (name, text) => seen.scenes.push({ name, text }),
+    onLoadSet: () => {
+      seen.sets += 1;
+    },
+    onSoundsUpdated: () => {},
+    onLog: (line, warn) => seen.log.push(`${warn ? "!" : ""}${line}`),
+    onToast: (text) => seen.toasts.push(text),
+  };
+  return { host, seen };
+}
+
+test("a file that does not import is a message and changes no scene", async () => {
+  const { host, seen } = importHost();
+  await ingestFilesIntoStudio([new File(['{"kick": ["kick.wav"]}'], "strudel.json")], host);
+  assert.deepEqual([seen.scenes, seen.sets], [[], 0]);
+  assert.deepEqual(seen.toasts, [
+    "Could not import strudel.json: the file is not a set with scenes",
+  ]);
+  assert.deepEqual(
+    seen.log,
+    seen.toasts.map((line) => `!${line}`),
+  );
 });
 
 test("VisualEngine decodes flat x trace byte ranges for ASCII and UTF-8 scores", () => {
