@@ -2061,18 +2061,17 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       scheduleAutoEval(owner.id);
     },
     onEdit(from, to, insertLen) {
+      // The sliders, the highlights and the visuals follow the text of the score that plays.
+      if (playingSceneId !== null && primarySceneId !== playingSceneId) return;
       const txt = created.text();
       if (inlineSlidersInstance?.onEdit(from, to, insertLen, txt)) {
         created.setInlineWidgets(inlineSlidersInstance.getEditorWidgets());
       }
-      if (primarySceneId === playingSceneId) {
+      if (playingSceneId !== null) {
         if (pendingHighlightGen?.sceneId === primarySceneId) pendingHighlightGen = null;
         highlightTracker?.onEdit(from, to, insertLen);
       }
-      if (
-        (playingSceneId === null || primarySceneId === playingSceneId) &&
-        inlineVizInstance?.onEdit(from, to, insertLen, txt)
-      ) {
+      if (inlineVizInstance?.onEdit(from, to, insertLen, txt)) {
         if (prefs.inlineViz) created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
         syncVisualConfig();
       }
