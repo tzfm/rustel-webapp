@@ -181,7 +181,12 @@ pub fn first_refusal(
                     text.contains(|c: char| c.is_whitespace() || MINI_CHARS.contains(c))
                 })
         };
-        if hap.value.as_object().is_none()
+        // A function of the score can take the place of the sound.
+        let replaced = hap
+            .schedule_hooks()
+            .is_some_and(|hooks| hooks.iter().any(|hook| hook.dominant));
+        if replaced
+            || hap.value.as_object().is_none()
             || !matches!(of(&hap.value), Outlet::Voice)
             || unexpanded("n")
             || unexpanded("s")
