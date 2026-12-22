@@ -127,6 +127,15 @@ export interface RawLintDiag {
   e?: number;
 }
 
+/** A MIDI file as a score. */
+export interface MidiScore {
+  source: string;
+  bars: number;
+  notes: number;
+  /** What the score leaves out of the file. */
+  warnings: string[];
+}
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
   | { type: "play"; id: number; text: string }
@@ -188,6 +197,7 @@ export type ToFrame =
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
   | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
+  | { type: "importMidi"; id: number; bytes: ArrayBuffer }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number }
@@ -286,6 +296,7 @@ export type FromFrame =
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | { type: "linted"; id: number; diags: RawLintDiag[] }
+  | ({ type: "midiScore"; id: number } & MidiScore)
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean; preview?: boolean }
   | { type: "frameReady" }

@@ -845,6 +845,12 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       case "lint":
         send({ type: "linted", id: message.id, diags: await runLint(message.text, message.lang) });
         return;
+      case "importMidi": {
+        const { importMidi } = await import("./midi.ts");
+        const score = importMidi(await getMod(WASMS[0]), message.bytes);
+        send({ type: "midiScore", id: message.id, ...score });
+        return;
+      }
       case "exportWav":
         await runOfflineExport(
           message.id,

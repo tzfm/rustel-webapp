@@ -10,7 +10,6 @@ import {
   saveLocalSample,
 } from "./sample-store.ts";
 import type { ScoreLanguage, StoredSet } from "./share.ts";
-import { importMidiBytes } from "./studio-tools.ts";
 
 export type AskFrameFn = (
   build: (id: number) => ToFrame,
@@ -28,7 +27,8 @@ export interface SampleIngestHost {
 
 export interface FileIngestHost extends SampleIngestHost {
   sanitizeSet(raw: unknown): StoredSet | null;
-  onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
+  /** With `rewind`, each play of the scene starts at its first cycle. */
+  onCreateScene(name: string, text: string, lang?: ScoreLanguage, rewind?: boolean): void;
   onLoadSet(set: StoredSet): void;
 }
 
@@ -83,8 +83,7 @@ export async function ingestFilesIntoStudio(
         host.onCreateScene(name, text, lang);
         host.onToast(`Imported ${file.name}`);
       } else if (ext === "mid" || ext === "midi") {
-        host.onCreateScene(name, importMidiBytes(await file.arrayBuffer(), file.name));
-        report(host, `Imported ${file.name}`);
+        await importMidi(file, name, host);
       } else if (ext === "json") {
         const set = host.sanitizeSet(JSON.parse(await file.text()));
         if (!set) throw new Error("the file is not a set with scenes");
@@ -101,6 +100,16 @@ export async function ingestFilesIntoStudio(
     }
   }
   if (rest.length > 0) await ingestSamples(rest, host);
+}
+
+async function importMidi(file: File, name: string, host: FileIngestHost): Promise<void> {
+  const bytes = await file.arrayBuffer();
+  const reply = await host.askFrame((id) => ({ type: "importMidi", id, bytes }), [bytes]);
+  if (reply.type !== "midiScore") throw replyError(reply);
+  // A song of more than one bar starts at its first bar on each play.
+  host.onCreateScene(name, reply.source, "strudel", reply.bars > 1);
+  report(host, `Imported ${file.name}: ${count(reply.bars, "bar")}, ${count(reply.notes, "note")}`);
+  for (const warning of reply.warnings) host.onLog(`${file.name}: ${warning}`, true);
 }
 
 /** Loads the audio in `files` as sample banks. A sample folder also holds texts, images and maps.

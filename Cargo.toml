@@ -15,6 +15,7 @@ rustel-ext = { git = "https://github.com/tzfm/rustel", branch = "main", default-
 rustel-fraction = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-mini = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-scheduler = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-smf = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-transpiler = { git = "https://github.com/tzfm/rustel", branch = "main" }
 rustel-voice = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-web-dsp = { path = "crates/dsp" }

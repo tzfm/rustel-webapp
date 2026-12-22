@@ -1134,7 +1134,7 @@ function switchScene(id: number, fromDock = false): void {
   toolsInstance?.onEditorChanged();
 }
 
-function createScene(name?: string, text = "", lang?: ScoreLanguage): void {
+function createScene(name?: string, text = "", lang?: ScoreLanguage, rewind = false): void {
   clearAutoEval();
   clearStaleHash();
   syncActiveText();
@@ -1145,6 +1145,7 @@ function createScene(name?: string, text = "", lang?: ScoreLanguage): void {
     text,
     savedText: text,
     ...(lang && lang !== "strudel" ? { lang } : {}),
+    ...(rewind && { rewind }),
   };
   set.scenes.push(scene);
   set.activeId = id;

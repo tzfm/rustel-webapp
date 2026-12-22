@@ -16,6 +16,7 @@ rustel-ext.workspace = true
 rustel-fraction.workspace = true
 rustel-mini.workspace = true
 rustel-scheduler.workspace = true
+rustel-smf.workspace = true
 rustel-voice.workspace = true
 rustel-web-wire.workspace = true
 

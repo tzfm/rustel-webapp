@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
 import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../../src/app/ingest.ts";
@@ -19,11 +20,20 @@ import {
   extractAllKnobs,
   extractKnobsAtCaret,
   extractOutline,
-  importMidiBytes,
   scanTextOrbitMask,
 } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
+import { importMidi } from "../../src/engine/midi.ts";
 import type { WidgetInfo } from "../../src/protocol.ts";
+
+const ENGINE = new WebAssembly.Module(
+  readFileSync(
+    new URL(
+      "../../../target/wasm32-unknown-unknown/release/rustel_web_engine.wasm",
+      import.meta.url,
+    ),
+  ),
+);
 
 test("meter dB knee curve maps -60, -20, 0, +6 dB accurately and round-trips", () => {
   assert.equal(dbToTravel(-60), 0);
@@ -94,68 +104,10 @@ test("extractOutline builds statement and method call tree", () => {
   assert.ok(rows.some((r) => r.depth === 1 && r.label === ".lpf" && r.line === 3));
 });
 
-test("importMidiBytes converts a valid Type 0 SMF into a Strudel gm_* score", () => {
-  // Minimal valid SMF: format 0, 1 track, 480 ppq, tempo 120 bpm, prog 35 (fretless bass), C4 quarter note.
-  const track = [
-    0x00,
-    0xff,
-    0x51,
-    0x03,
-    0x07,
-    0xa1,
-    0x20, // tempo 500000 us = 120 bpm
-    0x00,
-    0xc0,
-    35, // program change ch 0 -> 35 (gm_fretless_bass)
-    0x00,
-    0x90,
-    60,
-    100, // note on C4
-    0x83,
-    0x60,
-    0x80,
-    60,
-    0, // delta 480 ticks, note off C4
-    0x00,
-    0xff,
-    0x2f,
-    0x00, // end of track
-  ];
-  const header = [
-    0x4d,
-    0x54,
-    0x68,
-    0x64, // MThd
-    0x00,
-    0x00,
-    0x00,
-    0x06,
-    0x00,
-    0x00, // format 0
-    0x00,
-    0x01, // 1 track
-    0x01,
-    0xe0, // 480 ppq
-    0x4d,
-    0x54,
-    0x72,
-    0x6b, // MTrk
-    0x00,
-    0x00,
-    0x00,
-    track.length,
-  ];
-  const bytes = new Uint8Array([...header, ...track]);
-  const out = importMidiBytes(bytes.buffer, "test.mid");
-  assert.ok(out.includes("setcpm(30.0000)"), out);
-  assert.ok(out.includes('ch1: note("c4@4 ~@12").s("gm_fretless_bass").slow(1)'), out);
-  assert.throws(() => importMidiBytes(new Uint8Array(16).buffer, "bad.mid"), /MThd/);
-});
-
-/** A host of the file import which keeps what the import does. */
+/** A host of the file import which keeps what the import does. The engine module reads MIDI. */
 function importHost() {
   const seen = {
-    scenes: [] as { name: string; text: string }[],
+    scenes: [] as { name: string; text: string; rewind?: boolean }[],
     sets: 0,
     sounds: [] as string[],
     log: [] as string[],
@@ -164,13 +116,20 @@ function importHost() {
   const host: FileIngestHost = {
     askFrame: async (build) => {
       const message = build(1);
+      if (message.type === "importMidi") {
+        try {
+          return { type: "midiScore", id: 1, ...importMidi(ENGINE, message.bytes) };
+        } catch (error) {
+          return { type: "failed", id: 1, error: (error as Error).message };
+        }
+      }
       if (message.type === "uploadSample") {
         seen.sounds.push(`${message.sound}:${message.variant}`);
       }
       return { type: "done", id: 1, generation: 0 };
     },
     sanitizeSet: sanitizeStoredSet,
-    onCreateScene: (name, text) => seen.scenes.push({ name, text }),
+    onCreateScene: (name, text, _lang, rewind) => seen.scenes.push({ name, text, rewind }),
     onLoadSet: () => {
       seen.sets += 1;
     },
@@ -181,11 +140,83 @@ function importHost() {
   return { host, seen };
 }
 
+/** A MIDI file with one track, at 480 ticks for a quarter note. */
+function midiFile(name: string, events: number[], format = 0): File {
+  const track = [...events, 0, 0xff, 0x2f, 0];
+  const bytes = new Uint8Array([
+    ...Buffer.from("MThd"),
+    ...[0, 0, 0, 6, 0, format, 0, 1, 1, 0xe0],
+    ...Buffer.from("MTrk"),
+    ...[0, 0, track.length >> 8, track.length & 0xff],
+    ...track,
+  ]);
+  return new File([bytes], name, { type: "audio/mid" });
+}
+
+/** A note of `ticks` right after the last event, on a channel from 1. */
+const midiNote = (key: number, ticks: number, channel = 1) => [
+  ...[0, 0x8f + channel, key, 100],
+  ...[0x80 | (ticks >> 7), ticks & 0x7f, 0x7f + channel, key, 0],
+];
+
+test("a MIDI file opens as the scene that native rustel writes", async () => {
+  const { host, seen } = importHost();
+  const waltz = [
+    ...[0, 0xff, 0x58, 4, 3, 2, 24, 8], // 3/4
+    ...[0, 0xff, 0x51, 3, 0x09, 0x27, 0xc0], // 100 bpm
+    ...[60, 64, 67].flatMap((key) => midiNote(key, 480)),
+    ...[0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20], // 120 bpm
+    ...[36, 60, 75].flatMap((key) => midiNote(key, 480, 10)),
+  ];
+  const triplets = [60, 62, 64].flatMap((key) => midiNote(key, 160)).concat(midiNote(65, 1440));
+  await ingestFilesIntoStudio(
+    [midiFile("waltz.mid", waltz), midiFile("triplets.mid", triplets)],
+    host,
+  );
+  assert.deepEqual(
+    seen.scenes.map(({ name, text, rewind }) => [name, text.split("\n").slice(1), rewind]),
+    [
+      [
+        "waltz",
+        [
+          "setcpm(33.333333333) // 100 bpm in 3/4",
+          "",
+          'ch1: note("c4@4 e4@4 g4@4 ~@12").s("gm_piano").midichan(1).slow(2)',
+          'ch10: s("~@12 bd ~@11").midichan(10).slow(2)',
+          "",
+        ],
+        true,
+      ],
+      [
+        "triplets",
+        [
+          "setcpm(30) // 120 bpm in 4/4",
+          "",
+          'ch1: note("c4 d4 e4 f4@9").s("gm_piano").midichan(1)',
+          "",
+        ],
+        false,
+      ],
+    ],
+  );
+  assert.equal(seen.toasts[0], "Imported waltz.mid: 2 bars, 4 notes");
+  assert.ok(seen.log.includes("!waltz.mid: later tempo changes are not imported"));
+});
+
 test("a file that does not import is a message and changes no scene", async () => {
   const { host, seen } = importHost();
-  await ingestFilesIntoStudio([new File(['{"kick": ["kick.wav"]}'], "strudel.json")], host);
+  await ingestFilesIntoStudio(
+    [
+      midiFile("empty.mid", []),
+      midiFile("three.mid", midiNote(60, 480), 2),
+      new File(['{"kick": ["kick.wav"]}'], "strudel.json"),
+    ],
+    host,
+  );
   assert.deepEqual([seen.scenes, seen.sets], [[], 0]);
   assert.deepEqual(seen.toasts, [
+    "Could not import empty.mid: the MIDI file has no notes",
+    "Could not import three.mid: unsupported MIDI file format 2; use format 0 or 1",
     "Could not import strudel.json: the file is not a set with scenes",
   ]);
   assert.deepEqual(

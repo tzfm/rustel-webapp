@@ -2,6 +2,7 @@
 
 pub mod binding;
 mod frames;
+mod midi;
 pub mod samples;
 pub mod sliders;
 mod trace;
@@ -978,6 +979,22 @@ pub extern "C" fn engine_install_scales(len: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_scales_loaded() -> u32 {
     u32::from(rustel_core::tune::Tune::scale_count() > 0)
+}
+
+/// Reads the MIDI file in the scratch bytes, which then hold the answer as JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_import_midi(len: u32) -> i32 {
+    let Some(engine) = engine() else {
+        return FAILED;
+    };
+    let file = engine.scratch.get(..len as usize).unwrap_or_default();
+    match midi::import_json(file) {
+        Ok(json) => {
+            engine.scratch = json.into_bytes();
+            engine.scratch.len() as i32
+        }
+        Err(error) => engine.fail(&error.to_string()),
+    }
 }
 
 fn scratch_str(scratch: &[u8], len: u32) -> Option<&str> {

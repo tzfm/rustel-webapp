@@ -141,6 +141,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "midly"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "207d755f4cb882d20c4da58d707ca9130a0c9bc5061f657a4f299b8e36362b7a"
+
+[[package]]
 name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -612,6 +618,15 @@ version = "0.1.13"
 source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
 
 [[package]]
+name = "rustel-smf"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel?branch=main#2bed2886d9e88a8364e7f4de18e0811ff265296b"
+dependencies = [
+ "midly",
+ "rustel-core",
+]
+
+[[package]]
 name = "rustel-talkit"
 version = "0.1.1"
 source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.1#6d6e5cd1bf81ce2def1ebf1a9a5eaa027d7d2c73"
@@ -662,6 +677,7 @@ dependencies = [
  "rustel-fraction",
  "rustel-mini",
  "rustel-scheduler",
+ "rustel-smf",
  "rustel-voice",
  "rustel-web-dsp",
  "rustel-web-wire",

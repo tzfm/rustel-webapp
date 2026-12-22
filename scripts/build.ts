@@ -632,7 +632,9 @@ export async function bundle(options: Options): Promise<void> {
   });
   await build({
     ...common,
-    entryPoints: ["frame", "samples"].map((name) => join(root, `web/src/engine/${name}.ts`)),
+    entryPoints: ["frame", "samples", "midi"].map((name) =>
+      join(root, `web/src/engine/${name}.ts`),
+    ),
     splitting: true,
     outdir: engine,
   });
