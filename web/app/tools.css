@@ -2642,7 +2642,7 @@
 }
 
 .b-det {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   color: var(--muted);
   font-size: 11px;
   overflow: hidden;
