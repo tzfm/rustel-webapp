@@ -87,5 +87,10 @@ describe("computeSmartInsertion", () => {
 
     const r2 = computeSmartInsertion("", 0, { kind: "chord", root: "F#", name: "m7" });
     assert.equal(r2.text, 'chord("<F#m7>").voicing().s("piano")');
+
+    const spelled = (name: string) =>
+      computeSmartInsertion("", 0, { kind: "chord", root: "C", name }).text;
+    assert.equal(spelled("+"), 'chord("<Caug>").voicing().s("piano")');
+    assert.equal(spelled("mM7"), 'chord("<Cm^7>").voicing().s("piano")');
   });
 });
