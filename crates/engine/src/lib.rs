@@ -668,10 +668,11 @@ impl Engine {
         ];
     }
 
-    /// What a turn does for the functions of the score: it runs those which are
-    /// due, and takes the lines for the log.
+    /// What a turn does for the functions of the score: the time `getTime()`
+    /// reads, the functions which are due, and the lines for the log.
     fn serve_score(&mut self, frame: u64) {
         let now = frame as f64 / f64::from(self.sample_rate);
+        binding::state::CYCLE.set(self.scheduler.cycle_at_time(now).max(0.0));
         let edge = onset_frame_edge(self.state.takeover_frame(), self.sample_rate);
         self.hooks.run(now, self.generation, edge);
         let generation = self.engine_generation();
@@ -906,6 +907,7 @@ pub extern "C" fn engine_stop() {
         engine.slider_requery_frame = None;
         engine.slider_requery_pending = false;
         engine.hooks.clear();
+        binding::state::CYCLE.set(0.0);
     }
 }
 

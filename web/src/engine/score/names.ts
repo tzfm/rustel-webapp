@@ -1,5 +1,6 @@
 // Host-state score names: `.p`/`.q`/`all` lanes, tempo setters and
-// `getCps`, gain curve, `samples`, `preload`, `midin`, and `setGainCurve`.
+// `getCps`, gain curve, `samples`, `preload`, `midin`, `sliderValues`, and
+// `setGainCurve`.
 
 import type { SampleRequest } from "../samples.ts";
 import type { Binding, PatternObject } from "./binding.ts";
@@ -52,6 +53,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const { scope, proto } = surface;
   const silence = scope.silence as PatternObject;
   const stack = scope.stack as (...patterns: unknown[]) => PatternObject;
+  const library = scope as Record<string, (...args: unknown[]) => unknown>;
   const effects: Effects = {
     cps: undefined,
     samples: 0,
@@ -152,6 +154,18 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     gainCurve = curve;
   };
 
+  /** A source of the score: its text, or a copy of its map. */
+  const plain = (source: unknown): unknown => {
+    if (typeof source === "string") return source;
+    if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
+    try {
+      return JSON.parse(JSON.stringify(source));
+    } catch {
+      // A map with a circle or a BigInt is no source.
+      return undefined;
+    }
+  };
+
   // Records a sample pack URL or map for the frame loader and resolves immediately
   // so synchronous score evaluation never blocks on network I/O.
   scope.samples = (source?: unknown, baseUrl?: unknown) => {
@@ -161,14 +175,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       throw new TypeError(`samples() URL is invalid: sample source "${source}" names no scheme`);
     }
     effects.samples += 1;
-    let clean: unknown = typeof source === "string" ? source : undefined;
-    if (clean === undefined && source && typeof source === "object" && !Array.isArray(source)) {
-      try {
-        clean = JSON.parse(JSON.stringify(source));
-      } catch {
-        // Ignore unserializable user objects (circular refs / BigInt).
-      }
-    }
+    const clean = plain(source);
     if (clean !== undefined) {
       effects.sampleSpecs.push({
         source: clean,
@@ -179,14 +186,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   };
 
   scope.aliasBank = (source?: unknown, alias?: unknown) => {
-    if (typeof source === "string") {
-      if (typeof alias === "string") effects.bankAliases.push({ [source]: alias });
-      else effects.bankAliases.push(source);
-    } else if (source && typeof source === "object" && !Array.isArray(source)) {
-      try {
-        effects.bankAliases.push(JSON.parse(JSON.stringify(source)));
-      } catch {}
-    }
+    const clean = plain(source);
+    if (typeof source === "string" && typeof alias === "string") {
+      effects.bankAliases.push({ [source]: alias });
+    } else if (clean !== undefined) effects.bankAliases.push(clean);
     return Promise.resolve();
   };
 
@@ -227,6 +230,11 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     };
     return Promise.resolve(ccAccessor);
   };
+
+  // The value of each slider and `sliderWithID` by its id, as it stands when read.
+  scope.sliderValues = new Proxy(Object.freeze({}), {
+    get: (_, id) => (typeof id === "string" ? library["host slider"](id) : undefined),
+  });
 
   // Safe Hydra visual chain stubs (app-side WebGL2 HydraEngine parses and renders the chain).
   const hydraChain: Record<string, unknown> = new Proxy(Object.freeze(Object.create(null)), {

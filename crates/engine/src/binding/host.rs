@@ -139,7 +139,7 @@ impl CallbackHost for WebHost {
         if let Some(pattern) = crate::sliders::read_pattern(id) {
             return Ok(pattern);
         }
-        refuse(id, "a reference accessor")
+        reify_bridged(&call_body(id as u32, &[])?)
     }
 
     fn call_pick_lookup(&self, id: CallbackId) -> Result<rustel_core::PickLookup, String> {

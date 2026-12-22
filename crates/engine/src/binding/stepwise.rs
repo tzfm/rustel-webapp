@@ -1,18 +1,19 @@
 //! The stepwise names: `stepcat` and its spellings, `tour`, `zip`,
-//! `polymeter` and `stepalt`. A pattern with a step count joins the others in
-//! proportion to its steps.
+//! `polymeter`, `stepalt`, `shrinklist` and `growlist`. A pattern with a step
+//! count joins the others in proportion to its steps.
 //!
-//! Source: `install/foundation/lists.rs`, `pattern/stepwise.rs`,
-//! `pattern/polymeter.rs` and `pattern/stepalt.rs`. The engine charges the
-//! work of a call against a pool and refuses a call past the pool. The binding
-//! does not charge, so a call of absurd size runs to its end.
+//! Source: `install/foundation/lists.rs`, `install/foundation/stepwise.rs`,
+//! `pattern/stepwise.rs`, `pattern/polymeter.rs` and `pattern/stepalt.rs`. The
+//! engine charges the work of a call against a pool and refuses a call past
+//! the pool. The binding charges only the names which multiply their input.
 
-use crate::binding::install::{GLOBAL, METHOD};
-use crate::binding::natives::{Call, Native, Phase, stepcat, stepcat_args};
-use crate::binding::reify::reify_direct;
+use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY};
+use crate::binding::natives::{Call, Native, Phase, ValueNative, js_number, stepcat, stepcat_args};
+use crate::binding::reify::{reify_direct, value_of};
 use crate::binding::tape::Arg;
 use rustel_core::{
-    Pattern, QueryLimit, mark_stepwise_refusal, query_limit_pattern, silence, stack,
+    Pattern, QueryLimit, Value, charge_stepwise_entries, fastcat, mark_stepwise_refusal,
+    query_limit_pattern, silence, stack,
 };
 use rustel_fraction::Fraction;
 
@@ -139,28 +140,104 @@ fn paced(pattern: Pattern, factor: Fraction) -> Pattern {
         .with_steps(steps)
 }
 
+/// The lcm of step counts, starting with the last, as the engine does. `Err`
+/// is a refusal, `None` no count at all.
+fn common_steps(steps: &[Fraction]) -> Result<Option<Fraction>, Pattern> {
+    let Some((last, rest)) = steps.split_last() else {
+        return Ok(None);
+    };
+    rest.iter()
+        .try_fold(*last, |all, steps| all.checked_lcm(*steps))
+        .map(Some)
+        .ok_or_else(|| refusal("polymeter"))
+}
+
+/// One lane of the list form: a list is a sequence of its members, one step
+/// for each. The numbers are the steps, and the members of the lists inside.
+fn lane(arg: &Arg) -> Result<(Pattern, usize, u64), String> {
+    let Arg::List(items) = arg else {
+        return Ok((reify_direct(arg)?, 1, 1));
+    };
+    if let [only] = items.as_slice() {
+        return lane(only);
+    }
+    if items.is_empty() {
+        return Ok((silence(), 0, 0));
+    }
+    let mut members = 0_u64;
+    let mut patterns = Vec::with_capacity(items.len());
+    for item in items {
+        let (pattern, _, inside) = lane(item)?;
+        members = members.saturating_add(inside);
+        patterns.push(pattern.with_steps(None));
+    }
+    let count = items.len();
+    Ok((
+        fastcat(patterns).with_steps(Some(Fraction::int(count as i128))),
+        count,
+        members.max(count as u64),
+    ))
+}
+
+/// `polymeter(["a b", "c"], ["d", "e", "f"])`: each list is a lane, and every
+/// lane plays at the step rate of the first.
+///
+/// Source: `native_polymeter_legacy`.
+fn polymeter_of_lists(args: &[Arg]) -> Result<Pattern, String> {
+    let lanes = args.iter().map(lane).collect::<Result<Vec<_>, _>>()?;
+    let target = lanes.first().map_or(0, |(_, count, _)| *count);
+    let work = lanes.iter().filter(|(_, count, _)| *count > 0).fold(
+        lanes.len() as u64,
+        |work, (_, count, members)| {
+            work.saturating_add(
+                members
+                    .saturating_mul(target as u64)
+                    .div_ceil(*count as u64),
+            )
+        },
+    );
+    if let Err(limit) = charge_stepwise_entries("polymeter", work) {
+        return Ok(query_limit_pattern(limit));
+    }
+    let lanes: Vec<_> = lanes
+        .into_iter()
+        .filter(|(_, count, _)| *count > 0)
+        .collect();
+    let known: Vec<Fraction> = lanes
+        .iter()
+        .filter_map(|(pattern, ..)| pattern.steps())
+        .collect();
+    let steps = match common_steps(&known) {
+        Ok(steps) => steps,
+        Err(refusal) => return Ok(refusal),
+    };
+    let target = Fraction::int(target as i128);
+    let lanes = lanes.into_iter().map(|(pattern, count, _)| {
+        let count = Fraction::int(count as i128);
+        if count == target {
+            pattern.with_steps(None)
+        } else {
+            paced(pattern, target.div(count)).with_steps(None)
+        }
+    });
+    Ok(stack(lanes.collect()).with_steps(steps))
+}
+
 /// `polymeter(a, b)`: the patterns play at the same step rate. Their cycles
-/// span the lcm of their step counts. A list as first argument takes the
-/// older form, which the binding does not port.
+/// span the lcm of their step counts.
 ///
 /// Source: `native_polymeter_modern`.
 fn polymeter(call: &Call) -> Result<Pattern, String> {
     if matches!(call.args.first(), Some(Arg::List(_))) {
-        return Err("polymeter with a list is not supported by the binding".into());
+        return polymeter_of_lists(call.args);
     }
     let patterns = with_steps(call.args);
-    let Some((last, rest)) = patterns.split_last() else {
-        return Ok(silence());
+    let counts: Vec<Fraction> = patterns.iter().filter_map(Pattern::steps).collect();
+    let steps = match common_steps(&counts) {
+        Ok(Some(steps)) => steps,
+        Ok(None) => return Ok(silence()),
+        Err(refusal) => return Ok(refusal),
     };
-    // The lcm starts with the last pattern, as the engine does.
-    let mut steps = last.steps().expect("a pattern with steps");
-    for pattern in rest {
-        let source = pattern.steps().expect("a pattern with steps");
-        match steps.checked_lcm(source) {
-            Some(next) => steps = next,
-            None => return Ok(refusal("polymeter")),
-        }
-    }
     if steps == Fraction::ZERO {
         return Ok(rustel_core::combinators::nothing::<Pattern>());
     }
@@ -251,6 +328,66 @@ fn stepalt(call: &Call) -> Result<Pattern, String> {
     Ok(stack(compressed).with_steps(Some(total)))
 }
 
+/// `pat.shrinklist(1)`: a list of the pattern with one step less each time.
+/// `[amount, times]` stops after `times` entries, and a negative amount takes
+/// the steps from the end. `growlist` is the list in reverse. The free form
+/// has the pattern last.
+///
+/// Source: `shrinklist` (`install/foundation/stepwise.rs`).
+fn shrinklist(args: &[Arg], reverse: bool) -> Result<Value, String> {
+    let (pattern, amount) = match args {
+        [amount, Arg::Pattern(pattern)] | [Arg::Pattern(pattern), amount, ..] => (pattern, amount),
+        _ => return Err("shrinklist needs an amount and a pattern".into()),
+    };
+    let list = |patterns: Vec<Pattern>| {
+        Value::list(
+            patterns
+                .into_iter()
+                .map(|pattern| value_of(&Arg::Pattern(pattern)))
+                .collect(),
+        )
+    };
+    let Some(steps) = pattern.steps() else {
+        return Ok(list(vec![pattern.clone()]));
+    };
+    let (amount, times) = match amount {
+        Arg::List(pair) => (
+            pair.first().unwrap_or(&Arg::Undefined),
+            pair.get(1).map_or(f64::NAN, js_number),
+        ),
+        amount => (amount, steps.to_f64()),
+    };
+    let segment = amount
+        .fraction()?
+        .checked_div(steps)
+        .ok_or("Division by Zero")?;
+    if times == 0.0 {
+        return Ok(list(vec![pattern.clone()]));
+    }
+    let mut entries = Vec::new();
+    while (entries.len() as f64) < times {
+        let offset = segment
+            .checked_mul(Fraction::int(entries.len() as i128))
+            .ok_or("shrinklist exceeds the native fraction range")?;
+        let (begin, end) = if segment > Fraction::ZERO {
+            (offset, Fraction::ONE)
+        } else {
+            (Fraction::ZERO, Fraction::ONE.add(offset))
+        };
+        if begin > Fraction::ONE || end < Fraction::ZERO {
+            break;
+        }
+        if let Err(limit) = charge_stepwise_entries("shrinklist", 1) {
+            return Ok(list(vec![query_limit_pattern(limit)]));
+        }
+        entries.push(pattern.zoom(begin, end));
+    }
+    if reverse {
+        entries.reverse();
+    }
+    Ok(list(entries))
+}
+
 macro_rules! native {
     ($name:literal, $surface:expr, $length:literal, $phase:ident, $run:expr) => {
         Native {
@@ -280,6 +417,19 @@ pub const TABLE: &[Native] = &[
     native!("s_tour", METHOD, 0, Late, tour_method),
     native!("s_zip", GLOBAL, 0, Late, zip),
 ];
+
+macro_rules! lists {
+    ($($name:literal $reverse:literal)*) => {
+        &[$(ValueNative {
+            name: $name,
+            surface: GLOBAL | METHOD | PLAIN_CURRY,
+            length: 2,
+            run: |args| shrinklist(args, $reverse),
+        }),*]
+    };
+}
+
+pub const VALUES: &[ValueNative] = lists!["shrinklist" false "growlist" true "s_taperlist" false];
 
 #[cfg(test)]
 mod tests {

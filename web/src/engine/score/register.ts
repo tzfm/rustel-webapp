@@ -1,11 +1,13 @@
-// `register`: a score gives a name and a function body. The name becomes a
-// method of patterns and a curried function. The calling rules (which
-// arguments become patterns, when the body runs) are in the module. This
-// file holds what is JavaScript state: the function, the surface, and the
-// names the engine had before a score took them.
+// The names a score adds. `register` takes a name and a function body: the
+// name becomes a method of patterns and a curried function. The calling rules
+// (which arguments become patterns, when the body runs) are in the module.
+// `createParam` takes the name of a control. This file holds what is
+// JavaScript state: the function, the surface, and the names the engine had
+// before a score took them.
 //
 // Source: `register_one`, `remember_displaced`, `restore_surface`
-// (`surface/setup/registration.rs`).
+// (`surface/setup/registration.rs`), `install_custom_param`
+// (`install/compat/patterns.rs`).
 
 import type { Binding, PatternObject } from "./binding.ts";
 import { curry, define, type Surface } from "./surface.ts";
@@ -80,15 +82,44 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     }
     const registered = { name: text, ...options };
     const arity = Number(options.fn.length);
-    method(text, function (this: PatternObject, ...args: unknown[]) {
-      return binding.callRegistered(registered, this, args);
-    });
-    return curry(
+    const free = curry(
       (...args: unknown[]) => binding.callRegistered(registered, null, args),
       arity,
       undefined,
     );
+    method(text, function (this: PatternObject, ...args: unknown[]) {
+      return binding.callRegistered(registered, this, args);
+    });
+    if (arity > 1) {
+      method(`_${text}`, function (this: PatternObject, ...args: unknown[]) {
+        return options.fn(...args, this);
+      });
+    }
+    return free;
   }
+
+  // A control of the score: `knob(1)`, `knob(1, pat)` and `pat.knob(1)`.
+  const param = (name: unknown) => {
+    if (!name || typeof name !== "string" || name in Object.prototype) {
+      throw new TypeError(`createParam: invalid parameter name '${name}'`);
+    }
+    const library = scope as Record<string, (value: unknown) => Record<string, ScoreFunction>>;
+    const named = (value: unknown) =>
+      library.reify(value).fmap((inner: unknown) => ({ [name]: inner }));
+    const free = (value: unknown, pattern: unknown) => {
+      if (!pattern) return named(value);
+      return value === undefined ? named(pattern) : library.reify(pattern).set(named(value));
+    };
+    function call(this: PatternObject, value: unknown) {
+      return free(value, this);
+    }
+    method(name, call);
+    method(`_${name}`, call);
+    return free;
+  };
+  scope.createParam = param;
+  scope.createParams = (...names: string[]) =>
+    Object.fromEntries(names.map((name) => [name, param(name)]));
 
   const applyMap = (map: Map<string, PropertyDescriptor | undefined>, del: boolean) => {
     for (const [name, before] of map) {

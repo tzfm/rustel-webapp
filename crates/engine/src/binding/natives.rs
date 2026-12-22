@@ -3,13 +3,15 @@
 //! A name which only changes host state (tempo, samples, lanes) lives in the
 //! host, since such a name holds no pattern rule.
 
-use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY};
+use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY, WAITS};
 use crate::binding::modulators::{modulate, modulator};
 use crate::binding::reify::{
     pure_of, reify_bridged, reify_direct, reify_list_element, sequence_args, value_of,
 };
-use crate::binding::state::log;
+use crate::binding::state::{log, log_once};
 use crate::binding::tape::Arg;
+use rustel_core::combinators::StackMode;
+use rustel_core::controls::ControlSpec;
 use rustel_core::value::FunctionRef;
 use rustel_core::{
     OrderedMap, Pattern, ScheduleHook, ScheduleHookKind, Value, fastcat, pure, silence, slowcat,
@@ -80,6 +82,7 @@ pub static TABLE: LazyLock<Vec<Native>> = LazyLock::new(|| {
         crate::binding::pick::OTHERS,
         crate::binding::stepwise::TABLE,
         crate::binding::generators::TABLE,
+        crate::binding::haps::TABLE,
         crate::binding::native_only::TABLE,
     ]
     .concat()
@@ -96,6 +99,30 @@ const BASE: &[Native] = &[
     native!("pr", GLOBAL, 0, Early, |call| list(call, ListKind::Stack)),
     native!("cat", BOTH, 0, Early, |call| list(call, ListKind::Slow)),
     native!("slowcat", BOTH, 0, Early, |call| list(call, ListKind::Slow)),
+    native!("slowcatPrime", GLOBAL, 0, Early, |call| list(
+        call,
+        ListKind::SlowPrime
+    )),
+    native!("stackLeft", BOTH, 0, Early, |call| list(
+        call,
+        ListKind::Aligned(StackMode::Left)
+    )),
+    native!("stackRight", BOTH, 0, Early, |call| list(
+        call,
+        ListKind::Aligned(StackMode::Right)
+    )),
+    native!("stackCenter", BOTH, 0, Early, |call| list(
+        call,
+        ListKind::Aligned(StackMode::Center)
+    )),
+    native!("stackCentre", BOTH, 0, Early, |call| list(
+        call,
+        ListKind::Aligned(StackMode::Center)
+    )),
+    native!("stackRepeat", BOTH, 0, Early, |call| list(
+        call,
+        ListKind::Aligned(StackMode::Repeat)
+    )),
     native!("fastcat", BOTH, 0, Early, |call| list(call, ListKind::Fast)),
     native!("sequence", BOTH, 0, Early, |call| list(
         call,
@@ -142,6 +169,9 @@ const BASE: &[Native] = &[
     )),
     native!("bite", METHOD, 2, Late, bite),
     native!("arp", METHOD, 1, Late, arp),
+    native!("arp", GLOBAL | PLAIN_CURRY, 2, Late, |call| Ok(
+        rustel_core::arp(reify_bridged(call.arg(1))?, reify_bridged(call.arg(0))?)
+    )),
     native!("hush", METHOD, 0, Late, |_| Ok(silence())),
     native!("collect", METHOD, 0, Late, |call| Ok(call
         .receiver()?
@@ -176,15 +206,20 @@ const BASE: &[Native] = &[
     native!("_spectrum", METHOD, 0, Late, visual),
     native!("_fscope", METHOD, 0, Late, visual),
     native!("_print", METHOD, 0, Late, visual),
-    native!("scope", METHOD, 0, Late, visual),
-    native!("tscope", METHOD, 0, Late, visual),
-    native!("pianoroll", METHOD, 0, Late, visual),
-    native!("punchcard", METHOD, 0, Late, visual),
-    native!("wordfall", METHOD, 0, Late, visual),
-    native!("spiral", METHOD, 0, Late, visual),
-    native!("pitchwheel", METHOD, 0, Late, visual),
-    native!("spectrum", METHOD, 0, Late, visual),
-    native!("fscope", METHOD, 0, Late, visual),
+    native!("_video", METHOD, 0, Late, visual),
+    native!("scope", BOTH | WAITS, 0, Late, visual),
+    native!("tscope", BOTH | WAITS, 0, Late, visual),
+    native!("pianoroll", BOTH | WAITS, 0, Late, visual),
+    native!("punchcard", BOTH | WAITS, 0, Late, visual),
+    native!("wordfall", BOTH | WAITS, 0, Late, visual),
+    native!("spiral", BOTH | WAITS, 0, Late, visual),
+    native!("pitchwheel", BOTH | WAITS, 0, Late, visual),
+    native!("spectrum", BOTH | WAITS, 0, Late, visual),
+    native!("fscope", BOTH | WAITS, 0, Late, visual),
+    native!("video", BOTH | WAITS, 0, Late, visual),
+    native!("animate", METHOD, 0, Late, |call| undrawn(call, "animate")),
+    native!("draw", METHOD, 0, Late, |call| undrawn(call, "draw")),
+    native!("onPaint", METHOD, 0, Late, |call| undrawn(call, "onPaint")),
     native!("webaudio", METHOD, 0, Late, same),
     native!("csound", METHOD, 0, Late, same),
     native!("tone", METHOD, 0, Late, same),
@@ -195,12 +230,10 @@ const BASE: &[Native] = &[
     native!("dough", METHOD, 0, Late, same),
     native!("print", METHOD, 0, Late, same),
     native!("setSteps", METHOD, 1, Late, set_steps),
-    native!("theme", METHOD, 0, Late, same),
-    // Standalone `theme()` changes nothing here, as the method does.
-    native!("theme", GLOBAL, 1, Late, |_| Ok(silence())),
-    native!("fontFamily", METHOD, 0, Late, same),
-    native!("fontSize", METHOD, 0, Late, same),
-    native!("markcss", METHOD, 0, Late, same),
+    native!("theme", BOTH, 1, Late, styled),
+    native!("fontFamily", BOTH, 1, Late, styled),
+    native!("fontSize", BOTH, 1, Late, styled),
+    native!("markcss", BOTH, 1, Late, styled),
     native!("onSchedule", METHOD, 1, Late, |call| on_event(
         call,
         ScheduleHookKind::Schedule
@@ -267,7 +300,10 @@ fn mini_at(call: &Call) -> Result<Pattern, String> {
 #[derive(Clone, Copy)]
 enum ListKind {
     Stack,
+    /// `stackLeft` and its siblings: the steps of the patterns line up.
+    Aligned(StackMode),
     Slow,
+    SlowPrime,
     Fast,
 }
 
@@ -288,7 +324,14 @@ fn list(call: &Call, kind: ListKind) -> Result<Pattern, String> {
     Ok(match kind {
         ListKind::Stack => stack(patterns),
         _ if patterns.len() == 1 => patterns.remove(0),
+        ListKind::Aligned(mode) => {
+            if patterns.iter().any(|pattern| pattern.steps().is_none()) {
+                return Err("aligned stacks require a step count for each pattern".into());
+            }
+            rustel_core::combinators::stack_with(&patterns, mode)
+        }
         ListKind::Slow => slowcat(patterns),
+        ListKind::SlowPrime => rustel_core::slowcat_prime(patterns),
         ListKind::Fast if patterns.is_empty() => slowcat(patterns),
         ListKind::Fast => fastcat(patterns),
     })
@@ -376,7 +419,7 @@ fn bite(call: &Call) -> Result<Pattern, String> {
 }
 
 /// `Number(x)` of the host: the coercion `coerced_number` applies.
-fn js_number(arg: &Arg) -> f64 {
+pub fn js_number(arg: &Arg) -> f64 {
     match arg {
         Arg::Num(number) => *number,
         Arg::Bool(flag) => f64::from(u8::from(*flag)),
@@ -401,6 +444,22 @@ fn fraction_of(arg: &Arg, message: &str) -> Result<Fraction, String> {
 /// `passthrough` (`install/compat/patterns.rs`): the pattern unchanged.
 fn same(call: &Call) -> Result<Pattern, String> {
     Ok(call.receiver()?.clone())
+}
+
+/// A method which draws with a function of the score. The pattern plays, and
+/// the log says that nothing is drawn.
+fn undrawn(call: &Call, name: &str) -> Result<Pattern, String> {
+    log_once(format!("[warn] {name} is not supported in rustel"));
+    same(call)
+}
+
+/// `theme` and its siblings change the page, which reads them off the score
+/// text. The pattern stays as it is. On its own line the name plays nothing.
+fn styled(call: &Call) -> Result<Pattern, String> {
+    Ok(match (call.this, call.arg(1)) {
+        (Some(pattern), _) | (None, Arg::Pattern(pattern)) => pattern.clone(),
+        _ => silence(),
+    })
 }
 
 /// `onSchedule`, `onTrigger` and `onTriggerTime`: the scheduler calls the
@@ -430,9 +489,13 @@ fn set_steps(call: &Call) -> Result<Pattern, String> {
 
 /// `visual_pattern` (`install/repl/visuals.rs`): the pattern, with the slot
 /// of its painter when the transpiler gave one as the second argument. No
-/// painter is drawn.
+/// painter is drawn. The free form is called with the pattern, as in
+/// `all(pianoroll)`.
 fn visual(call: &Call) -> Result<Pattern, String> {
-    let receiver = call.receiver()?;
+    let receiver = match (call.this, call.arg(0)) {
+        (None, Arg::Pattern(pattern)) => pattern,
+        _ => call.receiver()?,
+    };
     let slot = match call.arg(1) {
         // Slot 63 is reserved for audition routing.
         Arg::Num(number) if number.fract() == 0.0 && (0.0..63.0).contains(number) => {
@@ -729,6 +792,30 @@ fn log_values(call: &Call) -> Result<Pattern, String> {
         .map_haps_native(|hap| Some(hap.clone().with_log_line_context(hap.value.show()))))
 }
 
+/// The pattern a free call acts on, and the arguments before it: the last
+/// argument, when it is a pattern and not the only one. A Mondo pipe passes
+/// the pattern there, as in `fold(2, s("bd"))`.
+fn piped(args: &[Arg]) -> (Option<&Pattern>, &[Arg]) {
+    match args.split_last() {
+        Some((Arg::Pattern(pattern), before)) if !before.is_empty() => (Some(pattern), before),
+        _ => (None, args),
+    }
+}
+
+/// Whether the first note of a pattern is a set of controls, as `s("bd")`
+/// makes, and not a number or a text. A first cycle with no note counts too.
+fn holds_controls(pattern: &Pattern) -> bool {
+    pattern
+        .query_arc(Fraction::ZERO, Fraction::ONE)
+        .first()
+        .is_none_or(|hap| {
+            matches!(
+                rustel_core::materialize_js_value(&hap.value),
+                Value::Object(_)
+            )
+        })
+}
+
 fn append_value(left: &Value, right: &Value) -> Value {
     let mut values = match rustel_core::materialize_js_value(left) {
         Value::List(values) => values.to_vec(),
@@ -740,7 +827,7 @@ fn append_value(left: &Value, right: &Value) -> Value {
 
 /// `reify_pattern_list` (`install/native_surface/controls.rs`): a list is a
 /// pattern of one list, built by combining its elements.
-fn pattern_list(arg: &Arg) -> Result<Pattern, String> {
+pub fn pattern_list(arg: &Arg) -> Result<Pattern, String> {
     let Arg::List(items) = arg else {
         return reify_bridged(arg);
     };
@@ -782,7 +869,7 @@ fn fx(call: &Call) -> Result<Pattern, String> {
 /// list of patterns.
 fn list_control(call: &Call, name: &'static str) -> Result<Pattern, String> {
     let values = pattern_list(call.arg(0))?;
-    Ok(match call.this {
+    Ok(match call.this.or(piped(call.args).0) {
         Some(receiver) => receiver.app_left_with(values, move |current, value| {
             let mut controls = match rustel_core::materialize_js_value(current) {
                 Value::Object(controls) => controls,
@@ -797,10 +884,17 @@ fn list_control(call: &Call, name: &'static str) -> Result<Pattern, String> {
     })
 }
 
-/// `distort_pattern` (`install/native_surface/controls.rs`): `diode(0.3)` is
-/// `distort("0.3:1:diode")`. A list argument keeps its amount and volume.
+/// `distort_with` (`install/native_surface/controls.rs`): `diode(0.3)` is
+/// `distort("0.3:1:diode")`. A list argument keeps its amount and volume. The
+/// second argument is the volume, or the pattern of the free form.
 fn distort(call: &Call, algorithm: &'static str) -> Result<Pattern, String> {
-    let arguments = reify_bridged(call.arg(0))?.fmap(move |value| {
+    let (receiver, args) = match (call.this, piped(call.args)) {
+        (None, (Some(pattern), before)) if before.len() > 1 || holds_controls(pattern) => {
+            (Some(pattern), before)
+        }
+        (this, _) => (this, call.args),
+    };
+    let amount = reify_bridged(args.first().unwrap_or(&Arg::Undefined))?.fmap(move |value| {
         match rustel_core::materialize_js_value(value) {
             Value::List(values) => {
                 let mut next = values.to_vec();
@@ -810,24 +904,41 @@ fn distort(call: &Call, algorithm: &'static str) -> Result<Pattern, String> {
             value => Value::List(vec![value, Value::F64(1.0), Value::Str(algorithm.into())].into()),
         }
     });
-    let receiver = call
-        .this
+    let receiver = receiver
         .cloned()
         .unwrap_or_else(|| pure(Value::object(std::iter::empty())));
-    let spec = rustel_core::controls::default_control_registry()
-        .get("distort")
-        .ok_or("distort is not a control")?;
-    Ok(spec.apply(&receiver, Some(arguments)))
+    let distorted = control("distort")?.apply(&receiver, Some(amount));
+    Ok(match args.get(1) {
+        None | Some(Arg::Undefined) => distorted,
+        Some(volume) => control("distortvol")?.apply(&distorted, Some(reify_bridged(volume)?)),
+    })
+}
+
+fn control(name: &str) -> Result<&'static ControlSpec, String> {
+    rustel_core::controls::default_control_registry()
+        .get(name)
+        .ok_or_else(|| format!("{name} is not a control"))
 }
 
 /// The effects, in install order.
 pub static EFFECTS: LazyLock<Vec<Effect>> =
     LazyLock::new(|| [BASE_EFFECTS, crate::binding::generators::EFFECTS].concat());
 
-/// A name which answers a value and not a pattern.
+/// The names which answer a value, in install order.
+pub static VALUES: LazyLock<Vec<ValueNative>> = LazyLock::new(|| {
+    [
+        crate::binding::values::VALUES,
+        crate::binding::stepwise::VALUES,
+    ]
+    .concat()
+});
+
+/// A name which answers a value and not a pattern. A method gets its pattern
+/// as the first argument.
 #[derive(Clone, Copy)]
 pub struct ValueNative {
     pub name: &'static str,
+    pub surface: u32,
     pub length: u32,
     pub run: fn(&[Arg]) -> Result<Value, String>,
 }
@@ -862,6 +973,14 @@ const BASE_EFFECTS: &[Effect] = &[
         run: set_default_voicings,
     },
     Effect {
+        name: "resetVoicings",
+        length: 0,
+        run: |_| {
+            rustel_core::voicings::reset_voicings();
+            Ok(())
+        },
+    },
+    Effect {
         name: "logger",
         length: 2,
         run: |args| {
@@ -876,6 +995,22 @@ const BASE_EFFECTS: &[Effect] = &[
             });
             Ok(())
         },
+    },
+    // The synths are always there, and no event of the page reaches a score.
+    Effect {
+        name: "registerSynthSounds",
+        length: 0,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "addEventListener",
+        length: 2,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "removeEventListener",
+        length: 2,
+        run: |_| Ok(()),
     },
 ];
 

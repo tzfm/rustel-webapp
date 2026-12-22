@@ -4,6 +4,7 @@
 //! `cells` cells, runs, and returns a pattern handle. A failure returns
 //! `u32::MAX` and leaves the message for `bind_last_error`.
 
+use crate::binding::extensions;
 use crate::binding::host::HOST;
 use crate::binding::install::{self, COMBINATORS, CONTROLS, READS, SHORTCUTS};
 use crate::binding::natives::{self, Call};
@@ -12,6 +13,7 @@ use crate::binding::rules;
 use crate::binding::state::{
     ATOMS, LAST_ERROR, SCRATCH, TABLE, TAPE, TAPE_CELLS, fail, fill_scratch, keep, pattern,
 };
+use crate::binding::table::Table;
 use crate::binding::tape::{Arg, Cell, Writer, decode};
 use rustel_core::compose::{Alignment, ComposeOp};
 use rustel_core::{
@@ -147,17 +149,27 @@ fn read_args(cells: u32) -> Result<Vec<Arg>, String> {
     }
 }
 
-/// Run a call. The callback host is installed for the whole call, since a
-/// registered method applies a score function at once.
+/// Run a call with the arguments on the tape. The callback host is installed
+/// for the whole call, since a registered method applies a score function at
+/// once.
+fn hosted<T>(cells: u32, run: impl FnOnce(&[Arg]) -> Result<T, String>) -> Result<T, String> {
+    let args = read_args(cells)?;
+    let result = with_callback_host(&HOST, || run(&args));
+    // A score function which threw while a method applied the function at once
+    // is a throw of this call, as the engine runtime rethrows the error. Inside
+    // a callback the enclosing query takes the error. A call which fails takes
+    // it too, else the next call reports it.
+    let thrown = (crate::binding::state::DEPTH.get() == 0)
+        .then(rustel_core::take_query_error)
+        .flatten();
+    thrown.map_or(result, Err)
+}
+
 fn call(
     cells: u32,
     receiver: u32,
     run: impl FnOnce(Option<&Pattern>, &[Arg]) -> Result<Pattern, String>,
 ) -> u32 {
-    let args = match read_args(cells) {
-        Ok(args) => args,
-        Err(error) => return fail(error),
-    };
     let receiver = if receiver == NONE {
         None
     } else {
@@ -166,18 +178,7 @@ fn call(
             None => return fail("pattern handle is not live".into()),
         }
     };
-    let result = with_callback_host(&HOST, || run(receiver.as_ref(), &args));
-    // A score function which threw while a method applied the function at once
-    // is a throw of this call, as the engine runtime rethrows the error. Inside
-    // a callback the enclosing query takes the error. A call which fails takes
-    // it too, else the next call reports it.
-    let thrown = (crate::binding::state::DEPTH.get() == 0)
-        .then(rustel_core::take_query_error)
-        .flatten();
-    match thrown.map_or(result, Err) {
-        Ok(result) => keep(result),
-        Err(error) => fail(error),
-    }
+    hosted(cells, |args| run(receiver.as_ref(), args)).map_or_else(fail, keep)
 }
 
 /// A registered combinator. `free` is 0 for a method, 1 for the free form.
@@ -260,17 +261,16 @@ pub extern "C" fn bind_read(index: u32) -> u32 {
     }
 }
 
-/// A hand-written name.
+/// A hand-written name, or past those a name of the extensions.
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_call_native(index: u32, receiver: u32, cells: u32) -> u32 {
-    let Some(native) = natives::TABLE.get(index as usize) else {
-        return fail("unknown native".into());
-    };
-    call(cells, receiver, |receiver, args| {
-        (native.run)(&Call {
-            this: receiver,
-            args,
-        })
+    let index = index as usize;
+    call(cells, receiver, |this, args| {
+        let call = Call { this, args };
+        match natives::TABLE.get(index) {
+            Some(native) => (native.run)(&call),
+            None => extensions::call(index - natives::TABLE.len(), &call),
+        }
     })
 }
 
@@ -363,17 +363,7 @@ pub extern "C" fn bind_echo(cells: u32) -> u32 {
         Ok(arg) => arg,
         Err(error) => return fail(error),
     };
-    TAPE.with_borrow_mut(|tape| {
-        ATOMS.with_borrow_mut(|atoms| {
-            TABLE.with_borrow_mut(|table| {
-                let mut writer = Writer::new(tape, atoms);
-                writer
-                    .arg(&arg, table)
-                    .map(|()| writer.cells() as u32)
-                    .unwrap_or_else(fail)
-            })
-        })
-    })
+    answered(|writer, table| writer.arg(&arg, table)).unwrap_or_else(fail)
 }
 
 /// A name which sets a setting and answers nothing. Returns 0, or
@@ -383,33 +373,39 @@ pub extern "C" fn bind_call_effect(index: u32, cells: u32) -> u32 {
     let Some(effect) = natives::EFFECTS.get(index as usize) else {
         return fail("unknown effect".into());
     };
-    match read_args(cells).and_then(|args| (effect.run)(&args)) {
-        Ok(()) => 0,
-        Err(error) => fail(error),
-    }
+    hosted(cells, effect.run).map_or_else(fail, |()| 0)
 }
 
 /// A name which answers a value. The value is on the tape after the call.
 /// Returns the cell count, or `u32::MAX` for a failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_call_value(index: u32, cells: u32) -> u32 {
-    let Some(value) = crate::binding::generators::VALUES.get(index as usize) else {
-        return fail("unknown value function".into());
-    };
-    let answer = read_args(cells).and_then(|args| (value.run)(&args));
-    match answer {
-        Ok(answer) => TAPE
-            .with_borrow_mut(|tape| {
-                ATOMS.with_borrow_mut(|atoms| {
-                    TABLE.with_borrow_mut(|table| {
-                        let mut writer = Writer::new(tape, atoms);
-                        writer.value(&answer, table).map(|()| writer.cells() as u32)
-                    })
-                })
+    let index = index as usize;
+    let answer = hosted(cells, |args| match natives::VALUES.get(index) {
+        Some(value) => (value.run)(args),
+        None => extensions::call_value(index - natives::VALUES.len(), args),
+    });
+    answer
+        .and_then(|answer| answered(|writer, table| writer.value(&answer, table)))
+        .unwrap_or_else(fail)
+}
+
+/// Write an answer on the tape. Returns the cell count.
+fn answered(
+    write: impl FnOnce(&mut Writer, &mut Table) -> Result<(), String>,
+) -> Result<u32, String> {
+    TAPE.with_borrow_mut(|tape| {
+        ATOMS.with_borrow_mut(|atoms| {
+            TABLE.with_borrow_mut(|table| {
+                let mut writer = Writer::new(tape, atoms);
+                let written = write(&mut writer, table);
+                if written.is_err() {
+                    writer.rollback(table);
+                }
+                written.map(|()| writer.cells() as u32)
             })
-            .unwrap_or_else(fail),
-        Err(error) => fail(error),
-    }
+        })
+    })
 }
 
 /// Start a score: the offsets of `timeline` and the default alignment go back
@@ -578,42 +574,22 @@ pub extern "C" fn bind_query_state(handle: u32, cells: u32) -> u32 {
     let Some(pattern) = pattern(handle) else {
         return fail("pattern handle is not live".into());
     };
-    let state = match read_args(cells) {
-        Ok(args) => match args.into_iter().next() {
-            Some(Arg::State(state)) => state,
-            _ => return fail("Pattern.query requires a State".into()),
-        },
-        Err(error) => return fail(error),
+    let state = match read_args(cells).as_deref() {
+        Ok([Arg::State(state), ..]) => state.to_state(),
+        Ok(_) => return fail("Pattern.query requires a State".into()),
+        Err(error) => return fail(error.clone()),
     };
-    let mut engine_state = State::new(state.span);
-    if let Arg::Object(controls) = &state.controls {
-        for (key, value) in controls {
-            engine_state
-                .controls
-                .insert(key.clone(), crate::binding::reify::value_of(value));
-        }
-    }
     let outcome = with_callback_host(&HOST, || {
-        pattern.query_arc_outcome_with_budget(&engine_state, DEFAULT_HAP_BUDGET)
+        pattern.query_arc_outcome_with_budget(&state, DEFAULT_HAP_BUDGET)
     });
     let haps = match outcome {
         Ok(QueryArcOutcome::Haps(haps)) => haps,
         Ok(QueryArcOutcome::Thrown(message)) => return fail(message),
         Err(limit) => return fail(limit.to_string()),
     };
-    TAPE.with_borrow_mut(|tape| {
-        ATOMS.with_borrow_mut(|atoms| {
-            TABLE.with_borrow_mut(|table| {
-                let mut writer = Writer::new(tape, atoms);
-                let res = writer
-                    .list(haps.len())
-                    .and_then(|()| haps.iter().try_for_each(|hap| writer.hap(hap, table)));
-                if res.is_err() {
-                    writer.rollback(table);
-                }
-                res.map(|()| writer.cells() as u32)
-            })
-        })
+    answered(|writer, table| {
+        writer.list(haps.len())?;
+        haps.iter().try_for_each(|hap| writer.hap(hap, table))
     })
     .unwrap_or_else(fail)
 }

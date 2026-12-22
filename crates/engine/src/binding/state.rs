@@ -28,6 +28,8 @@ thread_local! {
     pub static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
     /// How many callbacks are live on the stack of the host.
     pub static DEPTH: Slot<u32> = const { Slot::new(0) };
+    /// The cycle that plays, for `getTime()`. 0 while nothing plays.
+    pub static CYCLE: Slot<f64> = const { Slot::new(0.0) };
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }

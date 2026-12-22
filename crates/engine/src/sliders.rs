@@ -123,6 +123,14 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
     })
 }
 
+/// The value of a slider of this score.
+pub fn value_of(id: &str) -> Option<f64> {
+    SLIDERS.with_borrow(|store| {
+        let entry = &store.entries[*store.by_id.get(id)?];
+        entry.active.then_some(entry.value)
+    })
+}
+
 /// Updates the value of a slider or of an axis of the pointer. Returns
 /// `(live DSP binding token, value changed)`.
 pub fn set_value(id: &str, value: f64) -> (u64, bool) {

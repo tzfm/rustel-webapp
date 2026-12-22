@@ -20,6 +20,7 @@ const VALUE = 9;
 const METHOD = 2;
 const GLOBAL = 4;
 const PLAIN_CURRY = 8;
+const WAITS = 16;
 
 /** What a score sees: the names of the global scope and the pattern class. */
 export interface Surface {
@@ -158,12 +159,6 @@ export function installSurface(binding: Binding): Surface {
         });
         break;
       }
-      case VALUE: {
-        const value = (...args: unknown[]) => binding.callValue(index, args);
-        setLength(value, name, row.arity);
-        scope[name] = value;
-        break;
-      }
       case EFFECT: {
         const effect = (...args: unknown[]) => {
           binding.callEffect(index, args);
@@ -175,8 +170,8 @@ export function installSurface(binding: Binding): Surface {
       case FALLBACK: {
         // `install_method_fallback` (`install/compat/bindings.rs`): when no
         // global has the name, `add(1, pattern)` calls `pattern.add(1)`. The
-        // last argument is the receiver. `superimpose` takes its functions as
-        // a list.
+        // last argument is the receiver. `superimpose` takes one function or a
+        // list.
         const arity = row.arity;
         if (scope[name] !== undefined || typeof proto[name] !== "function") break;
         const raw = (...args: unknown[]) => {
@@ -186,11 +181,8 @@ export function installSurface(binding: Binding): Surface {
             terminal instanceof binding.Pattern ? terminal : (scope.pure as ScoreFunction)(terminal)
           ) as Record<string, ScoreFunction>;
           const method = receiver[name];
-          if (name === "superimpose") {
-            if (!Array.isArray(args[0])) throw new TypeError("not iterable");
-            return method.apply(receiver, args[0]);
-          }
-          return method.apply(receiver, args.slice(0, arity - 1));
+          const given = args.slice(0, arity - 1);
+          return method.apply(receiver, name === "superimpose" ? given.flat() : given);
         };
         scope[name] = curry(raw, arity, undefined);
         break;
@@ -199,14 +191,21 @@ export function installSurface(binding: Binding): Surface {
         scope[name] = binding.read(index);
         break;
       }
+      case VALUE:
       case NATIVE: {
+        const run = (receiver: PatternObject | null, args: unknown[]) =>
+          row.kind === NATIVE
+            ? binding.callNative(index, receiver, args)
+            : binding.callValue(index, receiver ? [receiver, ...args] : args);
         if (row.flags & METHOD) {
           method(name, function (...args) {
-            return binding.callNative(index, this, args);
+            return run(this, args);
           });
         }
         if (row.flags & GLOBAL) {
-          const global = (...args: unknown[]) => binding.callNative(index, null, args);
+          // `all(pianoroll({ labels: 1 }))`: with no pattern the call answers the function.
+          const global: ScoreFunction = (...args) =>
+            row.flags & WAITS && !(args[0] instanceof binding.Pattern) ? global : run(null, args);
           setLength(global, name, row.arity);
           // A native curried like the pick family waits for all its arguments.
           scope[name] = row.flags & PLAIN_CURRY ? curry(global, row.arity, undefined) : global;
@@ -215,6 +214,17 @@ export function installSurface(binding: Binding): Surface {
       }
       default:
         break;
+    }
+  }
+  // The raw methods: `_fast` is `fast`, for each method which takes an
+  // argument. A name which is there already keeps its method.
+  // Source: `install_aliases` (`install/compat/strudel_surface.rs`).
+  for (const { kind, name, arity, flags } of rows) {
+    const takes =
+      kind === COMPOSER || (kind === COMBINATOR && arity > 1) || (kind === NATIVE && arity > 0);
+    if (takes && flags & METHOD && name[0] !== "_" && !(`_${name}` in proto)) {
+      const found = Object.getOwnPropertyDescriptor(proto, name) as PropertyDescriptor;
+      Object.defineProperty(proto, `_${name}`, found);
     }
   }
   return { Pattern: binding.Pattern, proto, scope, rows };

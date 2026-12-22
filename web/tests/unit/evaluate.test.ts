@@ -222,6 +222,33 @@ describe("the pointer of the page", () => {
   });
 });
 
+describe("a name of the reference", () => {
+  // A score, then the haps of its first cycle as native rustel gives them.
+  const SCORES: [string, ...string[]][] = [
+    ['s(stackRight("bd sd", "hh"))', "0/1 → 1/2 | s:bd", "1/2 → 1/1 | s:sd", "1/2 → 1/1 | s:hh"],
+    ['s(polymeter(["a b", "c"]))', "0/1 → 1/4 | s:a", "1/4 → 1/2 | s:b", "1/2 → 1/1 | s:c"],
+    ["superimpose(x => x.rev(), n(0))", "0/1 → 1/1 | n:0", "0/1 → 1/1 | n:0"],
+    ["plyWith(2, x => x.add(n(2)), n(0))", "0/1 → 1/2 | n:0", "1/2 → 1/1 | n:2"],
+    ["n(0)._fast(2)", "0/1 → 1/2 | n:0", "1/2 → 1/1 | n:0"],
+    ["all(pianoroll)\nn(0).video('clip.mp4')", "0/1 → 1/1 | n:0"],
+    ["n(0).gain(getTime() + 0.25)", "0/1 → 1/1 | n:0 gain:0.25"],
+    ["sliderWithID('cut', 900)\nn(0).lpf(sliderValues['cut'])", "0/1 → 1/1 | n:0 cutoff:900"],
+    ['n("0 2").bind(v => pure(v.n + 1))', "0/1 → 1/2 | 1", "1/2 → 1/1 | 3"],
+    ["fastcat(x => x + 1, x => x * 2).appLeft(pure(7))", "0/1 → 1/2 | 8", "1/2 → 1/1 | 14"],
+    ["fold(2, n(0))", "0/1 → 1/1 | n:0 distort:2 distortvol:1 distorttype:fold"],
+    ["const { knob } = createParams('knob')\nn(0).knob(3)", "0/1 → 1/1 | n:0 knob:3"],
+  ];
+
+  test("plays as in native rustel", async () => {
+    const { evaluate, queryLast } = await setup();
+    for (const [score, ...haps] of SCORES) {
+      assert.deepEqual({ score, ok: (await evaluate(score)).ok }, { score, ok: true });
+      const text = new TextDecoder().decode(queryLast(0, 1).bytes);
+      assert.equal(text, haps.map((hap) => `[ ${hap} ]\n`).join(""), score);
+    }
+  });
+});
+
 describe("a score which plays", () => {
   /** The events for the renderer and the lines of the log, over most of cycle 0. */
   async function played(score: string) {

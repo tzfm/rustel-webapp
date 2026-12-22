@@ -1,18 +1,18 @@
-//! Generators and small tools: the binary patterns, `base`, `morph`, `into`,
-//! `timeline`, and the dictionaries handed to the engine.
+//! Generators and small tools: `signal`, `ref`, the binary patterns, `base`,
+//! `morph`, `into`, `timeline`, and the dictionaries handed to the engine.
 //!
 //! Source: `install/generators/patterns.rs`, `install/native_surface`,
 //! `install/compat/patterns.rs`, `install/repl/timeline.rs`.
 
 use crate::binding::install::{GLOBAL, METHOD};
 use crate::binding::json::stringify;
-use crate::binding::natives::{Call, Effect, Native, Phase, ValueNative, run_pattern};
+use crate::binding::natives::{Call, Effect, Native, Phase, pattern_list, run_pattern};
 use crate::binding::reify::{registry, reify_bridged, reify_list_element, sequence_args};
 use crate::binding::tape::Arg;
 use rustel_core::compose::{ComposeOp, compose, default_alignment};
 use rustel_core::ops::PatOps;
 use rustel_core::value::FunctionRef;
-use rustel_core::{Pattern, QueryLimit, Value, pure};
+use rustel_core::{Pattern, QueryLimit, Value, pure, query_error_pattern};
 use rustel_fraction::Fraction;
 
 thread_local! {
@@ -267,19 +267,19 @@ fn append(left: &Value, right: &Value) -> Value {
 /// Source: `morph_value`.
 fn morph_value(value: &Value) -> Pattern {
     let Value::List(parts) = rustel_core::materialize_js_value(value) else {
-        return rustel_core::query_error_pattern("morph expects three values");
+        return query_error_pattern("morph expects three values");
     };
     let Some(Value::List(from)) = parts.first().map(rustel_core::materialize_js_value) else {
-        return rustel_core::query_error_pattern("morph expects an array source");
+        return query_error_pattern("morph expects an array source");
     };
     let Some(Value::List(to)) = parts.get(1).map(rustel_core::materialize_js_value) else {
-        return rustel_core::query_error_pattern("morph expects an array target");
+        return query_error_pattern("morph expects an array target");
     };
     let Some(by) = parts
         .get(2)
         .and_then(rustel_core::register::value_to_fraction)
     else {
-        return rustel_core::query_error_pattern("morph amount is invalid");
+        return query_error_pattern("morph amount is invalid");
     };
     if from.is_empty() {
         return rustel_core::silence();
@@ -292,7 +292,7 @@ fn morph_value(value: &Value) -> Pattern {
     };
     let (from_at, to_at) = (onsets(&from), onsets(&to));
     if to_at.len() < from_at.len() || to.is_empty() {
-        return rustel_core::query_error_pattern("morph masks have incompatible onsets");
+        return query_error_pattern("morph masks have incompatible onsets");
     }
     let duration = Fraction::ONE.div(Fraction::from(from.len() as i64));
     let (from_len, to_len) = (
@@ -341,7 +341,7 @@ fn unjoin(call: &Call, flatten: bool) -> Result<Pattern, String> {
     let transform = match call.arg(1) {
         Arg::Undefined => None,
         Arg::Func(func) => Some(FunctionRef::js(func.id as usize)),
-        _ => return Ok(rustel_core::query_error_pattern("func is not a function")),
+        _ => return Ok(query_error_pattern("func is not a function")),
     };
     let pattern = rustel_core::unjoin(receiver, pieces, transform.as_ref());
     Ok(if flatten {
@@ -382,7 +382,42 @@ macro_rules! native {
     };
 }
 
+/// `signal(f)` samples `f(cycle)`, and `ref(f)` reads `f()` in every query.
+fn sampled(call: &Call, refusal: &str, run: fn(usize) -> Pattern) -> Result<Pattern, String> {
+    Ok(match call.arg(0) {
+        Arg::Func(function) => run(function.id as usize),
+        _ => query_error_pattern(refusal),
+    })
+}
+
+/// `randrun(8)`: the numbers from 0 in a random order, new in each cycle.
+fn randrun(call: &Call) -> Result<Pattern, String> {
+    // The cast makes an infinite count a refusal, and a negative one empty.
+    let count = call.arg(0).as_number().unwrap_or(0.0) as u64;
+    Ok(
+        match rustel_core::charge_stepwise_entries("randrun", count) {
+            Ok(()) => rustel_core::signal::randrun(count as usize),
+            Err(limit) => rustel_core::query_limit_pattern(limit),
+        },
+    )
+}
+
 pub const TABLE: &[Native] = &[
+    native!("signal", GLOBAL, 1, Early, |call| sampled(
+        call,
+        "signal expects a function of time",
+        |id| rustel_core::signal::time().fmap_js(id)
+    )),
+    native!("ref", GLOBAL, 1, Early, |call| sampled(
+        call,
+        "ref accessor is not a function",
+        rustel_core::ref_pattern
+    )),
+    native!("randrun", GLOBAL, 1, Early, randrun),
+    native!("parray", GLOBAL, 1, Late, |call| match call.arg(0) {
+        list @ Arg::List(_) => pattern_list(list),
+        _ => Err("parray expects an array".into()),
+    }),
     native!("binaryN", GLOBAL, 1, Early, binary_n),
     native!("binary", GLOBAL, 1, Early, binary),
     native!("binaryNL", GLOBAL, 1, Early, binary_nl),
@@ -486,21 +521,3 @@ pub const EFFECTS: &[Effect] = &[
         run: default_midimap,
     },
 ];
-
-/// `getFreq('c3')`: the frequency of a note name or of a midi number.
-///
-/// Source: `get_freq` (`install/native_surface/values.rs`).
-fn get_freq(args: &[Arg]) -> Result<Value, String> {
-    let midi = match args.first() {
-        Some(Arg::Num(number)) => *number,
-        Some(Arg::Str(note)) => rustel_core::util::note_to_midi(note, 3)?,
-        _ => return Err("not a note".into()),
-    };
-    Ok(Value::F64(rustel_core::util::midi_to_freq(midi)))
-}
-
-pub const VALUES: &[ValueNative] = &[ValueNative {
-    name: "getFreq",
-    length: 1,
-    run: get_freq,
-}];
