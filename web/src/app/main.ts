@@ -461,7 +461,10 @@ function ensureStageHydra(): void {
     .then(({ HydraEngine: Cls }) => {
       if (stageHydraCanvas !== cv) return;
       stageHydra = new Cls(cv);
-      stageHydra.syncScore(hydraSrc());
+      if (!stageHydra.syncScore(hydraSrc()) && previewHydra === null) {
+        scoreHasHydra = false;
+        syncVisualConfig();
+      }
       stageHydra.setWebcamVideo(activeWebcamVideo);
       if (previewHydra) stageHydra.render();
     })
