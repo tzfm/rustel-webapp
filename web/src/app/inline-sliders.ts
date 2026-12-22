@@ -38,8 +38,10 @@ function adoptSliderSheet(el: Element): void {
   root.adoptedStyleSheets = [...root.adoptedStyleSheets, sliderSheet];
 }
 
-/** The controls that hear a frequency, as the transpiler lists them. */
-const FREQ_CALLEES = new Set("cutoff ctf lpf lp hcutoff hpf hp bandf bpf bp freq".split(" "));
+const FREQUENCIES = new Set("cutoff ctf lpf lp hcutoff hpf hp bandf bpf bp freq".split(" "));
+
+/** Whether a control hears a frequency, as the transpiler lists them. */
+export const isFrequency = (name: string): boolean => FREQUENCIES.has(name.toLowerCase());
 
 interface SliderTheme {
   track: string;
@@ -147,9 +149,12 @@ function railNotch(min: number, max: number, step: number): number {
 }
 
 /** The value `notches` away. A frequency moves by a hundredth of its travel. */
-function railStepped(e: InlineSliderEntry, notches: number): number {
-  const { value, min, max, step } = e;
-  if (isLogTravel(e.frequency, min, max)) {
+export function railStepped(
+  { value, min, max, step }: { value: number; min: number; max: number; step: number },
+  log: boolean,
+  notches: number,
+): number {
+  if (log) {
     const ratio = sliderTravelRatio(value, min, max, true) + notches / 100;
     const target = sliderTravelAt(Math.max(0, Math.min(1, ratio)), min, max, true);
     return notches > 0 ? Math.max(target, value + step) : Math.min(target, value - step);
@@ -165,7 +170,7 @@ function railStepped(e: InlineSliderEntry, notches: number): number {
   return anchor + (from + notches) * notch;
 }
 
-function isLogTravel(frequency: boolean, min: number, max: number): boolean {
+export function isLogTravel(frequency: boolean, min: number, max: number): boolean {
   return frequency && min > 0 && max > min && Number.isFinite(min) && Number.isFinite(max);
 }
 
@@ -428,8 +433,8 @@ export function parseSlidersFromText(text: string): ParsedSliderCall[] {
           while (b >= 0 && text.charCodeAt(b) <= 32) b -= 1;
           const endName = b + 1;
           while (b >= 0 && isIdentChar(text.charCodeAt(b))) b -= 1;
-          const callee = text.slice(b + 1, endName).toLowerCase();
-          frequency = FREQ_CALLEES.has(callee);
+          const callee = text.slice(b + 1, endName);
+          frequency = isFrequency(callee);
         }
         out.push({
           callFrom,
@@ -847,10 +852,14 @@ export class InlineSliderManager {
     return slot;
   }
 
+  private stepped(e: InlineSliderEntry, notches: number): number {
+    return railStepped(e, isLogTravel(e.frequency, e.min, e.max), notches);
+  }
+
   private nudgeIndex(idx: number, dir: 1 | -1, fine: boolean): void {
     const e = this.entries[idx];
     if (e === undefined) return;
-    this.applyValue(idx, fine ? e.value + dir * e.step : railStepped(e, dir), true);
+    this.applyValue(idx, fine ? e.value + dir * e.step : this.stepped(e, dir), true);
   }
 
   private keyRun = { id: "", dir: 0, at: 0, count: 0 };
@@ -873,7 +882,7 @@ export class InlineSliderManager {
     const dir = key === "ArrowRight" ? 1 : key === "ArrowLeft" ? -1 : 0;
     if (dir !== 0) {
       const notches = this.keyNotches(cur.id, dir);
-      const next = event.shiftKey ? cur.value + notches * cur.step : railStepped(cur, notches);
+      const next = event.shiftKey ? cur.value + notches * cur.step : this.stepped(cur, notches);
       this.applyValue(idx, next, true);
     } else if (key === "ArrowDown" || key === "ArrowUp") {
       const order = [...this.entries].sort((a, b) => a.callFrom - b.callFrom);
@@ -967,7 +976,7 @@ export class InlineSliderManager {
       const initial = Number.isFinite(parsedInitial) ? parsedInitial : min;
       const entry = this.entries.find((e) => e.liveId === w.id || e.id === w.id);
       const label = w.label || w.id;
-      const log = isLogTravel(entry?.frequency ?? FREQ_CALLEES.has(label.toLowerCase()), min, max);
+      const log = isLogTravel(entry?.frequency ?? isFrequency(label), min, max);
       const group = document.createElement("label");
       group.className = "slider-chip";
       const title = document.createElement("span");

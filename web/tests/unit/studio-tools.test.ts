@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import type { RefItem } from "../../src/app/browser.ts";
 import { type ExportHost, exportCommand } from "../../src/app/export-wav.ts";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
 import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../../src/app/ingest.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
-import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knobs.ts";
+import { readCalls, withEntry, withoutEntry } from "../../src/app/knob-calls.ts";
+import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knob-rails.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -45,6 +47,28 @@ test("meter dB knee curve maps -60, -20, 0, +6 dB accurately and round-trips", (
   assert.ok(Math.abs(linearToDb(dbToLinear(-6)) - -6) < 1e-6);
 });
 
+/** The part of the reference that the rails read. */
+const REFERENCE = new Map<string, RefItem>(
+  [
+    {
+      name: "lpf",
+      summary: "",
+      control: true,
+      paramDocs: [{ name: "frequency", range: [20, 20000, 1] as const }],
+    },
+    { name: "chop", summary: "", paramDocs: [{ name: "n", range: [1, 64, 1] as const }] },
+    {
+      name: "_pianoroll",
+      summary: "",
+      options: [
+        { key: "cycles", range: [1, 10, 1] as const, value: 4 },
+        { key: "playhead", range: [0, 1, 0.01] as const, value: 0.5 },
+        { key: "id", range: [0, 10, 1] as const },
+      ],
+    },
+  ].map((item) => [item.name, item as unknown as RefItem]),
+);
+
 test("extractKnobsAtCaret finds chained numeric controls and slider() bounds", () => {
   const score = [
     "setcps(0.55)",
@@ -53,7 +77,7 @@ test("extractKnobsAtCaret finds chained numeric controls and slider() bounds", (
     "  .gain(slider(0.7, 0, 1.2, 0.05))",
   ].join("\n");
   const caret = score.indexOf("lpf(900)");
-  const knobs = extractKnobsAtCaret(score, caret);
+  const knobs = extractKnobsAtCaret(score, caret, { reference: REFERENCE });
   const labels = knobs.map((k) => k.label);
   assert.deepEqual(labels, ["lpf", "resonance", "room", "orbit", "slider"]);
   assert.equal(knobs[0].log, true);
@@ -85,6 +109,58 @@ test("extractKnobs ignores comments/strings, parses 1-2 arg slider(), and suppor
   assert.equal(all[0].min, 0);
   assert.equal(all[0].max, 1);
   assert.equal(all[1].min, 0.1);
+});
+
+/** The text after an edit. */
+const edited = (text: string, edit?: { from: number; to: number; insert: string }) => {
+  assert.ok(edit);
+  return text.slice(0, edit.from) + edit.insert + text.slice(edit.to);
+};
+
+test("a number has a rail wherever it stands, and a count stays whole", () => {
+  const score =
+    'setcpm(26)\n$: gain(0.2, lpf(30000, chop(4, off(1/8, x => x.add(2.5), s("saw")))))';
+  const rails = extractAllKnobs(score, { reference: REFERENCE });
+  assert.deepEqual(
+    rails.map(({ label, value }) => [label, value]),
+    [
+      ["setcpm", 26],
+      ["gain", 0.2],
+      ["lpf", 30000],
+      ["chop", 4],
+      ["add", 2.5],
+    ],
+  );
+  const [, , lpf, chop, add] = rails;
+  assert.deepEqual([chop.min, chop.max, chop.step], [1, 64, 1]);
+  assert.ok(lpf.max >= 30000 && lpf.log, "a number past its range widens it");
+  assert.ok(add.max > 2.5, "a number that nothing documents has room above it");
+});
+
+test("the call at the caret offers its options, and an option goes back as it was", () => {
+  const offered = (score: string, at: string) =>
+    extractKnobsAtCaret(score, score.indexOf(at) + 1, { reference: REFERENCE }).map(
+      ({ label, value, number }) => [label, value, number !== undefined],
+    );
+  const score = 's("bd").lpf({ cycles: 4 })._pianoroll({ playhead: slider(0.3) /* now */ })';
+  assert.deepEqual(offered(score, "slider"), [
+    ["cycles", 4, false],
+    ["playhead", 0.3, true],
+  ]);
+  assert.deepEqual(offered(score, "bd"), [["playhead", 0.3, true]]);
+
+  const [first] = readCalls("_pianoroll()");
+  const one = edited("_pianoroll()", withEntry("_pianoroll()", first, "cycles: 4"));
+  assert.equal(one, "_pianoroll({ cycles: 4 })");
+  const two = edited(one, withEntry(one, readCalls(one)[0], "playhead: 0.5"));
+  assert.equal(two, "_pianoroll({ playhead: 0.5, cycles: 4 })");
+  const [{ options, numbers }] = readCalls(two);
+  assert.ok(options);
+  assert.equal(edited(two, withoutEntry(two, options, numbers[0])), one);
+  assert.equal(
+    edited(two, withoutEntry(two, options, numbers[1])),
+    "_pianoroll({ playhead: 0.5 })",
+  );
 });
 
 test("extractOutline builds statement and method call tree", () => {

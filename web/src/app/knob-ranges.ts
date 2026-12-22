@@ -7,6 +7,13 @@ import type { RefItem, RefOption } from "./browser.ts";
 export type Reference = ReadonlyMap<string, RefItem>;
 export type Travel = [min: number, max: number, step: number];
 
+export const isTravel = (range: unknown): range is Travel =>
+  Array.isArray(range) &&
+  range.length === 3 &&
+  range.every(Number.isFinite) &&
+  range[0] < range[1] &&
+  range[2] > 0;
+
 /** Takes the binary residue off a sum of decimals. */
 const tidy = (value: number): number => Number(value.toPrecision(12));
 

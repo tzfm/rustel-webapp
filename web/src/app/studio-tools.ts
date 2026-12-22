@@ -64,6 +64,7 @@ import { type AskFrameFn, uploadAndPersistSample } from "./ingest.ts";
 import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
+import { isTravel, type Travel } from "./knob-ranges.ts";
 import { KnobsPanel, type KnobsScope } from "./knobs.ts";
 import {
   convertRawLintDiags,
@@ -1006,7 +1007,8 @@ const KEY_HELP: [string, string][] = [
   ["Browser: Space / Enter / Shift+Enter", "Play or stop / insert / insert and stay"],
   ["Browser: Tab / Shift+Tab", "Next / previous tab"],
   ["Browser: Alt+A / Alt+Up / Alt+Down", "Auto-play on or off / preview level"],
-  ["Knobs: Enter / r / f / Home / End", "Type a value / put it back / fine steps / the ends"],
+  ["Knobs: Enter / r / f / Home / End", "Value and range / put it back / fine steps / the ends"],
+  ["Knobs: Delete, or Left at the low end", "Take an option out of the score. Right puts it back"],
   ["Mixer: 0 / m / c / b", "Unity / mute / limiter character / limiter on or off"],
   ["Outline: Enter / m / s", "Go to the code / mute / solo"],
   ["Pane tab: Shift+Left / Alt+arrow", "Reorder / move to the pane on that side"],
@@ -1576,12 +1578,12 @@ export class StudioTools {
     this.modalHost = modalHost;
     this.host = host;
     this.metrics = new MetricsHud();
-    this.knobs = new KnobsPanel(
-      host,
-      () => this.hostForSide("knobs"),
-      () => this.saveToolPrefs(),
-      isMobileTools,
-    );
+    this.knobs = new KnobsPanel(host, {
+      body: () => this.hostForSide("knobs"),
+      reference: () => this.intelCatalog?.complete.refByName,
+      savePrefs: () => this.saveToolPrefs(),
+      isMobile: isMobileTools,
+    });
     const sendAud = (req: AuditionReq) =>
       host.sendFrame((id) => ({ type: "audition", id, ...req }));
     const stopAud = () => host.sendFrame((id) => ({ type: "auditionStop", id }));
@@ -2157,11 +2159,15 @@ export class StudioTools {
       const p = JSON.parse(raw) as Partial<{
         knobsScope: KnobsScope;
         knobsFineLock: boolean;
+        knobsRanges: [string, Travel][];
         visualsTab: VisualMode | "slots";
         visualModes: Record<string, VisualMode | "slots">;
       }>;
       if (p.knobsScope === "cursor" || p.knobsScope === "all") this.knobs.scope = p.knobsScope;
       if (typeof p.knobsFineLock === "boolean") this.knobs.fineLock = p.knobsFineLock;
+      for (const [name, range] of p.knobsRanges ?? []) {
+        if (isTravel(range)) this.knobs.ranges.set(name, range);
+      }
       if (typeof p.visualsTab === "string") this.visualsTab = p.visualsTab;
       if (p.visualModes && typeof p.visualModes === "object") {
         this.visualModes = { ...p.visualModes };
@@ -2178,6 +2184,7 @@ export class StudioTools {
         JSON.stringify({
           knobsScope: this.knobs.scope,
           knobsFineLock: this.knobs.fineLock,
+          knobsRanges: [...this.knobs.ranges],
           visualsTab: this.visualsTab,
           visualModes: this.visualModes,
         }),
@@ -2522,6 +2529,7 @@ export class StudioTools {
       };
       this.intelCatalog = catalog;
       this.browser.setCatalogData(refs, scales, chords);
+      this.syncKnobs();
       onReady?.(catalog);
 
       return catalog;
@@ -3037,9 +3045,14 @@ export class StudioTools {
     this.renderBottom();
   }
 
+  /** Brings the open Knobs panel to the score and to what plays. */
+  private syncKnobs(): void {
+    if (this.isPanelActive("knobs")) this.knobs.render(false);
+  }
+
   private syncEditorPanels(): void {
     this.lastEditorChangeMs = performance.now();
-    if (this.isPanelActive("knobs")) this.knobs.render(false);
+    this.syncKnobs();
     if (this.isPanelActive("outline")) this.renderOutline();
     if (this.isPanelActive("mixer") && !this.mixerDragging) {
       const nextMask = this.computeActiveOrbitMask();

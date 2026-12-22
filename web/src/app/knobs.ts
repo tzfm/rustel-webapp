@@ -1,247 +1,31 @@
 // The Knobs panel: a rail for each number of the score, beside the score.
 
-import type { InlineSliderManager } from "./inline-sliders.ts";
+import {
+  type InlineSliderManager,
+  railStepped,
+  sliderTravelAt,
+  sliderTravelRatio,
+  snapSliderValue,
+} from "./inline-sliders.ts";
+import {
+  readCalls,
+  type ScoreCall,
+  type Slice,
+  type Span,
+  scoreKey,
+  withEntry,
+  withoutEntry,
+} from "./knob-calls.ts";
+import {
+  type AbsentOption,
+  extractAllKnobs,
+  extractKnobsAtCaret,
+  type KnobSource,
+  type ParsedKnob,
+} from "./knob-rails.ts";
+import { type Reference, type Travel, widened } from "./knob-ranges.ts";
 import { arrowNames, keepFocus, listKey } from "./panel-keys.ts";
-import { maskCommentsAndStrings } from "./score-text.ts";
-
-interface KnobSpec {
-  min: number;
-  max: number;
-  step: number;
-  log?: boolean;
-}
-
-const KNOWN_KNOBS: Record<string, KnobSpec> = {
-  lpf: { min: 40, max: 16000, step: 1, log: true },
-  lp: { min: 40, max: 16000, step: 1, log: true },
-  cutoff: { min: 40, max: 16000, step: 1, log: true },
-  hpf: { min: 20, max: 12000, step: 1, log: true },
-  hp: { min: 20, max: 12000, step: 1, log: true },
-  bpf: { min: 40, max: 12000, step: 1, log: true },
-  bp: { min: 40, max: 12000, step: 1, log: true },
-  roomlp: { min: 200, max: 16000, step: 1, log: true },
-  roomdim: { min: 200, max: 16000, step: 1, log: true },
-  roomfade: { min: 0.1, max: 10, step: 0.1 },
-  resonance: { min: 0, max: 20, step: 0.1 },
-  lpq: { min: 0, max: 20, step: 0.1 },
-  hpq: { min: 0, max: 20, step: 0.1 },
-  bpq: { min: 0, max: 20, step: 0.1 },
-  lpenv: { min: -8, max: 8, step: 0.1 },
-  lpa: { min: 0, max: 2, step: 0.01 },
-  lpd: { min: 0, max: 2, step: 0.01 },
-  lps: { min: 0, max: 1, step: 0.01 },
-  lpr: { min: 0, max: 2, step: 0.01 },
-  gain: { min: 0, max: 1.5, step: 0.01 },
-  postgain: { min: 0, max: 1.5, step: 0.01 },
-  pg: { min: 0, max: 1.5, step: 0.01 },
-  velocity: { min: 0, max: 1, step: 0.01 },
-  pan: { min: 0, max: 1, step: 0.01 },
-  clip: { min: 0.05, max: 4, step: 0.05 },
-  legato: { min: 0.05, max: 4, step: 0.05 },
-  room: { min: 0, max: 1, step: 0.01 },
-  sz: { min: 0, max: 1, step: 0.01 },
-  roomsize: { min: 0, max: 1, step: 0.01 },
-  delay: { min: 0, max: 1, step: 0.01 },
-  delaytime: { min: 0.01, max: 1, step: 0.01 },
-  delayfeedback: { min: 0, max: 0.95, step: 0.01 },
-  attack: { min: 0, max: 2, step: 0.01 },
-  att: { min: 0, max: 2, step: 0.01 },
-  decay: { min: 0, max: 2, step: 0.01 },
-  dec: { min: 0, max: 2, step: 0.01 },
-  sustain: { min: 0, max: 1, step: 0.01 },
-  sus: { min: 0, max: 1, step: 0.01 },
-  release: { min: 0, max: 3, step: 0.01 },
-  rel: { min: 0, max: 3, step: 0.01 },
-  degradeBy: { min: 0, max: 1, step: 0.01 },
-  duckatt: { min: 0.01, max: 1, step: 0.01 },
-  duckattack: { min: 0.01, max: 1, step: 0.01 },
-  duckdepth: { min: 0, max: 1, step: 0.01 },
-  duckorbit: { min: 0, max: 15, step: 1 },
-  orbit: { min: 0, max: 15, step: 1 },
-  o: { min: 0, max: 15, step: 1 },
-  fast: { min: 0.25, max: 8, step: 0.25 },
-  slow: { min: 0.25, max: 16, step: 0.25 },
-  speed: { min: -2, max: 4, step: 0.05 },
-  pw: { min: 0.05, max: 0.95, step: 0.01 },
-  detune: { min: -50, max: 50, step: 1 },
-  unison: { min: 1, max: 9, step: 1 },
-  spread: { min: 0, max: 1, step: 0.01 },
-  phaser: { min: 0, max: 8, step: 0.1 },
-  tremolo: { min: 0, max: 16, step: 0.1 },
-  djf: { min: 0, max: 1, step: 0.01 },
-  crush: { min: 1, max: 16, step: 0.25 },
-  coarse: { min: 1, max: 32, step: 1 },
-  shape: { min: 0, max: 1, step: 0.01 },
-  sinefold: { min: 0, max: 8, step: 0.1 },
-  distort: { min: 0, max: 10, step: 0.1 },
-  drive: { min: 0, max: 10, step: 0.1 },
-  diode: { min: 0, max: 1, step: 0.01 },
-  fm: { min: 0, max: 16, step: 0.1 },
-  fmi: { min: 0, max: 16, step: 0.1 },
-  fmh: { min: 0.25, max: 12, step: 0.25 },
-  vib: { min: 0, max: 16, step: 0.1 },
-  vibmod: { min: 0, max: 2, step: 0.02 },
-  seg: { min: 1, max: 32, step: 1 },
-  segment: { min: 1, max: 32, step: 1 },
-  setcps: { min: 0.1, max: 3, step: 0.01 },
-  setcpm: { min: 20, max: 240, step: 1 },
-};
-
-export interface ParsedKnob {
-  label: string;
-  context?: string;
-  line: number;
-  from: number;
-  to: number;
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  log: boolean;
-}
-
-const KNOB_CALL_RE = /\b([a-zA-Z_$][\w$]*)\s*\(\s*([^()"'`]+?)\s*\)/g;
-const SLIDER_NUM_RE = /-?(?:\d+\.?\d*|\.\d+)/g;
-const SLIDER_CTX_RE = /\b([a-zA-Z_$][\w$]*)\s*\(\s*$/;
-const NUM_ONLY_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
-
-function statementRangeAt(text: string, caret: number): [number, number] {
-  const clamped = Math.max(0, Math.min(caret, text.length));
-  let start = clamped;
-  while (start > 0) {
-    if (text[start - 1] === "\n" && (start < 2 || text[start - 2] === "\n")) break;
-    start -= 1;
-  }
-  let end = clamped;
-  while (end < text.length) {
-    if (text[end] === "\n" && (end + 1 >= text.length || text[end + 1] === "\n")) break;
-    end += 1;
-  }
-  return [start, end];
-}
-
-function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number): ParsedKnob[] {
-  const maskedAll = maskCommentsAndStrings(text);
-  const masked =
-    rangeStart === 0 && rangeEnd === text.length
-      ? maskedAll
-      : maskedAll.slice(rangeStart, rangeEnd);
-  const out: ParsedKnob[] = [];
-  let lineOff = 0;
-  let lineNum = 1;
-  const lineAt = (target: number): number => {
-    const lim = target < text.length ? target : text.length;
-    while (lineOff < lim) {
-      const nl = text.indexOf("\n", lineOff);
-      if (nl < 0 || nl >= lim) {
-        lineOff = lim;
-        break;
-      }
-      lineNum += 1;
-      lineOff = nl + 1;
-    }
-    return lineNum;
-  };
-  KNOB_CALL_RE.lastIndex = 0;
-  for (let m = KNOB_CALL_RE.exec(masked); m !== null; m = KNOB_CALL_RE.exec(masked)) {
-    const name = m[1];
-    const argStr = m[2];
-    const matchIdx = m.index;
-    const parenIdx = masked.indexOf("(", matchIdx + name.length);
-    if (parenIdx < 0) continue;
-
-    // Handle slider(value, min?, max?, step?)
-    if (name === "slider") {
-      SLIDER_NUM_RE.lastIndex = 0;
-      const nums: RegExpExecArray[] = [];
-      for (let nm = SLIDER_NUM_RE.exec(argStr); nm !== null; nm = SLIDER_NUM_RE.exec(argStr)) {
-        nums.push(nm);
-        if (nums.length >= 4) break;
-      }
-      if (nums.length >= 1) {
-        const val = Number(nums[0][0]);
-        if (!Number.isFinite(val)) continue;
-        const min = nums[1] ? Number(nums[1][0]) : 0;
-        const max = nums[2] ? Number(nums[2][0]) : nums[1] ? 1 : Math.max(1, val * 2);
-        const span = Math.abs(max - min) || 1;
-        const step = nums[3] ? Number(nums[3][0]) : span / 100;
-        const innerOffset = masked.indexOf(argStr, parenIdx + 1);
-        const litStart = rangeStart + innerOffset + nums[0].index;
-        // Check enclosing call name, e.g. `.lpf(slider(...))` -> context "lpf"
-        const before = masked.slice(Math.max(0, matchIdx - 28), matchIdx);
-        const ctxMatch = SLIDER_CTX_RE.exec(before);
-        const context = ctxMatch?.[1];
-        out.push({
-          label: "slider",
-          context,
-          line: lineAt(litStart),
-          from: litStart,
-          to: litStart + nums[0][0].length,
-          value: val,
-          min: Math.min(min, max),
-          max: Math.max(min, max),
-          step: step > 0 ? step : 0.01,
-          log: false,
-        });
-      }
-      continue;
-    }
-
-    const numMatch = NUM_ONLY_RE.exec(argStr.trim());
-    if (!numMatch) continue;
-    const val = Number(numMatch[0]);
-    if (!Number.isFinite(val)) continue;
-    const argPos = masked.indexOf(numMatch[0], parenIdx + 1);
-    const known = KNOWN_KNOBS[name];
-    let min = known?.min ?? (val < 0 ? val * 2 : 0);
-    let max = known?.max ?? (val === 0 ? 1 : Math.abs(val) * 2.5);
-    if (val < min) min = val;
-    if (val > max) max = val;
-    const step = known?.step ?? (max - min >= 20 ? 1 : 0.01);
-    const from = rangeStart + argPos;
-    out.push({
-      label: name,
-      line: lineAt(from),
-      from,
-      to: from + numMatch[0].length,
-      value: val,
-      min,
-      max,
-      step,
-      log: known?.log ?? false,
-    });
-  }
-  return out;
-}
-
-export function extractKnobsAtCaret(text: string, caret: number): ParsedKnob[] {
-  const [stmtStart, stmtEnd] = statementRangeAt(text, caret);
-  return extractKnobsInRange(text, stmtStart, stmtEnd);
-}
-
-export function extractAllKnobs(text: string): ParsedKnob[] {
-  return extractKnobsInRange(text, 0, text.length);
-}
-
-function formatKnobNumber(value: number, step: number): string {
-  if (!Number.isFinite(value)) return "0";
-  let decimals = 2;
-  if (step > 0 && Number.isFinite(step)) {
-    if (step >= 1 && Math.abs(step - Math.round(step)) < 1e-9) {
-      decimals = 0;
-    } else {
-      const s = step.toPrecision(6).replace(/0+$/, "");
-      const dot = s.indexOf(".");
-      decimals = dot >= 0 ? Math.min(4, s.length - dot - 1) : 0;
-    }
-  }
-  const fixed = value.toFixed(decimals);
-  if (decimals === 0) return fixed === "-0" ? "0" : fixed;
-  const trimmed = fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
-  return trimmed === "-0" ? "0" : trimmed;
-}
-
-// ── Panel ────────────────────────────────────────────────────────────────────
+import { placeAfter, textEdits } from "./score-text.ts";
 
 export type KnobsScope = "cursor" | "all";
 
@@ -249,6 +33,9 @@ export type KnobsScope = "cursor" | "all";
 export interface KnobsHost {
   getText(): string;
   getCaret(): number;
+  getActiveSceneName(): string;
+  isPlayingActiveScene?(): boolean;
+  /** With `liveEval` it evaluates the score, when the score plays. */
   onReplaceSlice(
     from: number,
     to: number,
@@ -257,50 +44,113 @@ export interface KnobsHost {
     coalesceKey?: string,
   ): void;
   /** The sliders that play, when their score is the focused one. */
-  liveSliders(): Pick<InlineSliderManager, "matchByRange" | "setById"> | null;
+  liveSliders(): Pick<InlineSliderManager, "matchByRange" | "setById" | "setBounds"> | null;
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
+  onToast(text: string): void;
 }
 
-interface KnobPool {
-  body: HTMLElement;
-  layoutSig: string;
-  states: (ParsedKnob & { initial: number; formatted: string })[];
-  rows: {
-    nameBtn: HTMLButtonElement;
-    valEl: HTMLButtonElement;
-    range: HTMLInputElement;
-    displayBase: string;
-    showLine: boolean;
-    toRatio: (v: number) => number;
-  }[];
+/** Where the panel is, and what it knows. */
+export interface KnobsFrame {
+  body(): HTMLElement;
+  reference(): Reference | undefined;
+  savePrefs(): void;
+  isMobile(): boolean;
+}
+
+/** An option that a hand took out of its call, and how it goes back. */
+interface Taken {
+  value: number;
+  /** The call without it, from the `(`. */
+  rest: string;
+  /** Its place in that, the text that stands there, and the text that was there. */
+  at: number;
+  gap: string;
+  piece: string;
+  /** The number and the slider in the piece. */
+  number: Span;
+  slider?: Span;
+}
+
+/** What a hand did with a rail. It stays while the score has the call. */
+interface Grip {
+  call: string;
+  from: number;
+  place: number | string;
+  /** The travel stays while the number is inside it. */
+  travel?: Travel;
+  /** The text that the last move wrote, and the number before the first one. */
+  written?: string;
+  initial?: number;
+  taken?: Taken;
+}
+
+interface Row {
+  knob: ParsedKnob;
+  grip: Grip;
+  range: HTMLInputElement;
+  update(knob: ParsedKnob, live: boolean): void;
+}
+
+/** The positions of a rail. The one below them takes an option out of the score. */
+const TRAVEL = 1000;
+const OFF_STOP = -20;
+/** The part of the way of the pointer that a fine drag goes. */
+const FINE = 0.1;
+
+const gripKey = (call: ScoreCall, place: number | string): string =>
+  `${call.from} ${call.name} ${place}`;
+const rangeKey = (call: string, place: number | string): string =>
+  `${call}:${typeof place === "number" ? `#${place}` : place}`;
+
+function make<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className: string,
+  text = "",
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = text;
+  return el;
+}
+
+function button(className: string, text: string, title: string, press: () => void) {
+  const el = make("button", className, text);
+  el.type = "button";
+  el.title = title;
+  el.addEventListener("click", press);
+  return el;
 }
 
 export class KnobsPanel {
   scope: KnobsScope = "cursor";
   fineLock = false;
+  /** The bounds that a hand typed for a number, by its call and its place. */
+  readonly ranges = new Map<string, Travel>();
   private cursorTimer: ReturnType<typeof setTimeout> | undefined;
   private evalTimer: ReturnType<typeof setTimeout> | undefined;
-  private lastSig = "";
-  private pool: KnobPool | null = null;
+  /** The rows on the page, below their bar, and their names. */
+  private rows: Row[] = [];
+  private layout = "";
+  private barEl: HTMLElement | null = null;
+  private hintEl: HTMLElement | null = null;
   private fineHeld = false;
   private fineIndicatorEl: HTMLButtonElement | null = null;
+  /** A hand drags a rail, or types in its form. The rows wait for it. */
   private editing = false;
-  private selfMutating = false;
+  /** Ends the form that is open. */
+  private leaveForm: (() => void) | undefined;
+  private writing = false;
+  private readonly grips = new Map<string, Grip>();
+  private reference: Reference | undefined;
+  /** The scene and its text, as the grips know them. */
+  private scene = "";
+  private text = "";
   private readonly host: KnobsHost;
-  private readonly body: () => HTMLElement;
-  private readonly savePrefs: () => void;
-  private readonly isMobile: () => boolean;
+  private readonly frame: KnobsFrame;
 
-  constructor(
-    host: KnobsHost,
-    body: () => HTMLElement,
-    savePrefs: () => void,
-    isMobile: () => boolean,
-  ) {
+  constructor(host: KnobsHost, frame: KnobsFrame) {
     this.host = host;
-    this.body = body;
-    this.savePrefs = savePrefs;
-    this.isMobile = isMobile;
+    this.frame = frame;
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", this.onWinKeyDown);
       window.addEventListener("keyup", this.onWinKeyUp);
@@ -320,14 +170,20 @@ export class KnobsPanel {
 
   /** Forgets the rows, so the next draw builds them again. */
   reset(): void {
-    this.lastSig = "";
-    this.pool = null;
+    this.rows = [];
+    this.layout = "";
   }
 
   /** Lets go of the rows of a panel that closes. */
   release(): void {
-    this.pool = null;
+    this.reset();
+    this.letGo();
+  }
+
+  /** The hand is off the rails, and off the form. */
+  private letGo(): void {
     this.editing = false;
+    this.leaveForm = undefined;
   }
 
   /** Draws the panel once the caret rests, while `shown` says that it is open. */
@@ -365,469 +221,576 @@ export class KnobsPanel {
         : "hold Shift: fine";
   }
 
-  render(force: boolean): void {
-    keepFocus(this.body(), () => this.draw(force));
+  // ── The score ──────────────────────────────────────────────────────────────
+
+  /** Takes the grips along to the text of now. */
+  private follow(): void {
+    const scene = this.host.getActiveSceneName();
+    const text = this.host.getText();
+    const reference = this.frame.reference();
+    if (scene !== this.scene) this.grips.clear();
+    else if (text !== this.text && this.grips.size > 0) {
+      const edits = textEdits(this.text, text);
+      const calls = new Map(readCalls(text).map((call) => [call.from, call]));
+      const grips = [...this.grips.values()];
+      this.grips.clear();
+      for (const grip of grips) {
+        const call = calls.get(placeAfter(edits, grip.from) ?? -1);
+        if (call?.name !== grip.call) continue;
+        if (call.numbers.some(({ place }) => place === grip.place)) delete grip.taken;
+        grip.from = call.from;
+        this.grips.set(gripKey(call, grip.place), grip);
+      }
+    }
+    if (reference !== this.reference) for (const grip of this.grips.values()) delete grip.travel;
+    this.scene = scene;
+    this.text = text;
+    this.reference = reference;
   }
 
-  private draw(force: boolean): void {
-    if (force) this.editing = false;
-    else if (this.editing || this.selfMutating) return;
-    const body = this.body();
-    const text = this.host.getText();
-    let knobs =
-      this.scope === "all"
-        ? extractAllKnobs(text)
-        : extractKnobsAtCaret(text, this.host.getCaret());
-    let fellBackToAll = false;
-    if (knobs.length === 0 && this.scope === "cursor") {
-      const all = extractAllKnobs(text);
-      if (all.length > 0) {
-        knobs = all;
-        fellBackToAll = true;
-      }
+  private gripOf({ call, place }: ParsedKnob): Grip {
+    const key = gripKey(call, place);
+    let grip = this.grips.get(key);
+    if (grip === undefined) {
+      grip = { call: call.name, from: call.from, place };
+      this.grips.set(key, grip);
     }
-    const computeSig = (
-      items: readonly { label: string; from: number; to: number; value: number }[],
-    ) =>
-      `${this.scope}:${fellBackToAll ? "fb" : ""}|${items
-        .map((k) => `${k.label}@${k.from}:${k.to}=${k.value}`)
-        .join("|")}`;
-    const sig = computeSig(knobs);
-    if (!force && sig === this.lastSig) return;
-    this.lastSig = sig;
+    return grip;
+  }
 
-    const RANGE_STEPS = 1000;
-    const liveFlags = new Array<boolean>(knobs.length);
-    let layoutSig = `${this.scope}:${fellBackToAll ? "1" : "0"}:${knobs.length}`;
-    for (let i = 0; i < knobs.length; i += 1) {
-      const k = knobs[i];
-      const live = Boolean(this.host.liveSliders()?.matchByRange(k.from, k.to));
-      liveFlags[i] = live;
-      layoutSig += `|${k.context ?? ""}:${k.label}:${k.min}:${k.max}:${k.step}:${k.log ? 1 : 0}:${live ? 1 : 0}`;
+  /** The rails of the score as it is now. */
+  private read(): { knobs: ParsedKnob[]; note: string } {
+    this.follow();
+    const { text } = this;
+    const caret = this.host.getCaret();
+    const absent = new Map<number, AbsentOption[]>();
+    for (const { from, place, taken } of this.grips.values()) {
+      if (!taken) continue;
+      const option = { key: String(place), value: taken.value, at: taken.at };
+      absent.set(from, [...(absent.get(from) ?? []), option]);
     }
+    const source: KnobSource = {
+      reference: this.reference,
+      caret,
+      travel: (call, place, value) => {
+        const held = this.grips.get(gripKey(call, place))?.travel;
+        if (held && value >= held[0] && value <= held[1]) return held;
+        const typed = this.ranges.get(rangeKey(call.name, place));
+        return typed && widened(typed, value);
+      },
+      absent: (call) =>
+        (absent.get(call.from) ?? []).map((option) => ({ ...option, at: call.open + option.at })),
+    };
+    let knobs = this.scope === "cursor" ? extractKnobsAtCaret(text, caret, source) : [];
+    let note = "";
+    if (knobs.length === 0) {
+      knobs = extractAllKnobs(text, source);
+      const isFallback = this.scope === "cursor" && knobs.length > 0;
+      if (isFallback) note = "cursor not on a control · showing all";
+    }
+    for (const knob of knobs) {
+      // A slider has bounds of its own.
+      if (!knob.number?.slider) this.gripOf(knob).travel = [knob.min, knob.max, knob.step];
+    }
+    return { knobs, note };
+  }
 
-    // Fast path: reconcile existing knob rows in-place when only values/offsets/lines changed
-    // (preserves scroll position, focus, and avoids rebuilding DOM during live slider drags).
-    if (
-      !force &&
-      this.pool !== null &&
-      this.pool.body === body &&
-      body.childElementCount > 0 &&
-      this.pool.layoutSig === layoutSig &&
-      this.pool.states.length === knobs.length
-    ) {
-      const pool = this.pool;
-      for (let i = 0; i < knobs.length; i += 1) {
-        const k = knobs[i];
-        const st = pool.states[i];
-        const row = pool.rows[i];
-        st.from = k.from;
-        st.to = k.to;
-        if (st.line !== k.line) {
-          st.line = k.line;
-          row.nameBtn.title = `Jump to line ${k.line}`;
-          if (row.showLine) row.nameBtn.textContent = `${row.displayBase} L${k.line}`;
-        }
-        if (st.value !== k.value) {
-          st.value = k.value;
-          const formatted = formatKnobNumber(k.value, k.step);
-          if (formatted !== st.formatted) {
-            st.formatted = formatted;
-            row.valEl.textContent = formatted;
-            row.range.setAttribute("aria-valuenow", formatted);
-          }
-          const nextPos = String(Math.round(row.toRatio(k.value) * RANGE_STEPS));
-          if (row.range.value !== nextPos) row.range.value = nextPos;
-        }
+  /** The rail of a row in the score as it is now. */
+  private knobOf({ grip }: Row): ParsedKnob | undefined {
+    return this.read().knobs.find((knob) => this.gripOf(knob) === grip);
+  }
+
+  // ── The moves ──────────────────────────────────────────────────────────────
+
+  /** Runs an edit of the hand on a rail. The sound of a pill changes with it. Any other edit
+   * needs an evaluation. */
+  private write(knob: ParsedKnob, edit: () => void, isPill = false): void {
+    const { host } = this;
+    const grip = this.gripOf(knob);
+    if (knob.number && grip.written !== this.text.slice(knob.from, knob.to)) {
+      grip.initial = knob.value;
+    }
+    this.writing = true;
+    try {
+      edit();
+    } finally {
+      this.writing = false;
+    }
+    const { knobs, note } = this.read();
+    const now = knobs.find((other) => this.gripOf(other) === grip);
+    grip.written = now?.number && this.text.slice(now.from, now.to);
+    if (!this.update(knobs, note)) this.render(true);
+    if (isPill) return;
+    clearTimeout(this.evalTimer);
+    this.evalTimer = setTimeout(() => host.onReplaceSlice(0, 0, "", true), 50);
+  }
+
+  /** The edit that puts a number on a rail, with the bounds of its slider when they changed. */
+  private editOf(knob: ParsedKnob, value: number, bounds: Travel | undefined): Slice | undefined {
+    const { call, place, number, min, max, step } = knob;
+    const slider = `slider(${[value, ...(bounds ?? [min, max, step])].join(", ")})`;
+    if (number) {
+      const { slider: own } = number;
+      if (own && bounds) return { from: own.callFrom, to: own.callTo, insert: slider };
+      return { from: number.from, to: number.to, insert: String(value) };
+    }
+    const { taken } = this.gripOf(knob);
+    if (taken && this.text.slice(call.open, call.to) === taken.rest) {
+      const { piece, gap } = taken;
+      const from = call.open + taken.at;
+      const whole = bounds && taken.slider;
+      const { from: start, to: end } = whole ?? taken.number;
+      const changed = piece.slice(0, start) + (whole ? slider : value) + piece.slice(end);
+      const same = value === taken.value && !whole;
+      return { from, to: from + gap.length, insert: same ? piece : changed };
+    }
+    const key = scoreKey(String(place));
+    return withEntry(this.text, call, `${key}: ${taken?.slider ? slider : value}`);
+  }
+
+  /** Sets a rail to a number, as it is. New bounds go into the slider, or into the settings. */
+  private put(knob: ParsedKnob, value: number, bounds?: Travel): void {
+    const { host } = this;
+    const { call, place, number, from, to } = knob;
+    if (bounds && !number?.slider && !this.gripOf(knob).taken?.slider) {
+      const key = rangeKey(call.name, place);
+      this.ranges.set(key, bounds);
+      for (const grip of this.grips.values()) {
+        if (rangeKey(grip.call, grip.place) === key) delete grip.travel;
       }
+      this.frame.savePrefs();
+      if (number && value === knob.value) this.render(false);
+    }
+    if (number && value === knob.value && !(bounds && number.slider)) return;
+    const sliders = number?.slider ? host.liveSliders() : null;
+    const pill = sliders?.matchByRange(from, to);
+    if (sliders && pill) {
+      this.write(
+        knob,
+        () => {
+          if (bounds) sliders.setBounds(pill.id, value, ...bounds);
+          else sliders.setById(pill.id, value, true);
+        },
+        true,
+      );
       return;
     }
+    const edit = this.editOf(knob, value, bounds);
+    if (edit === undefined) {
+      host.onToast(`Could not add ${knob.label} here. Fix the call first`);
+      return;
+    }
+    this.replace(knob, edit);
+  }
 
-    this.pool = null;
-    body.replaceChildren();
+  /** Edits the score for a rail. The edits of one drag are one step of the undo. */
+  private replace(knob: ParsedKnob, { from, to, insert }: Slice): void {
+    const step = `knob ${gripKey(knob.call, knob.place)}`;
+    this.write(knob, () => this.host.onReplaceSlice(from, to, insert, false, step));
+  }
 
-    const frag = document.createDocumentFragment();
-    const topBar = document.createElement("div");
-    topBar.className = "knob-bar";
+  /** Takes an option out of the score. Its rail stays, to put it back. */
+  private takeOut(knob: ParsedKnob): void {
+    const { host, text } = this;
+    const { call, number, value, from, to } = knob;
+    if (!number || !call.options) return;
+    if (!call.closed) {
+      host.onToast("The call is still open. Close it first");
+      return;
+    }
+    const cut = withoutEntry(text, call.options, number);
+    const inPiece = (a: number, b: number): Span => ({ from: a - cut.from, to: b - cut.from });
+    const { slider } = number;
+    this.gripOf(knob).taken = {
+      value,
+      rest: text.slice(call.open, cut.from) + cut.insert + text.slice(cut.to, call.to),
+      at: cut.from - call.open,
+      gap: cut.insert,
+      piece: text.slice(cut.from, cut.to),
+      number: inPiece(from, to),
+      ...(slider && { slider: inPiece(slider.callFrom, slider.callTo) }),
+    };
+    this.replace(knob, cut);
+  }
 
-    const filterGroup = document.createElement("div");
-    filterGroup.className = "knob-seg";
-    for (const [mode, label, tip] of [
+  /** Moves a rail to a number between its ends, on its steps. */
+  private slide(knob: ParsedKnob, to: number): void {
+    this.put(knob, snapSliderValue(to, knob.min, knob.max, knob.step));
+  }
+
+  /** Moves a rail by a notch, or by one step. An option goes out of the score at its low end, and
+   * comes back at the number that it had. */
+  private nudge(knob: ParsedKnob, dir: number, fine: boolean): void {
+    const { value, min, step, log, number, place } = knob;
+    if (!number) {
+      if (dir > 0) this.put(knob, value);
+    } else if (dir < 0 && typeof place === "string" && value <= min) this.takeOut(knob);
+    else this.slide(knob, fine ? value + dir * step : railStepped(knob, log, dir));
+  }
+
+  /** Lets go of an option that the hand took out. */
+  private forget(knob: ParsedKnob): void {
+    delete this.gripOf(knob).taken;
+    this.render(false);
+  }
+
+  /** Puts a rail back to where it was before the hand moved it. */
+  private restore(knob: ParsedKnob): void {
+    const { initial, written, taken } = this.gripOf(knob);
+    if (knob.number ? written !== this.text.slice(knob.from, knob.to) : !taken) return;
+    if (initial !== undefined) this.put(knob, initial);
+    else if (knob.number) this.takeOut(knob);
+  }
+
+  // ── The page ───────────────────────────────────────────────────────────────
+
+  render(force: boolean): void {
+    if (force) this.letGo();
+    else if (this.editing || this.writing) return;
+    const { knobs, note } = this.read();
+    if (!force && this.update(knobs, note)) return;
+    keepFocus(this.frame.body(), () => this.build(knobs, note));
+  }
+
+  /** The names of the rows, and which of them need their line. */
+  private titlesOf(knobs: readonly ParsedKnob[], note: string): [title: string, line: boolean][] {
+    const titles = knobs.map(({ context, label }) => (context ? `${context} · ${label}` : label));
+    const counts = new Map<string, number>();
+    for (const title of titles) counts.set(title, (counts.get(title) ?? 0) + 1);
+    const everywhere = this.scope === "all" || note !== "";
+    return titles.map((title) => [title, everywhere || counts.get(title) !== 1]);
+  }
+
+  /** Brings the rows of the page to the numbers of now. They keep the focus and the scroll place.
+   * False when the page has other rows. */
+  private update(knobs: readonly ParsedKnob[], note: string): boolean {
+    const layout = JSON.stringify([this.scope, note, this.titlesOf(knobs, note)]);
+    if (layout !== this.layout || this.barEl?.parentElement !== this.frame.body()) return false;
+    const sliders = this.host.isPlayingActiveScene?.() ? this.host.liveSliders() : null;
+    for (const [i, knob] of knobs.entries()) {
+      const pill = knob.number?.slider && sliders?.matchByRange(knob.from, knob.to);
+      this.rows[i].update(knob, Boolean(pill));
+    }
+    if (this.hintEl) this.hintEl.textContent = this.hint(knobs);
+    return true;
+  }
+
+  private hint(knobs: readonly ParsedKnob[]): string {
+    const [move, left, right] = arrowNames();
+    const off = knobs.some(({ place }) => typeof place === "string");
+    return this.frame.isMobile()
+      ? `drag${off ? ", far left is off" : ""} · double-tap reset · tap the value to type it`
+      : `drag, wheel or ${left} ${right} · ${move} next · Shift/f fine · Enter value and range · r or dbl-click reset${off ? " · ⌫ off" : ""} · Esc score`;
+  }
+
+  private build(knobs: readonly ParsedKnob[], note: string): void {
+    const body = this.frame.body();
+    const filterGroup = make("div", "knob-seg");
+    for (const [scope, label, tip] of [
       ["cursor", "at cursor", "Show parameters for the pattern under your cursor"],
       ["all", "all", "Show all numeric parameters in the score"],
     ] as const) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "knob-seg-btn";
-      btn.textContent = label;
-      btn.title = tip;
-      btn.setAttribute("aria-pressed", String(this.scope === mode));
-      btn.addEventListener("click", () => {
-        if (this.scope === mode) return;
-        this.scope = mode;
-        this.savePrefs();
+      const pick = button("knob-seg-btn", label, tip, () => {
+        if (this.scope === scope) return;
+        this.scope = scope;
+        this.frame.savePrefs();
         this.render(true);
       });
-      filterGroup.append(btn);
+      pick.setAttribute("aria-pressed", String(this.scope === scope));
+      filterGroup.append(pick);
     }
-
-    const fineBtn = document.createElement("button");
-    fineBtn.type = "button";
-    fineBtn.className = "knob-fine-ind";
-    fineBtn.title =
-      "Hold Shift (or Alt) while moving a knob for 10× finer control · click or press f to lock";
-    this.fineIndicatorEl = fineBtn;
+    const fine = button(
+      "knob-fine-ind",
+      "",
+      "Hold Shift (or Alt) while moving a knob for 10× finer control · click or press f to lock",
+      () => this.toggleFine(),
+    );
+    this.fineIndicatorEl = fine;
     this.syncFineIndicator();
-    fineBtn.addEventListener("click", () => {
-      this.fineLock = !this.fineLock;
-      this.savePrefs();
-      this.syncFineIndicator();
+    this.barEl = make("div", "knob-bar");
+    this.barEl.append(filterGroup, fine);
+    const parts: HTMLElement[] = [this.barEl];
+    if (note) parts.push(make("div", "knob-note", note));
+
+    const titles = this.titlesOf(knobs, note);
+    this.rows = knobs.map((knob, i) => {
+      const [el, row] = this.buildRow(knob, ...titles[i]);
+      parts.push(el);
+      return row;
     });
-    topBar.append(filterGroup, fineBtn);
-    frag.append(topBar);
-
-    if (fellBackToAll) {
-      const note = document.createElement("div");
-      note.className = "knob-note";
-      note.textContent = "cursor not on a control · showing all";
-      frag.append(note);
+    if (this.rows.length > 0) {
+      // The first rail takes the keyboard.
+      this.rows[0].range.dataset.keys = "";
+      this.hintEl = make("div", "knob-hint");
+      parts.push(this.hintEl);
+    } else {
+      this.hintEl = null;
+      const empty = "No numeric controls or sliders in this score yet.";
+      parts.push(make("p", "panel-muted", empty));
     }
+    body.replaceChildren(...parts);
+    this.layout = JSON.stringify([this.scope, note, titles]);
+    this.update(knobs, note);
+  }
 
-    if (knobs.length === 0) {
-      const p = document.createElement("p");
-      p.className = "panel-muted";
-      p.textContent = "No numeric controls or sliders in this score yet.";
-      frag.append(p);
-      body.append(frag);
-      return;
-    }
+  private toggleFine(): void {
+    this.fineLock = !this.fineLock;
+    this.frame.savePrefs();
+    this.syncFineIndicator();
+  }
 
-    const states = knobs.map((k) => ({
-      ...k,
-      initial: k.value,
-      formatted: formatKnobNumber(k.value, k.step),
-    }));
-    const poolRows: KnobPool["rows"] = [];
-    const labelCounts = new Map<string, number>();
-    for (const s of states) {
-      const base = s.context ? `${s.context} · ${s.label}` : s.label;
-      labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
-    }
+  private buildRow(first: ParsedKnob, title: string, withLine: boolean): [HTMLElement, Row] {
+    const el = make("div", "knob-row");
+    const head = make("div", "knob-head");
+    const names = make("span", "knob-name-wrap");
+    const name = button("knob-name", title, "", () => {
+      this.host.onJumpOffset(row.knob.from, row.knob.to);
+    });
+    const badge = make("span", "knob-live", "live");
+    const value = button("knob-val", "", "Click to type the value and the range", () =>
+      this.openForm(el, row, title),
+    );
+    name.dataset.tabOnly = value.dataset.tabOnly = "";
+    names.append(name, badge);
+    head.append(names, value);
 
-    for (let idx = 0; idx < states.length; idx += 1) {
-      const st = states[idx];
-      const card = document.createElement("div");
-      card.className = "knob-row";
+    const range = make("input", "knob-range");
+    range.type = "range";
+    range.min = String(typeof first.place === "string" ? OFF_STOP : 0);
+    range.max = String(TRAVEL);
+    range.step = "1";
+    range.setAttribute("aria-label", title);
+    el.append(head, range);
 
-      const isLive = liveFlags[idx];
-      const head = document.createElement("div");
-      head.className = "knob-head";
-      const nameWrap = document.createElement("span");
-      nameWrap.className = "knob-name-wrap";
+    const ratioOf = ({ value: at, min, max, log }: ParsedKnob) =>
+      sliderTravelRatio(at, min, max, log);
+    let shown = "";
+    const row: Row = {
+      knob: first,
+      grip: this.gripOf(first),
+      range,
+      update: (knob, live) => {
+        row.knob = knob;
+        row.grip = this.gripOf(knob);
+        const at = String(knob.number ? Math.round(ratioOf(knob) * TRAVEL) : OFF_STOP);
+        if (range.value !== at) range.value = at;
+        const text = knob.number ? String(knob.value) : "off";
+        const next = [text, knob.line, knob.min, knob.max, live].join(" ");
+        if (next === shown) return;
+        shown = next;
+        name.title = `Jump to line ${knob.line}`;
+        if (withLine) name.textContent = `${title} L${knob.line}`;
+        value.textContent = text;
+        badge.hidden = !live;
+        el.classList.toggle("is-off", !knob.number);
+        range.classList.toggle("is-live", live);
+        range.setAttribute("aria-valuemin", String(knob.min));
+        range.setAttribute("aria-valuemax", String(knob.max));
+        range.setAttribute("aria-valuenow", String(knob.value));
+        range.setAttribute("aria-valuetext", text);
+      },
+    };
 
-      const displayBase = st.context ? `${st.context} · ${st.label}` : st.label;
-      const showLine =
-        (labelCounts.get(displayBase) ?? 0) > 1 || this.scope === "all" || fellBackToAll;
-      const nameBtn = document.createElement("button");
-      nameBtn.type = "button";
-      nameBtn.className = "knob-name";
-      nameBtn.dataset.tabOnly = "";
-      nameBtn.title = `Jump to line ${st.line}`;
-      nameBtn.textContent = showLine ? `${displayBase} L${st.line}` : displayBase;
-      nameBtn.addEventListener("click", () => {
-        this.host.onJumpOffset(st.from, st.to);
-      });
-      nameWrap.append(nameBtn);
-      if (isLive) {
-        const badge = document.createElement("span");
-        badge.className = "knob-live";
-        badge.textContent = "live";
-        nameWrap.append(badge);
-      }
+    /** Runs a move of the hand on the rail of this row. */
+    const move = (act: (knob: ParsedKnob) => void) => {
+      const knob = this.knobOf(row);
+      if (knob) act(knob);
+      else this.render(true);
+    };
+    const isFine = (e: MouseEvent | KeyboardEvent) => this.fineLock || e.shiftKey || e.altKey;
 
-      const valEl = document.createElement("button");
-      valEl.type = "button";
-      valEl.className = "knob-val";
-      valEl.dataset.tabOnly = "";
-      valEl.title = "Click to type exact value";
-      valEl.textContent = st.formatted;
-      head.append(nameWrap, valEl);
-
-      const useLog = st.log && st.min > 0 && st.max > st.min;
-      const logMin = useLog ? Math.log(st.min) : 0;
-      const logSpan = useLog ? Math.log(st.max) - logMin : 0;
-      const invLogSpan = useLog && logSpan > 0 ? 1 / logSpan : 0;
-      const linSpan = st.max - st.min;
-      const invLinSpan = linSpan > 0 ? 1 / linSpan : 0;
-
-      const toRatio = (v: number) => {
-        if (linSpan <= 0) return 0;
-        if (useLog) {
-          const r = (Math.log(Math.max(st.min, v)) - logMin) * invLogSpan;
-          return r < 0 ? 0 : r > 1 ? 1 : r;
-        }
-        const r = (v - st.min) * invLinSpan;
-        return r < 0 ? 0 : r > 1 ? 1 : r;
-      };
-
-      const fromRatio = (r: number, fine: boolean) => {
-        const c = r < 0 ? 0 : r > 1 ? 1 : r;
-        const raw = useLog ? Math.exp(logMin + c * logSpan) : st.min + c * linSpan;
-        const effStep = fine ? st.step * 0.1 : st.step;
-        return effStep > 0 ? Math.round(raw / effStep) * effStep : raw;
-      };
-
-      const range = document.createElement("input");
-      range.type = "range";
-      range.className = isLive ? "knob-range is-live" : "knob-range";
-      range.min = "0";
-      range.max = String(RANGE_STEPS);
-      range.step = "1";
-      range.value = String(Math.round(toRatio(st.value) * RANGE_STEPS));
-      range.setAttribute("aria-label", displayBase);
-      if (idx === 0) range.dataset.keys = "";
-      range.setAttribute("aria-valuemin", String(st.min));
-      range.setAttribute("aria-valuemax", String(st.max));
-      range.setAttribute("aria-valuenow", st.formatted);
-
-      const applyVal = (nextVal: number, fine = false, immediateEval = false) => {
-        const clamped = Math.max(st.min, Math.min(st.max, nextVal));
-        const formatted = formatKnobNumber(clamped, fine ? st.step * 0.1 : st.step);
-        if (formatted === st.formatted) return;
-        const parsed = Number(formatted);
-        const finalVal = Number.isFinite(parsed) ? parsed : clamped;
-        const currentText = this.host.getText();
-        if (currentText.slice(st.from, st.to) !== st.formatted) {
-          this.editing = false;
-          this.render(true);
+    let drag: { fine: boolean; at: number; ratio: number; x: number; moved: boolean } | undefined;
+    let tap = { at: 0, x: 0 };
+    const grab = (fine: boolean) => ({ fine, at: Number(range.value), ratio: ratioOf(row.knob) });
+    const endDrag = (e?: Event) => {
+      if (!drag) return;
+      const { moved, x } = drag;
+      drag = undefined;
+      this.editing = false;
+      const tapped = e?.type === "pointerup" && (e as PointerEvent).pointerType !== "mouse";
+      if (tapped && !moved) {
+        const now = e.timeStamp || Date.now();
+        if (tap.at > 0 && now - tap.at <= 340 && Math.abs(x - tap.x) < 28) {
+          tap.at = 0;
+          move((knob) => this.restore(knob));
           return;
         }
-        const prevFrom = st.from;
-        const prevTo = st.to;
-
-        this.selfMutating = true;
-        let handledLive = false;
-        try {
-          // If backed by a live slider cell, push straight to lock-free DSP without re-eval!
-          const sliders = this.host.liveSliders();
-          const slider = sliders?.matchByRange(prevFrom, prevTo);
-          if (slider && sliders?.setById(slider.id, finalVal, true)) {
-            handledLive = true;
-          } else {
-            this.host.onReplaceSlice(prevFrom, prevTo, formatted, false, `knob:${idx}`);
-          }
-        } finally {
-          this.selfMutating = false;
-        }
-
-        // Re-sync offsets from actual editor text so live-slider snapping never skews siblings.
-        let actualFormatted = formatted;
-        let actualVal = finalVal;
-        if (handledLive) {
-          const after = this.host.getText();
-          const refreshed =
-            this.scope === "all"
-              ? extractAllKnobs(after)
-              : extractKnobsInRange(after, ...statementRangeAt(after, this.host.getCaret()));
-          if (refreshed.length === states.length) {
-            for (let j = 0; j < states.length; j += 1) {
-              states[j].from = refreshed[j].from;
-              states[j].to = refreshed[j].to;
-              states[j].value = refreshed[j].value;
-              states[j].formatted = after.slice(refreshed[j].from, refreshed[j].to);
-            }
-            actualFormatted = states[idx].formatted;
-            actualVal = states[idx].value;
-          } else {
-            this.render(true);
-            return;
-          }
-        } else {
-          const delta = formatted.length - (prevTo - prevFrom);
-          st.to = prevFrom + formatted.length;
-          if (delta !== 0) {
-            for (let j = 0; j < states.length; j += 1) {
-              if (j !== idx && states[j].from >= prevTo) {
-                states[j].from += delta;
-                states[j].to += delta;
-              }
-            }
-          }
-          st.value = actualVal;
-          st.formatted = actualFormatted;
-        }
-        valEl.textContent = actualFormatted;
-        const nextPos = String(Math.round(toRatio(actualVal) * RANGE_STEPS));
-        if (range.value !== nextPos) range.value = nextPos;
-        range.setAttribute("aria-valuenow", actualFormatted);
-        this.lastSig = computeSig(states);
-        if (handledLive) return;
-
-        clearTimeout(this.evalTimer);
-        if (immediateEval) {
-          this.host.onReplaceSlice(st.from, st.to, actualFormatted, true);
-        } else {
-          this.evalTimer = setTimeout(() => {
-            this.host.onReplaceSlice(st.from, st.to, actualFormatted, true);
-          }, 50);
-        }
-      };
-
-      const typeValue = (text?: string) => {
-        this.editing = true;
-        const input = document.createElement("input");
-        input.type = "text";
-        input.inputMode = "decimal";
-        input.className = "knob-val-input";
-        input.setAttribute("aria-label", `Value of ${displayBase}`);
-        input.value = text ?? valEl.textContent ?? "";
-        valEl.replaceWith(input);
-        input.focus();
-        if (text === undefined) input.select();
-        let finished = false;
-        const commit = (apply: boolean) => {
-          if (finished) return;
-          finished = true;
-          this.editing = false;
-          if (apply) {
-            const parsed = Number(input.value.trim());
-            if (Number.isFinite(parsed)) applyVal(parsed, true, true);
-          }
-          if (input.isConnected) input.replaceWith(valEl);
-        };
-        input.addEventListener("keydown", (ev) => {
-          if (ev.key !== "Enter" && ev.key !== "Escape") return;
-          ev.preventDefault();
-          commit(ev.key === "Enter");
-          (this.pool?.rows[idx]?.range ?? range).focus();
-        });
-        input.addEventListener("blur", () => commit(true), { once: true });
-      };
-      valEl.addEventListener("click", () => typeValue());
-
-      let dragShift = false;
-      let dragStartPos = 0;
-      let dragStartRatio = 0;
-      let dragFineMode = false;
-      let downX = 0;
-      let touchMoved = false;
-      let lastTapMs = 0;
-      let lastTapX = 0;
-
-      range.addEventListener("pointerdown", (e) => {
-        if (e.pointerType === "mouse" && e.button !== 0) return;
-        this.editing = true;
-        dragShift = e.shiftKey || e.altKey;
-        dragFineMode = this.fineLock || dragShift;
-        dragStartPos = Number(range.value);
-        dragStartRatio = toRatio(st.value);
-        downX = e.clientX;
-        touchMoved = false;
-        try {
-          range.setPointerCapture(e.pointerId);
-        } catch {}
-        window.addEventListener("blur", finishDrag, { once: true });
-      });
-      range.addEventListener("pointermove", (e) => {
-        if (!this.editing) return;
-        if (Math.abs(e.clientX - downX) > 10) touchMoved = true;
-        const nextFine = this.fineLock || e.shiftKey || e.altKey;
-        if (nextFine !== dragFineMode) {
-          dragFineMode = nextFine;
-          dragStartPos = Number(range.value);
-          dragStartRatio = toRatio(st.value);
-        }
-      });
-      const finishDrag = (e?: Event) => {
-        if (!this.editing) return;
-        this.editing = false;
-        if (
-          e &&
-          e.type === "pointerup" &&
-          (e as PointerEvent).pointerType !== "mouse" &&
-          !touchMoved
-        ) {
-          const pe = e as PointerEvent;
-          const now = pe.timeStamp || Date.now();
-          if (lastTapMs > 0 && now - lastTapMs <= 340 && Math.abs(pe.clientX - lastTapX) < 28) {
-            lastTapMs = 0;
-            applyVal(st.initial, false, true);
-            return;
-          }
-          lastTapMs = now;
-          lastTapX = pe.clientX;
-        } else if (touchMoved) {
-          lastTapMs = 0;
-        }
-      };
-      range.addEventListener("pointerup", finishDrag);
-      range.addEventListener("pointercancel", finishDrag);
-      range.addEventListener("lostpointercapture", finishDrag);
-      range.addEventListener("change", finishDrag);
-
-      range.addEventListener("input", () => {
-        const curPos = Number(range.value);
-        const fine = dragFineMode || this.fineLock;
-        const ratio = fine
-          ? Math.max(
-              0,
-              Math.min(1, dragStartRatio + ((curPos - dragStartPos) / RANGE_STEPS) * 0.15),
-            )
-          : curPos / RANGE_STEPS;
-        applyVal(fromRatio(ratio, fine), fine, false);
-      });
-
-      range.addEventListener("dblclick", () => {
-        applyVal(st.initial, false, true);
-      });
-
-      /** Moves by a notch, and by a whole step where a notch is less than one. */
-      const nudge = (dir: number, fine: boolean) => {
-        const step = fine ? st.step * 0.1 : st.step;
-        const next = fromRatio(toRatio(st.value) + dir * (fine ? 0.005 : 0.04), fine);
-        applyVal((next - st.value) * dir < step / 2 ? st.value + dir * step : next, fine, false);
-      };
-
-      // Up and Down go to the next knob, as in the terminal Studio.
-      range.addEventListener("keydown", (e) => {
-        if (e.ctrlKey || e.metaKey) return;
-        const fine = this.fineLock || e.shiftKey || e.altKey;
-        const key = listKey(e);
-        if (key === "ArrowRight") nudge(1, fine);
-        else if (key === "ArrowLeft") nudge(-1, fine);
-        else if (key === "Home") applyVal(st.min);
-        else if (key === "End") applyVal(st.max);
-        else if (key === "r" || key === "Backspace" || key === "Delete")
-          applyVal(st.initial, false, true);
-        else if (key === "f" || key === "F") fineBtn.click();
-        else if (key === "Enter") typeValue();
-        else if (/^[\d.-]$/.test(key)) typeValue(key);
-        else return;
-        e.preventDefault();
-      });
-
-      range.addEventListener(
-        "wheel",
-        (e) => {
-          e.preventDefault();
-          nudge(e.deltaY < 0 ? 1 : -1, this.fineLock || e.shiftKey || e.altKey);
-        },
-        { passive: false },
-      );
-
-      card.append(head, range);
-      frag.append(card);
-      poolRows.push({ nameBtn, valEl, range, displayBase, showLine, toRatio });
+        tap = { at: now, x };
+      } else if (moved) tap.at = 0;
+      this.render(false);
+    };
+    range.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      this.leaveForm?.();
+      this.editing = true;
+      drag = { ...grab(isFine(e)), x: e.clientX, moved: false };
+      try {
+        range.setPointerCapture(e.pointerId);
+      } catch {}
+      window.addEventListener("blur", endDrag, { once: true });
+    });
+    range.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      if (Math.abs(e.clientX - drag.x) > 10) drag.moved = true;
+      if (isFine(e) !== drag.fine) Object.assign(drag, grab(isFine(e)));
+    });
+    for (const end of ["pointerup", "pointercancel", "lostpointercapture", "change"]) {
+      range.addEventListener(end, endDrag);
     }
+    range.addEventListener("input", () => {
+      const at = Number(range.value);
+      const { fine, at: start, ratio } = drag ?? grab(false);
+      move((knob) => {
+        if (at < 0 && !fine) this.takeOut(knob);
+        else {
+          const to = fine ? ratio + ((at - start) / TRAVEL) * FINE : at / TRAVEL;
+          this.slide(knob, sliderTravelAt(to, knob.min, knob.max, knob.log));
+        }
+      });
+    });
+    range.addEventListener("dblclick", () => move((knob) => this.restore(knob)));
+    range.addEventListener(
+      "wheel",
+      (e) => {
+        // Shift turns the wheel sideways in some browsers.
+        const by = e.deltaY || e.deltaX;
+        const { number, value: at, min, place } = row.knob;
+        // An option that is out lets the list scroll. The wheel takes none out.
+        if (!number || by === 0) return;
+        e.preventDefault();
+        if (by > 0 && typeof place === "string" && at <= min) return;
+        move((knob) => this.nudge(knob, by < 0 ? 1 : -1, isFine(e)));
+      },
+      { passive: false },
+    );
+    // Up and Down go to the next knob, as in the terminal Studio. Alt is fine for the arrows, and
+    // the keys of the transport for the rest.
+    range.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || (e.altKey && !e.key.startsWith("Arrow"))) return;
+      const key = listKey(e);
+      const act = this.keyAct(key, isFine(e));
+      if (act) move(act);
+      else if (key === "f" || key === "F") this.toggleFine();
+      else if (/^(?:Enter|e|E)$/.test(key)) this.openForm(el, row, title);
+      else if (/^[\d.-]$/.test(key)) this.openForm(el, row, title, key);
+      else return;
+      e.preventDefault();
+    });
+    return [el, row];
+  }
 
-    const hint = document.createElement("div");
-    hint.className = "knob-hint";
-    const [move, left, right] = arrowNames();
-    hint.textContent = this.isMobile()
-      ? "drag · Shift/f fine · wheel · dbl-click reset · click value"
-      : `drag, wheel or ${left} ${right} · ${move} next · Shift/f fine · Enter or click value · r or dbl-click reset · Esc score`;
-    frag.append(hint);
-    body.append(frag);
-    this.pool = { body, layoutSig, states, rows: poolRows };
+  /** The move of a key on a rail. */
+  private keyAct(key: string, fine: boolean): ((knob: ParsedKnob) => void) | undefined {
+    const isOption = ({ place }: ParsedKnob) => typeof place === "string";
+    switch (key) {
+      case "ArrowRight":
+        return (knob) => this.nudge(knob, 1, fine);
+      case "ArrowLeft":
+        return (knob) => this.nudge(knob, -1, fine);
+      case "Home":
+        return (knob) => (isOption(knob) ? this.takeOut(knob) : this.slide(knob, knob.min));
+      case "End":
+        return (knob) => this.slide(knob, knob.max);
+      case "Backspace":
+      case "Delete":
+        return (knob) => {
+          if (!isOption(knob)) this.restore(knob);
+          else if (knob.number) this.takeOut(knob);
+          else this.forget(knob);
+        };
+      case "r":
+      case "R":
+        return (knob) => this.restore(knob);
+      default:
+        return undefined;
+    }
+  }
+
+  /** Opens fields for the value, the ends and the step of a rail. */
+  private openForm(el: HTMLElement, row: Row, title: string, typed?: string): void {
+    this.leaveForm?.();
+    if (!el.isConnected) return;
+    const { value, min, max, step } = row.knob;
+    const start = [value, min, max, step].map(String);
+    const names = ["value", "min", "max", "step"];
+    const form = make("div", "knob-form");
+    form.setAttribute("role", "group");
+    form.setAttribute("aria-label", title);
+    const fields = names.map((name, i) => {
+      const label = make("label", "", name);
+      const field = make("input", "knob-val-input");
+      field.type = "text";
+      field.inputMode = "decimal";
+      field.autocomplete = "off";
+      field.value = i === 0 ? (typed ?? start[0]) : start[i];
+      label.append(field);
+      form.append(label);
+      return field;
+    });
+    const problem = make("p", "knob-form-problem");
+    problem.setAttribute("role", "alert");
+    form.append(problem);
+    el.append(form);
+
+    const refuse = (text: string, field = 0): false => {
+      problem.textContent = text;
+      problem.scrollIntoView({ block: "nearest" });
+      for (const [i, other] of fields.entries()) {
+        if (i === field) other.setAttribute("aria-invalid", "true");
+        else other.removeAttribute("aria-invalid");
+      }
+      return false;
+    };
+    const apply = (): boolean => {
+      const numbers = fields.map(({ value: text }) =>
+        text.trim() === "" ? Number.NaN : Number(text),
+      );
+      const wrong = numbers.findIndex((number) => !Number.isFinite(number));
+      if (wrong >= 0) return refuse(`${names[wrong]} is not a number`, wrong);
+      // The number that was typed is the number that was meant, so it moves an end.
+      const [to, low, high, by] = numbers;
+      const bounds: Travel = [Math.min(low, to), Math.max(high, to), by];
+      if (bounds[0] >= bounds[1]) return refuse("min has to be below max", 1);
+      if (by <= 0) return refuse("step has to be above zero", 3);
+      const knob = this.knobOf(row);
+      if (!knob) return refuse("the score changed - Esc and open the form again");
+      this.letGo();
+      const isNew = bounds.some((bound, i) => bound !== [min, max, step][i]);
+      this.put(knob, to, isNew ? bounds : undefined);
+      return true;
+    };
+    const close = (toRail: boolean): void => {
+      this.letGo();
+      if (toRail) this.rows.find(({ grip }) => grip === row.grip)?.range.focus();
+      form.remove();
+      this.render(false);
+    };
+    /** Whoever leaves the form keeps what is right in it. */
+    const leave = (): void => {
+      if (fields.some((field, i) => field.value.trim() !== start[i])) apply();
+      close(false);
+    };
+    this.leaveForm = leave;
+    this.editing = true;
+    fields[0].focus();
+    if (typed === undefined) fields[0].select();
+    form.scrollIntoView({ block: "nearest" });
+
+    form.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      const at = fields.indexOf(e.target as HTMLInputElement);
+      const by = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+      if (by !== 0) {
+        const next = fields[(at + by + fields.length) % fields.length];
+        next.focus();
+        next.select();
+      } else if (e.key === "Escape") close(true);
+      else if (e.key !== "Enter") return;
+      else if (apply()) close(true);
+      e.preventDefault();
+    });
+    form.addEventListener("focusout", (e) => {
+      if (this.leaveForm === leave && !form.contains(e.relatedTarget as Node | null)) leave();
+    });
   }
 }

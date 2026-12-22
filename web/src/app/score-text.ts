@@ -169,6 +169,16 @@ export function textEdits(before: string, after: string): TextEdit[] {
   });
 }
 
+/** Where the text at `at` stands after the edits. Undefined when an edit took it. */
+export function placeAfter(edits: readonly TextEdit[], at: number): number | undefined {
+  let shift = 0;
+  for (const { from, to, insertLen } of edits) {
+    if (to <= at) shift += insertLen - (to - from);
+    else if (from <= at) return undefined;
+  }
+  return at + shift;
+}
+
 /** Where the text at `[from, to)` stood before the edits. Undefined when an edit is in it. */
 export function placeBefore(
   edits: readonly TextEdit[],

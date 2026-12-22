@@ -803,7 +803,7 @@ function ensureTools(): Promise<StudioTools> {
             // Only the editor of the stage shows the sliders, and only for the score that plays.
             if (
               primarySceneId !== playingSceneId ||
-              !inlineSlidersInstance?.setById(sliderId, value, true, true)
+              !inlineSlidersInstance?.setById(sliderId, value, true)
             ) {
               sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
             }
