@@ -77,7 +77,7 @@ export interface EditorOptions {
   onCursor?(line: number, col: number, offset: number, selStart: number, selEnd: number): void;
   onHover?(offset: number | null): void;
   onTipClick?(tip: EditorHoverTip): void;
-  onStepSlider?(dir: 1 | -1, fine: boolean): boolean;
+  onStepSlider?(dir: 1 | -1): boolean;
   onVimStatus?(enabled: boolean, mode: string): void;
   onCommand?(cmd: string): string | null;
   /** Runs an action of the app, as the menus name it. */
@@ -2427,7 +2427,7 @@ export function createEditor(options: EditorOptions): Editor {
     }
     if (alt && !mod && (key === "ArrowUp" || key === "ArrowDown")) {
       const dir = key === "ArrowUp" ? 1 : -1;
-      if (options.onStepSlider?.(dir, shift)) {
+      if (options.onStepSlider?.(dir)) {
         event.preventDefault();
         return;
       }
