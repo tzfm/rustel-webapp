@@ -690,6 +690,7 @@ export async function bundle(options: Options): Promise<void> {
   });
   writeFileSync(join(engine, "frame.css"), minFrameCss.code);
   copyFileSync(join(release, "rustel_web_stretch.wasm"), join(engine, "stretch.wasm"));
+  copyFileSync(join(release, "rustel_web_midi.wasm"), join(engine, "midi.wasm"));
   copyFileSync(join(release, "rustel_web_dsp.wasm"), join(engine, "dsp.wasm"));
   copyFileSync(join(release, "rustel_web_engine.wasm"), join(engine, "engine.wasm"));
   copyFileSync(join(release, "rustel_web_transpiler.wasm"), join(engine, "transpiler.wasm"));

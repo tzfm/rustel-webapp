@@ -41,6 +41,7 @@ const LAZY = new Set([
   "engine/gm-fonts.json",
   "engine/sample-banks.json",
   "engine/midi.js",
+  "engine/midi.wasm",
   "engine/samples.js",
   "engine/stretch-worker.js",
   "engine/stretch.wasm",

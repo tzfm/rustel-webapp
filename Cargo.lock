@@ -677,10 +677,16 @@ dependencies = [
  "rustel-fraction",
  "rustel-mini",
  "rustel-scheduler",
- "rustel-smf",
  "rustel-voice",
  "rustel-web-dsp",
  "rustel-web-wire",
+]
+
+[[package]]
+name = "rustel-web-midi"
+version = "0.0.0"
+dependencies = [
+ "rustel-smf",
 ]
 
 [[package]]

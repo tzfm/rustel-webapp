@@ -860,12 +860,12 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         return;
       case "importMidi": {
         const { importMidi } = await import("./midi.ts");
-        const score = importMidi(await getMod(WASMS[0]), message.bytes);
+        const score = importMidi(await getMod("midi.wasm"), message.bytes);
         send({ type: "midiScore", id: message.id, ...score });
         return;
       }
       case "exportWav":
-        await runOfflineExport(message);
+        await exportWav(message);
         return;
       case "getSampleCatalog":
         send({

@@ -26,12 +26,9 @@ import { VisualEngine } from "../../src/app/visuals.ts";
 import { importMidi } from "../../src/engine/midi.ts";
 import type { ToFrame, WidgetInfo } from "../../src/protocol.ts";
 
-const ENGINE = new WebAssembly.Module(
+const MIDI = new WebAssembly.Module(
   readFileSync(
-    new URL(
-      "../../../target/wasm32-unknown-unknown/release/rustel_web_engine.wasm",
-      import.meta.url,
-    ),
+    new URL("../../../target/wasm32-unknown-unknown/release/rustel_web_midi.wasm", import.meta.url),
   ),
 );
 
@@ -210,7 +207,7 @@ function importHost() {
       const message = build(1);
       if (message.type === "importMidi") {
         try {
-          return { type: "midiScore", id: 1, ...importMidi(ENGINE, message.bytes) };
+          return { type: "midiScore", id: 1, ...importMidi(MIDI, message.bytes) };
         } catch (error) {
           return { type: "failed", id: 1, error: (error as Error).message };
         }
