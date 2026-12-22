@@ -316,6 +316,7 @@ impl Engine {
         self.pending_dirty = false;
         self.held.clear();
         self.told.clear();
+        binding::state::begin_score();
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.state = PlaybackState::Playing {
@@ -708,7 +709,8 @@ impl Engine {
         self.hooks.run(now, self.generation, edge);
         let generation = self.engine_generation();
         for line in binding::state::take_log() {
-            if self.traces_enabled {
+            // An export prints nothing. Its log tells what the file lacks.
+            if self.traces_enabled || line.starts_with("[query error]") {
                 trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
             }
         }
