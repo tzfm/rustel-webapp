@@ -18,14 +18,18 @@ export type AskFrameFn = (
   timeoutMs?: number,
 ) => Promise<FromFrame>;
 
-export interface FileIngestHost {
+/** What the import of audio needs from the Studio. */
+export interface SampleIngestHost {
   askFrame: AskFrameFn;
-  sanitizeSet(raw: unknown): StoredSet | null;
-  onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
-  onLoadSet(set: StoredSet): void;
   onSoundsUpdated(): void;
   onLog(line: string, warn?: boolean): void;
   onToast(text: string): void;
+}
+
+export interface FileIngestHost extends SampleIngestHost {
+  sanitizeSet(raw: unknown): StoredSet | null;
+  onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
+  onLoadSet(set: StoredSet): void;
 }
 
 /** The language of a score by the extension of its file. */
@@ -37,6 +41,11 @@ const SCORE_LANGS = new Map<string, ScoreLanguage>([
   ["tidal", "tidal"],
 ]);
 
+/** The most file names in one message. */
+const MAX_NAMES = 6;
+
+const count = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 /** The reason in an answer which is not the one asked for. */
 function replyError(reply: FromFrame): Error {
   return new Error(
@@ -46,7 +55,7 @@ function replyError(reply: FromFrame): Error {
   );
 }
 
-type Reporter = Pick<FileIngestHost, "onLog" | "onToast">;
+type Reporter = Pick<SampleIngestHost, "onLog" | "onToast">;
 
 function report(host: Reporter, line: string, warn = false): void {
   host.onLog(line, warn);
@@ -63,7 +72,7 @@ export async function ingestFilesIntoStudio(
   files: Iterable<File>,
   host: FileIngestHost,
 ): Promise<void> {
-  const audioFiles: File[] = [];
+  const rest: File[] = [];
   for (const file of files) {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
     const name = file.name.replace(/\.[^.]+$/, "") || "imported";
@@ -85,36 +94,46 @@ export async function ingestFilesIntoStudio(
         }
         host.onLoadSet(set);
       } else {
-        audioFiles.push(file);
+        rest.push(file);
       }
     } catch (error) {
       reportFailure(host, `Could not import ${file.name}`, error);
     }
   }
+  if (rest.length > 0) await ingestSamples(rest, host);
+}
 
-  const planned = planLocalAudioUploads(audioFiles);
-  const loadedBanks = new Set<string>();
-  for (const item of planned) {
+/** Loads the audio in `files` as sample banks. A sample folder also holds texts, images and maps.
+ * They open no scene, and the log names them. */
+export async function ingestSamples(files: Iterable<File>, host: SampleIngestHost): Promise<void> {
+  const { plan, other } = planLocalAudioUploads(files);
+  const banks = new Set<string>();
+  let loaded = 0;
+  for (const { sound, variant, file } of plan) {
     try {
-      const bytes = await item.file.arrayBuffer();
-      await uploadAndPersistSample(host.askFrame, item.sound, item.variant, item.file.name, bytes);
+      const bytes = await file.arrayBuffer();
+      await uploadAndPersistSample(host.askFrame, sound, variant, file.name, bytes);
       host.onSoundsUpdated();
-      loadedBanks.add(item.sound);
-      if (planned.length <= 4) {
-        host.onLog(
-          `Loaded local sample "${item.sound}" from ${item.file.name}. Use s("${item.sound}").`,
-        );
+      banks.add(sound);
+      loaded += 1;
+      if (plan.length <= 4) {
+        host.onLog(`Loaded local sample "${sound}" from ${file.name}. Use s("${sound}").`);
       }
     } catch (error) {
-      reportFailure(host, `Could not import ${item.file.name}`, error);
+      reportFailure(host, `Could not import ${file.name}`, error);
     }
   }
-  if (loadedBanks.size === 1 && planned.length === 1) {
-    const only = [...loadedBanks][0];
-    host.onToast(`Sample loaded: s("${only}")`);
-  } else if (loadedBanks.size > 0) {
-    const banks = `${loadedBanks.size} ${loadedBanks.size === 1 ? "bank" : "banks"}`;
-    report(host, `Loaded ${planned.length} audio files into ${banks}`);
+  if (other.length > 0) {
+    const names = other.slice(0, MAX_NAMES).map((file) => file.webkitRelativePath || file.name);
+    if (other.length > MAX_NAMES) names.push(`${other.length - MAX_NAMES} more`);
+    const line = `Skipped, not audio: ${names.join(", ")}`;
+    if (plan.length === 0) report(host, line, true);
+    else host.onLog(line);
+  }
+  if (loaded === 1 && plan.length === 1) {
+    host.onToast(`Sample loaded: s("${plan[0].sound}")`);
+  } else if (loaded > 0) {
+    report(host, `Loaded ${count(loaded, "audio file")} into ${count(banks.size, "bank")}`);
   }
 }
 

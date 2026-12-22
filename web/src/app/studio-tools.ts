@@ -112,7 +112,7 @@ import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
 export { runExportWav } from "./export-wav.ts";
-export { hydrateSamples, ingestFilesIntoStudio } from "./ingest.ts";
+export { hydrateSamples, ingestFilesIntoStudio, ingestSamples } from "./ingest.ts";
 export type {
   AuditionReq,
   BrowserTab,

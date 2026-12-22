@@ -301,7 +301,7 @@ describe("Studio sample parity", () => {
       if (rel !== undefined) Object.defineProperty(f, "webkitRelativePath", { value: rel });
       return f;
     };
-    const plan = planLocalAudioUploads([
+    const { plan } = planLocalAudioUploads([
       mk("kick_10.wav", "Kit/kicks/kick_10.wav"),
       mk("kick_2.wav", "Kit/kicks/kick_2.wav"),
       mk(".DS_Store", "Kit/kicks/.DS_Store", ""),

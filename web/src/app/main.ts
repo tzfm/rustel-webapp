@@ -785,7 +785,7 @@ function ensureTools(): Promise<StudioTools> {
             toolsInstance?.onPerfMixer(master, orbitGains, orbitMuted, orbitSolo);
           },
           onUploadFiles(files) {
-            void ingestFiles(files);
+            void ingestFiles(files, true);
           },
           onClearSamples: clearSampleCache,
           onClearLogs() {
@@ -1748,11 +1748,11 @@ async function copyShareLink(asMarkdown = false): Promise<void> {
   );
 }
 
-async function ingestFiles(files: FileList): Promise<void> {
+async function ingestFiles(files: FileList, samplesOnly = false): Promise<void> {
   // The picker clears its live list as soon as the change handler returns.
   const picked = [...files];
-  const { ingestFilesIntoStudio } = await loadToolsMod();
-  await ingestFilesIntoStudio(picked, {
+  const { ingestFilesIntoStudio, ingestSamples } = await loadToolsMod();
+  await (samplesOnly ? ingestSamples : ingestFilesIntoStudio)(picked, {
     askFrame: ask,
     sanitizeSet: sanitizeStoredSet,
     onCreateScene: createScene,
@@ -2036,7 +2036,7 @@ for (const [node, fn] of [
 for (const picker of [pickScore, pickMidi, pickSamples, pickSet]) {
   picker.addEventListener("change", () => {
     if (picker.files && picker.files.length > 0) {
-      void ingestFiles(picker.files);
+      void ingestFiles(picker.files, picker === pickSamples);
       picker.value = "";
     }
   });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
-import { type FileIngestHost, ingestFilesIntoStudio } from "../../src/app/ingest.ts";
+import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../../src/app/ingest.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
 import {
   dbToLinear,
@@ -157,11 +157,18 @@ function importHost() {
   const seen = {
     scenes: [] as { name: string; text: string }[],
     sets: 0,
+    sounds: [] as string[],
     log: [] as string[],
     toasts: [] as string[],
   };
   const host: FileIngestHost = {
-    askFrame: async () => ({ type: "done", id: 1, generation: 0 }),
+    askFrame: async (build) => {
+      const message = build(1);
+      if (message.type === "uploadSample") {
+        seen.sounds.push(`${message.sound}:${message.variant}`);
+      }
+      return { type: "done", id: 1, generation: 0 };
+    },
     sanitizeSet: sanitizeStoredSet,
     onCreateScene: (name, text) => seen.scenes.push({ name, text }),
     onLoadSet: () => {
@@ -184,6 +191,27 @@ test("a file that does not import is a message and changes no scene", async () =
   assert.deepEqual(
     seen.log,
     seen.toasts.map((line) => `!${line}`),
+  );
+});
+
+test("a sample folder loads its audio and opens no other file", async () => {
+  const { host, seen } = importHost();
+  const set = JSON.stringify({ scenes: [{ id: 1, name: "a", text: "" }] });
+  const files = [
+    new File(["wav"], "k0.wav"),
+    new File(["# A pack"], "README.txt"),
+    new File([set], "strudel.json"),
+    new File(["MThd"], "loop.mid", { type: "audio/mid" }),
+    new File([""], ".DS_Store"),
+  ];
+  for (const file of files) {
+    Object.defineProperty(file, "webkitRelativePath", { value: `pack/${file.name}` });
+  }
+  await ingestSamples(files, host);
+  assert.deepEqual([seen.scenes, seen.sets, seen.sounds], [[], 0, ["pack:0"]]);
+  assert.ok(
+    seen.log.includes("Skipped, not audio: pack/README.txt, pack/strudel.json, pack/loop.mid"),
+    seen.log.join("\n"),
   );
 });
 
