@@ -376,6 +376,65 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     }
   });
 
+  test("Hydra arguments follow the pointer, the clock and lists", (t) => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origWin = g.window;
+    const page = new EventTarget();
+    g.window = Object.assign(page, { devicePixelRatio: 1 });
+    let now = 0;
+    t.mock.method(performance, "now", () => now * 1000);
+    try {
+      const shader: Record<string, number[]> = {};
+      const gl: unknown = new Proxy({} as Record<string, unknown>, {
+        get: (_, name) => {
+          if (name === "getUniformLocation") return (_program: unknown, uniform: string) => uniform;
+          if (name === "isContextLost") return () => false;
+          if (name !== "uniform4f") return () => gl;
+          return (uniform: string, ...values: number[]) => {
+            shader[uniform] = values;
+          };
+        },
+      });
+      const canvas = {
+        clientWidth: 800,
+        clientHeight: 600,
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect: () => ({ left: 80, top: 40, width: 800, height: 600 }),
+        getContext: () => gl,
+      };
+      const hydra = new HydraEngine(canvas as unknown as HTMLCanvasElement);
+      const paint = (seconds: number) => {
+        now = seconds;
+        hydra.render();
+        const round = (values: number[]) => values.map((n) => Math.round(n * 1e6) / 1e6);
+        return { osc: round(shader.u_osc).slice(0, 3), rotate: round(shader.u_xform)[0] };
+      };
+
+      hydra.syncScore(`$: n("0 2").scale("C:minor")
+        osc(() => mouse.x / width * 40, [0.5, 1.5].smooth(), () => mouse.y / height)
+          .rotate(() => Math.sin(time) * 2)
+          .out()`);
+      assert.deepEqual(paint(1), { osc: [1, 0.5, 0], rotate: 1.682942 });
+      page.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 480, clientY: 130 }));
+      assert.deepEqual(paint(2), { osc: [20, 1, 0.15], rotate: 1.818595 });
+
+      for (const [list, at, value] of [
+        ["[4, 8, 12]", 3, 8],
+        ["[4, 8].fast(4)", 0.5, 8],
+        ["[4, 8].offset(1.5)", 1, 8],
+        ["[4, 8].ease('easeInQuad')", 2, 5],
+        ["[1, 2].fit(4, 8)", 2, 8],
+      ] as const) {
+        hydra.syncScore(`osc(${list}).out()`);
+        assert.equal(paint(at).osc[0], value, list);
+      }
+      hydra.destroy();
+    } finally {
+      g.window = origWin;
+    }
+  });
+
   test("IoPrefs persistence validates and round-trips cleanly", () => {
     const store = new Map<string, string>();
     const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
