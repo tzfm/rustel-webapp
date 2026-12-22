@@ -141,7 +141,7 @@ export type FromWorker =
   | { type: "ly"; rb: number; cn: Uint8Array }
   | { type: "ry" }
   | { type: "hl"; id: number; error?: string }
-  | { type: "pd"; id: number; playing: boolean }
+  | { type: "pd"; id: number; playing: boolean; sb: SliderBindings }
   | {
       type: "done";
       id: number;
@@ -586,7 +586,12 @@ function promote(message: Extract<ToWorker, { type: "pr" }>): void {
   ensureTranspiler();
   startTurns();
   turn(false);
-  send({ type: "pd", id: message.id, playing: words[P_PLAYING] !== 0 });
+  send({
+    type: "pd",
+    id: message.id,
+    playing: words[P_PLAYING] !== 0,
+    sb: readSliderBindings(),
+  });
 }
 
 /** Sandboxed faster-than-real-time offline WAV renderer using fresh engine + dsp instances. */

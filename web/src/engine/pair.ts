@@ -357,6 +357,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
     }
     if (!live || fatalDead) return;
     pulse = pulseAt(turnCount(bridge), performance.now());
+    // Each Worker names the sliders of its voices on its own.
+    parts.onSb(reply.sb);
     const kept = plays && reply.type === "pd" && reply.playing;
     send({ type: "recovered", reason, kept, detectMs, promoteMs: performance.now() - decided });
     for (const refusedId of refused) {
