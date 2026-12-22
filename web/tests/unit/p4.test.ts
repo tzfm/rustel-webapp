@@ -80,6 +80,10 @@ describe("P4 inline sliders", () => {
     assert.equal(formatSliderValue(0.25, 0.05), "0.25");
     assert.equal(formatSliderValue(-0, 0.1), "0");
     assert.equal(snapSliderValue(0.37, 0, 1, 0.1), 0.4);
+    // A slider without a step moves by a thousandth of its range.
+    const [{ min, max, step }] = parseSlidersFromText("gain(slider(0.5, 0, 1.2))");
+    assert.equal(snapSliderValue(0.6004, min, max, step), 0.6);
+    assert.equal(snapSliderValue(0.601, min, max, step), 0.6012);
   });
 
   test("stepAtCaret updates DSP lock-free, rewrites source, and remaps sibling sliders", () => {

@@ -169,6 +169,11 @@ function isLogTravel(frequency: boolean, min: number, max: number): boolean {
   return frequency && min > 0 && max > min && Number.isFinite(min) && Number.isFinite(max);
 }
 
+/** The step of a slider that gives none: a thousandth of its range, without the binary residue of
+ * a difference of decimals. */
+const defaultStep = (min: number, max: number): number =>
+  Number(((max - min) / 1000).toPrecision(15));
+
 function isValidSliderParams(value: number, min: number, max: number, step: number): boolean {
   return (
     Number.isFinite(min) &&
@@ -412,8 +417,7 @@ export function parseSlidersFromText(text: string): ParsedSliderCall[] {
       const value = nums[0].val;
       const min = nums.length >= 2 ? nums[1].val : 0;
       const max = nums.length >= 3 ? nums[2].val : 1;
-      const hasStep = nums.length >= 4;
-      const step = hasStep ? nums[3].val : (max - min) / 100;
+      const step = nums.length >= 4 ? nums[3].val : defaultStep(min, max);
       if (isValidSliderParams(value, min, max, step)) {
         // Detect enclosing frequency callee (e.g. `.lpf(slider(...))`) for logarithmic travel.
         let b = callFrom - 1;
@@ -955,7 +959,7 @@ export class InlineSliderManager {
     for (const w of sliders) {
       const min = w.min ?? 0;
       const max = w.max ?? 1;
-      const step = w.step ?? (max - min) / 200;
+      const step = w.step ?? defaultStep(min, max);
       const parsedInitial = Number(w.value ?? (min + max) / 2);
       const initial = Number.isFinite(parsedInitial) ? parsedInitial : min;
       const entry = this.entries.find((e) => e.liveId === w.id || e.id === w.id);
@@ -1114,7 +1118,7 @@ export class InlineSliderManager {
       if (w.widget_type !== "slider") continue;
       const min = w.min ?? 0;
       const max = w.max ?? 1;
-      const step = w.step !== null ? w.step : (max - min) / 100;
+      const step = w.step ?? defaultStep(min, max);
       const initial = Number(w.value);
       if (!isValidSliderParams(initial, min, max, step)) continue;
       const from = toUtf16(w.from);
