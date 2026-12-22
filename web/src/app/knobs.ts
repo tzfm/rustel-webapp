@@ -8,6 +8,7 @@ import {
   snapSliderValue,
 } from "./inline-sliders.ts";
 import {
+  type CallNumber,
   readCalls,
   type ScoreCall,
   type Slice,
@@ -24,6 +25,7 @@ import {
   type ParsedKnob,
 } from "./knob-rails.ts";
 import { type Reference, type Travel, widened } from "./knob-ranges.ts";
+import { numbersThatPlay, withMovedNumbers } from "./live-numbers.ts";
 import { arrowNames, keepFocus, listKey } from "./panel-keys.ts";
 import { placeAfter, textEdits } from "./score-text.ts";
 
@@ -34,15 +36,13 @@ export interface KnobsHost {
   getText(): string;
   getCaret(): number;
   getActiveSceneName(): string;
+  getPrefs(): { autoEvaluate: boolean };
   isPlayingActiveScene?(): boolean;
-  /** With `liveEval` it evaluates the score, when the score plays. */
-  onReplaceSlice(
-    from: number,
-    to: number,
-    insert: string,
-    liveEval: boolean,
-    coalesceKey?: string,
-  ): void;
+  /** The text of the last evaluation, with the numbers that its sliders play now. */
+  playingScore(): string | undefined;
+  onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
+  /** Evaluates what `read` gives, once no other evaluation is on its way. */
+  onEvaluate(read: () => string | undefined): void;
   /** The sliders that play, when their score is the focused one. */
   liveSliders(): Pick<InlineSliderManager, "matchByRange" | "setById" | "setBounds"> | null;
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
@@ -88,7 +88,7 @@ interface Row {
   knob: ParsedKnob;
   grip: Grip;
   range: HTMLInputElement;
-  update(knob: ParsedKnob, live: boolean): void;
+  update(knob: ParsedKnob, state: "live" | "not live" | ""): void;
 }
 
 /** The positions of a rail. The one below them takes an option out of the score. */
@@ -145,6 +145,8 @@ export class KnobsPanel {
   /** The scene and its text, as the grips know them. */
   private scene = "";
   private text = "";
+  /** The text that only rails made of the score that plays. */
+  private own: { playing: string; text: string } | undefined;
   private readonly host: KnobsHost;
   private readonly frame: KnobsFrame;
 
@@ -223,13 +225,30 @@ export class KnobsPanel {
 
   // ── The score ──────────────────────────────────────────────────────────────
 
+  /** The score that plays, while it is the one in the editor. */
+  private playing(): string | undefined {
+    return this.host.isPlayingActiveScene?.() ? this.host.playingScore() : undefined;
+  }
+
+  /** Whether nothing but rails changed the score since it was evaluated. */
+  private isClean(): boolean {
+    const playing = this.playing();
+    const text = this.host.getText();
+    return (
+      playing !== undefined &&
+      (text === playing || (this.own?.playing === playing && this.own.text === text))
+    );
+  }
+
   /** Takes the grips along to the text of now. */
   private follow(): void {
     const scene = this.host.getActiveSceneName();
     const text = this.host.getText();
     const reference = this.frame.reference();
-    if (scene !== this.scene) this.grips.clear();
-    else if (text !== this.text && this.grips.size > 0) {
+    if (scene !== this.scene) {
+      this.grips.clear();
+      this.own = undefined;
+    } else if (text !== this.text && this.grips.size > 0) {
       const edits = textEdits(this.text, text);
       const calls = new Map(readCalls(text).map((call) => [call.from, call]));
       const grips = [...this.grips.values()];
@@ -300,6 +319,44 @@ export class KnobsPanel {
     return this.read().knobs.find((knob) => this.gripOf(knob) === grip);
   }
 
+  /** Whether a number is as the hand left it. */
+  private isMoved(call: ScoreCall, { place, from, to }: CallNumber): boolean {
+    const written = this.grips.get(gripKey(call, place))?.written;
+    return written !== undefined && written === this.text.slice(from, to);
+  }
+
+  /** What an evaluation takes after a move: the score, or, when it has other edits that nobody
+   * evaluated, the score that plays with the moved numbers. */
+  private nextScore(): string | undefined {
+    const playing = this.playing();
+    if (playing === undefined) return undefined;
+    this.follow();
+    let score = this.text;
+    if (!this.isClean()) {
+      const moved = readCalls(score).flatMap((call) =>
+        call.numbers
+          .filter((number) => this.isMoved(call, number))
+          .map((number) => ({ call, number })),
+      );
+      score = withMovedNumbers(playing, score, moved);
+    }
+    return score === playing ? undefined : score;
+  }
+
+  /** Tells which rails wait for the next update: the score that plays has another number there, or
+   * none. Undefined when each edit is an update. */
+  private waiting(): ((knob: ParsedKnob) => boolean) | undefined {
+    const playing = this.playing();
+    if (playing === undefined || this.host.getPrefs().autoEvaluate || this.isClean()) return;
+    const find = numbersThatPlay(playing, this.text);
+    return ({ call, place, number }) => {
+      const there = find(call, place, number);
+      // The number of a move is on its way.
+      if (there && number) return there.value !== number.value && !this.isMoved(call, number);
+      return (there ?? number) !== undefined;
+    };
+  }
+
   // ── The moves ──────────────────────────────────────────────────────────────
 
   /** Runs an edit of the hand on a rail. The sound of a pill changes with it. Any other edit
@@ -307,6 +364,7 @@ export class KnobsPanel {
   private write(knob: ParsedKnob, edit: () => void, isPill = false): void {
     const { host } = this;
     const grip = this.gripOf(knob);
+    const clean = this.isClean();
     if (knob.number && grip.written !== this.text.slice(knob.from, knob.to)) {
       grip.initial = knob.value;
     }
@@ -316,13 +374,15 @@ export class KnobsPanel {
     } finally {
       this.writing = false;
     }
+    const playing = this.playing();
+    if (clean && playing !== undefined) this.own = { playing, text: host.getText() };
     const { knobs, note } = this.read();
     const now = knobs.find((other) => this.gripOf(other) === grip);
     grip.written = now?.number && this.text.slice(now.from, now.to);
     if (!this.update(knobs, note)) this.render(true);
     if (isPill) return;
     clearTimeout(this.evalTimer);
-    this.evalTimer = setTimeout(() => host.onReplaceSlice(0, 0, "", true), 50);
+    this.evalTimer = setTimeout(() => host.onEvaluate(() => this.nextScore()), 50);
   }
 
   /** The edit that puts a number on a rail, with the bounds of its slider when they changed. */
@@ -386,7 +446,7 @@ export class KnobsPanel {
   /** Edits the score for a rail. The edits of one drag are one step of the undo. */
   private replace(knob: ParsedKnob, { from, to, insert }: Slice): void {
     const step = `knob ${gripKey(knob.call, knob.place)}`;
-    this.write(knob, () => this.host.onReplaceSlice(from, to, insert, false, step));
+    this.write(knob, () => this.host.onReplaceSlice(from, to, insert, step));
   }
 
   /** Takes an option out of the score. Its rail stays, to put it back. */
@@ -466,16 +526,21 @@ export class KnobsPanel {
   private update(knobs: readonly ParsedKnob[], note: string): boolean {
     const layout = JSON.stringify([this.scope, note, this.titlesOf(knobs, note)]);
     if (layout !== this.layout || this.barEl?.parentElement !== this.frame.body()) return false;
-    const sliders = this.host.isPlayingActiveScene?.() ? this.host.liveSliders() : null;
+    const sliders = this.playing() === undefined ? null : this.host.liveSliders();
+    const waiting = this.waiting();
+    let anyWaits = false;
     for (const [i, knob] of knobs.entries()) {
+      const waits = waiting?.(knob) ?? false;
       const pill = knob.number?.slider && sliders?.matchByRange(knob.from, knob.to);
-      this.rows[i].update(knob, Boolean(pill));
+      anyWaits ||= waits;
+      this.rows[i].update(knob, waits ? "not live" : pill ? "live" : "");
     }
-    if (this.hintEl) this.hintEl.textContent = this.hint(knobs);
+    if (this.hintEl) this.hintEl.textContent = this.hint(knobs, anyWaits);
     return true;
   }
 
-  private hint(knobs: readonly ParsedKnob[]): string {
+  private hint(knobs: readonly ParsedKnob[], anyWaits: boolean): string {
+    if (anyWaits) return "not live: plays after the next update of the score";
     const [move, left, right] = arrowNames();
     const off = knobs.some(({ place }) => typeof place === "string");
     return this.frame.isMobile()
@@ -546,7 +611,7 @@ export class KnobsPanel {
     const name = button("knob-name", title, "", () => {
       this.host.onJumpOffset(row.knob.from, row.knob.to);
     });
-    const badge = make("span", "knob-live", "live");
+    const badge = make("span", "knob-live");
     const value = button("knob-val", "", "Click to type the value and the range", () =>
       this.openForm(el, row, title),
     );
@@ -569,25 +634,27 @@ export class KnobsPanel {
       knob: first,
       grip: this.gripOf(first),
       range,
-      update: (knob, live) => {
+      update: (knob, state) => {
         row.knob = knob;
         row.grip = this.gripOf(knob);
         const at = String(knob.number ? Math.round(ratioOf(knob) * TRAVEL) : OFF_STOP);
         if (range.value !== at) range.value = at;
         const text = knob.number ? String(knob.value) : "off";
-        const next = [text, knob.line, knob.min, knob.max, live].join(" ");
+        const next = [text, knob.line, knob.min, knob.max, state].join(" ");
         if (next === shown) return;
         shown = next;
         name.title = `Jump to line ${knob.line}`;
         if (withLine) name.textContent = `${title} L${knob.line}`;
         value.textContent = text;
-        badge.hidden = !live;
+        badge.hidden = state === "";
+        badge.textContent = state;
         el.classList.toggle("is-off", !knob.number);
-        range.classList.toggle("is-live", live);
+        el.classList.toggle("is-waiting", state === "not live");
+        range.classList.toggle("is-live", state === "live");
         range.setAttribute("aria-valuemin", String(knob.min));
         range.setAttribute("aria-valuemax", String(knob.max));
         range.setAttribute("aria-valuenow", String(knob.value));
-        range.setAttribute("aria-valuetext", text);
+        range.setAttribute("aria-valuetext", state === "not live" ? `${text}, ${state}` : text);
       },
     };
 

@@ -3011,22 +3011,32 @@
   display: none;
 }
 
-/* An option that the score leaves out. */
+/* An option that the score leaves out, and a number that waits for an update. */
 .knob-row.is-off .knob-name,
-.knob-row.is-off .knob-val {
+.knob-row.is-off .knob-val,
+.knob-row.is-waiting .knob-val,
+.knob-row.is-waiting .knob-live {
   color: var(--muted);
 }
 
-.knob-row.is-off .knob-range::-webkit-slider-thumb {
+.knob-row.is-waiting .knob-live {
+  border-color: var(--muted);
+}
+
+.knob-row.is-waiting .knob-range {
+  border-style: dashed;
+}
+
+.knob-row:is(.is-off, .is-waiting) .knob-range::-webkit-slider-thumb {
   background: var(--muted);
   box-shadow: -1600px 0 0 1600px color-mix(in srgb, var(--muted) 24%, var(--meter-track));
 }
 
-.knob-row.is-off .knob-range::-moz-range-progress {
+.knob-row:is(.is-off, .is-waiting) .knob-range::-moz-range-progress {
   background: color-mix(in srgb, var(--muted) 24%, var(--meter-track));
 }
 
-.knob-row.is-off .knob-range::-moz-range-thumb {
+.knob-row:is(.is-off, .is-waiting) .knob-range::-moz-range-thumb {
   background: var(--muted);
 }
 

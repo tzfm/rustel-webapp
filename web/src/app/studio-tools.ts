@@ -414,13 +414,12 @@ export interface ToolsHost extends ExportHost {
   };
   getPrefs(): UserPrefs;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
-  onReplaceSlice(
-    from: number,
-    to: number,
-    insert: string,
-    liveEval: boolean,
-    coalesceKey?: string,
-  ): void;
+  onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
+  /** Evaluates the focused score when it is the one that plays. `read` can give another text of
+   * it, once no other evaluation is on its way. */
+  onEvaluate(read?: () => string | undefined): void;
+  /** The text of the last evaluation, with the numbers that its sliders play now. */
+  playingScore(): string | undefined;
   /** The sliders that play, when their score is the focused one. */
   liveSliders(): InlineSliderManager | null;
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
@@ -1777,8 +1776,8 @@ export class StudioTools {
           host.onToast("Hydra initCam() is already in this score");
           return;
         }
-        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n", false);
-        if (host.isPlaying()) host.onReplaceSlice(0, 0, "", true);
+        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n");
+        if (host.isPlaying()) host.onEvaluate();
         host.onToast("Inserted Hydra webcam snippet at top of score");
       },
       onOpenMemory: () => this.setBottomPanel("memory"),
@@ -2330,9 +2329,9 @@ export class StudioTools {
           else if (masked[end] === ")") depth -= 1;
           end += 1;
         }
-        host.onReplaceSlice(m.index, end, `setcps(${lit})`, false);
+        host.onReplaceSlice(m.index, end, `setcps(${lit})`);
       } else {
-        host.onReplaceSlice(0, 0, `setcps(${lit})\n`, false);
+        host.onReplaceSlice(0, 0, `setcps(${lit})\n`);
       }
       host.onAction("transport:play");
       return `${verb} ${arg}`;
@@ -4499,8 +4498,8 @@ export class StudioTools {
       kind: ex.kind,
       bpm: ex.bpm,
     });
-    this.host.onReplaceSlice(res.from, res.to, res.insert, false);
-    if (wasPlaying) this.host.onReplaceSlice(0, 0, "", true);
+    this.host.onReplaceSlice(res.from, res.to, res.insert);
+    if (wasPlaying) this.host.onEvaluate();
     this.host.onToast(
       `Inserted "${ex.title}" (${ex.kind === "hydra" ? "hydra" : this.exAsStack ? "$: stack" : "$: lanes"})`,
     );
@@ -5457,7 +5456,7 @@ export class StudioTools {
       clearBtn.textContent = "[clear all]";
       clearBtn.addEventListener("click", () => {
         const textNow = this.host.getText();
-        if (textNow.length > 0) this.host.onReplaceSlice(0, textNow.length, "", false);
+        if (textNow.length > 0) this.host.onReplaceSlice(0, textNow.length, "");
         this.closeSheet();
         this.host.onToast(`Cleared "${sceneName}"`);
       });

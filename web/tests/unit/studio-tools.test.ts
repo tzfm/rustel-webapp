@@ -8,6 +8,7 @@ import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../..
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
 import { readCalls, withEntry, withoutEntry } from "../../src/app/knob-calls.ts";
 import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knob-rails.ts";
+import { numbersThatPlay, withMovedNumbers } from "../../src/app/live-numbers.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -161,6 +162,24 @@ test("the call at the caret offers its options, and an option goes back as it wa
     edited(two, withoutEntry(two, options, numbers[1])),
     "_pianoroll({ playhead: 0.5 })",
   );
+});
+
+test("a moved number plays without the edits that nobody evaluated", () => {
+  const playing = '$: s("saw").lpf(1500).room(0.38)\nsetcpm(26)';
+  const text = '$: s("saw").pan(0.3).lpf(1800).room(0.38)\nsetcpm(40)';
+  const calls = new Map(readCalls(text).map((call) => [call.name, call]));
+  const moved = (name: string) => {
+    const call = calls.get(name);
+    assert.ok(call);
+    return { call, number: call.numbers[0] };
+  };
+  assert.equal(
+    withMovedNumbers(playing, text, [moved("lpf")]),
+    '$: s("saw").lpf(1800).room(0.38)\nsetcpm(26)',
+  );
+  const find = numbersThatPlay(playing, text);
+  const plays = (name: string) => find(moved(name).call, 0, moved(name).number)?.value;
+  assert.deepEqual([plays("room"), plays("pan")], [0.38, undefined]);
 });
 
 test("extractOutline builds statement and method call tree", () => {

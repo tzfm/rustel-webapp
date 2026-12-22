@@ -709,16 +709,21 @@ function ensureTools(): Promise<StudioTools> {
           }),
           getPrefs: () => prefs,
           onUpdatePrefs: updatePrefs,
-          onReplaceSlice(from, to, insert, liveEval, coalesceKey) {
-            const ed = activeEditor();
-            if (ed === undefined) return;
-            if (!liveEval) {
-              ed.replaceSlice(from, to, insert, coalesceKey);
-            } else if (phase.get() === "playing" && activeId === playingSceneId) {
-              const text = ed.text();
-              show(evaluate(text), text);
+          onReplaceSlice(from, to, insert, coalesceKey) {
+            activeEditor()?.replaceSlice(from, to, insert, coalesceKey);
+          },
+          async onEvaluate(read) {
+            let last: unknown;
+            do {
+              last = settled;
+              await last;
+            } while (last !== settled);
+            const text = read ? read() : activeEditor()?.text();
+            if (text !== undefined && phase.get() === "playing" && activeId === playingSceneId) {
+              show(evaluate(text, activeId, !read), text);
             }
           },
+          playingScore: () => inlineSlidersInstance?.playingText(),
           liveSliders: () => (activeId === primarySceneId ? inlineSlidersInstance : null),
           onJumpOffset(offset, selectEnd, focus = true) {
             const ed = activeEditor();
@@ -1479,7 +1484,7 @@ async function runScore(
   const seq = ++evalSeq;
   const myStop = stopSeq;
   const cur = sceneById(targetId) ?? activeScene();
-  cur.text = text;
+  cur.text = editorForScene(cur.id)?.text() ?? text;
   const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
   const code = wrapScoreLanguage(text, lang);
   const reply = await ask((id) => ({ type, id, text: code }));
@@ -1575,8 +1580,12 @@ async function allocations(): Promise<number> {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Ends with the last evaluation. */
+let settled: Promise<unknown> | undefined;
+
 function show<T>(task: Promise<T>, sent?: string, targetId = activeId, auto = false): Promise<T> {
   const seq = ++statusSeq;
+  settled = task.catch(() => {});
   task.then(
     () => {
       if (seq !== statusSeq) return;
