@@ -241,7 +241,7 @@ function next<T extends { type: string }>(target: MessagePort, type: string): Pr
 }
 
 function scoreNeedsNamedScales(text: string): boolean {
-  return /\btune\s*\(/.test(text);
+  return /\b(?:tune|xen)\s*\(|#\s*(?:tune|xen)\b/.test(text);
 }
 
 // Only a sample request needs the bank and its decoders.

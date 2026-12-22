@@ -110,7 +110,7 @@ stays strictly allocation-free inside `audio_scope`. The worklet invokes
 and cache the partitioned impulse response (capped at 20 MiB and 8 responses).
 
 The 3,304 Tune.js microtonal scales live in `dist/engine/scales.json.gz`
-rather than inside `engine.wasm`. When a score calls `tune(...)`, the frame
+rather than inside `engine.wasm`. When a score calls `tune` or `xen`, the frame
 fetches and decompresses `scales.json.gz` via `DecompressionStream("gzip")` and
 installs the table into both Workers.
 
