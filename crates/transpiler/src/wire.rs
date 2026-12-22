@@ -38,6 +38,19 @@ fn cached_score_options() -> &'static TranspileOptions {
     OPTIONS.get_or_init(score_options)
 }
 
+/// Transpiles one score. A score can import a script only in native rustel, so
+/// the reason of that refusal is the one of the web app.
+fn transpile(source: &str) -> TranspileOutput {
+    let mut output = rustel_transpiler::transpile(source, cached_score_options());
+    for diagnostic in &mut output.diagnostics {
+        if diagnostic.message.starts_with("dynamic import") {
+            diagnostic.message =
+                "import() runs only in native rustel: the web app loads no script.".to_owned();
+        }
+    }
+    output
+}
+
 /// One transpile.
 pub struct Run {
     /// The engine result. `output.output` is the text every position refers
@@ -59,7 +72,7 @@ pub struct Run {
 /// final return the evaluator of the engine adds. The text of a score which the
 /// engine refuses gets no body.
 pub fn run(source: &str) -> Run {
-    let output = rustel_transpiler::transpile(source, cached_score_options());
+    let output = transpile(source);
     let awaits = rustel_transpiler::awaits_in_code(&output.output);
     let body = if output.diagnostics.is_empty() {
         rustel_transpiler::add_final_return_or_undefined(&output.output)
@@ -619,7 +632,7 @@ pub fn encode_lint_into(source: &str, lang: u32, out: &mut String) {
             }
         }
         _ => {
-            let output = rustel_transpiler::transpile(source, cached_score_options());
+            let output = transpile(source);
             for (index, diagnostic) in output.diagnostics.iter().take(8).enumerate() {
                 comma(out, index);
                 lint_entry_json(
@@ -710,6 +723,12 @@ mod tests {
         let refused = run("s(\"bd\"");
         assert!(!refused.output.diagnostics.is_empty());
         assert_eq!(refused.body, "");
+        let import = run("await import('https://example.com/a.js')");
+        assert!(
+            import.output.diagnostics[0]
+                .message
+                .contains("only in native rustel")
+        );
     }
 
     #[test]

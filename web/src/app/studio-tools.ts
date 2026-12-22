@@ -295,7 +295,11 @@ export function lintAndSyncChip(
       diags.sort((a, b) => a.from - b.from || (a.severity === "error" ? -1 : 1));
     }
   }
-  if (err !== "") {
+  // The engine refuses a score for a reason that the linter can have found too.
+  const isListed = diags.some(
+    (d) => err === d.message || err === `${d.line}:${d.column} · ${d.message}`,
+  );
+  if (err !== "" && !isListed) {
     const line = pos?.line ?? 1;
     const col = pos?.column ?? 1;
     let at = 0;
