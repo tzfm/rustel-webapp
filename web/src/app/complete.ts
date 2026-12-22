@@ -113,7 +113,8 @@ const DOT_DEFAULTS: readonly string[] = [
   "_pianoroll",
   "_spectrum",
 ];
-const REG_RE = /\bregister\s*\(\s*["'`]([a-zA-Z_$][\w$]*)["'`]/g;
+const REG_RE = /\bregister\s*\(\s*(\[[^\]]*\]|["'`][\w$]+["'`])/g;
+const REG_NAME_RE = /["'`]([a-zA-Z_$][\w$]*)["'`]/g;
 const DECL_RE = /\b(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/g;
 const ROOT_RE = /^([A-Ga-g][#b]?)(.*)$/;
 
@@ -543,7 +544,8 @@ let cachedLocalResult: { reg: string[]; decl: string[]; all: string[] } = {
   all: [],
 };
 
-/** Extracts score-local `register('name', ...)` and un-commented `const/let/function` definitions. */
+/** Extracts score-local `register('name', ...)`, `register(['name', 'synonym'], ...)` and
+ * un-commented `const/let/function` definitions. */
 function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: string[] } {
   if (text === cachedLocalText) return cachedLocalResult;
   const clean =
@@ -552,11 +554,8 @@ function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: 
       : text;
   const regSeen = new Set<string>();
   if (clean.includes("register")) {
-    REG_RE.lastIndex = 0;
-    let m = REG_RE.exec(clean);
-    while (m !== null) {
-      regSeen.add(m[1]);
-      m = REG_RE.exec(clean);
+    for (const call of clean.matchAll(REG_RE)) {
+      for (const name of call[1].matchAll(REG_NAME_RE)) regSeen.add(name[1]);
     }
   }
   const declSeen = new Set<string>();

@@ -92,3 +92,9 @@ test("scale completion replaces the last name after its note", () => {
     String.raw`n("0").scale('C:messiaen\'s:mode:#6')`,
   );
 });
+
+test("completion lists each name of a register call", () => {
+  const code = 'register(["fuzzOne", "fuzzTwo"], (pat) => pat)\nnote("c4").fuzz';
+  const names = computeCompletions(code, code.length, complete)?.items.map((item) => item.label);
+  assert.deepEqual(names, ["fuzzOne", "fuzzTwo"]);
+});
