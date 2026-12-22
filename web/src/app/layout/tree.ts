@@ -427,7 +427,6 @@ export function closeLeaf(
   return { tree: activateTab(tree, next.id, active), focus: next.id };
 }
 
-/** Ensures every scene ID appears in at least one leaf and removes deleted scene IDs. */
 /** The pane where new scenes open. It is one that shows a scene, with the panes of `first` ahead of
  * the others, or one that has a scene behind a panel. A pane of panels alone comes last. */
 export function paneForScenes(
@@ -447,6 +446,7 @@ export function paneForScenes(
   );
 }
 
+/** Ensures every scene ID appears in at least one leaf and removes deleted scene IDs. */
 export function reconcileScenes(
   root: LayoutNode,
   validSceneIds: readonly number[],
