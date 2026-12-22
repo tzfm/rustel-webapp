@@ -163,6 +163,7 @@ const orbitMuted = new Array<boolean>(16).fill(false);
 let orbitSolo = -1;
 
 let set: StoredSet = defaultSet(editorHost.textContent ?? "");
+/** The scene that plays. A score that lost its tab plays on under an id that no scene has. */
 let playingSceneId: number | null = null;
 let primarySceneId = 1;
 let setLoaded = false;
@@ -1164,8 +1165,7 @@ function closeScene(id: number): void {
   clearAutoEval();
   clearStaleHash();
   flushSet();
-  const wasPlaying = playingSceneId === id;
-  set.scenes.splice(idx, 1);
+  const [scene] = set.scenes.splice(idx, 1);
   sceneMiniLocations.delete(id);
   if (set.activeId === id) {
     const next = set.scenes[Math.max(0, idx - 1)];
@@ -1175,9 +1175,8 @@ function closeScene(id: number): void {
     }
   }
   saveSet();
-  if (wasPlaying) {
-    playingSceneId = null;
-    void stopScore();
+  if (playingSceneId === id) {
+    showToast(`"${scene.name}" plays on until you stop it or play another scene`);
   }
   renderSceneTabs(true);
   toolsInstance?.onEditorChanged();
@@ -1533,23 +1532,19 @@ async function runScore(
   const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
   const code = wrapScoreLanguage(text, lang);
   const reply = await ask((id) => ({ type, id, text: code }));
-  if (
-    reply.type === "done" &&
-    type === "play" &&
-    stopSeq === myStop &&
-    sceneById(cur.id) !== undefined &&
-    phase.get() !== "broken"
-  ) {
-    playingSceneId = cur.id;
+  // Another set can have taken the id in the meantime.
+  const playingId = sceneById(cur.id) === cur ? cur.id : -1;
+  if (reply.type === "done" && type === "play" && stopSeq === myStop && phase.get() !== "broken") {
+    playingSceneId = playingId;
     phase.set("playing");
   }
   if (seq !== evalSeq) {
     if (reply.type === "done") return reply.generation;
     throw failureOf(reply);
   }
-  const gen = handleDone(reply, text, cur.id);
-  playingSceneId = cur.id;
-  const ed = editorForScene(cur.id);
+  const gen = handleDone(reply, text, playingId);
+  playingSceneId = playingId;
+  const ed = editorForScene(playingId);
   const liveText = ed?.text();
   const editedDuringEval = liveText !== undefined && liveText !== text;
   if (editedDuringEval) {
@@ -1716,7 +1711,7 @@ async function ingestFiles(files: FileList, samplesOnly = false): Promise<void> 
     onLoadSet(clean) {
       clearAutoEval();
       clearStaleHash();
-      if (playingSceneId !== null) void stopScore();
+      if (playingSceneId !== null) playingSceneId = -1;
       set = clean;
       sceneMiniLocations.clear();
       loadSceneIntoEditor(activeScene());

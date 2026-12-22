@@ -112,7 +112,7 @@ export interface EditorReport {
   autoEvalRefusalAndRecovery: boolean;
   autoEvalNoTabHijack: boolean;
   autoEvalSplitPaneTargetsPlaying: boolean;
-  closePlayingSceneStopsAndClearsHash: boolean;
+  closedPlayingScenePlaysOn: boolean;
   autoEvalOffCancelsPending: boolean;
   cmdSEvalsAndSaves: boolean;
 }
@@ -1388,7 +1388,7 @@ async function scores(result: Result): Promise<void> {
     tabsAfterSplit.some((t) => t.startsWith("▶ ") && t.includes("demo")) &&
     !tabsAfterSplit.some((t) => t.startsWith("▶ ") && t.includes("scene"));
 
-  // 6. Play Scene 2 via Cmd+S, then close Scene 2 -> stops playback and clears stale URL hash.
+  // 6. Play Scene 2 via Cmd+S, then close Scene 2 -> it plays on, and the stale URL hash is cleared.
   for (const t of document.querySelectorAll<HTMLElement>(".pane-tab")) {
     if (t.textContent?.includes("scene")) t.click();
   }
@@ -1404,9 +1404,10 @@ async function scores(result: Result): Promise<void> {
     }
   }
   await sleep(300);
-  const closePlayingSceneStopsAndClearsHash =
+  const closedPlayingScenePlaysOn =
     scene2Played &&
-    document.getElementById("state-word")?.textContent === "STOPPED" &&
+    document.getElementById("state-word")?.textContent === "PLAYING" &&
+    tempoText().includes("0.95 cps") &&
     location.hash === "";
 
   // 7. Turning Auto-evaluate OFF cancels any pending typing-pause timer.
@@ -1575,7 +1576,7 @@ async function scores(result: Result): Promise<void> {
     autoEvalRefusalAndRecovery,
     autoEvalNoTabHijack,
     autoEvalSplitPaneTargetsPlaying,
-    closePlayingSceneStopsAndClearsHash,
+    closedPlayingScenePlaysOn,
     autoEvalOffCancelsPending,
     cmdSEvalsAndSaves,
   };

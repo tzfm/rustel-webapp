@@ -315,10 +315,10 @@ function editorChecks(result: Result): Check[] {
       editor?.autoEvalApplies === true && editor?.autoEvalRefusalAndRecovery === true,
     ],
     [
-      "auto-evaluate never hijacks another tab or split pane, stops cleanly on close, cancels when toggled off, and supports Cmd+S",
+      "auto-evaluate never hijacks another tab or split pane, a closed score plays on, auto-evaluate cancels when toggled off, and supports Cmd+S",
       editor?.autoEvalNoTabHijack === true &&
         editor?.autoEvalSplitPaneTargetsPlaying === true &&
-        editor?.closePlayingSceneStopsAndClearsHash === true &&
+        editor?.closedPlayingScenePlaysOn === true &&
         editor?.autoEvalOffCancelsPending === true &&
         editor?.cmdSEvalsAndSaves === true,
     ],
