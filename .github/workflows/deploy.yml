@@ -1,5 +1,8 @@
 name: Deploy
 
+# This workflow is the only way to production. vercel.json turns off the
+# deploys which Vercel makes from Git. Such a deploy runs no build, so
+# engine.rustel.cc would have no engine from a merge until this workflow ends.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -27,6 +30,8 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # No step uses a cache. The job holds the production token, and a poisoned
+    # cache entry would run with the token.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -36,17 +41,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-          cache: npm
-
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-${{ runner.os }}-
 
       - run: rustup show
 
