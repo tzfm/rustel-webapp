@@ -14,6 +14,7 @@ import {
 import { audioCacheLimit, audioCacheStats, clearAudioCache, fetchAudio } from "./audio-cache.ts";
 import { errText } from "./bridge.ts";
 import {
+  BLOCKED_URL,
   createSampleCatalog,
   decoder,
   isAllowedSampleUrl,
@@ -438,7 +439,7 @@ export class SampleManager {
         return null;
       }
       if (!isAllowedSampleUrl(url)) {
-        markFailed(sound, variant, key, "blocked URL");
+        markFailed(sound, variant, key, BLOCKED_URL);
         return null;
       }
       states.set(key, "loading");
@@ -643,7 +644,7 @@ export class SampleManager {
       const src = await resolveSource(sound, rawVariant);
       if (myEpoch !== epoch || localRaw.has(localKey)) return;
       if (src === null) {
-        cb.notifyWorkersState(sound, rawVariant, "failed");
+        markFailed(sound, rawVariant, localKey, catalog.unknownReason());
         return;
       }
       const [isFont, variant, url] = src;

@@ -7,7 +7,12 @@ import type {
   SampleSourceConfig,
   SampleSourceReport,
 } from "../protocol.ts";
+import { errText } from "./bridge.ts";
 import type { SampleSpec } from "./score/names.ts";
+
+/** Why nothing loads from an address which `isAllowedSampleUrl` refuses. */
+export const BLOCKED_URL = "only public https addresses are allowed";
+const LOCAL_SOURCE = "use + Folder to import local audio in the browser";
 
 /** Maximum manifest JSON fetch size (2 MiB). */
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -135,7 +140,7 @@ export async function fetchCapped(url: string, maxBytes: number): Promise<Uint8A
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-  if (res.url && !isAllowedSampleUrl(res.url)) throw new Error("blocked URL");
+  if (res.url && !isAllowedSampleUrl(res.url)) throw new Error(BLOCKED_URL);
   if (Number(res.headers.get("content-length")) > maxBytes) throw new Error("size limit");
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -315,11 +320,14 @@ function parseBank(
   effectiveBase: string,
   category?: SampleCategory,
   importLabel?: string,
+  refused?: string[],
 ): Bank | null {
   const urls: string[] = [];
   const add = (base: string, item: unknown): boolean => {
     const u = typeof item === "string" ? joinUrl(base, item) : "";
-    return Boolean(u && isAllowedSampleUrl(u) && urls.push(u));
+    if (isAllowedSampleUrl(u)) return urls.push(u) > 0;
+    refused?.push(u || String(item));
+    return false;
   };
   if (typeof entry === "string") {
     add(effectiveBase, entry);
@@ -555,6 +563,7 @@ const wrap = (v: number, n: number): number => ((v % n) + n) % n;
 export function createSampleCatalog(
   notify?: (entries: [string, number][]) => void,
   onChange?: () => void,
+  onFault?: (fault: string) => void,
 ) {
   const localNames = new Map<string, number>();
   const scoreRaw = makeLayer();
@@ -585,6 +594,10 @@ export function createSampleCatalog(
 
   let scoreAliases: [string, string][] = [];
   let hadScoreLayer = false;
+  /** What the sources of the score did not bring. The app hears of each when it starts. */
+  let faults = new Set<string>();
+  /** The sources on their way. A name is unknown when none of them brings it. */
+  let arriving: Promise<unknown> = Promise.resolve();
 
   const lastEmitted = new Map<string, string>();
 
@@ -628,6 +641,7 @@ export function createSampleCatalog(
     fallbackBase?: string,
     category?: SampleCategory,
     importLabel?: string,
+    refused?: string[],
   ): number => {
     const mapBase = typeof map._base === "string" && map._base ? map._base : "";
     const chosen = explicitBase || mapBase || fallbackBase || "";
@@ -635,7 +649,7 @@ export function createSampleCatalog(
     let count = 0;
     for (const [key, value] of Object.entries(map)) {
       if (key.startsWith("_")) continue;
-      const bank = parseBank(value, effective, category, importLabel);
+      const bank = parseBank(value, effective, category, importLabel, refused);
       if (bank) {
         target.set(key, bank);
         count += 1;
@@ -748,7 +762,7 @@ export function createSampleCatalog(
     url: string,
     opts: { expectedSha?: string; force?: boolean; cache?: boolean } = {},
   ): Promise<{ json: Record<string, unknown>; cached: boolean }> => {
-    if (!isAllowedSampleUrl(url)) throw new Error("blocked URL");
+    if (!isAllowedSampleUrl(url)) throw new Error(BLOCKED_URL);
     const useCache = opts.cache !== false && !opts.force;
     if (useCache) {
       const cachedText = readCachedManifest(url);
@@ -921,6 +935,10 @@ export function createSampleCatalog(
       await ensureDefaults();
       hit = lookupRemote(sound);
     }
+    if (hit === null) {
+      await arriving;
+      hit = lookupRemote(sound);
+    }
     if (hit === null || hit[1].length === 0) return null;
     const [isFont, list] = hit;
     const variant = wrap(rawVariant, list.length);
@@ -929,36 +947,51 @@ export function createSampleCatalog(
       : [false, variant, list[variant]];
   };
 
-  const applyScoreSpec = async (spec: SampleSpec): Promise<void> => {
-    if (typeof spec.source === "string") {
-      if (isLocalSpec(spec.source)) return;
-      const url = resolvePackShorthand(spec.source, GITHUB_MANIFEST);
-      if (!isAllowedSampleUrl(url)) return;
+  const noteFault =
+    (known: ReadonlySet<string>) =>
+    (source: string, reason: string): void => {
+      const text = `${source}: ${reason}`;
+      if (!known.has(text) && !faults.has(text)) onFault?.(text);
+      faults.add(text);
+    };
+
+  /** The JSON file which a source of the score names. */
+  const readScoreSource = async (
+    source: string,
+  ): Promise<{ json: Record<string, unknown>; url: string }> => {
+    if (isLocalSpec(source)) throw new Error(LOCAL_SOURCE);
+    const url = resolvePackShorthand(source, GITHUB_MANIFEST);
+    const { json } = await fetchJsonManifest(url, { cache: true });
+    return { json, url };
+  };
+
+  const applyScoreSpec = async (
+    { source, baseUrl: base }: SampleSpec,
+    fault: (source: string, reason: string) => void,
+  ): Promise<void> => {
+    const refused: string[] = [];
+    if (typeof source === "string") {
       try {
-        const { json } = await fetchJsonManifest(url, { cache: true });
-        ingestIntoMap(json, scoreRaw.banks, spec.baseUrl, baseUrl(url), "score", spec.source);
-      } catch {
-        // Invalid or unreachable score manifests leave remaining packs intact.
+        const { json, url } = await readScoreSource(source);
+        const from = baseUrl(url);
+        const added = ingestIntoMap(json, scoreRaw.banks, base, from, "score", source, refused);
+        if (added + refused.length === 0) fault(source, "brought no sounds");
+      } catch (error) {
+        // The other sources of the score stay intact.
+        fault(source, errText(error));
       }
-    } else if (
-      spec.source !== null &&
-      typeof spec.source === "object" &&
-      !Array.isArray(spec.source)
-    ) {
-      ingestIntoMap(
-        spec.source as Record<string, unknown>,
-        scoreRaw.banks,
-        spec.baseUrl,
-        "",
-        "score",
-      );
+    } else if (source !== null && typeof source === "object" && !Array.isArray(source)) {
+      const map = source as Record<string, unknown>;
+      ingestIntoMap(map, scoreRaw.banks, base, "", "score", undefined, refused);
     }
+    const more = refused.length - 1;
+    if (more >= 0) fault(more > 0 ? `${refused[0]} and ${more} more` : refused[0], BLOCKED_URL);
   };
 
   const registerSpecs = async (specs: readonly SampleSpec[]): Promise<void> => {
     if (specs.length === 0) return;
     hadScoreLayer = true;
-    for (const spec of specs) await applyScoreSpec(spec);
+    for (const spec of specs) await applyScoreSpec(spec, noteFault(faults));
     rebuildScoreLayer();
     emitDiff(true);
   };
@@ -972,16 +1005,16 @@ export function createSampleCatalog(
     hadScoreLayer = specs.length > 0 || aliasList.length > 0;
     clearLayer(scoreRaw);
     scoreAliases = [];
-    for (const spec of specs) await applyScoreSpec(spec);
+    const fault = noteFault(faults);
+    faults = new Set();
+    for (const spec of specs) await applyScoreSpec(spec, fault);
     for (const item of aliasList) {
       if (typeof item === "string") {
-        if (isLocalSpec(item)) continue;
-        const url = resolvePackShorthand(item, GITHUB_MANIFEST);
-        if (!isAllowedSampleUrl(url)) continue;
         try {
-          const { json } = await fetchJsonManifest(url, { cache: true });
-          collectBankAliasPairs(json, scoreAliases);
-        } catch {}
+          collectBankAliasPairs((await readScoreSource(item)).json, scoreAliases);
+        } catch (error) {
+          fault(item, errText(error));
+        }
       } else if (item && typeof item === "object" && !Array.isArray(item)) {
         collectBankAliasPairs(item as Record<string, unknown>, scoreAliases);
       }
@@ -1032,7 +1065,7 @@ export function createSampleCatalog(
           spec: item.spec,
           enabled: item.enabled,
           status: item.enabled ? "failed" : "off",
-          detail: item.enabled ? "use + Folder to import local audio in the browser" : undefined,
+          detail: item.enabled ? LOCAL_SOURCE : undefined,
           banks: new Map(),
         };
       }
@@ -1043,7 +1076,7 @@ export function createSampleCatalog(
           enabled: item.enabled,
           url: item.url,
           status: item.enabled ? "failed" : "off",
-          detail: item.enabled ? "blocked URL" : undefined,
+          detail: item.enabled ? BLOCKED_URL : undefined,
           banks: new Map(),
         };
       }
@@ -1249,14 +1282,31 @@ export function createSampleCatalog(
     return out;
   };
 
+  /** Loads sources, and lets a lookup wait for them. */
+  const arrives =
+    <A extends unknown[]>(load: (...args: A) => Promise<void>) =>
+    (...args: A): Promise<void> => {
+      const loading = load(...args);
+      arriving = Promise.allSettled([arriving, loading]);
+      return loading;
+    };
+
+  /** Why no source holds a name: none has it, or a list did not load. */
+  const unknownReason = (): string => {
+    const missing = pin?.sources.find((src) => loadedDefaults.get(src.url)?.status === "failed");
+    if (pin !== null && missing === undefined) return "unknown sound";
+    return `unknown sound, the list ${missing?.name ?? "of the built-in banks"} did not load`;
+  };
+
   return {
     entries,
-    registerSpecs,
-    setScoreSpecs,
-    setGlobalSources,
-    refreshSources,
+    registerSpecs: arrives(registerSpecs),
+    setScoreSpecs: arrives(setScoreSpecs),
+    setGlobalSources: arrives(setGlobalSources),
+    refreshSources: arrives(refreshSources),
     sourceReports,
     resolveSource,
+    unknownReason,
     ensureDefaults,
     ensureGmFonts,
     variants: allVariants,

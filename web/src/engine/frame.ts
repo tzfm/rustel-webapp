@@ -169,6 +169,8 @@ async function getCatalog(): Promise<SampleCatalog> {
     sharedCatalog = createSampleCatalog(
       (entries) => activeNotify(entries),
       () => send({ type: "catalogChanged" }),
+      (fault) =>
+        send({ type: "traces", events: [{ f: 0, d: 0, g: 0, log: `[samples] ${fault}` }] }),
     );
     if (pendingSources) void sharedCatalog.setGlobalSources(pendingSources);
   }

@@ -295,6 +295,70 @@ describe("Studio sample parity", () => {
     assert.ok(statusEvents.some((e) => e.state === "failed" && e.stretch === true));
   });
 
+  test("a sound with no source is told, and so is a source which brings none", async () => {
+    const origFetch = globalThis.fetch;
+    const mem = installMemoryStorage();
+    let sendPack = (): void => undefined;
+    const pack = new Promise<void>((resolve) => {
+      sendPack = resolve;
+    });
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("sample-banks.json")) return Response.json({ sources: [] });
+      if (url !== "https://example.com/slow.json") return new Response("", { status: 404 });
+      await pack;
+      return Response.json({ fresh: "a.wav" });
+    }) as typeof fetch;
+    try {
+      const faults: string[] = [];
+      const failed: string[] = [];
+      const catalog = createSampleCatalog(undefined, undefined, (fault) => faults.push(fault));
+      const mgr = new SampleManager(
+        {
+          decode: async () => Promise.reject(new Error("no audio here")),
+          installToWorklet: () => true,
+          evictFromWorklet() {},
+          clearWorkletSamples() {},
+          notifyWorkersVariantsBatch() {},
+          notifyWorkersReady() {},
+          notifyWorkersFontReady() {},
+          notifyWorkersState() {},
+          onStatus: (sound, _v, state, detail) => {
+            if (state === "failed") failed.push(`${sound}: ${detail}`);
+          },
+        },
+        catalog,
+      );
+      const specs = [
+        { source: "http://localhost:5432" },
+        { source: { kick: "http://localhost:5432/k.wav", snare: "https://example.com/s.wav" } },
+        { source: "https://example.com/gone.json" },
+        { source: "https://example.com/slow.json" },
+      ];
+      const loading = catalog.setScoreSpecs(specs);
+      mgr.requestBatch([
+        ["fresh", 0],
+        ["nowhere", 0],
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(failed, [], "a sound of a pack on its way is not unknown");
+      sendPack();
+      await loading;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(failed.sort(), ["fresh: HTTP 404", "nowhere: unknown sound"]);
+      assert.deepEqual(faults, [
+        "http://localhost:5432: only public https addresses are allowed",
+        "http://localhost:5432/k.wav: only public https addresses are allowed",
+        "https://example.com/gone.json: HTTP 404",
+      ]);
+      await catalog.setScoreSpecs(specs);
+      assert.equal(faults.length, 3, "the next evaluation does not repeat a source");
+    } finally {
+      globalThis.fetch = origFetch;
+      mem.restore();
+    }
+  });
+
   test("planLocalAudioUploads groups folders and subfolders, skips hidden files, and sorts numerically", () => {
     const mk = (name: string, rel?: string, type = "audio/wav") => {
       const f = new File([new Uint8Array([1])], name, { type });

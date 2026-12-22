@@ -100,7 +100,9 @@ on demand, decodes via `AudioContext.decodeAudioData`, extracts interleaved
 PCM, releases the `AudioBuffer` immediately, streams PCM to the AudioWorklet in
 64 KiB chunks, and enforces a 64 MiB resident memory ceiling with a 64 MiB
 per-local-sample limit and a 16 MiB per-download limit. Drag-and-drop local
-audio files install through the same path.
+audio files install through the same path. The log names a sound which no
+source holds, and a source of the score which brings no sounds, with the
+reason.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit

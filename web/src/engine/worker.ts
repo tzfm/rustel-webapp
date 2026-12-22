@@ -452,8 +452,8 @@ function turn(notifyGen = true): void {
   const events = parseJsonBytes<TraceEvent[]>(engine.engine_trace_len(), engine.engine_trace_ptr());
   if (events !== null && events.length > 0) send({ type: "traces", events });
 
-  // Drain missing sample requests for the frame sample manager.
-  drainSampleRequests();
+  // The answer to an evaluation names its packs, and it goes before the sounds they hold.
+  if (notifyGen) drainSampleRequests();
 }
 
 const takeSampleReqs = () => parseJsonBytes<SampleRequest[]>(engine.engine_take_sample_requests());
