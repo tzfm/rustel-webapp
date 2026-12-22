@@ -167,19 +167,15 @@ fn call(
         }
     };
     let result = with_callback_host(&HOST, || run(receiver.as_ref(), &args));
-    match result {
-        Ok(result) => {
-            // A score function which threw while a method applied the function
-            // at once is a throw of this call, as the engine runtime
-            // rethrows the error. Inside a callback the enclosing query takes
-            // the error.
-            if crate::binding::state::DEPTH.get() == 0
-                && let Some(error) = rustel_core::take_query_error()
-            {
-                return fail(error);
-            }
-            keep(result)
-        }
+    // A score function which threw while a method applied the function at once
+    // is a throw of this call, as the engine runtime rethrows the error. Inside
+    // a callback the enclosing query takes the error. A call which fails takes
+    // it too, else the next call reports it.
+    let thrown = (crate::binding::state::DEPTH.get() == 0)
+        .then(rustel_core::take_query_error)
+        .flatten();
+    match thrown.map_or(result, Err) {
+        Ok(result) => keep(result),
         Err(error) => fail(error),
     }
 }
@@ -302,7 +298,7 @@ pub extern "C" fn bind_query(handle: u32, begin: i32, end: i32) -> u32 {
             Vec::new()
         }
         Err(limit) => {
-            QUERY.with_borrow_mut(|query| query.1 = format!("{limit:?}"));
+            QUERY.with_borrow_mut(|query| query.1 = limit.to_string());
             Vec::new()
         }
     };
@@ -603,7 +599,7 @@ pub extern "C" fn bind_query_state(handle: u32, cells: u32) -> u32 {
     let haps = match outcome {
         Ok(QueryArcOutcome::Haps(haps)) => haps,
         Ok(QueryArcOutcome::Thrown(message)) => return fail(message),
-        Err(limit) => return fail(format!("{limit:?}")),
+        Err(limit) => return fail(limit.to_string()),
     };
     TAPE.with_borrow_mut(|tape| {
         ATOMS.with_borrow_mut(|atoms| {
@@ -628,10 +624,9 @@ mod tests {
     use crate::binding::tape::StateArg;
     use rustel_core::{Value, pure};
 
-    #[test]
-    fn bind_query_state_enforces_hap_budget() {
-        let huge = pure(Value::F64(60.0)).fast(Fraction::int(1_000_000_000));
-        let handle = keep(huge);
+    /// The haps of cycle 0, through the export the score calls.
+    fn query_cycle(pattern: Pattern) -> u32 {
+        let handle = keep(pattern);
         let state = Arg::List(vec![Arg::State(Box::new(StateArg {
             span: TimeSpan::new(Fraction::ZERO, Fraction::ONE),
             controls: Arg::Object(Vec::new()),
@@ -645,8 +640,21 @@ mod tests {
                 })
             })
         });
-        assert_eq!(bind_query_state(handle, cells), u32::MAX);
-        assert!(bind_last_error() > 0);
+        let answer = bind_query_state(handle, cells);
         bind_free(handle);
+        answer
+    }
+
+    #[test]
+    fn a_refused_query_gives_its_reason_and_spares_the_next_one() {
+        let healthy = pure(Value::F64(60.0));
+        let cells = query_cycle(healthy.clone());
+        assert_eq!(
+            query_cycle(healthy.fast(Fraction::int(1_000_000_000))),
+            u32::MAX
+        );
+        let reason = LAST_ERROR.with_borrow(Clone::clone);
+        assert!(reason.contains("This is a resource limit"), "{reason}");
+        assert_eq!(query_cycle(healthy), cells);
     }
 }
