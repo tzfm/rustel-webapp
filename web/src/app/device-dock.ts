@@ -4,6 +4,7 @@
 import type { Telemetry } from "../protocol.ts";
 import type { MidiBridge, MidiDeviceInfo, MidiState } from "./midi.ts";
 import { formatRecDuration, type RecordedTake, type StudioRecorder } from "./recorder.ts";
+import { selectField } from "./select-field.ts";
 import type { PerformanceRecorder, PerformanceTape } from "./session-tape.ts";
 import type { UserPrefs } from "./share.ts";
 
@@ -754,7 +755,6 @@ export class DeviceDockPopover {
     body.append(inHead);
 
     const sel = document.createElement("select");
-    sel.className = "act-sel dd-select";
     sel.setAttribute("aria-label", "Audio input device");
     const defOpt = document.createElement("option");
     defOpt.value = "";
@@ -776,7 +776,7 @@ export class DeviceDockPopover {
     sel.addEventListener("change", () => {
       this.host.onUpdateIoPrefs({ audioInputId: sel.value });
     });
-    body.append(sel);
+    body.append(selectField(sel, "dd-select"));
 
     const optRow = document.createElement("div");
     optRow.className = "dd-inline-row";
@@ -1008,7 +1008,6 @@ export class DeviceDockPopover {
       sp.className = "dd-sync-lbl";
       sp.textContent = label;
       const sel = document.createElement("select");
-      sel.className = "act-sel dd-sync-sel";
       const noneOpt = document.createElement("option");
       noneOpt.value = "";
       noneOpt.textContent = "none";
@@ -1030,7 +1029,7 @@ export class DeviceDockPopover {
       }
       sel.value = value;
       sel.addEventListener("change", () => onChange(sel.value));
-      row.append(sp, sel);
+      row.append(sp, selectField(sel, "dd-sync-sel"));
       return row;
     };
 
@@ -1132,7 +1131,6 @@ export class DeviceDockPopover {
     body.append(devHead);
 
     const sel = document.createElement("select");
-    sel.className = "act-sel dd-select";
     sel.setAttribute("aria-label", "Camera device");
     const defOpt = document.createElement("option");
     defOpt.value = "";
@@ -1149,7 +1147,7 @@ export class DeviceDockPopover {
     sel.addEventListener("change", () => {
       this.host.onUpdateIoPrefs({ webcamDeviceId: sel.value });
     });
-    body.append(sel);
+    body.append(selectField(sel, "dd-select"));
 
     const acts = document.createElement("div");
     acts.className = "dd-inline-row";

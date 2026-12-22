@@ -150,7 +150,7 @@ size is not the browser default.
 | 12 px | Main text: rows, labels, controls, inputs, autocomplete |
 | 13 px | Score editor and sheet titles |
 | 14 px | Labels and title of the settings sheet on a desktop |
-| 16 px | Score editor and inputs on a touch screen, so iOS does not zoom |
+| 16 px | Score editor, text inputs, and hidden native pickers on a touch screen, so iOS does not zoom |
 
 ## Headers
 

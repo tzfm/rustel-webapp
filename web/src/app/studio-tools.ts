@@ -84,6 +84,7 @@ import {
   saveLocalSample,
   saveSampleSources,
 } from "./sample-store.ts";
+import { selectField } from "./select-field.ts";
 import {
   PerformanceRecorder,
   PerformanceReplayer,
@@ -5854,7 +5855,6 @@ export class StudioTools {
     const span = document.createElement("span");
     span.textContent = "default out";
     const sel = document.createElement("select");
-    sel.className = "act-sel";
     if (info.outputs.length === 0) {
       const opt = document.createElement("option");
       opt.textContent = "no midi outputs";
@@ -5869,7 +5869,7 @@ export class StudioTools {
       }
       sel.addEventListener("change", () => this.midi.setSelectedOutput(sel.value));
     }
-    outLabel.append(span, sel);
+    outLabel.append(span, selectField(sel));
 
     const mkClockSel = (
       lbl: string,
@@ -5882,7 +5882,6 @@ export class StudioTools {
       const sp = document.createElement("span");
       sp.textContent = lbl;
       const s = document.createElement("select");
-      s.className = "act-sel";
       const noneOpt = document.createElement("option");
       noneOpt.value = "";
       noneOpt.textContent = "none";
@@ -5898,7 +5897,7 @@ export class StudioTools {
       }
       s.value = cur;
       s.addEventListener("change", () => onChange(s.value));
-      wrap.append(sp, s);
+      wrap.append(sp, selectField(s));
       return wrap;
     };
 
@@ -6378,7 +6377,6 @@ export class StudioTools {
       durInput.max = "120";
       durInput.value = "8";
       const unitSel = document.createElement("select");
-      unitSel.className = "act-sel";
       for (const [val, lbl] of [
         ["sec", "seconds"],
         ["cyc", `cycles (${(1 / Math.max(0.01, cps)).toFixed(2)}s each)`],
@@ -6388,7 +6386,7 @@ export class StudioTools {
         opt.textContent = lbl;
         unitSel.append(opt);
       }
-      modeRow.append(durInput, unitSel);
+      modeRow.append(durInput, selectField(unitSel));
 
       const presets = document.createElement("div");
       presets.className = "chip-list";
@@ -6593,7 +6591,9 @@ export class StudioTools {
       const addRow = (label: string, hint: string, control: HTMLElement): HTMLElement => {
         const row = document.createElement("div");
         row.className =
-          control.tagName === "SELECT" ? "settings-row is-select-row" : "settings-row";
+          control.tagName === "SELECT" || control.classList.contains("tui-select")
+            ? "settings-row is-select-row"
+            : "settings-row";
         const info = document.createElement("div");
         info.className = "settings-info";
         const lbl = document.createElement("div");
@@ -6659,7 +6659,6 @@ export class StudioTools {
 
       startTab("appearance", "Appearance");
       const themeSel = document.createElement("select");
-      themeSel.className = "act-sel";
       for (const [id, lbl] of [
         ["dark", "Rustel Dark"],
         ["catppuccin-mocha", "Catppuccin Mocha"],
@@ -6692,7 +6691,7 @@ export class StudioTools {
       const themeRow = addRow(
         "Theme",
         "Applied to editor, panels, mixer, and visualizers",
-        themeSel,
+        selectField(themeSel),
       );
       if (focusField === "theme") {
         themeRow.classList.add("is-highlight");
@@ -6889,7 +6888,6 @@ export class StudioTools {
       );
 
       const camDeviceSel = document.createElement("select");
-      camDeviceSel.className = "act-sel";
       camDeviceSel.setAttribute("aria-label", "Hydra webcam device");
       const defCamOpt = document.createElement("option");
       defCamOpt.value = "";
@@ -6942,14 +6940,13 @@ export class StudioTools {
           (v) => this.updateIoPrefs({ hydraWebcam: v }),
         ),
       );
-      addRow("Camera device", "Select camera for Hydra s0.initCam()", camDeviceSel);
+      addRow("Camera device", "Select camera for Hydra s0.initCam()", selectField(camDeviceSel));
       addRow("Camera status", "Check live camera state or preview feed locally", camStatusRow);
       curPanel.append(camPreviewHost);
 
       startTab("audio", "Audio");
 
       const audioOutSel = document.createElement("select");
-      audioOutSel.className = "act-sel";
       audioOutSel.setAttribute("aria-label", "Audio output device");
       const outDefOpt = document.createElement("option");
       outDefOpt.value = "";
@@ -6965,11 +6962,10 @@ export class StudioTools {
       addRow(
         "Audio output",
         "Route engine audio to a specific output device or Silent",
-        audioOutSel,
+        selectField(audioOutSel),
       );
 
       const audioInSel = document.createElement("select");
-      audioInSel.className = "act-sel";
       audioInSel.setAttribute("aria-label", "Audio input device");
       const inDefOpt = document.createElement("option");
       inDefOpt.value = "";
@@ -6985,7 +6981,7 @@ export class StudioTools {
       addRow(
         "Audio input (Mic / Sample)",
         "Microphone or line-in used by Record a Sample (Ctrl+H)",
-        audioInSel,
+        selectField(audioInSel),
       );
       addRow(
         "Raw audio input",
@@ -7038,7 +7034,6 @@ export class StudioTools {
         onChange: (v: string) => void,
       ) => {
         const s = document.createElement("select");
-        s.className = "act-sel";
         s.setAttribute("aria-label", aria);
         const noneOpt = document.createElement("option");
         noneOpt.value = "";
@@ -7061,7 +7056,7 @@ export class StudioTools {
         }
         s.value = cur;
         s.addEventListener("change", () => onChange(s.value));
-        return s;
+        return selectField(s);
       };
       addRow(
         "MIDI Clock Sync In",
@@ -7319,7 +7314,6 @@ export class StudioTools {
     offlineInfo.append(offlineLbl, offlineHint);
     const limitSel = document.createElement("select");
     limitSel.id = "audio-cache-limit";
-    limitSel.className = "act-sel";
     for (const [name, bytes] of Object.entries(AUDIO_CACHE_LIMITS)) {
       limitSel.append(new Option(name, String(bytes)));
     }
@@ -7333,7 +7327,7 @@ export class StudioTools {
     resetBtn.addEventListener("click", () => void this.resetOffline());
     const offlineActs = document.createElement("div");
     offlineActs.className = "samples-actions";
-    offlineActs.append(limitSel, resetBtn);
+    offlineActs.append(selectField(limitSel), resetBtn);
     offline.append(offlineInfo, offlineActs);
 
     const userSec = document.createElement("div");
