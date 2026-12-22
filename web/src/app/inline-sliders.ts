@@ -821,7 +821,10 @@ export class InlineSliderManager {
       (e) => {
         e.preventDefault();
         e.stopPropagation();
-        this.nudgeIndex(this.liveIndex(slot.id), e.deltaY < 0 ? 1 : -1, e.shiftKey || e.altKey);
+        // Shift turns the wheel sideways in some browsers.
+        const by = e.deltaY || e.deltaX;
+        if (by === 0) return;
+        this.nudgeIndex(this.liveIndex(slot.id), by < 0 ? 1 : -1, e.shiftKey || e.altKey);
       },
       { passive: false },
     );
