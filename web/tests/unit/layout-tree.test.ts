@@ -5,8 +5,13 @@ import { attachSplitter } from "../../src/app/layout/resize.ts";
 import {
   activateTab,
   addTabToLeaf,
+  closeLeaf,
   createInitialTree,
+  evenSplits,
   findTab,
+  growLeaf,
+  type LayoutNode,
+  leafToward,
   listLeaves,
   moveTab,
   panelTab,
@@ -123,6 +128,47 @@ describe("binary split-tree layout model", () => {
     const activated = activateTab(withPanel, "g1", "scene:1");
     assert.equal(activated.type, "leaf");
     assert.equal(activated.activeTabId, "scene:1");
+  });
+
+  // Pane 1 on the left, and 2 over 3 on the right.
+  const threePanes = (): { tree: LayoutNode; at: (scene: number) => string } => {
+    let tree: LayoutNode = createInitialTree([1, 2, 3], 1);
+    const at = (scene: number) => findTab(tree, `scene:${scene}`)?.leaf.id ?? "";
+    tree = moveTab(tree, sceneTab(2), at(1), "right");
+    tree = moveTab(tree, sceneTab(3), at(2), "bottom");
+    return { tree, at };
+  };
+
+  test("the pane keys go to the nearest pane on a side", () => {
+    const { tree, at } = threePanes();
+    assert.equal(leafToward(tree, at(3), "up"), at(2));
+    assert.equal(leafToward(tree, at(2), "down"), at(3));
+    assert.equal(leafToward(tree, at(3), "left"), at(1));
+    assert.equal(leafToward(tree, at(1), "left"), null);
+    assert.equal(leafToward(tree, at(1), "up"), null);
+    assert.ok([at(2), at(3)].includes(leafToward(tree, at(1), "right") ?? ""));
+  });
+
+  test("the pane keys widen a pane and make all panes even", () => {
+    const { tree, at } = threePanes();
+    const wider = growLeaf(tree, at(1), "row", 0.1);
+    assert.ok(wider?.type === "split");
+    assert.ok(Math.abs(wider.ratio - 0.6) < 1e-9);
+    // The last pane has its border on the left.
+    const last = growLeaf(tree, at(3), "row", 0.1);
+    assert.ok(last?.type === "split" && Math.abs(last.ratio - 0.4) < 1e-9);
+    assert.equal(growLeaf(tree, at(1), "col", 0.1), null);
+    assert.deepEqual(evenSplits(wider), tree);
+  });
+
+  test("a closed pane gives its scenes to a neighbor and closes its panels", () => {
+    const { tree, at } = threePanes();
+    const withPanel = addTabToLeaf(tree, at(2), panelTab("mixer"));
+    const closed = closeLeaf(withPanel, at(2));
+    assert.equal(closed?.focus, at(3));
+    assert.equal(findTab(closed.tree, "scene:2")?.leaf.id, at(3));
+    assert.equal(findTab(closed.tree, "panel:mixer"), null);
+    assert.equal(closeLeaf(createInitialTree([1], 1), "g1"), null);
   });
 
   test("computeDropZone classifies left, right, top, bottom, and center accurately", () => {

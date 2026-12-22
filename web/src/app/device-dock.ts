@@ -3,6 +3,7 @@
 
 import type { Telemetry } from "../protocol.ts";
 import type { MidiBridge, MidiDeviceInfo, MidiState } from "./midi.ts";
+import { focusBack, keepFocus } from "./panel-keys.ts";
 import { formatRecDuration, type RecordedTake, type StudioRecorder } from "./recorder.ts";
 import { selectField } from "./select-field.ts";
 import type { PerformanceRecorder, PerformanceTape } from "./session-tape.ts";
@@ -314,6 +315,8 @@ export class DeviceDockPopover {
   private tabBtns = new Map<DeviceDockTab, HTMLButtonElement>();
   private activeTab: DeviceDockTab = "audio-out";
   private openState = false;
+  /** What had the keyboard before the dock. */
+  private from: Element | null = null;
   private devices: EnumeratedDevices = {
     outputs: [],
     inputs: [],
@@ -354,19 +357,26 @@ export class DeviceDockPopover {
   }
 
   open(tab: DeviceDockTab = this.activeTab): void {
+    if (!this.openState) this.from = document.activeElement;
     this.activeTab = tab;
     this.openState = true;
     this.ensureDom();
     if (this.el !== null) this.el.hidden = false;
     this.syncTabButtons();
     this.renderBody();
+    this.tabBtns.get(tab)?.focus();
     void this.refreshDevices();
   }
 
+  /** Closes the dock. The keyboard goes back to what had it, if the dock had it. */
   close(): void {
     if (!this.openState) return;
     this.openState = false;
+    const held = this.el?.contains(document.activeElement);
     if (this.el !== null) this.el.hidden = true;
+    const { from } = this;
+    this.from = null;
+    if (held) focusBack(from);
   }
 
   refresh(): void {
@@ -454,7 +464,7 @@ export class DeviceDockPopover {
   };
 
   private onWinKeyDown = (e: KeyboardEvent): void => {
-    if (this.openState && e.key === "Escape") {
+    if (!e.defaultPrevented && this.openState && e.key === "Escape") {
       e.preventDefault();
       this.close();
     }
@@ -545,6 +555,10 @@ export class DeviceDockPopover {
   }
 
   private renderBody(): void {
+    if (this.bodyEl !== null) keepFocus(this.bodyEl, () => this.drawBody());
+  }
+
+  private drawBody(): void {
     const body = this.bodyEl;
     if (body === null) return;
     this.recPerfBtn = null;

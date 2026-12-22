@@ -131,12 +131,32 @@ brackets separate from mini-notation brackets during matching. Active
 mini-notation event highlights and the Vim block cursor render on a HiDPI
 Canvas 2D overlay with zero DOM mutations per animation frame.
 
-`web/src/app/vim.ts` implements an explicit Vim modal state machine covering
-Normal, Insert, Visual, Visual-Line, Command (`:`), and Search (`/`, `?`)
-modes, numeric counts, operators (`d`, `c`, `y`, `>`, `<`), text objects
-(`iw`, `aw`, `i"`, `a"`, `i(`, `i[`, `i{`, `i<`), `%`, repeat `.`, undo/redo,
-and studio ex commands (`:w`, `:stop`, `:bpm`, `:cps`, `:theme`, `:viz`,
-`:share`, `:export`).
+Vim loads on demand. `web/src/app/vim.ts` is the modal state machine, and it
+follows the engine of the terminal Studio key by key. `vim-text.ts` holds the
+rules for words, lines and text objects, `vim-regex.ts` turns a search pattern of
+the terminal into one of the browser, and `vim-maps.ts` reads the mappings of a
+vimrc. These files know no DOM. `vim-host.ts` joins them to the editor, its
+pointer and the clipboard. The web keeps a few keys that the terminal has not:
+`W`, `B`, `E`, `f`, `F`, `t`, `T`, `;`, `,`, `{`, `}`, `%`, `~`, `*`, `s`, `S`, `>`, `<`, `iw` and `aw`.
+
+`web/tests/unit/vim-terminal.jsonl` holds what the terminal engine gave for 500
+random key sequences. The unit tests run the same keys through the web engine and
+compare the text, the caret, the message and the register.
+
+## Keys outside the editor
+
+No part of the app needs a pointer. `web/src/app/panel-keys.ts` gives the arrows,
+the page keys and Escape to each panel, menu and dialog that has no key of its own
+for them. An arrow goes to the next control in the row, or to the nearest one in
+the next row. With Vim on, `j k h l` go out again as arrows, so a part reads arrows
+only. A list, a fader or a canvas is one stop for Tab and moves inside with the
+arrows. When a panel draws again, the focus goes to the control that took the
+place of the focused one.
+
+What a drag does has a key too: Alt+arrow on a pane tab moves it to the pane on
+that side, Shift+arrow reorders it, and a button in the head of a dock opens the
+panel as a pane. A browser keeps some chords for itself, such as Ctrl+W, so the
+app asks before the tab closes on Ctrl+W while Vim is on.
 
 ## Font sizes
 

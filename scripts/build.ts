@@ -596,7 +596,7 @@ export async function bundle(options: Options): Promise<void> {
 
   await build({
     ...common,
-    entryPoints: ["main", "editor", "vim", "studio-tools", "workstation"].map((name) =>
+    entryPoints: ["main", "editor", "vim-host", "studio-tools", "workstation"].map((name) =>
       join(root, `web/src/app/${name}.ts`),
     ),
     splitting: true,

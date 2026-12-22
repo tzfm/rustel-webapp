@@ -5,6 +5,7 @@
 // scrubbable timeline bar above the editor, and imports/exports `.rustel-session.json`.
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
+import { listKey } from "./panel-keys.ts";
 import { formatRecDuration } from "./recorder.ts";
 
 export type PerfCue =
@@ -594,7 +595,25 @@ export class PerformanceReplayer {
     cv.className = "replay-cv";
     cv.width = 320;
     cv.height = 18;
-    cv.title = "Click or scrub to jump to any moment of the performance";
+    cv.title = "Click, or Left and Right, to jump to any moment of the performance";
+    cv.tabIndex = 0;
+    cv.dataset.keys = "";
+    cv.setAttribute("role", "slider");
+    cv.setAttribute("aria-label", "Position in the performance");
+    cv.setAttribute("aria-valuemin", "0");
+    cv.addEventListener("keydown", (e) => {
+      if (this.tape === null || e.ctrlKey || e.altKey || e.metaKey) return;
+      const key = listKey(e);
+      const step = e.shiftKey ? 5000 : 1000;
+      const at = this.posMs;
+      if (key === "ArrowLeft") this.seek(Math.max(0, at - step));
+      else if (key === "ArrowRight") this.seek(Math.min(this.tape.durationMs, at + step));
+      else if (key === "Home") this.seek(0);
+      else if (key === "End") this.seek(this.tape.durationMs);
+      else if (key === "Enter" || key === " ") playBtn.click();
+      else return;
+      e.preventDefault();
+    });
     cv.addEventListener("pointerdown", (e) => {
       if (this.tape === null) return;
       const r = cv.getBoundingClientRect();
@@ -641,6 +660,9 @@ export class PerformanceReplayer {
     }
     if (this.timeEl !== null) {
       this.timeEl.textContent = `${formatRecDuration(this.posMs)} / ${formatRecDuration(tape.durationMs)}`;
+      this.cvEl?.setAttribute("aria-valuemax", String(Math.round(tape.durationMs / 1000)));
+      this.cvEl?.setAttribute("aria-valuenow", String(Math.round(this.posMs / 1000)));
+      this.cvEl?.setAttribute("aria-valuetext", this.timeEl.textContent);
     }
     this.paintTimeline();
   }

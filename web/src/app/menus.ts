@@ -1,7 +1,8 @@
 // Authentic rustel studio 7-menu bar: File, Edit, Scene, Transport, View, Options, Help.
-// Zero inline styles; supports click, hover-switch while open, keyboard nav, checkmarks,
-// right-aligned shortcuts, and live theme preview on hover.
+// Zero inline styles; supports click, hover-switch while open, every key of the terminal Studio's
+// menus, checkmarks, right-aligned shortcuts, and live theme preview on hover and focus.
 
+import { focusBack, listKey } from "./panel-keys.ts";
 import type { ScoreLanguage, ThemeId } from "./share.ts";
 
 export interface MenuState {
@@ -18,6 +19,7 @@ export interface MenuState {
   minimap: boolean;
   wordWrap: boolean;
   laneControls: boolean;
+  inlineViz: boolean;
   recMode: "idle" | "perf" | "take" | "sample";
   zen: boolean;
   isMobile?: boolean;
@@ -264,6 +266,7 @@ const MENUS: MenuGroup[] = [
       { id: "view:minimap", label: "Minimap", checked: (s) => s.minimap },
       { id: "view:wordwrap", label: "Word Wrap", checked: (s) => s.wordWrap },
       { id: "view:lanes", label: "Lane Solo / Mute", checked: (s) => s.laneControls },
+      { id: "view:visualizers", label: "Visuals in the Score", checked: (s) => s.inlineViz },
       {
         id: "view:zen",
         label: "Zen Mode",
@@ -272,6 +275,20 @@ const MENUS: MenuGroup[] = [
         hidden: (s) => Boolean(s.isMobile),
       },
       { sep: true },
+      {
+        id: "pane:split",
+        label: "Split Pane Right",
+        key: "Ctrl+\\",
+        hidden: (s) => Boolean(s.isMobile),
+      },
+      { id: "pane:open-down", label: "Split Pane Down", hidden: (s) => Boolean(s.isMobile) },
+      { id: "pane:hop", label: "Next Pane", key: "F10", hidden: (s) => Boolean(s.isMobile) },
+      {
+        id: "focus:panel",
+        label: "Next Panel",
+        key: "Shift+F10",
+        hidden: (s) => Boolean(s.isMobile),
+      },
       { id: "view:reset-layout", label: "Reset Layout" },
     ],
   },
@@ -356,14 +373,18 @@ const MENUS: MenuGroup[] = [
   },
 ];
 
+/** Rows that PageUp and PageDown skip. */
+const PAGE = 8;
+
 export class StudioMenuBar {
   private readonly nav: HTMLElement;
   private readonly getState: () => MenuState;
-  private readonly onAction: (actionId: string) => void;
+  private readonly onAction: (actionId: string, menu: boolean) => void;
   private readonly onPreviewTheme: (theme: ThemeId | null) => void;
 
   private openIndex = -1;
-  private focusIdx = -1;
+  /** What had the keyboard before the menu. */
+  private from: Element | null = null;
   private pressOpenedAt = 0;
   private suppressClickIdx = -1;
   private openedScrollLeft = 0;
@@ -374,7 +395,7 @@ export class StudioMenuBar {
   constructor(
     nav: HTMLElement,
     getState: () => MenuState,
-    onAction: (actionId: string) => void,
+    onAction: (actionId: string, menu: boolean) => void,
     onPreviewTheme: (theme: ThemeId | null) => void,
   ) {
     this.nav = nav;
@@ -427,19 +448,29 @@ export class StudioMenuBar {
         e.preventDefault();
         if (this.openIndex === i) this.close();
         else this.open(i);
+        // A key made this click.
+        if (e.detail === 0) this.items()[0]?.focus();
+      });
+      btn.tabIndex = i === 0 ? 0 : -1;
+      btn.addEventListener("focus", () => {
+        for (const trigger of this.triggers) trigger.tabIndex = trigger === btn ? 0 : -1;
       });
       btn.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") {
-          e.preventDefault();
-          this.open(i);
-          this.moveFocus(1);
-        } else if (e.key === "ArrowRight") {
-          e.preventDefault();
-          this.triggers[(i + 1) % MENUS.length]?.focus();
-        } else if (e.key === "ArrowLeft") {
-          e.preventDefault();
-          this.triggers[(i - 1 + MENUS.length) % MENUS.length]?.focus();
-        }
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        const { key } = e;
+        const named = MENUS.findIndex((menu) => menu.mnemonic === key.toUpperCase());
+        if (named >= 0 || key === "ArrowDown" || key === "ArrowUp") {
+          this.triggers[named < 0 ? i : named]?.focus();
+          this.open(named < 0 ? i : named);
+          this.items()
+            .at(key === "ArrowUp" ? -1 : 0)
+            ?.focus();
+        } else if (key === "ArrowRight" || key === "ArrowLeft") {
+          const by = key === "ArrowRight" ? 1 : MENUS.length - 1;
+          this.triggers[(i + by) % MENUS.length]?.focus();
+        } else return;
+        e.preventDefault();
+        e.stopPropagation();
       });
       btn.addEventListener("mouseenter", () => {
         if (this.openIndex >= 0 && this.openIndex !== i) this.open(i);
@@ -463,61 +494,73 @@ export class StudioMenuBar {
       },
       { passive: true },
     );
-    window.addEventListener("keydown", (e) => {
-      if (this.openIndex < 0) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        const prev = this.openIndex;
-        this.close();
-        this.triggers[prev]?.focus();
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        this.open((this.openIndex + 1) % MENUS.length);
-        this.moveFocus(1);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        this.open((this.openIndex - 1 + MENUS.length) % MENUS.length);
-        this.moveFocus(1);
-      } else if (e.key === "ArrowDown") {
-        e.preventDefault();
-        this.moveFocus(1);
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        this.moveFocus(-1);
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        this.focusIdx = -1;
-        this.moveFocus(1);
-      } else if (e.key === "End") {
-        e.preventDefault();
-        this.focusIdx = 0;
-        this.moveFocus(-1);
-      } else if (e.key === "Enter" || e.key === " ") {
-        if (this.focusIdx >= 0) {
-          e.preventDefault();
-          this.activateFocused();
-        }
-      }
-    });
+    // The open menu reads a key before the part that has the focus below it.
+    window.addEventListener("keydown", (e) => this.onKey(e), true);
+  }
+
+  private onKey(e: KeyboardEvent): void {
+    if (this.openIndex < 0 || e.isComposing) return;
+    const key = listKey(e);
+    if (/^(?:Shift|Control|Alt|Meta|AltGraph|CapsLock)$/.test(key)) return;
+    const chord = key === e.key && (e.ctrlKey || e.altKey || e.metaKey);
+    if (chord || key === "Tab" || /^F\d+$/.test(key)) {
+      const toggle = e.altKey && !e.ctrlKey && !e.metaKey && e.key === "/";
+      this.close(toggle);
+      if (toggle) e.preventDefault();
+      return;
+    }
+    const items = this.items();
+    const last = items.length - 1;
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const go = (to: number) => items[to]?.focus();
+    if (key === "Escape") this.close(true);
+    else if (key === "ArrowDown") go(at === last ? 0 : at + 1);
+    else if (key === "ArrowUp") go(at <= 0 ? last : at - 1);
+    else if (key === "ArrowRight") this.openNext(1);
+    else if (key === "ArrowLeft") this.openNext(MENUS.length - 1);
+    else if (key === "Home") go(0);
+    else if (key === "End") go(last);
+    else if (key === "PageDown") go(Math.min(last, at + PAGE));
+    else if (key === "PageUp") go(Math.max(0, at - PAGE));
+    else if (key === "Enter" || key === " ") items[at]?.click();
+    else if (key.length === 1) {
+      // A letter goes to the next entry that starts with it.
+      const from = at + 1;
+      const starts = (item: Element) =>
+        item.querySelector(".menu-label")?.textContent?.toLowerCase().startsWith(key.toLowerCase());
+      [...items.slice(from), ...items.slice(0, from)].find(starts)?.focus();
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  private openNext(by: number): void {
+    this.open((this.openIndex + by) % MENUS.length);
+    this.items()[0]?.focus();
   }
 
   isOpen(): boolean {
     return this.openIndex >= 0;
   }
 
-  close(): void {
+  /** Closes the menu. The keyboard goes back to what had it, if the menu had it. */
+  close(back = this.popup?.contains(document.activeElement) ?? false): void {
     if (this.openIndex < 0) return;
     this.triggers[this.openIndex]?.setAttribute("aria-expanded", "false");
     this.triggers[this.openIndex]?.classList.remove("is-open");
     this.popup?.remove();
     this.popup = null;
     this.openIndex = -1;
-    this.focusIdx = -1;
     this.onPreviewTheme(null);
+    const from = this.from;
+    this.from = null;
+    if (back) focusBack(from);
   }
 
-  open(index: number): void {
-    this.close();
+  open(index: number, focusFirst = false): void {
+    const from = this.openIndex < 0 ? document.activeElement : this.from;
+    this.close(false);
+    this.from = from;
     this.openIndex = index;
     this.openedScrollLeft = this.nav.parentElement?.scrollLeft ?? 0;
     const trigger = this.triggers[index];
@@ -550,7 +593,9 @@ export class StudioMenuBar {
       const item = document.createElement("button");
       item.type = "button";
       item.className = "menu-item";
-      item.setAttribute("role", "menuitem");
+      item.setAttribute("role", entry.checked ? "menuitemcheckbox" : "menuitem");
+      if (entry.checked) item.setAttribute("aria-checked", String(entry.checked(state)));
+      item.tabIndex = -1;
       item.dataset.action = entry.id;
       const disabled = entry.disabled?.(state) ?? false;
       item.disabled = disabled;
@@ -568,15 +613,14 @@ export class StudioMenuBar {
       key.textContent = entry.key ?? "";
 
       item.append(check, label, key);
-      item.addEventListener("mouseenter", () => {
-        this.onPreviewTheme(entry.previewTheme ?? null);
-      });
+      for (const on of ["mouseenter", "focus"])
+        item.addEventListener(on, () => this.onPreviewTheme(entry.previewTheme ?? null));
       let fired = false;
       const runItem = () => {
         if (disabled || fired) return;
         fired = true;
-        this.onAction(entry.id);
         this.close();
+        this.onAction(entry.id, true);
       };
       item.addEventListener("pointerup", (e) => {
         if (e.pointerType !== "touch" && performance.now() - this.pressOpenedAt > 120) {
@@ -608,29 +652,12 @@ export class StudioMenuBar {
     const left = Math.max(minLeft, Math.min(Math.round(trigRect.left), maxLeft));
     this.popupSheet?.replaceSync(`.menu-popup{left:${left}px;top:${top}px;max-height:${maxH}px}`);
     this.popup = menu;
+    if (focusFirst) this.items()[0]?.focus();
   }
 
-  private enabledItems(): HTMLButtonElement[] {
+  /** The entries of the open menu that can run. */
+  private items(): HTMLButtonElement[] {
     if (!this.popup) return [];
     return [...this.popup.querySelectorAll<HTMLButtonElement>(".menu-item:not(:disabled)")];
-  }
-
-  private moveFocus(delta: number): void {
-    const items = this.enabledItems();
-    if (items.length === 0) return;
-    this.focusIdx = (this.focusIdx + delta + items.length) % items.length;
-    for (let i = 0; i < items.length; i += 1) {
-      items[i].classList.toggle("is-focused", i === this.focusIdx);
-    }
-  }
-
-  private activateFocused(): void {
-    const items = this.enabledItems();
-    const target = items[this.focusIdx];
-    const action = target?.dataset.action;
-    if (action) {
-      this.close();
-      this.onAction(action);
-    }
   }
 }

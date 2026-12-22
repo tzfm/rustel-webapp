@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the whole app without a mouse: arrows and Escape navigate every panel, menu, tab bar and dialog, Alt+/ opens menus, Shift+F10 cycles panels, and F1 lists all keys. Space previews and Enter inserts in Browser and Examples (double-click no longer inserts), Docs now lists every function, and the score focuses on open.
+- Vim mode now matches the terminal Studio engine (text objects, counts, Rust-style regex search, visual selections, pane keys under Ctrl+W and Space w, grouped insert undo, `:w` save / `:wq` save and close, and custom vimrc mappings in Settings > Editor), with `j k h l` navigation in panels and menus.
 - The web app now plays with no network. The engine and each played sample stay in the browser, up to a limit in Settings > Samples or `:offline`. An update downloads in the background and a reload applies it, so the page no longer reloads during a set. `:offline reset` clears the offline data.
 - Text sizes are now the same for the same kind of text in every panel. Autocomplete is larger, and the score editor uses 13 px instead of 12.2 px.
 - `.superdirt()` with no ports now uses the default ports, as the docs show. Before, it stopped the score.

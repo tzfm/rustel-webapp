@@ -10,15 +10,18 @@
 import type { WidgetInfo } from "../protocol.ts";
 import type { EditorInlineWidget } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
+import { listKey } from "./panel-keys.ts";
 
 /** Total inline horizontal footprint of `.ed-inline-slot` (`88px` + `4px` margin). */
 export const INLINE_SLIDER_WIDTH = 92;
 
 const SLIDER_CSS =
-  ".ed-inline-slot{box-sizing:border-box;user-select:none;display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:0;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
+  ".ed-inline-slot{position:relative;box-sizing:border-box;user-select:none;display:inline-flex;align-items:center;vertical-align:-.2em;width:88px;height:1.08em;margin:0 3px 0 1px;padding:0;background:var(--meter-track);border:1px solid var(--border);border-radius:3px;cursor:ew-resize;pointer-events:auto;outline:0;touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}" +
   ".ed-inline-slot:hover,.ed-inline-slot:focus-visible,.ed-inline-slot.is-drag{border-color:var(--accent)}" +
   ".ed-slider-cv{pointer-events:none;display:block;width:100%;height:100%}" +
-  ".ed-touch .ed-inline-slot{position:relative;z-index:5;width:7ch;height:1.22em;margin:0}" +
+  ".ed-slider-entry{position:absolute;inset:0;box-sizing:border-box;width:100%;height:100%;margin:0;padding:0 4px;border:0;border-radius:2px;outline:0;background:var(--bg);color:var(--fg);font:inherit;font-size:.86em}" +
+  ".ed-slider-entry[aria-invalid=true]{color:var(--error)}" +
+  ".ed-touch .ed-inline-slot{z-index:5;width:7ch;height:1.22em;margin:0}" +
   '.ed-touch .ed-inline-slot::after{content:"";position:absolute;inset:-6px -4px}';
 let sliderSheet: CSSStyleSheet | undefined;
 const adoptedSliderRoots = new WeakSet<object>();
@@ -118,7 +121,43 @@ export interface InlineSliderCallbacks {
   onLiveValue(sliderId: string, value: number): void;
   onRewriteLiteral(from: number, to: number, formatted: string, coalesceKey?: string): void;
   onRedraw(): void;
+  /** Gives the keyboard back to the score, with this range selected. */
   onEditCode?(from: number, to: number): void;
+}
+
+/** Key steps closer together than this come from a held key. */
+const KEY_RUN_MS = 150;
+const KEYS_PER_DOUBLING = 3;
+const MAX_KEY_SPEED = 8;
+
+/** How far one notch goes: the step of a coarse slider, and for a fine one a round number of
+ * steps near a hundredth of its range. */
+function railNotch(min: number, max: number, step: number): number {
+  const range = max - min;
+  if (range / step <= 200) return step;
+  const steps = Math.max(1, range / 100 / step);
+  const decade = 10 ** Math.floor(Math.log10(steps));
+  const off = (multiple: number) => Math.abs(Math.log((multiple * decade) / steps));
+  return [1, 2, 5, 10].reduce((a, b) => (off(b) < off(a) ? b : a)) * decade * step;
+}
+
+/** The value `notches` away. A frequency moves by a hundredth of its travel. */
+function railStepped(e: InlineSliderEntry, notches: number): number {
+  const { value, min, max, step } = e;
+  if (isLogTravel(e.frequency, min, max)) {
+    const ratio = sliderTravelRatio(value, min, max, true) + notches / 100;
+    const target = sliderTravelAt(Math.max(0, Math.min(1, ratio)), min, max, true);
+    return notches > 0 ? Math.max(target, value + step) : Math.min(target, value - step);
+  }
+  // A value between two notches goes to the next one.
+  const notch = railNotch(min, max, step);
+  const steps = min / step;
+  const anchor = Math.abs(steps - Math.round(steps)) < 1e-9 ? 0 : min;
+  const place = (value - anchor) / notch;
+  const stop = Math.round(place);
+  const from =
+    Math.abs(place - stop) < 1e-6 ? stop : notches > 0 ? Math.floor(place) : Math.ceil(place);
+  return anchor + (from + notches) * notch;
 }
 
 function isLogTravel(frequency: boolean, min: number, max: number): boolean {
@@ -483,7 +522,7 @@ export class InlineSliderManager {
       slot.wrap.setAttribute("aria-valuenow", entry.formatted);
       const label = entry.label ? `${entry.label}: ` : "";
       const scaleHint = isLog ? " · log" : "";
-      const nextTitle = `${label}${entry.formatted} [${entry.min}..${entry.max}${scaleHint}] · drag · Shift fine · wheel · dbl-click reset`;
+      const nextTitle = `${label}${entry.formatted} [${entry.min}..${entry.max}${scaleHint}] · drag · Shift fine · wheel · dbl-click reset · ←/→ · Enter value · Esc score`;
       if (nextTitle !== slot.lastTitle) {
         slot.lastTitle = nextTitle;
         slot.wrap.title = nextTitle;
@@ -733,29 +772,9 @@ export class InlineSliderManager {
     );
 
     wrap.addEventListener("keydown", (e) => {
-      const idx = this.entryIndexById(slot.id);
-      if (idx < 0) return;
-      const cur = this.entries[idx];
-      if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+      if (e.target === wrap && this.slotKey(slot, e)) {
         e.preventDefault();
         e.stopPropagation();
-        this.nudgeIndex(idx, -1, e.shiftKey || e.altKey);
-      } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-        e.preventDefault();
-        e.stopPropagation();
-        this.nudgeIndex(idx, 1, e.shiftKey || e.altKey);
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        e.stopPropagation();
-        this.applyValue(idx, cur.min, false, true);
-      } else if (e.key === "End") {
-        e.preventDefault();
-        e.stopPropagation();
-        this.applyValue(idx, cur.max, false, true);
-      } else if (e.key === "Enter" || e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        this.cb.onEditCode?.(cur.from, cur.to);
       }
     });
 
@@ -773,20 +792,102 @@ export class InlineSliderManager {
   private nudgeIndex(idx: number, dir: 1 | -1, fine: boolean): void {
     const e = this.entries[idx];
     if (e === undefined) return;
-    const log = isLogTravel(e.frequency, e.min, e.max);
-    if (!fine && log) {
-      const curRatio = this.ratioOf(e);
-      const nextRatio = Math.max(0, Math.min(1, curRatio + dir * 0.02));
-      const nextRaw = sliderTravelAt(nextRatio, e.min, e.max, true);
-      const minDelta = e.step > 0 ? e.step : 0;
-      const target =
-        dir > 0 ? Math.max(e.value + minDelta, nextRaw) : Math.min(e.value - minDelta, nextRaw);
-      this.applyValue(idx, target, false, true);
-      return;
+    this.applyValue(idx, fine ? e.value + dir * e.step * 0.1 : railStepped(e, dir), fine, true);
+  }
+
+  private keyRun = { id: "", dir: 0, at: 0, count: 0 };
+
+  /** How many notches one key goes. A held key speeds up. */
+  private keyNotches(id: string, dir: number): number {
+    const at = performance.now();
+    const run = this.keyRun;
+    const held = run.id === id && run.dir === dir && at - run.at <= KEY_RUN_MS;
+    this.keyRun = { id, dir, at, count: held ? run.count + 1 : 0 };
+    return dir * Math.min(MAX_KEY_SPEED, 2 ** Math.floor(this.keyRun.count / KEYS_PER_DOUBLING));
+  }
+
+  /** The keys of the slider that has the keyboard. False leaves the key to the app. */
+  private slotKey(slot: DomSliderSlot, event: KeyboardEvent): boolean {
+    const idx = this.entryIndexById(slot.id);
+    const cur = this.entries[idx];
+    if (cur === undefined || event.ctrlKey || event.metaKey || event.altKey) return false;
+    const key = listKey(event);
+    const dir = key === "ArrowRight" ? 1 : key === "ArrowLeft" ? -1 : 0;
+    if (dir !== 0) {
+      const notches = this.keyNotches(cur.id, dir);
+      const next = event.shiftKey ? cur.value + notches * cur.step : railStepped(cur, notches);
+      this.applyValue(idx, next, false, true);
+    } else if (key === "ArrowDown" || key === "ArrowUp") {
+      const order = [...this.entries].sort((a, b) => a.callFrom - b.callFrom);
+      const at = order.indexOf(cur) + (key === "ArrowDown" ? 1 : -1) + order.length;
+      this.focusEntry(order[at % order.length]);
+    } else if (key === "Home" || key === "End") {
+      this.applyValue(idx, key === "Home" ? cur.min : cur.max, false, true);
+    } else if (key === "Backspace" || key === "Delete") {
+      this.applyValue(idx, cur.initial, false, true);
+    } else if (key === "Enter") this.openEntry(slot, cur.formatted, true);
+    else if (/^[-.\d]$/.test(key)) this.openEntry(slot, key, false);
+    else if (key === "Escape") this.cb.onEditCode?.(cur.callFrom, cur.callFrom);
+    else return false;
+    return true;
+  }
+
+  /** Opens a field over the slider to type its exact value. */
+  private openEntry(slot: DomSliderSlot, text: string, selectAll = false): void {
+    const input = document.createElement("input");
+    input.className = "ed-slider-entry";
+    input.inputMode = "decimal";
+    input.setAttribute("aria-label", "slider value");
+    input.value = text;
+    let open = true;
+    const close = (keep: boolean, returnFocus: boolean): void => {
+      if (!open) return;
+      const value = input.value.trim() === "" ? Number.NaN : Number(input.value);
+      if (keep && !Number.isFinite(value)) {
+        input.setAttribute("aria-invalid", "true");
+        return;
+      }
+      open = false;
+      input.remove();
+      if (returnFocus) slot.wrap.focus({ preventScroll: true });
+      if (keep) this.setById(slot.id, value, true);
+    };
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault();
+        close(e.key === "Enter", true);
+      }
+    });
+    input.addEventListener("pointerdown", (e) => e.stopPropagation());
+    input.addEventListener("blur", () => close(false, false));
+    slot.wrap.append(input);
+    input.focus({ preventScroll: true });
+    if (selectAll) input.select();
+  }
+
+  private focusEntry(entry: InlineSliderEntry): void {
+    const wrap = this.domSlots.get(entry.id)?.wrap;
+    wrap?.focus({ preventScroll: true });
+    wrap?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  /** Gives the keyboard to the slider at `caret`, or to the nearest one: by lines first. False
+   * without a slider. */
+  focusNear(caret: number, text: string): boolean {
+    const rows = (from: number, to: number) => text.slice(from, to).split("\n").length - 1;
+    let best: { entry: InlineSliderEntry; lines: number; chars: number } | undefined;
+    for (const entry of this.entries) {
+      const { callFrom, callTo } = entry;
+      const before = caret < callFrom;
+      const [a, b] = before ? [caret, callFrom] : [Math.min(callTo, caret), caret];
+      const [lines, chars] = [rows(a, b), b - a];
+      if (!best || lines < best.lines || (lines === best.lines && chars < best.chars)) {
+        best = { entry, lines, chars };
+      }
     }
-    const span = Math.abs(e.max - e.min) || 1;
-    const step = (e.step > 0 ? e.step : span / 50) * (fine ? 0.1 : 1);
-    this.applyValue(idx, e.value + dir * step, fine, true);
+    if (best) this.focusEntry(best.entry);
+    return best !== undefined;
   }
 
   /** Keeps hidden fallback slider inputs synced (inline sliders render directly in code on all devices). */

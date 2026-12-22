@@ -74,6 +74,8 @@ export interface EditorReport {
   meta: KeyPeaks;
   /** Vim modal edit + undo worked. */
   vimWorked: boolean;
+  /** The steps of the check without a mouse that failed. */
+  keyboardFailures: string[];
   /** Slider + reverb score rendered sliders and sounded with peak > 0. */
   sliderReverbPeak: number;
   sliderCount: number;
@@ -459,6 +461,102 @@ function press(root: ShadowRoot, key: string, modifier: "ctrlKey" | "metaKey" | 
   );
 }
 
+/** The element that has the focus, also inside a shadow root. */
+function focused(): Element {
+  let at = document.activeElement ?? document.body;
+  while (at.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+  return at;
+}
+
+/** Uses the app without a mouse: keys go to what has the focus. Gives the steps that failed.
+ * Vim is on at the start and at the end. */
+async function withoutMouse(root: ShadowRoot): Promise<string[]> {
+  const failures: string[] = [];
+  const check = (step: string, ok: boolean) => {
+    if (!ok) failures.push(`${step} (focus on ${focused().className || focused().tagName})`);
+  };
+  const key = async (name: string, more: KeyboardEventInit = {}) => {
+    const at = focused();
+    const event = { key: name, bubbles: true, composed: true, cancelable: true, ...more };
+    const unused = at.dispatchEvent(new KeyboardEvent("keydown", event));
+    // The browser clicks a button on Enter, for a trusted key only.
+    if (unused && name === "Enter" && at instanceof HTMLButtonElement) at.click();
+    await sleep(30);
+  };
+  const keys = async (...names: string[]) => {
+    for (const name of names) await key(name);
+  };
+  const until = async (done: () => boolean) => {
+    for (let waited = 0; waited < 5000 && !done(); waited += 50) await sleep(50);
+    return done();
+  };
+  const on = (selector: string) => focused().matches(selector);
+  const input = root.querySelector(".ed-input") as HTMLTextAreaElement;
+  input.value = '$: s("sawtooth").lpf(800)';
+  input.setSelectionRange(0, 0);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  const row = () => document.querySelector<HTMLElement>(".browser-list .b-row.is-selected");
+  const open = () => row()?.getAttribute("aria-expanded");
+  input.focus();
+
+  await key("r", { altKey: true });
+  check("Alt+R goes to the browser", await until(() => on(".browser-list") && row() !== null));
+  // The first tab with categories. The scales have none.
+  const closed = () => document.querySelector('.browser-list [aria-expanded="false"]') !== null;
+  for (let tabs = 0; tabs < 8 && !closed(); tabs += 1) await key("Tab");
+  await key("Home");
+  for (let step = 0; step < 40 && open() !== "false"; step += 1) await key("j");
+  check("j finds a closed category", open() === "false");
+  await key("l");
+  check("l opens it", open() === "true");
+  await key("ArrowLeft");
+  check("Left folds it", open() === "false");
+  await keys("ArrowRight", "ArrowDown");
+  check("Down goes into it", open() === undefined || open() === null || open() === "false");
+  const text = input.value;
+  row()?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+  check("a double-click inserts nothing", input.value === text);
+  const tab = document.querySelector(".browser-tabs [aria-pressed=true]")?.textContent;
+  await key("Tab");
+  const next = document.querySelector(".browser-tabs [aria-pressed=true]")?.textContent;
+  check("Tab opens the next tab", next !== undefined && next !== tab);
+  await key("Tab", { shiftKey: true });
+  await key("Escape");
+  check("Escape goes back to the score", focused() === input);
+  await key("r", { altKey: true });
+  await key("r", { altKey: true });
+  check("Alt+R twice closes the browser", document.getElementById("side-dock")?.hidden === true);
+
+  await key("/", { altKey: true });
+  check("Alt+/ opens the first menu", on(".menu-item") && focused().textContent !== "");
+  await keys("ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight");
+  await key("m");
+  check("a letter goes to an entry", focused().textContent?.startsWith("M") === true);
+  await keys("Home", "Enter");
+  check("Enter opens the knobs", await until(() => on(".knob-range")));
+  const value = input.value;
+  await key("l");
+  check("l turns a knob", input.value !== value);
+  await key("r");
+  check("r puts it back", input.value === value);
+  await key("Escape");
+  await key("F10", { shiftKey: true });
+  check("Shift+F10 goes to the panel", on(".knob-range"));
+  await key("k", { altKey: true });
+  check("Alt+K closes it", document.getElementById("side-dock")?.hidden === true);
+  check("the score has the keyboard again", focused() === input);
+
+  await key(",", { ctrlKey: true });
+  check("the settings start on a tab", await until(() => on(".settings-tab")));
+  await key("ArrowRight");
+  check("Right opens the next page", on(".settings-tab[aria-selected=true]"));
+  await key("ArrowDown");
+  check("Down goes into the page", on(".sheet-body *") && !on(".settings-tab"));
+  await key("Escape");
+  check("Escape closes the settings", focused() === input);
+  return failures;
+}
+
 /** The play key, then the stop key, with one modifier. The peak is read while the
  * score sounds and 500 ms after the stop. */
 async function keys(root: ShadowRoot, modifier: "ctrlKey" | "metaKey"): Promise<KeyPeaks> {
@@ -744,9 +842,10 @@ async function scores(result: Result): Promise<void> {
   // A score which fails changes nothing: the sound and the generation stay.
   result.syntax = await refusalOf(SYNTAX);
   const syntaxMark = markAt(root);
-  // The edit: to the end of the text, then one character off. The mark goes.
-  press(root, "End", "ctrlKey");
-  press(root, "Backspace", null);
+  // The edit: one character off the end of the text. The mark goes.
+  const typed = root.querySelector(".ed-input") as HTMLTextAreaElement;
+  typed.setRangeText("", typed.value.length - 1, typed.value.length, "end");
+  typed.dispatchEvent(new Event("input", { bubbles: true }));
   await sleep(50);
   const markAfterEdit = markAt(root);
   result.peakAfterSyntax = await peakOver(500);
@@ -1050,13 +1149,14 @@ async function scores(result: Result): Promise<void> {
     wrappedByDefault && scrolledRight > 100 && scrollerEl.scrollLeft === 0;
   await toggleWordWrap();
 
-  // Vim modal editing verification (lazy-loaded app/vim.js)
+  // Vim modal editing verification (lazy-loaded app/vim-host.js)
   await bench.evaluate(UPDATE);
   const vimBtn = document.getElementById("vim-toggle") as HTMLButtonElement | null;
   let vimWorked = false;
+  let keyboardFailures = ["no Vim button"];
   if (vimBtn !== null) {
     vimBtn.click();
-    // vim.js loads on demand. Its controller writes VIM NORMAL in the editor bar.
+    // vim-host.js loads on demand. Its controller writes VIM NORMAL in the editor bar.
     const vimReady = () =>
       root.querySelector(".ed-bar")?.lastElementChild?.textContent === "VIM NORMAL";
     for (let waited = 0; waited < 3000 && !vimReady(); waited += 50) await sleep(50);
@@ -1075,6 +1175,7 @@ async function scores(result: Result): Promise<void> {
     const listOpen = root.querySelector(".ed-ac-open") !== null;
     press(root, "Escape", null);
     const mode = document.getElementById("vim-badge")?.textContent;
+    keyboardFailures = await withoutMouse(root);
     vimBtn.click();
     vimWorked =
       afterX === before.slice(1) && afterUndo === before && listOpen && mode === "VIM NORMAL";
@@ -1388,6 +1489,7 @@ async function scores(result: Result): Promise<void> {
     ctrl,
     meta,
     vimWorked,
+    keyboardFailures,
     sliderReverbPeak,
     sliderCount,
     playingCycle,

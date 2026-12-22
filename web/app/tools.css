@@ -660,6 +660,10 @@
   cursor: grabbing;
 }
 
+.dock-pane-btn {
+  margin-left: auto;
+}
+
 /* ── Workstation Activity Rail, Presets, Splitters & VS Code Split-Tree ──── */
 
 .preset-bar {
@@ -1141,12 +1145,12 @@
 }
 
 .menu-item:hover:not(:disabled),
-.menu-item.is-focused {
+.menu-item:focus-visible {
   background: var(--accent);
   color: var(--accent-fg);
 }
 
-.menu-item.is-focused .menu-key,
+.menu-item:focus-visible .menu-key,
 .menu-item:hover:not(:disabled) .menu-key {
   color: var(--accent-fg);
 }
@@ -1961,6 +1965,7 @@
 }
 
 .console-logs {
+  min-height: 18px;
   max-height: 124px;
   overflow: auto;
   font-size: 12px;
@@ -2137,6 +2142,7 @@
     border-bottom-color: var(--accent);
   }
   .pane-act.pane-act-split,
+  .dock-pane-btn.tui-x,
   .rail-btn[data-rail="split"] {
     display: none;
   }
@@ -2285,6 +2291,7 @@
     border-bottom-color: var(--accent);
   }
   .pane-act.pane-act-split,
+  .dock-pane-btn.tui-x,
   .rail-btn[data-rail="split"] {
     display: none;
   }
@@ -3240,6 +3247,32 @@
 .settings-hint {
   font-size: 11px;
   color: var(--muted);
+}
+
+.vimrc {
+  resize: vertical;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.vimrc[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.vim-actions {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 14px;
+  margin: 6px 0 0;
+}
+
+.vim-actions dt {
+  color: var(--fg);
+}
+
+.vim-actions dd {
+  margin: 0;
 }
 
 .settings-toggle {
@@ -4610,4 +4643,50 @@ button.metric-chip {
 
 .samples-status-failed {
   color: var(--editor-error, #ff6b6b);
+}
+
+/* The part of a panel that has the keyboard, and the row or key it is on. */
+:is(
+  .browser-list,
+  .aud-meter,
+  .mini-piano,
+  .doc-detail-body,
+  .mixer-strip-cv,
+  .console-logs,
+  .replay-cv,
+  .master-canvas,
+  .sheet-body,
+  .pane-tab
+):focus-visible,
+.browser-list:focus-visible .b-row.is-selected {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
+
+/* A button with a fill or a border in the color of the outline shows a gap next to it. */
+button:is([aria-pressed="true"], [aria-selected="true"], .is-active, .is-accent):focus-visible {
+  box-shadow: inset 0 0 0 2px var(--bg);
+}
+
+button:is(.dd-item, .dd-toggle-chip):focus-visible {
+  outline-offset: -3px;
+}
+
+/* Without an orbit there is nothing to press. */
+.orbit-chips:empty {
+  display: none;
+}
+
+.mini-piano:focus-visible .pk.is-at {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+/* The focused pane fills the workspace. */
+.split-root.is-zoomed .split-box > .splitter,
+.split-root.is-zoomed .split-child:not(:has(.pane-leaf.is-focused)) {
+  display: none;
+}
+
+.split-root.is-zoomed .split-child:has(.pane-leaf.is-focused) {
+  flex: 1 1 100%;
 }
