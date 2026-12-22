@@ -5,6 +5,7 @@ import { type ExportHost, exportCommand } from "../../src/app/export-wav.ts";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
 import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../../src/app/ingest.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
+import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knobs.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -17,12 +18,7 @@ import {
 import { MidiBridge } from "../../src/app/midi.ts";
 import { createEditorMinimap } from "../../src/app/minimap.ts";
 import { sanitizeStoredSet } from "../../src/app/share.ts";
-import {
-  extractAllKnobs,
-  extractKnobsAtCaret,
-  extractOutline,
-  scanTextOrbitMask,
-} from "../../src/app/studio-tools.ts";
+import { extractOutline, scanTextOrbitMask } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
 import { importMidi } from "../../src/engine/midi.ts";
 import type { ToFrame, WidgetInfo } from "../../src/protocol.ts";
