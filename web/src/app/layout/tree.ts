@@ -428,6 +428,25 @@ export function closeLeaf(
 }
 
 /** Ensures every scene ID appears in at least one leaf and removes deleted scene IDs. */
+/** The pane where new scenes open. It is one that shows a scene, with the panes of `first` ahead of
+ * the others, or one that has a scene behind a panel. A pane of panels alone comes last. */
+export function paneForScenes(
+  root: LayoutNode,
+  sceneIds: readonly number[],
+  first: readonly (string | null)[] = [],
+): LeafNode {
+  const leaves = listLeaves(root);
+  const panes = first.flatMap((id) => leaves.find((l) => l.id === id) ?? []).concat(leaves);
+  const isScene = (t: LayoutTab): boolean => t.kind === "scene";
+  const isOpen = (t: LayoutTab): boolean => t.sceneId !== undefined && sceneIds.includes(t.sceneId);
+  return (
+    panes.find((l) => l.tabs.some((t) => t.id === l.activeTabId && isOpen(t))) ??
+    panes.find((l) => l.tabs.some(isOpen)) ??
+    panes.find((l) => l.tabs.some(isScene)) ??
+    panes[0]
+  );
+}
+
 export function reconcileScenes(
   root: LayoutNode,
   validSceneIds: readonly number[],
@@ -444,18 +463,8 @@ export function reconcileScenes(
       .filter((t) => t.kind === "scene" && t.sceneId !== undefined)
       .map((t) => t.sceneId as number),
   );
-  const leavesBefore = listLeaves(next);
-  const survives = (leaf: LeafNode): boolean =>
-    leaf.tabs.some((t) => t.kind !== "scene" || (t.sceneId !== undefined && valid.has(t.sceneId)));
   const requested = targetLeafId !== undefined ? findLeaf(next, targetLeafId) : null;
-  const targetLeaf =
-    (requested !== null && survives(requested) ? requested : null) ??
-    leavesBefore.find(survives) ??
-    requested ??
-    leavesBefore[0];
-  if (targetLeaf === undefined) {
-    return createInitialTree(validSceneIds, fallbackActiveSceneId);
-  }
+  const targetLeaf = requested ?? paneForScenes(next, validSceneIds);
   // Insert missing valid scenes before pruning invalid ones so a sole-tab leaf stays replaceable.
   for (const sid of validSceneIds) {
     if (!presentScenes.has(sid)) {

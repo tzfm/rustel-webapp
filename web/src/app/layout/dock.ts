@@ -20,6 +20,7 @@ import {
   moveTab,
   nextVisualsTab,
   type PanelTabId,
+  paneForScenes,
   panelTab,
   removeTab,
   reorderTab,
@@ -172,6 +173,8 @@ export class SplitDock {
   private tree: LayoutNode;
   private focusedLeafId: string;
   private lastPrimaryLeafId: string | null = null;
+  /** The pane whose own button opens a scene. */
+  private openIn: string | null = null;
   private suppressBarDblclickUntil = 0;
   private cleanups: (() => void)[] = [];
   /** Moves the border of each split without a new render. */
@@ -200,6 +203,19 @@ export class SplitDock {
 
   getFocusedLeafId(): string {
     return this.focusedLeafId;
+  }
+
+  /** The pane where new scenes open: the focused one or the stage, unless it shows a panel. */
+  paneForScenes(sceneIds: readonly number[]): string {
+    const first = [this.focusedLeafId, this.lastPrimaryLeafId];
+    return this.openIn ?? paneForScenes(this.tree, sceneIds, first).id;
+  }
+
+  /** Opens a new scene in a pane, whatever it shows. */
+  private newSceneIn(leafId: string): void {
+    this.focusedLeafId = this.openIn = leafId;
+    this.host.onNewScene();
+    this.openIn = null;
   }
 
   setTree(next: LayoutNode, focusedLeafId?: string): void {
@@ -431,7 +447,7 @@ export class SplitDock {
       this.splitFocused(dir);
     } else {
       const before = new Set(listLeaves(this.tree).flatMap((l) => l.tabs.map((t) => t.id)));
-      this.host.onNewScene();
+      this.newSceneIn(leafId);
       const created = listLeaves(this.tree)
         .flatMap((l) => l.tabs)
         .find((t) => !before.has(t.id));
@@ -860,11 +876,11 @@ export class SplitDock {
     actions.className = "pane-actions";
 
     const addTabHere = (): void => {
-      this.focusedLeafId = leaf.id;
       if (isVisualsLeaf) {
+        this.focusedLeafId = leaf.id;
         this.openNewVisualsTab("center", leaf.id);
       } else {
-        this.host.onNewScene();
+        this.newSceneIn(leaf.id);
       }
     };
 

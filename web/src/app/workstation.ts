@@ -35,6 +35,7 @@ import {
 import { attachSplitter } from "./layout/resize.ts";
 import { LayoutStyleSheet } from "./layout/sheets.ts";
 import {
+  activateTab,
   allTabs,
   findLeaf,
   findTab,
@@ -616,19 +617,15 @@ export class Workstation {
     void this.restorePanels().catch(() => {});
   }
 
+  /** Gives each scene a tab, and shows the active one. */
   syncScenes(): void {
     const ids = this.host.getScenes().map((s) => s.id);
     const activeId = this.host.getActiveSceneId();
-    const reconciled = reconcileScenes(
-      this.dock.getTree(),
-      ids,
-      activeId,
-      this.dock.getFocusedLeafId(),
-    );
-    if (reconciled !== this.dock.getTree()) {
-      this.dock.setTree(reconciled);
-    }
-    this.dock.focusScene(activeId);
+    const tree = this.dock.getTree();
+    const next = reconcileScenes(tree, ids, activeId, this.dock.paneForScenes(ids));
+    const home = findTab(next, `scene:${activeId}`);
+    if (next === tree || home === null) this.dock.focusScene(activeId);
+    else this.dock.setTree(activateTab(next, home.leaf.id, home.tab.id), home.leaf.id);
     this.dock.refreshTabLabels();
   }
 
