@@ -225,8 +225,16 @@ describe("the output methods", () => {
       name: "TypeError",
       message: "loadCSound() runs only in native rustel: the web app has no Csound.",
     });
-    assert.throws(() => base.vst("x"), { message: /^vst\(\) runs only in native rustel/ });
     assert.throws(() => scope.websocket("ws://127.0.0.1:8080"), { message: /opens no socket/ });
+    // A control is a method and a free function. Mondo and Tidal call the free function.
+    for (const name of ["csound", "csoundm", "scsynth", "vst", "vsti"]) {
+      const message = new RegExp(`^${name}\\(\\) runs only in native rustel`);
+      assert.throws(() => base[name]("x"), { message });
+      assert.throws(() => scope[name]("x"), { message });
+    }
+    for (const name of ["scd", "supercollider", "loadSuperCollider"]) {
+      assert.throws(() => scope[name]("x"), { message: /has no SuperCollider/ });
+    }
   });
 
   test("superdirt reads a default for each port left out", async () => {
