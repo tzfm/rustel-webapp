@@ -14,14 +14,16 @@ import {
   computeLogSpectrum,
   hasVisualSlot,
   LOG_SPEC_BINS,
+  midiNoteName,
+  PITCH_NAMES,
   packRgba32,
 } from "./visuals.ts";
+import { VizOptions } from "./viz-options.ts";
 
 const VIZ_CSS =
   ".ed-viz-slot,.ed-gutter-pad{box-sizing:border-box;height:60px;margin:2px 0 4px}" +
   ".is-pianoroll,.is-punchcard{height:76px}" +
-  ".is-spiral,.is-pitchwheel{height:96px}" +
-  ".is-wordfall{height:44px}" +
+  ".is-spiral,.is-pitchwheel,.is-wordfall{height:96px}" +
   ".ed-viz-canvas{pointer-events:none;display:block;width:min(480px,calc(100vw - 80px));max-width:100%;height:100%}";
 let vizSheet: CSSStyleSheet | undefined;
 const adoptedVizRoots = new WeakSet<object>();
@@ -55,15 +57,7 @@ export interface InlineWidgetEntry {
   line: number;
   startOffset: number;
   endOffset: number;
-  accent?: string;
-  scale: number;
-  fit: boolean;
-  pos: number;
-  hasPos?: boolean;
-  align: boolean;
-  trigger: number;
-  log: boolean;
-  thickness: number;
+  options: VizOptions;
   tagLabel: string;
   lineTagLabel: string;
 }
@@ -104,38 +98,74 @@ function classifyVisualWidget(
 }
 
 const AUDIO_KINDS = new Set<InlineVizKind>(["scope", "tscope", "fscope", "spectrum"]);
+const MAX_EVENTS = 4096;
 const COMPACT_HEAD = 512;
-const PC_COS = new Float32Array(12);
-const PC_SIN = new Float32Array(12);
-for (let pc = 0; pc < 12; pc += 1) {
-  const angle = (pc / 12) * Math.PI * 2 - Math.PI / 2;
-  PC_COS[pc] = Math.cos(angle);
-  PC_SIN[pc] = Math.sin(angle);
-}
-const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-const MIDI_NOTE_NAMES: readonly string[] = Array.from(
-  { length: 128 },
-  (_, m) => `${PITCH_NAMES[m % 12]}${Math.floor(m / 12) - 1}`,
-);
+const TAU = Math.PI * 2;
+/** The least time that a note stays lit, so that a short hit can be seen. */
+const MIN_LIT_FRAMES = 2400;
+/** The cycles before and after now that the spiral fades over. It shows as much of the future. */
+const SPIRAL_REACH = 2;
+const FADE_STEPS = 4;
 
-function pushBucket3(
-  buckets: Map<string, number[]>,
-  fallback: number[],
-  key: string,
-  a: number,
-  b: number,
-  c: number,
-): void {
-  let buf = buckets.get(key);
-  if (buf === undefined) {
-    if (buckets.size >= 32) {
-      fallback.push(a, b, c);
-      return;
-    }
-    buf = [];
-    buckets.set(key, buf);
+function isSounding(ev: TraceEvent, now: number): boolean {
+  return now >= ev.f && now < ev.f + Math.max(ev.d, MIN_LIT_FRAMES);
+}
+
+/** The lane of a note is its pitch, or its sound when it has none. */
+function laneOf(ev: TraceEvent): number | string {
+  return ev.n ?? ev.s ?? "";
+}
+
+/** Sounds come first, by name. Pitches follow from low to high. */
+function compareLanes(a: number | string, b: number | string): number {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  if (typeof a === typeof b) return a < b ? -1 : 1;
+  return typeof a === "string" ? -1 : 1;
+}
+
+/** The label of the pattern, else the name of the note or the sound. */
+function labelOf(ev: TraceEvent): string {
+  return ev.l || (ev.n === undefined ? (ev.s ?? "") : midiNoteName(ev.n));
+}
+
+/** The pitches at the two ends of a roll that has no lanes. */
+function pitchRange(options: VizOptions, low: number, high: number): [number, number] {
+  const auto = options.flag("autorange");
+  const min = options.number("minMidi");
+  const max = options.number("maxMidi");
+  const pinned = auto === false || (auto === undefined && (min ?? max) !== undefined);
+  if (pinned && (max ?? 90) > (min ?? 10)) return [min ?? 10, max ?? 90];
+  if (auto && low <= high) return high - low < 1 ? [low - 12, low + 12] : [low - 2, high + 2];
+  return [Math.min(48, low - 3), Math.max(84, high + 3)];
+}
+
+/** The pitch at twelve o'clock on the wheel. `root` is a frequency or the name of a note. */
+function wheelRoot(options: VizOptions): number {
+  const hertz = options.number("root") ?? 0;
+  if (hertz > 0) return 69 + 12 * Math.log2(hertz / 440);
+  const [, name, sign] = /^([a-g])([#sb]?)/i.exec(options.text("root") ?? "") ?? ["", "c", ""];
+  return PITCH_NAMES.indexOf(name.toUpperCase()) + (sign === "b" ? -1 : sign === "" ? 0 : 1);
+}
+
+/** The shapes of each color, so that one path draws all shapes of a color. */
+type Batches = Map<string, number[]>;
+
+function batchOf(batches: Batches, color: string): number[] {
+  let shapes = batches.get(color);
+  if (shapes === undefined) {
+    shapes = [];
+    batches.set(color, shapes);
   }
-  buf.push(a, b, c);
+  return shapes;
+}
+
+/** Draws and empties the batches, and forgets a color that no shape used. */
+function drawBatches(batches: Batches, draw: (color: string, shapes: number[]) => void): void {
+  for (const [color, shapes] of batches) {
+    if (shapes.length === 0) batches.delete(color);
+    else draw(color, shapes);
+    shapes.length = 0;
+  }
 }
 
 function isBlankLine(text: string): boolean {
@@ -199,6 +229,7 @@ interface WaterfallSurface {
   ctx: CanvasRenderingContext2D;
   strip: ImageData | null;
   stripU32: Uint32Array | null;
+  stepPx: number;
   cursor: number;
 }
 
@@ -267,86 +298,6 @@ const SCOPE_FIT_HEADROOM = 0.78;
 const SCOPE_FIT_FLOOR = 0.002;
 const SCOPE_LOG_FLOOR_DB = -60.0;
 
-interface ParsedWidgetOpts {
-  accent?: string;
-  scale: number;
-  fit: boolean;
-  pos: number;
-  hasPos: boolean;
-  align: boolean;
-  trigger: number;
-  log: boolean;
-  thickness: number;
-}
-
-function parseNum(v: unknown): number | undefined {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  if (typeof v === "string" && v.trim() !== "") {
-    const n = Number(v);
-    if (Number.isFinite(n)) return n;
-  }
-  return undefined;
-}
-
-function parseBool(v: unknown): boolean | undefined {
-  if (typeof v === "boolean") return v;
-  if (typeof v === "number") return v !== 0;
-  if (v === "true" || v === "1") return true;
-  if (v === "false" || v === "0") return false;
-  return undefined;
-}
-
-function parseLooseObject(src: string): Record<string, unknown> | null {
-  const out: Record<string, unknown> = {};
-  const re = /([A-Za-z_$][\w$]*)\s*:\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?|true|false))/g;
-  let m: RegExpExecArray | null = re.exec(src);
-  let found = false;
-  while (m !== null) {
-    found = true;
-    const key = m[1];
-    if (m[2] !== undefined) out[key] = m[2];
-    else if (m[3] !== undefined) out[key] = m[3];
-    else if (m[4] === "true") out[key] = true;
-    else if (m[4] === "false") out[key] = false;
-    else out[key] = Number(m[4]);
-    m = re.exec(src);
-  }
-  return found ? out : null;
-}
-
-function parseWidgetOptions(raw: unknown): ParsedWidgetOpts {
-  let obj: Record<string, unknown> | null = null;
-  if (typeof raw === "string" && raw.trim().startsWith("{")) {
-    try {
-      obj = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      obj = parseLooseObject(raw);
-    }
-  } else if (raw !== null && typeof raw === "object") {
-    obj = raw as Record<string, unknown>;
-  }
-  const c = obj?.color ?? obj?.active ?? obj?.stroke;
-  const accent = typeof c === "string" && c.trim().length > 0 ? c.trim() : undefined;
-  const rawScale = parseNum(obj?.scale);
-  const fitOpt = parseBool(obj?.fit);
-  const alignOpt = parseBool(obj?.align);
-  const logOpt = parseBool(obj?.log) ?? parseBool(obj?.db);
-  const posRaw = parseNum(obj?.pos);
-  const trigRaw = parseNum(obj?.trigger);
-  const thickRaw = parseNum(obj?.thickness);
-  return {
-    accent,
-    scale: Math.max(0.01, Math.min(8.0, rawScale ?? 1.0)),
-    fit: fitOpt ?? rawScale === undefined,
-    pos: Math.max(0.0, Math.min(1.0, posRaw ?? 0.5)),
-    hasPos: posRaw !== undefined,
-    align: alignOpt ?? true,
-    trigger: Math.max(-1.0, Math.min(1.0, trigRaw ?? 0.0)),
-    log: logOpt ?? false,
-    thickness: Math.max(0.6, Math.min(6.0, thickRaw ?? 2.0)),
-  };
-}
-
 function lineOfOffset(text: string, offset: number): number {
   let ln = 0;
   const lim = Math.min(offset, text.length);
@@ -366,19 +317,12 @@ export class InlineVizManager {
   private maxEventDur = 0;
   private seenSlotLo = 0;
   private seenSlotHi = 0;
-  private midiDirty = true;
-  private cachedMinMidi = 48;
-  private cachedMaxMidi = 84;
-  private readonly midiHist = new Uint16Array(128);
   private colorCount = 0;
   private nowFrame = 0;
   private sampleRate = 48_000;
   private cps = 0.5;
-  private frameTick = 0;
   private masterTap: Float32Array | undefined;
   private slotTaps: Record<number, Float32Array> | undefined;
-  private specCacheTick = -1;
-  private specCacheTap: Float32Array | undefined;
   private readonly specScratch = new Float32Array(LOG_SPEC_BINS);
   private readonly specHolds = new Map<string, Float32Array>();
   private maskLo = 0;
@@ -387,12 +331,11 @@ export class InlineVizManager {
   private lineRightReserve:
     | ((line: number, lineForOffset: (off: number) => number) => number)
     | null = null;
-  private readonly visibleIdxScratch: number[] = [];
+  private readonly shown: number[] = [];
   private readonly occupiedLines = new Set<number>();
-  private readonly defaultIdle: number[] = [];
-  private readonly defaultActive: number[] = [];
-  private readonly idleBuckets = new Map<string, number[]>();
-  private readonly activeBuckets = new Map<string, number[]>();
+  private readonly idleBatches: Batches = new Map();
+  private readonly activeBatches: Batches = new Map();
+  private readonly fadeBatches = Array.from({ length: FADE_STEPS }, (): Batches => new Map());
   private readonly canvasContexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
   private readonly paintedCanvases = new Set<HTMLCanvasElement>();
   private canvasSizes = new WeakMap<HTMLCanvasElement, { w: number; h: number }>();
@@ -488,7 +431,6 @@ export class InlineVizManager {
         w.visual_slot <= 62
           ? w.visual_slot
           : null;
-      const opts = parseWidgetOptions(w.options);
       const prefix = inline ? "_" : "";
       const entry: InlineWidgetEntry = {
         id: w.id,
@@ -497,15 +439,7 @@ export class InlineVizManager {
         line,
         startOffset,
         endOffset,
-        accent: opts.accent,
-        scale: opts.scale,
-        fit: opts.fit,
-        pos: opts.pos,
-        hasPos: opts.hasPos,
-        align: opts.align,
-        trigger: opts.trigger,
-        log: opts.log,
-        thickness: opts.thickness,
+        options: new VizOptions(w.options),
         tagLabel: `${prefix}${kind}`,
         lineTagLabel: `L${line + 1} · ${prefix}${kind}`,
       };
@@ -703,20 +637,6 @@ export class InlineVizManager {
     return lo;
   }
 
-  private lastEventAtOrBefore(maxFrame: number): number {
-    const len = this.events.length;
-    if (!this.eventsMonotonic) return len - 1;
-    const evs = this.events;
-    let lo = this.eventsHead;
-    let hi = len;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (evs[mid].f <= maxFrame) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo - 1;
-  }
-
   private resolveFilterSlot(slot: number | null): number | null {
     if (slot === null) return null;
     const seen =
@@ -749,96 +669,71 @@ export class InlineVizManager {
       if (ev.d > this.maxEventDur) this.maxEventDur = ev.d;
       if (ev.v !== undefined) this.seenSlotLo = (this.seenSlotLo | ev.v) >>> 0;
       if (ev.vh !== undefined) this.seenSlotHi = (this.seenSlotHi | ev.vh) >>> 0;
-      if (ev.n !== undefined) {
-        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
-        this.midiHist[rn] += 1;
-        if (!this.midiDirty) {
-          if (rn - 3 < this.cachedMinMidi) this.cachedMinMidi = rn - 3;
-          if (rn + 3 > this.cachedMaxMidi) this.cachedMaxMidi = rn + 3;
-        }
-      }
       evs.push(ev);
     }
-    if (evs.length - this.eventsHead > 4096 && this.nowFrame > 0) {
-      this.pruneExpired(this.nowFrame, this.sampleRate);
-    }
-    if (evs.length - this.eventsHead > 4096) {
-      let write = 0;
-      let nextColors = 0;
-      let mono = true;
-      let prevF = 0;
-      let maxD = 0;
-      let lo = 0;
-      let hi = 0;
-      this.midiHist.fill(0);
-      const start = this.eventsHead;
-      const len = evs.length;
-      const keepEvery = Math.ceil((len - start) / 3072);
-      for (let i = start; i < len; i += keepEvery) {
-        const ev = evs[i];
-        if (write > 0 && ev.f < prevF) mono = false;
-        prevF = ev.f;
-        if (ev.d > maxD) maxD = ev.d;
-        if (ev.n !== undefined) {
-          const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
-          this.midiHist[rn] += 1;
-        }
-        if (ev.c && ev.c.length > 0) nextColors += 1;
-        if (ev.v !== undefined) lo |= ev.v;
-        if (ev.vh !== undefined) hi |= ev.vh;
-        evs[write++] = ev;
-      }
-      evs.length = write;
-      this.eventsHead = 0;
-      this.colorCount = nextColors;
-      this.eventsMonotonic = mono;
-      this.lastEventFrame = prevF;
-      this.maxEventDur = maxD;
-      this.seenSlotLo = lo >>> 0;
-      this.seenSlotHi = hi >>> 0;
-      this.midiDirty = true;
-    }
+    if (evs.length - this.eventsHead > MAX_EVENTS) this.pruneExpired();
   }
 
-  private pruneExpired(nowFrame: number, sampleRate: number): void {
-    const keepFrom = nowFrame - sampleRate * 3.5;
+  /** The part of a roll that lies before now, and its whole length, in frames. A note is known
+   * only shortly before it sounds, so the pianoroll shows more of the past. */
+  private rollWindow(entry: InlineWidgetEntry, fullStage: boolean): [past: number, all: number] {
+    const wordfall = entry.kind === "wordfall";
+    const secs = wordfall ? (fullStage ? 4 : 2.4) : fullStage ? 4.5 : 3;
+    const cycles = entry.options.within("cycles", secs * this.cps, 0.25, 64);
+    const all = (cycles / this.cps) * this.sampleRate;
+    return [all * entry.options.within("playhead", wordfall ? 0.5 : 0.72, 0, 1), all];
+  }
+
+  /** The cycles between the center of the spiral and its playhead. */
+  private spiralInset(entry: InlineWidgetEntry): number {
+    return entry.options.within("inset", 3, 0.5, 12);
+  }
+
+  /** How far back the painters look, in frames. */
+  private pastFrames(): number {
+    let past = this.sampleRate * 3.5;
+    const measure = (entry: InlineWidgetEntry, fullStage: boolean): void => {
+      if (entry.kind === "spiral") {
+        past = Math.max(past, (this.spiralInset(entry) / this.cps) * this.sampleRate);
+      } else if (!AUDIO_KINDS.has(entry.kind)) {
+        past = Math.max(past, this.rollWindow(entry, fullStage)[0]);
+      }
+    };
+    for (const entry of this.widgets) measure(entry, false);
+    for (const entry of this.stageWidgets) measure(entry, true);
+    return past;
+  }
+
+  /** Drops the events that no painter shows any more, and the oldest when there are too many. */
+  private pruneExpired(): void {
+    const keepFrom = this.nowFrame - this.pastFrames();
     const evs = this.events;
     const len = evs.length;
     let head = this.eventsHead;
     while (head < len) {
       const ev = evs[head];
-      if (ev.f + ev.d >= keepFrom) break;
+      if (ev.f + ev.d >= keepFrom && len - head <= MAX_EVENTS) break;
       if (ev.c && ev.c.length > 0) this.colorCount -= 1;
-      if (ev.n !== undefined) {
-        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
-        const nextCount = this.midiHist[rn] > 0 ? this.midiHist[rn] - 1 : 0;
-        this.midiHist[rn] = nextCount;
-        if (
-          nextCount === 0 &&
-          !this.midiDirty &&
-          (rn - 3 <= this.cachedMinMidi || rn + 3 >= this.cachedMaxMidi)
-        ) {
-          this.midiDirty = true;
-        }
-      }
       head += 1;
     }
     if (head === this.eventsHead) return;
     if (head >= len) {
-      evs.length = 0;
-      this.eventsHead = 0;
-      this.colorCount = 0;
-      this.eventsMonotonic = true;
-      this.lastEventFrame = 0;
-      this.maxEventDur = 0;
-      this.seenSlotLo = 0;
-      this.seenSlotHi = 0;
-      this.midiDirty = true;
-      this.midiHist.fill(0);
+      this.dropEvents();
       return;
     }
     this.eventsHead = head;
     if (head >= COMPACT_HEAD) this.compactEvents();
+  }
+
+  private dropEvents(): void {
+    this.events.length = 0;
+    this.eventsHead = 0;
+    this.colorCount = 0;
+    this.eventsMonotonic = true;
+    this.lastEventFrame = 0;
+    this.maxEventDur = 0;
+    this.seenSlotLo = 0;
+    this.seenSlotHi = 0;
   }
 
   updateFrame(
@@ -851,8 +746,7 @@ export class InlineVizManager {
     this.sampleRate = sampleRate;
     this.masterTap = masterTap;
     this.slotTaps = slotTaps;
-    this.frameTick += 1;
-    this.pruneExpired(nowFrame, sampleRate);
+    this.pruneExpired();
   }
 
   pruneFuture(generation: number, takeoverFrame: number): void {
@@ -865,7 +759,6 @@ export class InlineVizManager {
     let maxD = 0;
     let lo = 0;
     let hi = 0;
-    this.midiHist.fill(0);
     for (let i = this.eventsHead; i < evs.length; i += 1) {
       const ev = evs[i];
       if (ev.g < generation && ev.f >= takeoverFrame) continue;
@@ -875,10 +768,6 @@ export class InlineVizManager {
       if (ev.c && ev.c.length > 0) nextColors += 1;
       if (ev.v !== undefined) lo = (lo | ev.v) >>> 0;
       if (ev.vh !== undefined) hi = (hi | ev.vh) >>> 0;
-      if (ev.n !== undefined) {
-        const rn = ev.n < 0 ? 0 : ev.n > 127 ? 127 : ev.n | 0;
-        this.midiHist[rn] += 1;
-      }
       evs[write] = ev;
       write += 1;
     }
@@ -890,33 +779,13 @@ export class InlineVizManager {
     this.maxEventDur = maxD;
     this.seenSlotLo = lo;
     this.seenSlotHi = hi;
-    this.midiDirty = true;
   }
 
   clear(): void {
-    this.events.length = 0;
-    this.eventsHead = 0;
-    this.eventsMonotonic = true;
-    this.lastEventFrame = 0;
-    this.maxEventDur = 0;
-    this.seenSlotLo = 0;
-    this.seenSlotHi = 0;
-    this.midiDirty = true;
-    this.cachedMinMidi = 48;
-    this.cachedMaxMidi = 84;
-    this.midiHist.fill(0);
-    this.colorCount = 0;
+    this.dropEvents();
     this.masterTap = undefined;
     this.slotTaps = undefined;
-    this.specCacheTick = -1;
-    this.specCacheTap = undefined;
-    this.specScratch.fill(0);
     this.specHolds.clear();
-    this.defaultIdle.length = 0;
-    this.defaultActive.length = 0;
-    this.idleBuckets.clear();
-    this.activeBuckets.clear();
-    this.visibleIdxScratch.length = 0;
     this.scopeEnv.clear();
     this.waterfallCache.clear();
     for (const cv of this.paintedCanvases) {
@@ -951,23 +820,23 @@ export class InlineVizManager {
     return out;
   }
 
+  /** The color of a painter: its `color` option, else the color of its lane in the palette. The
+   * color that the pattern itself asks for wins, and each note of a roll carries its own. */
   private accentFor(entry: InlineWidgetEntry, filterSlot: number | null): string {
-    const idx = entry.slot ?? 0;
     const pal = this.theme.palette;
-    const fallback = pal[idx % pal.length];
-    if (entry.accent) return this.normalizeColor(entry.accent, fallback);
-    if (this.colorCount <= 0) return fallback;
+    const own = this.normalizeColor(
+      entry.options.text("color"),
+      pal[(entry.slot ?? 0) % pal.length],
+    );
+    if (this.colorCount <= 0 || !AUDIO_KINDS.has(entry.kind)) return own;
     const evs = this.events;
-    const head = this.eventsHead;
-    for (let i = evs.length - 1; i >= head; i -= 1) {
+    for (let i = evs.length - 1; i >= this.eventsHead; i -= 1) {
       const ev = evs[i];
-      const c = ev.c;
-      if (!c || c.length === 0) continue;
-      if (filterSlot === null || hasVisualSlot(ev, filterSlot)) {
-        return this.normalizeColor(c, fallback);
+      if (ev.c && (filterSlot === null || hasVisualSlot(ev, filterSlot))) {
+        return this.normalizeColor(ev.c, own);
       }
     }
-    return fallback;
+    return own;
   }
 
   private paintBlockCanvas(cv: HTMLCanvasElement, w: InlineWidgetEntry, rawDpr: number): void {
@@ -1149,22 +1018,18 @@ export class InlineVizManager {
         this.drawMiniFscope(ctx, ix, iy, iw, ih, tap, accent, entry, fullStage);
         break;
       case "spectrum":
-        this.drawMiniSpectrum(ctx, ix, iy, iw, ih, tap, accent, entry.id);
+        this.drawMiniSpectrum(ctx, ix, iy, iw, ih, tap, accent, entry);
         break;
       case "pianoroll":
-        this.drawMiniPianoroll(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
-        break;
       case "punchcard":
-        this.drawMiniPunchcard(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
+      case "wordfall":
+        this.drawRoll(ctx, ix, iy, iw, ih, filterSlot, accent, entry, fullStage);
         break;
       case "spiral":
-        this.drawMiniSpiral(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
+        this.drawSpiral(ctx, ix, iy, iw, ih, filterSlot, accent, entry, fullStage);
         break;
       case "pitchwheel":
-        this.drawMiniPitchwheel(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
-        break;
-      case "wordfall":
-        this.drawMiniWordfall(ctx, ix, iy, iw, ih, filterSlot, accent, fullStage);
+        this.drawPitchwheel(ctx, ix, iy, iw, ih, filterSlot, accent, entry, fullStage);
         break;
     }
     ctx.restore();
@@ -1227,7 +1092,11 @@ export class InlineVizManager {
     entry: InlineWidgetEntry,
     fullStage = false,
   ): void {
-    const mid = y + h * entry.pos;
+    const { options } = entry;
+    const scale = options.number("scale");
+    const log = options.flag("log") ?? options.flag("db") ?? false;
+    const thickness = options.within("thickness", 2, 0.6, 6);
+    const mid = y + h * options.within("pos", 0.5, 0, 1);
     if (fullStage) {
       ctx.strokeStyle = this.theme.rule;
       ctx.globalAlpha = 0.35;
@@ -1240,7 +1109,7 @@ export class InlineVizManager {
     if (!tap || tap.length < 4) {
       ctx.strokeStyle = accent;
       ctx.globalAlpha = 0.35;
-      ctx.lineWidth = fullStage ? Math.max(2, entry.thickness) : 1.5;
+      ctx.lineWidth = fullStage ? Math.max(2, thickness) : 1.5;
       ctx.beginPath();
       ctx.moveTo(x, mid);
       ctx.lineTo(x + w, mid);
@@ -1249,10 +1118,10 @@ export class InlineVizManager {
     }
     let trigger = 0;
     const targetLen = Math.min(this.scopeSamples, tap.length);
-    if (entry.align) {
+    if (options.flag("align") ?? true) {
       // Strudel / Rustel Studio falling zero-crossing trigger across up to half the ring
       // so bass fundamentals down to ~47 Hz phase-lock cleanly while preserving full window length.
-      const thresh = -entry.trigger;
+      const thresh = -options.within("trigger", 0, -1, 1);
       const slack = tap.length - targetLen;
       const maxSearch = Math.min(
         tap.length >> 1,
@@ -1275,8 +1144,8 @@ export class InlineVizManager {
       const a = Math.abs(tap[trigger + i]);
       if (Number.isFinite(a) && a > peak) peak = a;
     }
-    let gain = entry.scale;
-    if (entry.fit) {
+    let gain = options.within("scale", 1, 0.01, 8);
+    if (options.flag("fit") ?? scale === undefined) {
       const prev = this.scopeEnv.get(entry.id) ?? 0;
       const env = peak > prev ? peak : prev * 0.94;
       this.scopeEnv.set(entry.id, env < SCOPE_FIT_FLOOR * 0.5 ? 0 : env);
@@ -1288,7 +1157,7 @@ export class InlineVizManager {
 
     ctx.strokeStyle = accent;
     ctx.globalAlpha = fullStage ? 0.9 : 0.96;
-    ctx.lineWidth = fullStage ? Math.max(2.5, entry.thickness * 1.25) : entry.thickness;
+    ctx.lineWidth = fullStage ? Math.max(2.5, thickness * 1.25) : thickness;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
@@ -1301,7 +1170,7 @@ export class InlineVizManager {
     const scaleY = h * (fullStage ? 0.42 : 0.44);
     const mapSample = (raw: number): number => {
       const s = raw * gain;
-      if (!entry.log) return s;
+      if (!log) return s;
       const mag = Math.min(1, Math.abs(s));
       if (mag <= 0) return 0;
       const frac = 1 - Math.max(0, Math.min(1, (20 * Math.log10(mag)) / SCOPE_LOG_FLOOR_DB));
@@ -1364,8 +1233,13 @@ export class InlineVizManager {
     entry: InlineWidgetEntry,
     fullStage = false,
   ): void {
-    const baseY = entry.hasPos ? y + h * entry.pos : y + h - 2;
-    const maxRise = Math.max(8, baseY - y - 2);
+    // By default the curve stands on the lower edge. `pos` puts its base elsewhere, and `lean`
+    // says how much of it rises above the base. The rest hangs below.
+    const { options } = entry;
+    const lean = options.within("lean", options.number("pos") === undefined ? 1 : 0.5, 0, 1);
+    const thickness = options.within("thickness", 2, 0.6, 6);
+    const rise = Math.max(8, h - 4);
+    const baseY = y + 2 + rise * options.within("pos", lean, 0, 1);
     if (fullStage) {
       ctx.strokeStyle = this.theme.rule;
       ctx.globalAlpha = 0.35;
@@ -1378,52 +1252,54 @@ export class InlineVizManager {
     if (!tap || tap.length < 64) {
       ctx.strokeStyle = accent;
       ctx.globalAlpha = 0.35;
-      ctx.lineWidth = fullStage ? Math.max(2, entry.thickness) : 1.5;
+      ctx.lineWidth = fullStage ? Math.max(2, thickness) : 1.5;
       ctx.beginPath();
       ctx.moveTo(x, baseY);
       ctx.lineTo(x + w, baseY);
       ctx.stroke();
       return;
     }
-    if (this.specCacheTick !== this.frameTick || this.specCacheTap !== tap) {
-      if (!computeLogSpectrum(tap, this.specScratch, 0, this.nowFrame)) return;
-      this.specCacheTick = this.frameTick;
-      this.specCacheTap = tap;
-    }
-    const bins = this.specScratch;
+    const bins = this.levelsOf(tap, options);
     let hold = this.specHolds.get(entry.id);
     if (hold === undefined) {
       hold = new Float32Array(LOG_SPEC_BINS);
       this.specHolds.set(entry.id, hold);
     }
-    const scale = entry.scale;
+    for (let b = 0; b < LOG_SPEC_BINS; b += 1) hold[b] = Math.max(bins[b], hold[b] * 0.86);
+    const scale = options.within("scale", 1, 0.01, 8);
     const stepX = w / (LOG_SPEC_BINS - 1);
-    ctx.beginPath();
-    for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
-      const db = bins[b];
-      const prev = hold[b] * 0.86;
-      const val = db > prev ? db : prev;
-      hold[b] = val;
-      const amp = Math.min(1, val * scale);
-      const px = x + b * stepX;
-      const py = baseY - amp * maxRise;
-      if (b === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = fullStage ? 0.92 : 0.96;
-    ctx.lineWidth = fullStage ? Math.max(2.2, entry.thickness * 1.15) : entry.thickness;
+    ctx.fillStyle = accent;
+    ctx.lineWidth = fullStage ? Math.max(2.2, thickness * 1.15) : thickness;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
-    ctx.stroke();
+    for (const side of [lean, lean - 1]) {
+      if (side === 0) continue;
+      ctx.beginPath();
+      for (let b = 0; b < LOG_SPEC_BINS; b += 1) {
+        const reach = baseY - Math.min(1, hold[b] * scale) * side * rise;
+        const py = Math.max(y + 2, Math.min(y + 2 + rise, reach));
+        if (b === 0) ctx.moveTo(x, py);
+        else ctx.lineTo(x + b * stepX, py);
+      }
+      ctx.globalAlpha = fullStage ? 0.92 : 0.96;
+      ctx.stroke();
 
-    // Subtle translucent area fill under the frequency curve for crisp readability.
-    ctx.lineTo(x + w, baseY);
-    ctx.lineTo(x, baseY);
-    ctx.closePath();
-    ctx.fillStyle = accent;
-    ctx.globalAlpha = fullStage ? 0.14 : 0.22;
-    ctx.fill();
+      // Subtle translucent area fill under the frequency curve for crisp readability.
+      ctx.lineTo(x + w, baseY);
+      ctx.lineTo(x, baseY);
+      ctx.closePath();
+      ctx.globalAlpha = fullStage ? 0.14 : 0.22;
+      ctx.fill();
+    }
+  }
+
+  /** The level of each log band, where `min` decibels read as 0 and `max` as 1. */
+  private levelsOf(tap: Float32Array, options: VizOptions): Float32Array {
+    const min = options.within("min", -72, -180, -1);
+    const max = options.within("max", 0, min + 1, 24);
+    computeLogSpectrum(tap, this.specScratch, 0, this.nowFrame, min, max);
+    return this.specScratch;
   }
 
   private drawMiniSpectrum(
@@ -1434,17 +1310,14 @@ export class InlineVizManager {
     h: number,
     tap: Float32Array | undefined,
     accent: string,
-    widgetId: string,
+    entry: InlineWidgetEntry,
   ): void {
     if (!tap || tap.length < 64) return;
-    if (this.specCacheTick !== this.frameTick || this.specCacheTap !== tap) {
-      if (!computeLogSpectrum(tap, this.specScratch, 0, this.nowFrame)) return;
-      this.specCacheTick = this.frameTick;
-      this.specCacheTap = tap;
-    }
-    const bins = this.specScratch;
+    const { options, id: widgetId } = entry;
+    const bins = this.levelsOf(tap, options);
 
-    if (this.spectrumStyle === "bars" || typeof document === "undefined") {
+    const scroll = options.flag("scroll") ?? this.spectrumStyle === "spectrogram";
+    if (!scroll || typeof document === "undefined") {
       let hold = this.specHolds.get(widgetId);
       if (hold === undefined) {
         hold = new Float32Array(LOG_SPEC_BINS);
@@ -1473,9 +1346,9 @@ export class InlineVizManager {
     // never wipe spectrogram history; composite scales cleanly to any display (w, h).
     const wfW = 360;
     const wfH = 120;
-    const stepPx = 2;
+    const stepPx = Math.round(options.within("speed", 2, 1, 16));
     let surf = this.waterfallCache.get(widgetId);
-    if (!surf) {
+    if (surf?.stepPx !== stepPx) {
       const canvas = document.createElement("canvas");
       canvas.width = wfW;
       canvas.height = wfH;
@@ -1487,7 +1360,7 @@ export class InlineVizManager {
         strip !== null
           ? new Uint32Array(strip.data.buffer, strip.data.byteOffset, strip.data.byteLength >>> 2)
           : null;
-      surf = { canvas, ctx: wCtx, strip, stripU32, cursor: 0 };
+      surf = { canvas, ctx: wCtx, strip, stripU32, stepPx, cursor: 0 };
       this.waterfallCache.set(widgetId, surf);
     }
     const { canvas: wf, ctx: wCtx, strip, stripU32 } = surf;
@@ -1504,13 +1377,7 @@ export class InlineVizManager {
         const rgb = norm > 0.78 ? rgbError : norm > 0.52 ? rgbWarn : rgbAccent;
         const alpha = Math.min(255, ((0.14 + norm * 0.92) * 255 + 0.5) | 0);
         const px = packRgba32(rgb[0], rgb[1], rgb[2], alpha);
-        const y0 = WF_120_BOUNDS[b * 2];
-        const y1 = WF_120_BOUNDS[b * 2 + 1];
-        for (let row = y0; row < y1; row += 1) {
-          const off = row * 2;
-          stripU32[off] = px;
-          stripU32[off + 1] = px;
-        }
+        stripU32.fill(px, WF_120_BOUNDS[b * 2] * stepPx, WF_120_BOUNDS[b * 2 + 1] * stepPx);
       }
       wCtx.putImageData(strip, writeX, 0);
     } else {
@@ -1534,121 +1401,10 @@ export class InlineVizManager {
     if (split > 0) ctx.drawImage(wf, 0, 0, split, wfH, x + dstTailW, y, w - dstTailW, h);
   }
 
-  private flushRectBuckets(
-    ctx: CanvasRenderingContext2D,
-    defaultBuf: number[],
-    accent: string,
-    buckets: Map<string, number[]>,
-    alpha: number,
-    rectH: number,
-  ): void {
-    let alphaSet = false;
-    if (defaultBuf.length > 0) {
-      ctx.globalAlpha = alpha;
-      alphaSet = true;
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      for (let j = 0; j < defaultBuf.length; j += 3) {
-        ctx.rect(defaultBuf[j], defaultBuf[j + 1], defaultBuf[j + 2], rectH);
-      }
-      ctx.fill();
-      defaultBuf.length = 0;
-    }
-    if (buckets.size === 0) return;
-    for (const [color, buf] of buckets) {
-      const len = buf.length;
-      if (len === 0) {
-        buckets.delete(color);
-        continue;
-      }
-      if (!alphaSet) {
-        ctx.globalAlpha = alpha;
-        alphaSet = true;
-      }
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      for (let j = 0; j < len; j += 3) {
-        ctx.rect(buf[j], buf[j + 1], buf[j + 2], rectH);
-      }
-      ctx.fill();
-      buf.length = 0;
-    }
-  }
-
-  private flushArcBuckets(
-    ctx: CanvasRenderingContext2D,
-    defaultBuf: number[],
-    accent: string,
-    buckets: Map<string, number[]>,
-    cx: number,
-    cy: number,
-    alpha: number,
-    lineWidth: number,
-  ): void {
-    let styled = false;
-    if (defaultBuf.length > 0) {
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = lineWidth;
-      styled = true;
-      ctx.strokeStyle = accent;
-      ctx.beginPath();
-      for (let j = 0; j < defaultBuf.length; j += 3) {
-        const er = defaultBuf[j];
-        const a0 = defaultBuf[j + 1];
-        ctx.moveTo(cx + Math.cos(a0) * er, cy + Math.sin(a0) * er);
-        ctx.arc(cx, cy, er, a0, defaultBuf[j + 2]);
-      }
-      ctx.stroke();
-      defaultBuf.length = 0;
-    }
-    if (buckets.size === 0) return;
-    for (const [color, buf] of buckets) {
-      const len = buf.length;
-      if (len === 0) {
-        buckets.delete(color);
-        continue;
-      }
-      if (!styled) {
-        ctx.globalAlpha = alpha;
-        ctx.lineWidth = lineWidth;
-        styled = true;
-      }
-      ctx.strokeStyle = color;
-      ctx.beginPath();
-      for (let j = 0; j < len; j += 3) {
-        const er = buf[j];
-        const a0 = buf[j + 1];
-        ctx.moveTo(cx + Math.cos(a0) * er, cy + Math.sin(a0) * er);
-        ctx.arc(cx, cy, er, a0, buf[j + 2]);
-      }
-      ctx.stroke();
-      buf.length = 0;
-    }
-  }
-
-  private ensureGlobalMidiBounds(): void {
-    if (!this.midiDirty) return;
-    let minM = 48;
-    let maxM = 84;
-    const hist = this.midiHist;
-    for (let m = 0; m < 128; m += 1) {
-      if (hist[m] > 0) {
-        if (m - 3 < minM) minM = m - 3;
-        break;
-      }
-    }
-    for (let m = 127; m >= 0; m -= 1) {
-      if (hist[m] > 0) {
-        if (m + 3 > maxM) maxM = m + 3;
-        break;
-      }
-    }
-    this.cachedMinMidi = minM;
-    this.cachedMaxMidi = maxM;
-    this.midiDirty = false;
-  }
-
-  private drawMiniPianoroll(
+  /** The pianoroll, the punchcard and the wordfall. Time runs along one axis under a playhead
+   * that stands still, and each note has its place on the other axis: by pitch, or by lane when
+   * the roll is folded or the note has no pitch. A vertical roll falls from the top. */
+  private drawRoll(
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
@@ -1656,488 +1412,329 @@ export class InlineVizManager {
     h: number,
     filterSlot: number | null,
     accent: string,
-    fullStage = false,
+    entry: InlineWidgetEntry,
+    fullStage: boolean,
   ): void {
-    const windowSecs = fullStage ? 4.5 : 3.0;
-    const playheadX = x + w * 0.72;
-    const pxPerFrame = w / (windowSecs * this.sampleRate);
-    const xMax = x + w;
-    const now = this.nowFrame;
-    const leftFrame = now - (playheadX - x) / pxPerFrame;
-    const rightFrame = now + (xMax - playheadX) / pxPerFrame;
-    const evs = this.events;
-    const startIdx = this.firstEventAtOrAfter(leftFrame - this.maxEventDur);
-    const minBarW = fullStage ? 4 : 2.5;
-
-    let minM = 48;
-    let maxM = 84;
-    const vis = this.visibleIdxScratch;
-    vis.length = 0;
-    if (filterSlot === null) {
-      this.ensureGlobalMidiBounds();
-      minM = this.cachedMinMidi;
-      maxM = this.cachedMaxMidi;
-    } else {
-      for (let i = startIdx; i < evs.length; i += 1) {
-        const ev = evs[i];
-        if (this.eventsMonotonic && ev.f > rightFrame) break;
-        if (!hasVisualSlot(ev, filterSlot)) continue;
-        const bx = playheadX + (ev.f - now) * pxPerFrame;
-        const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
-        if (bx + bw < x || bx > xMax) continue;
-        vis.push(i);
-        const n = ev.n;
-        if (n !== undefined) {
-          if (n - 3 < minM) minM = Math.floor(n - 3);
-          if (n + 3 > maxM) maxM = Math.ceil(n + 3);
-        }
-      }
+    const { options } = entry;
+    const wordfall = entry.kind === "wordfall";
+    const labels = options.flag("labels") ?? wordfall;
+    const fold = options.flag("fold") ?? wordfall;
+    const vertical = options.flag("vertical") ?? wordfall;
+    const timeReversed = vertical !== (options.flag("flipTime") ?? false);
+    const valueReversed = vertical === (options.flag("flipValues") ?? false);
+    const hideInactive = options.flag("hideInactive") ?? false;
+    const colorizeInactive = options.flag("colorizeInactive") ?? true;
+    const activeColor = this.normalizeColor(options.text("active"), accent);
+    const inactiveColor = this.normalizeColor(
+      options.text("inactive"),
+      colorizeInactive ? accent : this.theme.muted,
+    );
+    const background = options.text("background");
+    if (background !== undefined) {
+      ctx.fillStyle = "transparent";
+      ctx.fillStyle = background;
+      ctx.fillRect(x, y, w, h);
     }
 
-    const span = Math.max(12, maxM - minM);
-    const padY = fullStage ? 18 : 0;
-    const noteH = fullStage
-      ? Math.max(7, Math.min(20, (h - padY * 2) / span))
-      : Math.max(2.5, Math.min(6, h / 6));
-    const invSpan = Math.max(0.1, h - padY * 2 - noteH) / span;
-    const yBase = y + h - padY - noteH;
+    const [past, all] = this.rollWindow(entry, fullStage);
+    const now = this.nowFrame;
+    const begin = now - past;
+    const end = begin + all;
+    const evs = this.events;
+    const shown = this.shown;
+    shown.length = 0;
+    const lanes = new Map<number | string, number>();
+    let low = Number.POSITIVE_INFINITY;
+    let high = Number.NEGATIVE_INFINITY;
+    for (let i = this.firstEventAtOrAfter(begin - this.maxEventDur); i < evs.length; i += 1) {
+      const ev = evs[i];
+      if (ev.f > end) {
+        if (this.eventsMonotonic) break;
+        continue;
+      }
+      if (ev.f + ev.d < begin || (filterSlot !== null && !hasVisualSlot(ev, filterSlot))) continue;
+      shown.push(i);
+      if (fold || ev.n === undefined) lanes.set(laneOf(ev), 0);
+      if (ev.n !== undefined) {
+        low = Math.min(low, ev.n);
+        high = Math.max(high, ev.n);
+      }
+    }
+    const order = [...lanes.keys()].sort(compareLanes);
+    for (let i = 0; i < order.length; i += 1) lanes.set(order[i], i);
+    [low, high] = pitchRange(options, low, high);
 
-    if (fullStage) {
+    const [timeLen, valueLen] = vertical ? [h, w] : [w, h];
+    const pad = fullStage ? 18 : 0;
+    const pitchLen = valueLen - pad * 2;
+    const pitchBar = Math.max(
+      labels ? 12 : fullStage ? 7 : 2.5,
+      fullStage ? Math.min(20, pitchLen / (high - low)) : Math.min(6, valueLen / 6),
+    );
+    const laneLen = valueLen / Math.max(1, order.length);
+    const laneBarMost = vertical ? valueLen * 0.2 : fullStage ? 22 : 14;
+    const laneBar = Math.max(2, Math.min(laneLen * 0.66, laneBarMost));
+    const pitchAt = (midi: number): number => {
+      const share = Math.max(0, Math.min(1, (midi - low) / (high - low)));
+      return pad + share * (pitchLen - pitchBar);
+    };
+    const lineAt = (at: number, across: boolean): void => {
+      ctx.moveTo(across ? x : x + at, across ? y + at : y);
+      ctx.lineTo(across ? x + w : x + at, across ? y + at : y + h);
+    };
+    if (fullStage && order.length === 0) {
       ctx.strokeStyle = this.theme.rule;
       ctx.globalAlpha = 0.32;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let m = Math.ceil(minM / 12) * 12; m <= maxM; m += 12) {
-        const gy = yBase - (m - minM) * invSpan + noteH * 0.5;
-        ctx.moveTo(x, gy);
-        ctx.lineTo(x + w, gy);
+      for (let octave = Math.ceil(low / 12) * 12; octave <= high; octave += 12) {
+        const at = pitchAt(octave) + pitchBar * 0.5;
+        lineAt(valueReversed ? valueLen - at : at, !vertical);
       }
       ctx.stroke();
     }
 
-    ctx.strokeStyle = this.theme.fg;
-    ctx.globalAlpha = fullStage ? 0.42 : 0.35;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(playheadX, y);
-    ctx.lineTo(playheadX, y + h);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-
-    const defIdle = this.defaultIdle;
-    const defAct = this.defaultActive;
-    defIdle.length = 0;
-    defAct.length = 0;
-    if (filterSlot === null) {
-      for (let i = startIdx; i < evs.length; i += 1) {
-        const ev = evs[i];
-        if (this.eventsMonotonic && ev.f > rightFrame) break;
-        const bx = playheadX + (ev.f - now) * pxPerFrame;
-        const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
-        if (bx + bw < x || bx > xMax) continue;
-        const midi = ev.n ?? 60;
-        const by = yBase - (midi - minM) * invSpan;
-        const active = now >= ev.f && now <= ev.f + ev.d;
-        if (!ev.c) {
-          (active ? defAct : defIdle).push(bx, by, bw);
-        } else {
-          pushBucket3(
-            active ? this.activeBuckets : this.idleBuckets,
-            active ? defAct : defIdle,
-            this.normalizeColor(ev.c, accent),
-            bx,
-            by,
-            bw,
-          );
-        }
-      }
-    } else {
-      for (let k = 0; k < vis.length; k += 1) {
-        const ev = evs[vis[k]];
-        const bx = playheadX + (ev.f - now) * pxPerFrame;
-        const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
-        const midi = ev.n ?? 60;
-        const by = yBase - (midi - minM) * invSpan;
-        const active = now >= ev.f && now <= ev.f + ev.d;
-        if (!ev.c) {
-          (active ? defAct : defIdle).push(bx, by, bw);
-        } else {
-          pushBucket3(
-            active ? this.activeBuckets : this.idleBuckets,
-            active ? defAct : defIdle,
-            this.normalizeColor(ev.c, accent),
-            bx,
-            by,
-            bw,
-          );
-        }
-      }
-      vis.length = 0;
-    }
-    this.flushRectBuckets(ctx, defIdle, accent, this.idleBuckets, fullStage ? 0.44 : 0.55, noteH);
-    this.flushRectBuckets(ctx, defAct, accent, this.activeBuckets, 1, noteH);
-  }
-
-  private drawMiniPunchcard(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    filterSlot: number | null,
-    accent: string,
-    fullStage = false,
-  ): void {
-    const windowSecs = fullStage ? 4.5 : 3.0;
-    const playheadX = x + w * 0.72;
-    const pxPerFrame = w / (windowSecs * this.sampleRate);
-    const xMax = x + w;
-    const now = this.nowFrame;
-    const leftFrame = now - (playheadX - x) / pxPerFrame;
-    const rightFrame = now + (xMax - playheadX) / pxPerFrame;
-    const evs = this.events;
-    const startIdx = this.firstEventAtOrAfter(leftFrame - this.maxEventDur);
-    const minBarW = fullStage ? 5 : 3;
-
-    ctx.strokeStyle = this.theme.fg;
-    ctx.globalAlpha = fullStage ? 0.42 : 0.35;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(playheadX, y);
-    ctx.lineTo(playheadX, y + h);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-
-    let minM = 48;
-    let maxM = 84;
-    let hasPitch = false;
-    const vis = this.visibleIdxScratch;
-    vis.length = 0;
-    for (let i = startIdx; i < evs.length; i += 1) {
-      const ev = evs[i];
-      if (this.eventsMonotonic && ev.f > rightFrame) break;
-      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
-      const bx = playheadX + (ev.f - now) * pxPerFrame;
-      const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
-      if (bx + bw < x || bx > xMax) continue;
-      vis.push(i);
-      const n = ev.n;
-      if (n !== undefined) {
-        hasPitch = true;
-        if (n - 2 < minM) minM = Math.floor(n - 2);
-        if (n + 2 > maxM) maxM = Math.ceil(n + 2);
-      }
-    }
-
-    const span = Math.max(12, maxM - minM);
-    const invSpan = 1 / span;
-    const padY = fullStage ? 18 : 0;
-    const barH = fullStage
-      ? Math.max(8, Math.min(22, (h - padY * 2) / Math.max(6, span * 0.5)))
-      : Math.max(3, Math.min(8, h * 0.28));
-    const innerH = Math.max(1, h - padY * 2 - barH);
-    const defIdle = this.defaultIdle;
-    const defAct = this.defaultActive;
-    defIdle.length = 0;
-    defAct.length = 0;
-    for (let k = 0; k < vis.length; k += 1) {
-      const ev = evs[vis[k]];
-      const bx = playheadX + (ev.f - now) * pxPerFrame;
-      const bw = ev.d * pxPerFrame > minBarW ? ev.d * pxPerFrame : minBarW;
-      const normY =
-        hasPitch && ev.n !== undefined
-          ? 1 - (ev.n - minM) * invSpan
-          : ((ev.f * 0.0006180339887) % 1) * 0.78 + 0.11;
-      const clampedY = normY * innerH;
-      const by = y + padY + (clampedY < 0 ? 0 : clampedY > innerH ? innerH : clampedY);
-      const active = now >= ev.f && now <= ev.f + ev.d;
-      if (!ev.c) {
-        (active ? defAct : defIdle).push(bx, by, bw);
-      } else {
-        pushBucket3(
-          active ? this.activeBuckets : this.idleBuckets,
-          active ? defAct : defIdle,
-          this.normalizeColor(ev.c, accent),
-          bx,
-          by,
-          bw,
-        );
-      }
-    }
-    vis.length = 0;
-    this.flushRectBuckets(ctx, defIdle, accent, this.idleBuckets, fullStage ? 0.44 : 0.55, barH);
-    this.flushRectBuckets(ctx, defAct, accent, this.activeBuckets, 1, barH);
-  }
-
-  private drawMiniSpiral(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    filterSlot: number | null,
-    accent: string,
-    fullStage = false,
-  ): void {
-    const cx = x + w * 0.5;
-    const cy = y + h * 0.5;
-    const r = Math.min(w, h) * (fullStage ? 0.44 : 0.42);
-    const cycleFrames = this.sampleRate / Math.max(0.05, this.cps);
-    const invCycle = 1 / cycleFrames;
-    const now = this.nowFrame;
-    const phase = (((now * invCycle) % 1) + 1) % 1;
-    const hand = phase * Math.PI * 2 - Math.PI / 2;
-
-    ctx.strokeStyle = this.theme.rule;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.strokeStyle = this.theme.fg;
-    ctx.globalAlpha = 0.55;
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + Math.cos(hand) * r, cy + Math.sin(hand) * r);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-
-    const tau = Math.PI * 2;
-    const halfPi = Math.PI * 0.5;
-    const evs = this.events;
-    const startIdx = this.firstEventAtOrAfter(now - 2 * cycleFrames);
-    const maxFuture = now + cycleFrames;
-    const defIdle = this.defaultIdle;
-    const defAct = this.defaultActive;
-    defIdle.length = 0;
-    defAct.length = 0;
-    for (let i = startIdx; i < evs.length; i += 1) {
-      const ev = evs[i];
-      if (this.eventsMonotonic && ev.f > maxFuture) break;
-      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
-      const age = (now - ev.f) * invCycle;
-      if (age < -1 || age > 2) continue;
-      const er = r * Math.max(0.25, 1 - Math.max(0, age) * 0.35);
-      const a0 = ((ev.f * invCycle) % 1) * tau - halfPi;
-      const a1 = a0 + Math.min(Math.PI, Math.max(0.12, ev.d * invCycle * tau));
-      const active = now >= ev.f && now <= ev.f + ev.d;
-      if (!ev.c) {
-        (active ? defAct : defIdle).push(er, a0, a1);
-      } else {
-        pushBucket3(
-          active ? this.activeBuckets : this.idleBuckets,
-          active ? defAct : defIdle,
-          this.normalizeColor(ev.c, accent),
-          er,
-          a0,
-          a1,
-        );
-      }
-    }
-    this.flushArcBuckets(
-      ctx,
-      defIdle,
-      accent,
-      this.idleBuckets,
-      cx,
-      cy,
-      0.5,
-      fullStage ? 3.5 : 1.8,
-    );
-    this.flushArcBuckets(ctx, defAct, accent, this.activeBuckets, cx, cy, 1, fullStage ? 6.0 : 2.8);
-  }
-
-  private drawMiniPitchwheel(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    filterSlot: number | null,
-    accent: string,
-    fullStage = false,
-  ): void {
-    const cx = x + w * 0.5;
-    const cy = y + h * 0.5;
-    const r = Math.min(w, h) * 0.38;
-    let mask = 0;
-    const now = this.nowFrame;
-    const evs = this.events;
-    const lookback = this.maxEventDur > 2400 ? this.maxEventDur : 2400;
-    const startIdx = this.firstEventAtOrAfter(now - lookback);
-    for (let i = startIdx; i < evs.length; i += 1) {
-      const ev = evs[i];
-      if (this.eventsMonotonic && ev.f > now) break;
-      if (ev.n === undefined) continue;
-      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
-      if (now < ev.f || now > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
-      mask |= 1 << (((Math.round(ev.n) % 12) + 12) % 12);
-    }
-    ctx.strokeStyle = this.theme.rule;
-    ctx.lineWidth = fullStage ? 1.5 : 1;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.stroke();
-
-    const idleDot = fullStage ? 3.5 : 1.5;
-    const activeDot = fullStage ? 7 : 3;
-    ctx.fillStyle = this.theme.muted;
-    ctx.globalAlpha = 0.45;
-    ctx.beginPath();
-    for (let pc = 0; pc < 12; pc += 1) {
-      if ((mask & (1 << pc)) !== 0) continue;
-      const px = cx + PC_COS[pc] * r;
-      const py = cy + PC_SIN[pc] * r;
-      ctx.moveTo(px + idleDot, py);
-      ctx.arc(px, py, idleDot, 0, Math.PI * 2);
-    }
-    ctx.fill();
-    ctx.globalAlpha = 1;
-
-    if (fullStage) {
-      ctx.font = "12px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = this.theme.muted;
-      for (let pc = 0; pc < 12; pc += 1) {
-        ctx.fillText(PITCH_NAMES[pc], cx + PC_COS[pc] * (r + 18), cy + PC_SIN[pc] * (r + 18));
-      }
-    }
-
-    if (mask !== 0) {
-      if (fullStage) {
-        ctx.strokeStyle = accent;
-        ctx.globalAlpha = 0.55;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        let first = true;
-        for (let pc = 0; pc < 12; pc += 1) {
-          if ((mask & (1 << pc)) === 0) continue;
-          const px = cx + PC_COS[pc] * r;
-          const py = cy + PC_SIN[pc] * r;
-          if (first) {
-            ctx.moveTo(px, py);
-            first = false;
-          } else {
-            ctx.lineTo(px, py);
-          }
-        }
-        ctx.closePath();
-        ctx.stroke();
-      }
-      ctx.fillStyle = accent;
-      ctx.globalAlpha = 0.95;
-      ctx.beginPath();
-      for (let pc = 0; pc < 12; pc += 1) {
-        if ((mask & (1 << pc)) === 0) continue;
-        const px = cx + PC_COS[pc] * r;
-        const py = cy + PC_SIN[pc] * r;
-        ctx.moveTo(px + activeDot, py);
-        ctx.arc(px, py, activeDot, 0, Math.PI * 2);
-      }
-      ctx.fill();
-    }
-  }
-
-  private drawMiniWordfall(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    filterSlot: number | null,
-    accent: string,
-    fullStage = false,
-  ): void {
-    const win = (fullStage ? 4.0 : 2.4) * this.sampleRate;
-    const invWin = 1 / win;
-    const now = this.nowFrame;
-    const evs = this.events;
-    const head = this.eventsHead;
-    const endIdx = this.lastEventAtOrBefore(now);
-    ctx.font = fullStage ? "14px ui-monospace, monospace" : "10px ui-monospace, monospace";
+    ctx.font = `${fullStage ? 14 : 10}px ${options.text("fontFamily") ?? "ui-monospace, monospace"}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    let lastFill = "";
-    let lastAlpha = -1;
-    if (fullStage) {
-      for (let i = endIdx; i >= head; i -= 1) {
-        const ev = evs[i];
-        const age = now - ev.f;
-        if (age > win) {
-          if (this.eventsMonotonic) break;
-          continue;
-        }
-        if (age < 0) continue;
-        if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
-        let txt = ev.l;
-        if (txt === undefined) {
-          if (ev.n !== undefined) {
-            const rn = Math.round(ev.n);
-            txt =
-              rn >= 0 && rn < 128
-                ? MIDI_NOTE_NAMES[rn]
-                : `${PITCH_NAMES[((rn % 12) + 12) % 12]}${Math.floor(ev.n / 12) - 1}`;
-          } else {
-            txt = ev.s ?? "";
-          }
-        }
-        if (!txt) continue;
-        const fill = ev.c ? this.normalizeColor(ev.c, accent) : accent;
-        if (fill !== lastFill) {
-          lastFill = fill;
-          ctx.fillStyle = fill;
-        }
-        const frac = age * invWin;
-        const alpha = Math.round(Math.max(0.18, 1 - frac) * 20) * 0.05;
-        if (alpha !== lastAlpha) {
-          lastAlpha = alpha;
-          ctx.globalAlpha = alpha;
-        }
-        const normX =
-          ev.n !== undefined
-            ? Math.max(0.06, Math.min(0.9, (ev.n - 36) / 60))
-            : ((ev.f * 0.0006180339887) % 1) * 0.8 + 0.08;
-        ctx.fillText(txt, x + normX * w, y + 18 + frac * (h - 36));
+    for (const index of shown) {
+      const ev = evs[index];
+      const active = isSounding(ev, now);
+      if (hideInactive && !active) continue;
+      const lane = lanes.get(laneOf(ev));
+      const bar = lane === undefined ? pitchBar : laneBar;
+      const fromLow =
+        lane === undefined ? pitchAt(ev.n ?? low) : lane * laneLen + (laneLen - laneBar) / 2;
+      const value = valueReversed ? valueLen - fromLow - bar : fromLow;
+      // The bar stops short of the next note, so that a run of one pitch reads as separate hits.
+      const onset = ((ev.f - begin) / all) * timeLen;
+      const release = onset + Math.max(fullStage ? 4 : 2.5, (ev.d / all) * timeLen - 1);
+      const from = Math.max(0, timeReversed ? timeLen - release : onset);
+      const length = Math.min(timeLen, timeReversed ? timeLen - onset : release) - from;
+      if (length <= 0) continue;
+      const left = x + (vertical ? value : from);
+      const top = y + (vertical ? from : value);
+      const width = vertical ? bar : length;
+      const height = vertical ? length : bar;
+      const plain = active ? activeColor : inactiveColor;
+      const color = active || colorizeInactive ? this.normalizeColor(ev.c, plain) : plain;
+      if (labels) {
+        ctx.fillStyle = color;
+        ctx.globalAlpha = active ? 0.55 : 0.25;
+        ctx.fillRect(left, top, width, height);
+        ctx.fillStyle = this.theme.fg;
+        ctx.globalAlpha = active ? 1 : 0.75;
+        ctx.fillText(labelOf(ev), left + 2, top + height / 2);
+      } else {
+        const batches = active ? this.activeBatches : this.idleBatches;
+        batchOf(batches, color).push(left, top, width, height);
       }
-      return;
     }
-    let px = x + 4;
-    const textY = y + h * 0.55;
-    for (let i = endIdx; i >= head && px < x + w - 26; i -= 1) {
+    const fill = (color: string, bars: number[]): void => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      for (let j = 0; j < bars.length; j += 4) {
+        ctx.rect(bars[j], bars[j + 1], bars[j + 2], bars[j + 3]);
+      }
+      ctx.fill();
+    };
+    ctx.globalAlpha = fullStage ? 0.44 : 0.55;
+    drawBatches(this.idleBatches, fill);
+    ctx.globalAlpha = 1;
+    drawBatches(this.activeBatches, fill);
+
+    const playhead = (past / all) * timeLen;
+    const playheadColor = options.text("playheadColor");
+    ctx.strokeStyle = this.normalizeColor(playheadColor, this.theme.fg);
+    ctx.globalAlpha = playheadColor ? 1 : fullStage ? 0.42 : 0.35;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    lineAt(timeReversed ? timeLen - playhead : playhead, vertical);
+    ctx.stroke();
+  }
+
+  /** Time winds outwards from the center, `stretch` turns for each cycle, and the playhead stands
+   * `inset` cycles out. `steady` says how much of the turning the playhead does: with 1 the track
+   * stands still, with 0 the playhead does. */
+  private drawSpiral(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    filterSlot: number | null,
+    accent: string,
+    entry: InlineWidgetEntry,
+    fullStage: boolean,
+  ): void {
+    const { options } = entry;
+    const stretch = options.within("stretch", 1, 0.1, 4);
+    const inset = this.spiralInset(entry);
+    const padding = options.within("padding", 0, 0, 1);
+    const fade = options.flag("fade") ?? true;
+    const colorizeInactive = options.flag("colorizeInactive") ?? false;
+    const activeColor = this.normalizeColor(options.text("activeColor"), accent);
+    const inactiveColor = this.normalizeColor(options.text("inactiveColor"), this.theme.muted);
+    const now = this.nowFrame;
+    const cyclesPerFrame = this.cps / this.sampleRate;
+    const spin = options.within("steady", 1, -4, 4) * now * cyclesPerFrame * stretch;
+    const turns = (inset + SPIRAL_REACH) * stretch;
+    const radius = Math.min(w, h) * (fullStage ? 0.44 : 0.47);
+    const ring = radius / turns;
+    const cx = x + w * 0.5;
+    const cy = y + h * 0.5;
+    const track = (from: number, to: number): void => {
+      const steps = Math.ceil((to - from) * 64);
+      for (let step = 0; step <= steps; step += 1) {
+        const turn = from + ((to - from) * step) / steps;
+        const angle = TAU * (turn + spin) - Math.PI / 2;
+        const px = cx + Math.cos(angle) * ring * turn;
+        const py = cy + Math.sin(angle) * ring * turn;
+        if (step === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+    };
+
+    ctx.strokeStyle = this.theme.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    track(0, turns);
+    ctx.stroke();
+
+    const evs = this.events;
+    const first = now - inset / cyclesPerFrame - this.maxEventDur;
+    for (let i = this.firstEventAtOrAfter(first); i < evs.length; i += 1) {
       const ev = evs[i];
-      const age = now - ev.f;
-      if (age > win) {
+      const age = (now - ev.f) * cyclesPerFrame;
+      if (age < -SPIRAL_REACH) {
         if (this.eventsMonotonic) break;
         continue;
       }
-      if (age < 0) continue;
       if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
-      let txt = ev.l;
-      if (txt === undefined) {
-        if (ev.n !== undefined) {
-          const rn = Math.round(ev.n);
-          txt =
-            rn >= 0 && rn < 128
-              ? MIDI_NOTE_NAMES[rn]
-              : `${PITCH_NAMES[((rn % 12) + 12) % 12]}${Math.floor(ev.n / 12) - 1}`;
-        } else {
-          txt = ev.s ?? "";
-        }
+      const strength = fade ? 1 - Math.abs(age) / SPIRAL_REACH : 1;
+      const from = Math.max(0, (inset - age) * stretch);
+      const to = Math.min(turns, (inset - age + ev.d * cyclesPerFrame - padding) * stretch);
+      const active = isSounding(ev, now);
+      if (to <= 0 || (strength <= 0 && !active)) continue;
+      const own = this.normalizeColor(ev.c, activeColor);
+      const batches = active
+        ? this.activeBatches
+        : this.fadeBatches[Math.ceil(strength * FADE_STEPS) - 1];
+      batchOf(batches, active || colorizeInactive ? own : inactiveColor).push(
+        from,
+        Math.max(from + 1 / 64, to),
+      );
+    }
+    const stroke = (color: string, arcs: number[]): void => {
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      for (let j = 0; j < arcs.length; j += 2) track(arcs[j], arcs[j + 1]);
+      ctx.stroke();
+    };
+    const width = Math.max(1.5, Math.min(10, ring * 0.3));
+    ctx.lineWidth = width;
+    for (let step = 0; step < FADE_STEPS; step += 1) {
+      ctx.globalAlpha = (step + 1) / FADE_STEPS;
+      drawBatches(this.fadeBatches[step], stroke);
+    }
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = width * 1.6;
+    drawBatches(this.activeBatches, stroke);
+
+    const angle = TAU * (inset * stretch + spin) - Math.PI / 2;
+    const near = ring * (inset * stretch - 0.45);
+    const far = ring * (inset * stretch + 0.45);
+    ctx.strokeStyle = this.normalizeColor(options.text("playheadColor"), this.theme.fg);
+    ctx.lineWidth = fullStage ? 3 : 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(angle) * near, cy + Math.sin(angle) * near);
+    ctx.lineTo(cx + Math.cos(angle) * far, cy + Math.sin(angle) * far);
+    ctx.stroke();
+  }
+
+  /** One octave on a clock face. The root is at twelve o'clock, pitch rises clockwise, and each
+   * of the `edo` steps of the octave is a dot. */
+  private drawPitchwheel(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    filterSlot: number | null,
+    accent: string,
+    entry: InlineWidgetEntry,
+    fullStage: boolean,
+  ): void {
+    const { options } = entry;
+    const edo = Math.floor(options.within("edo", 12, 0, 96));
+    const mode = options.text("mode") ?? "flake";
+    const root = wheelRoot(options);
+    const cx = x + w * 0.5;
+    const cy = y + h * 0.5;
+    const r = Math.min(w, h) * 0.38;
+    const across = (turn: number, radius = r): number => cx + Math.sin(TAU * turn) * radius;
+    const down = (turn: number, radius = r): number => cy - Math.cos(TAU * turn) * radius;
+    const dot = (turn: number, size: number): void => {
+      ctx.moveTo(across(turn) + size, down(turn));
+      ctx.arc(across(turn), down(turn), size, 0, TAU);
+    };
+
+    if (options.flag("circle")) {
+      ctx.strokeStyle = this.theme.rule;
+      ctx.lineWidth = fullStage ? 1.5 : 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, TAU);
+      ctx.stroke();
+    }
+    ctx.fillStyle = this.theme.muted;
+    ctx.globalAlpha = 0.45;
+    ctx.beginPath();
+    for (let step = 0; step < edo; step += 1) dot(step / edo, fullStage ? 3.5 : 1.5);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    if (fullStage && edo === 12 && Number.isInteger(root)) {
+      ctx.font = "12px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (let step = 0; step < 12; step += 1) {
+        const name = PITCH_NAMES[(((root + step) % 12) + 12) % 12];
+        ctx.fillText(name, across(step / 12, r + 18), down(step / 12, r + 18));
       }
-      if (!txt) continue;
-      const fill = ev.c ? this.normalizeColor(ev.c, accent) : accent;
-      if (fill !== lastFill) {
-        lastFill = fill;
-        ctx.fillStyle = fill;
+    }
+
+    const now = this.nowFrame;
+    const evs = this.events;
+    const sounding: [turn: number, color: string][] = [];
+    const longest = Math.max(this.maxEventDur, MIN_LIT_FRAMES);
+    for (let i = this.firstEventAtOrAfter(now - longest); i < evs.length; i += 1) {
+      const ev = evs[i];
+      if (this.eventsMonotonic && ev.f > now) break;
+      if (ev.n === undefined || !isSounding(ev, now)) continue;
+      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
+      const octaves = (ev.n - root) / 12;
+      sounding.push([octaves - Math.floor(octaves), this.normalizeColor(ev.c, accent)]);
+    }
+    sounding.sort((a, b) => a[0] - b[0]);
+    ctx.lineWidth = fullStage ? 3 : 1.5;
+    for (let i = 0; i < sounding.length; i += 1) {
+      const [turn, color] = sounding[i];
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      if (mode === "flake" || (mode === "polygon" && sounding.length > 1)) {
+        const next = sounding[(i + 1) % sounding.length][0];
+        ctx.globalAlpha = 0.6;
+        ctx.beginPath();
+        ctx.moveTo(across(turn), down(turn));
+        if (mode === "flake") ctx.lineTo(cx, cy);
+        else ctx.lineTo(across(next), down(next));
+        ctx.stroke();
       }
-      const alpha = Math.round(Math.max(0.25, 1 - age * invWin) * 20) * 0.05;
-      if (alpha !== lastAlpha) {
-        lastAlpha = alpha;
-        ctx.globalAlpha = alpha;
+      if (options.flag("hapcircles") ?? true) {
+        ctx.globalAlpha = 0.95;
+        ctx.beginPath();
+        dot(turn, fullStage ? 7 : 3);
+        ctx.fill();
       }
-      ctx.fillText(txt, px, textY);
-      px += txt.length * 6.5 + 8;
     }
   }
 }

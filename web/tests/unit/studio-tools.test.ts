@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
+import { InlineVizManager } from "../../src/app/inline-viz.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -20,6 +21,7 @@ import {
   scanTextOrbitMask,
 } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
+import type { WidgetInfo } from "../../src/protocol.ts";
 
 test("meter dB knee curve maps -60, -20, 0, +6 dB accurately and round-trips", () => {
   assert.equal(dbToTravel(-60), 0);
@@ -902,4 +904,50 @@ test("createEditorMinimap lazily creates and cleans up owned canvas and shadow s
     (globalThis as unknown as { CSSStyleSheet: unknown }).CSSStyleSheet = origSheet;
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = origRo;
   }
+});
+
+/** Draws an inline visual of two notes, C4 and then G4, and returns the calls to its canvas. */
+function paintInline(type: string, options: string, frame: number): [string, ...unknown[]][] {
+  const calls: [string, ...unknown[]][] = [];
+  const ctx = new Proxy({} as Record<string, unknown>, {
+    get: (own, name: string) => own[name] ?? ((...args: unknown[]) => calls.push([name, ...args])),
+  });
+  const canvas = { clientWidth: 402, clientHeight: 104, getContext: () => ctx };
+  const viz = new InlineVizManager();
+  const widget = { id: "v", widget_type: type, call_from: 0, call_to: 4, visual_slot: 0, options };
+  viz.setWidgets([widget as unknown as WidgetInfo], "call");
+  viz.pushTraces([
+    { f: 48_000, d: 12_000, g: 1, n: 60, v: 1 },
+    { f: 60_000, d: 12_000, g: 1, n: 67, v: 1 },
+  ]);
+  viz.updateFrame(frame, 48_000);
+  viz.paintBlockWidgets(() => canvas as unknown as HTMLCanvasElement);
+  return calls;
+}
+
+test("inline visuals follow the options of their call", () => {
+  const drawn = (name: string, type: string, options: string) =>
+    paintInline(type, options, 48_000).filter((call) => call[0] === name);
+  const barSize = (options: string) => drawn("rect", "_pianoroll", options)[0].slice(3);
+  // Each note lasts an eighth of a cycle, and the visual has 400 x 100 pixels.
+  assert.deepEqual(barSize("{ cycles: 2, /* half, */ playhead: .5 }"), [24, 6]);
+  assert.deepEqual(barSize("{ cycles: 1, playhead: 0 }"), [49, 6]);
+  assert.deepEqual(barSize("{ cycles: 2, vertical: true }"), [6, 5.25]);
+  assert.equal(drawn("fillText", "_pianoroll", "").length, 0);
+  assert.equal(drawn("fillText", "_pianoroll", "{ labels: 1 }").length, 2);
+  // One dot for each step of the octave, and one for the note that sounds.
+  assert.equal(drawn("arc", "_pitchwheel", "").length, 13);
+  assert.equal(drawn("arc", "_pitchwheel", "{ 'edo': 19 }").length, 20);
+});
+
+test("the inline wordfall lets each note fall in its own lane", () => {
+  const places = (frame: number) =>
+    paintInline("_wordfall", "", frame)
+      .filter((call) => call[0] === "fillText")
+      .map(([, , x, y]) => [x, y] as [number, number]);
+  const before = places(48_000);
+  const after = places(60_000);
+  assert.equal(before.length, 2);
+  assert.ok(before[0][0] < before[1][0]);
+  assert.ok(after.every(([x, y], i) => x === before[i][0] && y > before[i][1]));
 });

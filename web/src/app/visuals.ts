@@ -29,13 +29,13 @@ const MAX_EVENTS = 6144;
 const COMPACT_HEAD = 512;
 const FFT_N = 512;
 export const LOG_SPEC_BINS = 64;
-const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+export const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const MIDI_NOTE_NAMES: readonly string[] = Array.from(
   { length: 128 },
   (_, m) => `${PITCH_NAMES[m % 12]}${Math.floor(m / 12) - 1}`,
 );
 
-function midiNoteName(n: number): string {
+export function midiNoteName(n: number): string {
   const rn = Math.round(n);
   if (rn >= 0 && rn < 128) return MIDI_NOTE_NAMES[rn];
   return `${PITCH_NAMES[((rn % 12) + 12) % 12]}${Math.floor(n / 12) - 1}`;
@@ -241,7 +241,7 @@ for (let pc = 0; pc < 12; pc += 1) {
 const EMPTY_HIGHLIGHTS: readonly HighlightSpan[] = [];
 const TWO_PI = Math.PI * 2;
 const HALF_PI = Math.PI * 0.5;
-const SPEC_DB_SCALE = 10 / 72;
+const SPEC_FLOOR_DB = -72;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 /** Packs 8-bit RGBA channels into a single native-endian `Uint32Array` pixel for `ImageData`. */
@@ -271,30 +271,23 @@ let lastFftToken = Number.NaN;
 let lastFftLen = 0;
 let lastFftSilent = true;
 
-function applySpectrumOut(outBins: Float32Array, holdDecay: number, silent: boolean): void {
-  if (silent) {
-    if (holdDecay > 0) {
-      for (let b = 0; b < SPEC_BINS; b += 1) {
-        const next = outBins[b] * holdDecay;
-        outBins[b] = next < 1e-4 ? 0 : next;
-      }
-    } else {
-      outBins.fill(0);
-    }
-    return;
-  }
-  if (holdDecay > 0) {
-    for (let b = 0; b < SPEC_BINS; b += 1) {
-      const db = SHARED_FFT_DB[b];
-      const prev = outBins[b] * holdDecay;
-      outBins[b] = db > prev ? db : prev;
-    }
-  } else {
-    outBins.set(SHARED_FFT_DB);
+function applySpectrumOut(
+  outBins: Float32Array,
+  holdDecay: number,
+  silent: boolean,
+  minDb: number,
+  maxDb: number,
+): void {
+  const invSpan = 1 / (maxDb - minDb);
+  for (let b = 0; b < SPEC_BINS; b += 1) {
+    const level = silent ? 0 : Math.min(1, (SHARED_FFT_DB[b] - minDb) * invSpan);
+    const held = outBins[b] * holdDecay;
+    outBins[b] = Math.max(level, held < 1e-4 ? 0 : held);
   }
 }
 
-/** Computes a 64-bin Hann-windowed 512-point radix-2 log-frequency spectrum into `outBins` ([0..1]).
+/** Computes a 64-bin Hann-windowed 512-point radix-2 log-frequency spectrum into `outBins`, where
+ * `minDb` reads as 0 and `maxDb` as 1.
  * Shared by both docked/backdrop `VisualEngine` and inline/stage `InlineVizManager` (`_spectrum`/`spectrum`).
  * Pass a per-frame `cacheToken` (e.g. `nowFrame`) to reuse raw FFT bins across multiple visualizers reading the same tap. */
 export function computeLogSpectrum(
@@ -302,6 +295,8 @@ export function computeLogSpectrum(
   outBins: Float32Array,
   holdDecay = 0,
   cacheToken?: number,
+  minDb = SPEC_FLOOR_DB,
+  maxDb = 0,
 ): boolean {
   if (audioTap === undefined || audioTap.length < 64) return false;
   const tapLen = audioTap.length;
@@ -311,7 +306,7 @@ export function computeLogSpectrum(
     cacheToken === lastFftToken &&
     tapLen === lastFftLen
   ) {
-    applySpectrumOut(outBins, holdDecay, lastFftSilent);
+    applySpectrumOut(outBins, holdDecay, lastFftSilent, minDb, maxDb);
     return true;
   }
 
@@ -333,7 +328,7 @@ export function computeLogSpectrum(
       lastFftLen = tapLen;
       lastFftSilent = true;
     }
-    applySpectrumOut(outBins, holdDecay, true);
+    applySpectrumOut(outBins, holdDecay, true, minDb, maxDb);
     return true;
   }
 
@@ -387,9 +382,7 @@ export function computeLogSpectrum(
       const sq = rk * rk + ik * ik;
       if (sq > magSq) magSq = sq;
     }
-    const normSq = magSq * invNormSq;
-    const raw = normSq > 1e-12 ? Math.log10(normSq) * SPEC_DB_SCALE + 1 : 0;
-    SHARED_FFT_DB[b] = raw > 0 ? raw : 0;
+    SHARED_FFT_DB[b] = 10 * Math.log10(Math.max(1e-18, magSq * invNormSq));
   }
   if (cacheToken !== undefined) {
     lastFftTap = audioTap;
@@ -397,7 +390,7 @@ export function computeLogSpectrum(
     lastFftLen = tapLen;
     lastFftSilent = false;
   }
-  applySpectrumOut(outBins, holdDecay, false);
+  applySpectrumOut(outBins, holdDecay, false, minDb, maxDb);
   return true;
 }
 const ACTIVE_BG_CACHE = new Map<string, string>();
