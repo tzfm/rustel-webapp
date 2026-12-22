@@ -67,6 +67,11 @@ frame, and installs the pattern with the current audio frame. Both Firefox
 error properties and Chrome V8 stack frames map runtime exceptions back to
 exact score line and column positions.
 
+In play, an event for an output which the browser does not reach makes no
+sound (`crates/engine/src/outlet.rs`). The log gives each reason one time:
+`[voice refused]` for an event with no voice, and `[voice notice]` for a voice
+which plays with a part missing.
+
 ## Recovery
 
 The frame starts two Workers with the same policy proof, lockdown, and modules.

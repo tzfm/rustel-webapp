@@ -3,6 +3,7 @@
 pub mod binding;
 mod frames;
 mod midi;
+mod outlet;
 pub mod samples;
 pub mod sliders;
 mod trace;
@@ -18,10 +19,11 @@ use rustel_core::controls::{ControlSpec, default_control_registry};
 use rustel_core::{OrderedMap, Pattern, Value, pure, silence};
 use rustel_fraction::Fraction;
 use rustel_scheduler::{Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock};
-use rustel_voice::{VoiceError, resolve_hap_value};
+use rustel_voice::{VoiceError, resolve_hap_value, with_diagnostic_policy};
 use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
 
-use frames::{onset_frame_at, onset_frame_edge};
+use frames::{before_the_start, onset_frame_at, onset_frame_edge};
+use outlet::Outlet;
 use samples::{FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
@@ -46,6 +48,8 @@ const FIRST_REACH_SECS: f64 = 0.5;
 const REACH_STEP_SECS: f64 = 0.5;
 const DEFAULT_CPS: f64 = 0.5;
 const SLIDER_REQUERY_SECS: f64 = 0.1;
+/// Reasons the log tells for one score. A pattern can make a new one with each event.
+const MAX_TOLD: usize = 64;
 const AUDITION_VISUAL_BIT: u64 = 1u64 << 63;
 const AUDITION_GAIN_BINDING: u64 = 0xA0D1_710A_0000_0001;
 const WAVEFORMS: [&str; 4] = ["sine", "sawtooth", "square", "triangle"];
@@ -114,8 +118,8 @@ struct Engine {
     events_scratch: Vec<Event>,
     trace_scratch: Vec<ScheduleTraceEvent>,
     trace_json: String,
-    last_query_error: Option<String>,
-    last_voice_refusal: Option<String>,
+    /// The log lines since the score changed, started or stopped.
+    told: Vec<String>,
     scratch: Vec<u8>,
     text: Box<[u8]>,
     error: Box<[u8]>,
@@ -195,9 +199,8 @@ fn audio_event(
         .cps
         .filter(|c| c.is_finite() && *c > 0.0)
         .unwrap_or(cps);
-    let onset = resolve_hap_value(
+    let onset = outlet::voice(
         &event.value,
-        event.onset_id,
         event.duration.to_f64() / event_cps,
         event.target_time,
         sample_rate,
@@ -255,8 +258,7 @@ impl Engine {
 
     fn adopt(&mut self, pattern: Pattern, frame: f64) -> i32 {
         self.layout.error_len.set(0);
-        self.last_query_error = None;
-        self.last_voice_refusal = None;
+        self.told.clear();
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.hooks.clear();
@@ -311,8 +313,7 @@ impl Engine {
         self.pending.clear();
         self.pending_dirty = false;
         self.held.clear();
-        self.last_query_error = None;
-        self.last_voice_refusal = None;
+        self.told.clear();
         self.slider_requery_frame = None;
         self.slider_requery_pending = false;
         self.state = PlaybackState::Playing {
@@ -540,9 +541,7 @@ impl Engine {
             (reach + REACH_STEP_SECS).min(horizon)
         };
         if tick_status == TickStatus::Refused {
-            self.layout
-                .refused
-                .set(self.layout.refused.get().wrapping_add(1));
+            self.count_refused();
         }
         let thrown = self.scheduler.take_thrown();
         let cb_fail = self.scheduler.take_callback_failure();
@@ -568,16 +567,9 @@ impl Engine {
                 self.generation_base,
                 &mut self.trace_json,
             );
-            if let Some(msg) = query_error
-                && self.last_query_error.as_deref() != Some(msg.as_str())
-            {
-                let generation = self.engine_generation();
-                let formatted = format!("[query error] {msg}");
-                trace::append_log_trace(&mut self.trace_json, frame, generation, &formatted);
-                self.last_query_error = Some(msg);
-            }
-        } else {
-            self.trace_json.clear();
+        }
+        if let Some(message) = query_error {
+            self.tell(frame, "query error", &message);
         }
         // An event whose function takes the place of its sound has no voice.
         events.retain(|event| event.is_part_update || !self.hooks.add(event, self.cps));
@@ -591,16 +583,38 @@ impl Engine {
         let mut reserved_overflow = false;
         let mut iter = events.drain(..);
         while let Some(event) = iter.next() {
-            if event.is_part_update {
+            if event.is_part_update || before_the_start(event.target_time, self.sample_rate) {
                 continue;
             }
-            match audio_event(
-                &event,
-                self.sample_rate,
-                self.cps,
-                self.generation_base,
-                &self.catalog,
-            ) {
+            match outlet::of(&event.value) {
+                Outlet::Voice => {}
+                Outlet::Midi => continue,
+                Outlet::Closed(reason) => {
+                    self.refuse(frame, reason);
+                    continue;
+                }
+            }
+            if let Some(reason) = outlet::unsent(&event.value) {
+                self.tell(frame, "voice notice", reason);
+            }
+            let (voice, notices) = with_diagnostic_policy(false, || {
+                audio_event(
+                    &event,
+                    self.sample_rate,
+                    self.cps,
+                    self.generation_base,
+                    &self.catalog,
+                )
+            });
+            // In play the host tells of a sound which fails to load. An export
+            // has loaded all it can, so its log names the sound.
+            let host_tells = self.traces_enabled;
+            for notice in notices {
+                if !(host_tells && notice.record.get("ir_fallback").is_some()) {
+                    self.tell(frame, "voice notice", &notice.message);
+                }
+            }
+            match voice {
                 Ok(record) => {
                     if self.pending.is_empty()
                         && *written < max_out
@@ -625,30 +639,41 @@ impl Engine {
                         self.pending.push_back(record);
                     }
                 }
-                Err(error) => {
-                    self.layout
-                        .refused
-                        .set(self.layout.refused.get().wrapping_add(1));
-                    if let VoiceError::InvalidControl(message) = error {
-                        self.note_voice_refusal(frame, message);
-                    }
-                }
+                Err(
+                    VoiceError::SampleLoading(_)
+                    | VoiceError::SampleFailed(_)
+                    | VoiceError::UnknownSound(_),
+                ) if host_tells => self.count_refused(),
+                Err(error) => self.refuse(frame, &error.to_string()),
             }
         }
         drop(iter);
         self.events_scratch = events;
     }
 
-    /// Logs why a voice plays no sound, as `unsupported fmwave4: bogus`. The
-    /// same reason logs one time until the score changes or stops.
-    fn note_voice_refusal(&mut self, frame: u64, message: String) {
-        if !self.traces_enabled || self.last_voice_refusal.as_deref() == Some(message.as_str()) {
+    fn count_refused(&self) {
+        self.layout
+            .refused
+            .set(self.layout.refused.get().wrapping_add(1));
+    }
+
+    /// Counts an event which plays no sound, and logs why.
+    fn refuse(&mut self, frame: u64, reason: &str) {
+        self.count_refused();
+        self.tell(frame, "voice refused", reason);
+    }
+
+    /// Logs why the score does not play as written, as `[voice refused]
+    /// unsupported fmwave4: bogus`. The same reason logs one time until the
+    /// score changes, starts or stops.
+    fn tell(&mut self, frame: u64, kind: &str, reason: &str) {
+        let line = format!("[{kind}] {reason}");
+        if self.told.len() >= MAX_TOLD || self.told.contains(&line) {
             return;
         }
         let generation = self.engine_generation();
-        let line = format!("[voice refused] {message}");
         trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
-        self.last_voice_refusal = Some(message);
+        self.told.push(line);
     }
 
     fn publish(&mut self) {
@@ -781,8 +806,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         events_scratch: Vec::new(),
         trace_scratch: Vec::with_capacity(64),
         trace_json: String::new(),
-        last_query_error: None,
-        last_voice_refusal: None,
+        told: Vec::new(),
         scratch: Vec::new(),
         text: vec![0; TEXT_CAPACITY].into_boxed_slice(),
         error: vec![0; ERROR_CAPACITY].into_boxed_slice(),
@@ -902,8 +926,7 @@ pub extern "C" fn engine_stop() {
         engine.audition_pending.clear();
         engine.held.clear();
         engine.trace_json.clear();
-        engine.last_query_error = None;
-        engine.last_voice_refusal = None;
+        engine.told.clear();
         engine.slider_requery_frame = None;
         engine.slider_requery_pending = false;
         engine.hooks.clear();
@@ -1530,6 +1553,44 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// An event for another output makes no sound here, and neither does one
+    /// with a control which is no number. A note for a MIDI port is no
+    /// refusal, as the page sends it.
+    #[test]
+    fn an_event_which_the_app_cannot_play_has_no_voice_and_a_reason() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_init(48_000).is_null());
+        let event = |controls: &[(&str, Value)]| {
+            pure(Value::Object(OrderedMap::from_entries(
+                controls
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), value.clone())),
+            )))
+        };
+        let text = |text: &str| Value::Str(text.into());
+        let score = rustel_core::fastcat(vec![
+            event(&[("note", Value::F64(60.0)), ("midiport", text("out"))]),
+            event(&[("s", text("bd")), ("midiport", text("out"))]),
+            event(&[("s", text("bd")), ("superdirt", Value::Bool(true))]),
+            event(&[("s", text("sine")), ("gain", Value::F64(f64::NAN))]),
+        ]);
+        assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
+        engine_play(0.0);
+        let mut logs = String::new();
+        for turn in 0..20u64 {
+            assert_eq!(engine_turn((turn * 4800) as f64, RECORD_CAPACITY as u32), 0);
+            logs.push_str(&engine().unwrap().trace_json);
+        }
+        assert_eq!(logs.matches("[voice refused]").count(), 3, "{logs}");
+        for reason in [
+            "midi() has no message to send",
+            "superdirt() runs only in native rustel",
+            "gain must be a finite number",
+        ] {
+            assert_eq!(logs.matches(reason).count(), 1, "{reason}: {logs}");
+        }
     }
 
     #[test]
