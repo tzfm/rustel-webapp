@@ -3209,7 +3209,7 @@ export class StudioTools {
       const rg = asciiGauge(revMb, 24);
       setText(m.reverbGauge, rg.text);
       if (m.reverbGauge.className !== rg.cls) m.reverbGauge.className = rg.cls;
-      setText(m.reverbVal, `${revMb.toFixed(2)} / 24 MiB`);
+      setText(m.reverbVal, `${revMb.toFixed(2)} MiB`);
 
       const heap = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
         ?.usedJSHeapSize;
@@ -4232,7 +4232,7 @@ export class StudioTools {
     const reverb = makeRow(
       "Convolution Reverbs",
       true,
-      "Cached FFT impulse-response spectra for active convolution reverbs (24 MiB cap).",
+      "Memory of the reverbs that sound now. Past 18 MiB, a further room stays dry.",
     );
     const js = makeRow("JS Heap", false, "Main-thread JavaScript heap (Chromium memory API).");
     const scenes = makeRow("Scenes in Memory", false, "Open scenes and total score text size.");
