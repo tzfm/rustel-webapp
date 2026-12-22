@@ -511,14 +511,7 @@ export class SplitDock {
   }
 
   render(): void {
-    // Snapshot primary editor scroll position before moving #stage-wrap in the DOM.
-    const stageWrap = this.host.stageWrap;
-    const primaryScroller = stageWrap
-      .querySelector("#editor")
-      ?.shadowRoot?.querySelector<HTMLElement>(".ed-scroller");
-    const savedTop = primaryScroller?.scrollTop ?? 0;
-    const savedLeft = primaryScroller?.scrollLeft ?? 0;
-
+    const { stageWrap } = this.host;
     const keyboard = this.rootEl.contains(document.activeElement);
 
     // Tear down prior splitters and secondary pane mounts (never destroys primary #stage-wrap).
@@ -533,6 +526,12 @@ export class SplitDock {
     this.host.onPrimarySceneChanged?.(
       primaryTab?.kind === "scene" ? (primaryTab.sceneId ?? null) : null,
     );
+    // The stage moves in the page, and an editor that moves forgets where it is scrolled to.
+    const primaryScroller = stageWrap
+      .querySelector(".editor:not([hidden])")
+      ?.shadowRoot?.querySelector<HTMLElement>(".ed-scroller");
+    const savedTop = primaryScroller?.scrollTop ?? 0;
+    const savedLeft = primaryScroller?.scrollLeft ?? 0;
 
     this.sheet.deleteRulesByPrefix("[data-split=");
     const frag = document.createDocumentFragment();

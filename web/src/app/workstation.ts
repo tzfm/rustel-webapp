@@ -87,12 +87,19 @@ export interface WorkstationHost {
   bottomSplitter: HTMLElement;
   activityRail: HTMLElement;
   presetBar: HTMLElement;
+  /** The scenes of the set. */
   getScenes(): readonly SceneItem[];
   getActiveSceneId(): number;
   getPlayingSceneId(): number | null;
   onPrimarySceneChanged?(sceneId: number | null): void;
   isPlaying(): boolean;
   getEditor?(): Editor | undefined;
+  /** The editor of a scene that is on screen. */
+  editorOf(sceneId: number): Editor | undefined;
+  /** The editors of the stage: the one of the set, then the one of the replays. */
+  stageEditors: readonly Editor[];
+  mountStageEditor(host: HTMLElement): void;
+  clearAutoEval(): void;
   onPlay?(rewind?: boolean): void;
   onStop?(): void;
   onToast?(text: string): void;
@@ -192,6 +199,35 @@ export function parseScoreLanes(src: string): ScoreLaneInfo[] {
   return out;
 }
 
+/** What differs between two texts: all between the start and the end that they share. */
+function changedPart(
+  prev: string,
+  next: string,
+): { start: number; prevEnd: number; nextEnd: number } {
+  let start = 0;
+  const minLen = Math.min(prev.length, next.length);
+  while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) start += 1;
+  let prevEnd = prev.length;
+  let nextEnd = next.length;
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prev.charCodeAt(prevEnd - 1) === next.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd -= 1;
+    nextEnd -= 1;
+  }
+  return { start, prevEnd, nextEnd };
+}
+
+/** Changes the text of an editor where it differs, so that the caret and the view stay. */
+function putText(editor: Editor, next: string): void {
+  const prev = editor.text();
+  if (prev === next) return;
+  const { start, prevEnd, nextEnd } = changedPart(prev, next);
+  editor.replaceSlice(start, prevEnd, next.slice(start, nextEnd));
+}
+
 export class Workstation {
   private readonly host: WorkstationHost;
   private readonly sheet: LayoutStyleSheet;
@@ -207,11 +243,18 @@ export class Workstation {
   private laneControlsOn = false;
   private laneSig = "";
   private laneList: ScoreLaneInfo[] = [];
-  private readonly mutedLanes = new Set<number>();
+  private mutedLanes: ReadonlySet<number> = new Set();
   private soloLane = -1;
   private readonly laneDots = new Map<number, HTMLSpanElement>();
   private readonly laneTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private refusedName = "";
+  /** The scene of a replay. The set does not know it, and its negative id is never used again. */
+  private tape: SceneItem | null = null;
+  private tapeId = -1;
+  /** What the pane of the replay showed before, and the scene that had the focus. */
+  private beforeTape = { tab: "", scene: 0 };
+  /** Where the hidden editor of the stage is scrolled to. */
+  private hiddenScroll: [number, number] = [0, 0];
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
@@ -285,18 +328,21 @@ export class Workstation {
 
   private describeTab(tab: LayoutTab): TabMeta {
     if (tab.kind === "scene" && tab.sceneId !== undefined) {
-      const scenes = this.host.getScenes();
+      const scenes = this.scenes();
       const idx = scenes.findIndex((s) => s.id === tab.sceneId);
       const scene = idx >= 0 ? scenes[idx] : undefined;
+      const replay = scene !== undefined && scene === this.tape;
       const playing = this.host.isPlaying() && this.host.getPlayingSceneId() === tab.sceneId;
       const dirty = scene !== undefined && scene.text !== scene.savedText;
       const rw = scene?.rewind ? " ⟲" : "";
       const lg = scene?.lang && scene.lang !== "strudel" ? ` [${scene.lang}]` : "";
       return {
-        label: scene ? `${idx + 1} ${scene.name}${lg}${rw}` : `scene ${tab.sceneId}`,
+        label: scene
+          ? `${replay ? "replay:" : idx + 1} ${scene.name}${lg}${rw}`
+          : `scene ${tab.sceneId}`,
         playing,
         dirty,
-        closable: scenes.length > 1,
+        closable: replay || this.host.getScenes().length > 1,
         title:
           "Drag tab to reorder or drop on any pane edge to split · Shift+arrow reorders, Alt+arrow moves it to a pane · Double-click or F2 to rename",
       };
@@ -593,20 +639,16 @@ export class Workstation {
   }
 
   resetLayout(): void {
-    this.layout = defaultLayout(
-      this.host.getScenes().map((s) => s.id),
-      this.host.getActiveSceneId(),
-    );
+    this.layout = defaultLayout(this.sceneIds(), this.host.getActiveSceneId());
     this.applyDimensions();
     this.installLayout();
   }
 
   applyPreset(preset: LayoutPresetId): void {
     if (preset === "visual") this.host.onOpenVizMode();
-    const sceneIds = this.host.getScenes().map((s) => s.id);
     this.layout = {
       ...this.layout,
-      ...presetLayout(preset, sceneIds, this.host.getActiveSceneId()),
+      ...presetLayout(preset, this.sceneIds(), this.host.getActiveSceneId()),
     };
     this.installLayout();
   }
@@ -617,9 +659,114 @@ export class Workstation {
     void this.restorePanels().catch(() => {});
   }
 
+  /** The scenes that have a tab: the ones of the set, then the one of a replay. */
+  scenes(): readonly SceneItem[] {
+    const scenes = this.host.getScenes();
+    return this.tape === null ? scenes : [...scenes, this.tape];
+  }
+
+  private sceneIds(): number[] {
+    return this.scenes().map((s) => s.id);
+  }
+
+  /** The scene of the replay that is open. */
+  getTape(): SceneItem | null {
+    return this.tape;
+  }
+
+  /** The replay has the focus. */
+  onTape(): boolean {
+    return this.tape !== null && this.host.getActiveSceneId() === this.tape.id;
+  }
+
+  /** Why the scene with the focus is not saved, or "". */
+  saveRefusal(): string {
+    return this.onTape()
+      ? "a replay is not a scene of the set - duplicate it to keep its code"
+      : "";
+  }
+
+  /** Shows a save of a replay in the tab of the replay. With `front`, the tab opens at the end of
+   * the strip, or comes to the front. The scenes of the set keep their text and their history. */
+  showTape(name: string, text: string, lang: ScoreLanguage | undefined, front: boolean): void {
+    const { host, dock } = this;
+    const focused = host.getActiveSceneId();
+    if (this.tape === null) {
+      const pane = findLeaf(dock.getTree(), dock.paneForScenes(this.sceneIds()));
+      this.beforeTape = { tab: pane?.activeTabId ?? "", scene: focused };
+      this.tapeId -= 1;
+      this.tape = { id: this.tapeId, name, text, savedText: text };
+    }
+    const { tape } = this;
+    const editor = host.editorOf(tape.id);
+    if (editor) putText(editor, text);
+    tape.text = tape.savedText = text;
+    tape.lang = lang;
+    // The player did not type this.
+    host.clearAutoEval();
+    host.onActivateScene(front ? tape.id : focused);
+    if (front) this.syncScenes();
+    else this.refreshLabels();
+  }
+
+  /** Closes the tab of the replay. Its pane shows again what it showed before. */
+  closeTape(): void {
+    const { host, dock, tape, beforeTape } = this;
+    if (tape === null) return;
+    const id = `scene:${tape.id}`;
+    let tree = dock.getTree();
+    const pane = findTab(tree, id)?.leaf;
+    if (pane?.activeTabId === id && pane.tabs.some((t) => t.id === beforeTape.tab)) {
+      tree = activateTab(tree, pane.id, beforeTape.tab);
+    }
+    tree = removeTab(tree, id);
+    if (this.onTape()) {
+      const left = pane && findLeaf(tree, pane.id);
+      const shown = left?.tabs.find((t) => t.id === left.activeTabId)?.sceneId;
+      host.onActivateScene(shown ?? beforeTape.scene);
+    }
+    this.tape = null;
+    dock.setTree(tree);
+    this.tabClosed(tape);
+  }
+
+  /** Says that a score plays on without its tab. */
+  tabClosed({ id, name }: SceneItem): void {
+    if (this.host.isPlaying() && this.host.getPlayingSceneId() === id) {
+      this.host.onToast?.(`"${name}" plays on until you stop it or play another scene`);
+    }
+  }
+
+  /** Puts an editor on the stage: the one of the set, or the one of the replays. The other one
+   * waits with its text and its undo history. */
+  stageEditor(replay: boolean): Editor | undefined {
+    const { stageWrap, stageEditors, mountStageEditor } = this.host;
+    const wraps = [...stageWrap.querySelectorAll<HTMLElement>(".editor")];
+    if (replay && wraps.length === 1) {
+      const wrap = document.createElement("div");
+      wrap.className = "editor";
+      wrap.hidden = true;
+      wraps[0].after(wrap);
+      wraps.push(wrap);
+      mountStageEditor(wrap);
+    }
+    const next = Number(replay);
+    if (wraps[next].hidden) {
+      const last = wraps[1 - next];
+      const held = document.activeElement === last;
+      const { scrollLeft = 0, scrollTop = 0 } = scrollerOf(last) ?? {};
+      last.hidden = true;
+      wraps[next].hidden = false;
+      scrollerOf(wraps[next])?.scrollTo(...this.hiddenScroll);
+      this.hiddenScroll = [scrollLeft, scrollTop];
+      if (held) stageEditors[next].focus();
+    }
+    return stageEditors[next];
+  }
+
   /** Gives each scene a tab, and shows the active one. */
   syncScenes(): void {
-    const ids = this.host.getScenes().map((s) => s.id);
+    const ids = this.sceneIds();
     const activeId = this.host.getActiveSceneId();
     const tree = this.dock.getTree();
     const next = reconcileScenes(tree, ids, activeId, this.dock.paneForScenes(ids));
@@ -753,6 +900,8 @@ export class Workstation {
       "focus:panel": () => this.nextPanel(),
       "menu:open": () => document.querySelector<HTMLElement>(".menu-trigger")?.click(),
     };
+    const refusal = this.saveRefusal();
+    if (refusal) own["scene:save"] = () => this.host.onToast?.(refusal);
     const [dock, panel] = action.split(":");
     if (Object.hasOwn(own, action)) own[action]();
     else if ((dock === "side" && panel !== "docs") || dock === "panel")
@@ -824,26 +973,14 @@ export class Workstation {
 
   formatActive(): void {
     const activeId = this.host.getActiveSceneId();
-    const lang = this.host.getScenes().find((s) => s.id === activeId)?.lang ?? "strudel";
+    const lang = this.scenes().find((s) => s.id === activeId)?.lang ?? "strudel";
     if (lang !== "strudel") return;
     const ed = this.host.getEditor?.();
     if (!ed) return;
     const prev = ed.text();
     const next = formatScore(prev);
     if (next === prev) return;
-    let start = 0;
-    const minLen = Math.min(prev.length, next.length);
-    while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) start += 1;
-    let prevEnd = prev.length;
-    let nextEnd = next.length;
-    while (
-      prevEnd > start &&
-      nextEnd > start &&
-      prev.charCodeAt(prevEnd - 1) === next.charCodeAt(nextEnd - 1)
-    ) {
-      prevEnd -= 1;
-      nextEnd -= 1;
-    }
+    const { start, prevEnd, nextEnd } = changedPart(prev, next);
     const caret = ed.caret();
     let pos: number | undefined;
     if (caret > start && caret < prevEnd) {
@@ -869,7 +1006,7 @@ export class Workstation {
    * in its `@title`. True when the tab of the scene changed. */
   syncMetadata(scene: SceneItem, language?: ScoreLanguage): boolean {
     const { prefs, getScenes, onToast } = this.host;
-    if (!prefs.syncNameFromTitle) return false;
+    if (!prefs.syncNameFromTitle || scene === this.tape) return false;
     const moved = language !== undefined && language !== (scene.lang ?? "strudel");
     if (moved) {
       scene.lang = language;
@@ -926,31 +1063,34 @@ export class Workstation {
     return { lanes: this.laneList, muted: this.mutedLanes, solo: this.soloLane };
   }
 
-  toggleLaneMute(lane: number): void {
-    const muted = !this.mutedLanes.has(lane);
-    if (muted) this.mutedLanes.add(lane);
-    else this.mutedLanes.delete(lane);
-    this.host.onLaneControl?.("mute", lane, muted ? 1 : 0);
+  /** Mutes these lanes and no other, and lets `solo` play alone, or none with -1. */
+  setLanes(muted: ReadonlySet<number>, solo: number): void {
+    const { mutedLanes, soloLane, host } = this;
+    if (muted.size > 0 || solo >= 0) {
+      for (const lane of muted) if (!mutedLanes.has(lane)) host.onLaneControl?.("mute", lane, 1);
+      for (const lane of mutedLanes) if (!muted.has(lane)) host.onLaneControl?.("mute", lane, 0);
+      if (solo !== soloLane) host.onLaneControl?.("solo", solo);
+    } else if (mutedLanes.size > 0 || soloLane >= 0) {
+      host.onLaneControl?.("clear");
+    } else return;
+    this.mutedLanes = new Set(muted);
+    this.soloLane = solo;
     this.renderLaneBar(true);
-    this.host.onLaneChanged?.();
+    host.onLaneChanged?.();
+  }
+
+  toggleLaneMute(lane: number): void {
+    const muted = new Set(this.mutedLanes);
+    if (!muted.delete(lane)) muted.add(lane);
+    this.setLanes(muted, this.soloLane);
   }
 
   toggleLaneSolo(lane: number): void {
-    this.soloLane = this.soloLane === lane ? -1 : lane;
-    this.host.onLaneControl?.("solo", this.soloLane);
-    this.renderLaneBar(true);
-    this.host.onLaneChanged?.();
+    this.setLanes(this.mutedLanes, this.soloLane === lane ? -1 : lane);
   }
 
-  clearLaneControls(notify = true): void {
-    const had = this.mutedLanes.size > 0 || this.soloLane >= 0;
-    this.mutedLanes.clear();
-    this.soloLane = -1;
-    if (notify && had) this.host.onLaneControl?.("clear");
-    if (had) {
-      this.renderLaneBar(true);
-      this.host.onLaneChanged?.();
-    }
+  clearLaneControls(): void {
+    this.setLanes(new Set(), -1);
   }
 
   pulseLane(lane: number): void {
@@ -1046,7 +1186,7 @@ export class Workstation {
       clr.className = "lane-clr";
       clr.textContent = "clear";
       clr.setAttribute("aria-label", "Clear all lane mute and solo");
-      clr.addEventListener("click", () => this.clearLaneControls(true));
+      clr.addEventListener("click", () => this.clearLaneControls());
       frag.append(clr);
     }
     bar.replaceChildren(frag);

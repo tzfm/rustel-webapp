@@ -20,7 +20,9 @@ import {
 import {
   PerformanceRecorder,
   PerformanceReplayer,
+  type PerformanceTape,
   parseImportedTape,
+  type ReplayHost,
 } from "../../src/app/session-tape.ts";
 import { parseScoreLanes } from "../../src/app/workstation.ts";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
@@ -513,7 +515,46 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     }
   });
 
-  test("PerformanceRecorder captures cues, round-trips JSON, and PerformanceReplayer reconstructs state on seek", () => {
+  const TAPE: PerformanceTape = {
+    id: 1,
+    name: "take",
+    createdAt: 0,
+    durationMs: 4000,
+    cues: [
+      { tMs: 1000, kind: "eval", scene: "live", text: "bd" },
+      { tMs: 1500, kind: "lane", action: "solo", lane: 0 },
+      { tMs: 1800, kind: "slider", sliderId: "s0", value: 3 },
+      { tMs: 2000, kind: "eval", scene: "live", text: "sd" },
+      { tMs: 2200, kind: "mixer", master: 0.5, orbits: [1], muted: [false], solo: -1 },
+      { tMs: 2400, kind: "slider", sliderId: "s0", value: 5 },
+      { tMs: 2600, kind: "slider", sliderId: "s0", value: 7 },
+    ],
+  };
+
+  /** A page that writes down what a replay does to it. The player has muted lane 3. */
+  function replayPage() {
+    const log: string[] = [];
+    const say = (text: string) => void log.push(text);
+    const host: ReplayHost = {
+      onShow: (_tape, { text }) => say(`show ${text}`),
+      getText: () => null,
+      onPlay: async () => say("play"),
+      onStop: () => say("stop"),
+      onSlider: (id, value) => say(`slider ${id} ${value}`),
+      getDesk: () => ({
+        mixer: { orbits: [1], muted: [false], solo: -1 },
+        lanes: { muted: new Set([3]), solo: -1 },
+      }),
+      onMixer: ({ master }) => say(`mixer ${master ?? "own"}`),
+      onLanes: ({ muted, solo }) => say(`lanes [${[...muted]}] ${solo}`),
+      onClose: () => say("close"),
+      onDownloadTape() {},
+      onToast: say,
+    };
+    return { replayer: new PerformanceReplayer(host), take: () => log.splice(0) };
+  }
+
+  test("PerformanceRecorder captures cues, and round-trips JSON", () => {
     const store = new Map<string, string>();
     const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
@@ -546,68 +587,40 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
           ["s [bd sd]", "mondo"],
         ],
       );
-
-      const appliedEvals: string[] = [];
-      const appliedLanes: string[] = [];
-      let stopped = 0;
-      const replayer = new PerformanceReplayer({
-        onApplyEval: ({ text }) => appliedEvals.push(text),
-        onApplySlider() {},
-        onApplyMixer() {},
-        onApplyLane: (a, l) => appliedLanes.push(`${a}:${l ?? ""}`),
-        onApplyStop: () => {
-          stopped += 1;
-        },
-        onDownloadTape() {},
-        onToast() {},
-      });
-      // Build deterministic timestamps to test seek mid-tape
-      const timed = {
-        ...reimported,
-        durationMs: 4000,
-        cues: [
-          { tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' },
-          { tMs: 1000, kind: "lane" as const, action: "mute" as const, lane: 0, value: 1 },
-          { tMs: 2000, kind: "eval" as const, scene: "live", text: 's("bd sd")' },
-          { tMs: 3500, kind: "stop" as const },
-        ],
-      };
-      replayer.open(timed, false);
-      replayer.seek(2500);
-      assert.deepEqual(appliedEvals, []);
-      assert.deepEqual(appliedLanes, ["clear:", "mute:0"]);
-      replayer.play();
-      assert.deepEqual(appliedEvals, ['s("bd sd")']);
-      replayer.seek(3600);
-      assert.ok(stopped >= 1);
-      replayer.close();
     } finally {
       if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
       else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
   });
 
-  test("a replay keeps its last state playing after its end, until it closes", (t) => {
+  test("a replay is silent before its first save, plays its last state on, and gives the lanes back", (t) => {
     t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
-    let stopped = 0;
-    const toasts: string[] = [];
-    const replayer = new PerformanceReplayer({
-      onApplyEval() {},
-      onApplySlider() {},
-      onApplyMixer() {},
-      onApplyLane() {},
-      onApplyStop: () => {
-        stopped += 1;
-      },
-      onDownloadTape() {},
-      onToast: (message) => toasts.push(message),
-    });
-    const cues = [{ tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' }];
-    replayer.open({ id: 1, name: "take", createdAt: 0, durationMs: 1000, cues });
-    t.mock.timers.tick(1500);
-    assert.equal(stopped, 0);
-    assert.match(toasts.at(-1) ?? "", /plays on/);
+    const { replayer, take } = replayPage();
+    replayer.open(TAPE);
+    assert.deepEqual(take(), ["show bd", "lanes [] -1", "stop"]);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(take(), ["show bd", "play"]);
+    t.mock.timers.tick(500);
+    assert.deepEqual(take(), ["lanes [] 0"]);
+    t.mock.timers.tick(3000);
+    assert.deepEqual(take().at(-1), 'Finished replaying "take". The last state plays on.');
     replayer.close();
-    assert.equal(stopped, 1);
+    assert.deepEqual(take(), ["mixer own", "lanes [3] -1", "close"]);
+  });
+
+  test("a paused replay shows the code of a moment, and plays from there", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
+    const { replayer, take } = replayPage();
+    replayer.open(TAPE, false);
+    replayer.seek(2800);
+    assert.deepEqual(take(), ["show sd"]);
+    replayer.play();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(take(), ["show sd", "mixer 0.5", "lanes [] 0", "play", "slider s0 7"]);
+    // Another score of the player ends the run, and has the desk of the player.
+    replayer.playerPlays(false);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(take(), ["mixer own", "lanes [3] -1"]);
   });
 });

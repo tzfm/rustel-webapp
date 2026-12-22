@@ -108,6 +108,7 @@ import type {
 } from "./share.ts";
 import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
+import type { Workstation } from "./workstation.ts";
 
 export { hydrateSamples, ingestFilesIntoStudio, ingestSamples } from "./ingest.ts";
 export {
@@ -396,7 +397,8 @@ export type BottomPanelId =
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
 export interface ToolsHost extends ExportHost {
-  singleDock(): boolean;
+  /** The panes, the lanes and the tabs. Null until they are there. */
+  workstation(): Workstation | null;
   getText(): string;
   /** The score of the last update, with the code that plays it in any language. */
   getPlaying(): (PlayedScore & { code: string }) | null;
@@ -440,16 +442,10 @@ export interface ToolsHost extends ExportHost {
   sendFrame(build: (id: number) => ToFrame): void;
   setRecChunkSink(fn: ((pcm: Float32Array, sr: number) => void) | null): void;
   onSetWebcamVideo(video: HTMLVideoElement | null): void;
-  getLaneState(): {
-    lanes: readonly { index: number; line: number; codeMuted: boolean }[];
-    muted: ReadonlySet<number>;
-    solo: number;
-  };
-  onToggleLaneMute(lane: number): void;
-  onToggleLaneSolo(lane: number): void;
-  onReplayEval(score: PlayedScore, rewind?: boolean): void;
+  /** Plays the scene of a replay. */
+  onReplayPlay(rewind: boolean, sceneId: number): Promise<unknown> | undefined;
   onReplayStop(): void;
-  onReplayLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
+  onReplaySlider(sliderId: string, value: number): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
   onAction(action: string): void;
@@ -1887,7 +1883,7 @@ export class StudioTools {
   private midiInputs: MidiDeviceInfo[] = [];
   private readonly recorder: StudioRecorder;
   private readonly perfRecorder: PerformanceRecorder;
-  private readonly replayer: PerformanceReplayer;
+  readonly replayer: PerformanceReplayer;
   private readonly webcam: WebcamManager;
   private readonly deviceDock: DeviceDockPopover;
   private recBtnEl: HTMLButtonElement | null = null;
@@ -2019,13 +2015,31 @@ export class StudioTools {
 
     this.perfRecorder = new PerformanceRecorder();
     this.replayer = new PerformanceReplayer({
-      onApplyEval: (score, rewind) => host.onReplayEval(score, rewind),
-      onApplySlider: (sliderId, value) =>
-        host.sendFrame((id) => ({ type: "slider", id, sliderId, value })),
-      onApplyMixer: (master, orbits, muted, solo) =>
-        host.onMixerChange(master, orbits, muted, solo),
-      onApplyLane: (action, lane, value) => host.onReplayLane(action, lane, value),
-      onApplyStop: () => host.onReplayStop(),
+      onShow: ({ name }, { text, lang }, front) =>
+        host.workstation()?.showTape(name, text, lang, front),
+      getText: () => host.workstation()?.getTape()?.text ?? null,
+      onPlay: async (rewind) => {
+        const scene = host.workstation()?.getTape();
+        if (scene) await host.onReplayPlay(rewind, scene.id);
+      },
+      onStop: () => host.onReplayStop(),
+      onSlider: (sliderId, value) => host.onReplaySlider(sliderId, value),
+      getDesk: () => {
+        const { orbits, muted, solo } = host.getMixerState();
+        const lanes = host.workstation()?.getLaneState();
+        return {
+          mixer: { orbits: [...orbits], muted: [...muted], solo },
+          lanes: { muted: new Set(lanes?.muted), solo: lanes?.solo ?? -1 },
+        };
+      },
+      onMixer: ({ master, orbits, muted, solo }) => {
+        // The settings keep the level and the mute of the player.
+        const { masterGain, masterMuted } = host.getPrefs();
+        host.onMixerChange(master ?? masterGain, orbits, muted, solo);
+        host.onUpdatePrefs({ masterGain, masterMuted });
+      },
+      onLanes: ({ muted, solo }) => host.workstation()?.setLanes(muted, solo),
+      onClose: () => host.workstation()?.closeTape(),
       onDownloadTape: (tape) => this.downloadTape(tape),
       onToast: (msg) => host.onToast(msg),
     });
@@ -2067,7 +2081,7 @@ export class StudioTools {
       onToggleRecPerf: () => this.toggleRecPerf(),
       onToggleRecTake: () => this.toggleRecTake(),
       onToggleRecSample: () => this.toggleRecSample(),
-      onReplayTape: (tape) => this.replayer.open(tape, true),
+      onReplayTape: (tape) => this.openReplay(tape, true),
       onDownloadTape: (tape) => this.downloadTape(tape),
       onDeleteTape: (id) => {
         this.perfRecorder.deleteTape(id);
@@ -2321,6 +2335,10 @@ export class StudioTools {
     }
     this.replayer.close();
     this.perfRecorder.start(this.host.isPlaying() ? this.host.getPlaying() : null);
+    // A replay starts with every lane on.
+    const { muted, solo } = this.host.workstation()?.getLaneState() ?? { muted: [], solo: -1 };
+    for (const lane of muted) this.perfRecorder.recordLane("mute", lane, 1);
+    if (solo >= 0) this.perfRecorder.recordLane("solo", solo);
     void this.recorder.startTake().catch(() => {});
     this.syncHeaderIndicators();
     this.deviceDock.refresh();
@@ -2353,6 +2371,13 @@ export class StudioTools {
     }
   }
 
+  /** A tape records what the player does, so none replays while another one is recorded. */
+  private openReplay(tape: PerformanceTape, autoStart: boolean): void {
+    if (this.perfRecorder.isRecording()) {
+      this.host.onToast("Stop live performance recording first (Ctrl+Shift+P)");
+    } else this.replayer.open(tape, autoStart);
+  }
+
   private downloadTape(tape: PerformanceTape): void {
     const payload = JSON.stringify({ version: 1, ...tape }, null, 2);
     downloadBlob(`${tape.name}.rustel-session.json`, payload, "application/json");
@@ -2377,7 +2402,7 @@ export class StudioTools {
               parseImportedTape(raw, f.name.replace(/\.json$/i, "")),
             );
             this.deviceDock.refresh();
-            this.replayer.open(tape, false);
+            this.openReplay(tape, false);
             this.host.onToast(`Imported performance "${tape.name}" (${tape.cues.length} cues)`);
           })
           .catch((e) =>
@@ -2684,6 +2709,8 @@ export class StudioTools {
       return `offline samples ${arg}`;
     }
     if (/^(?:w|write|wq|x|xit)$/.test(cmd)) {
+      const refusal = host.workstation()?.saveRefusal();
+      if (refusal) return refusal;
       host.onAction("scene:save");
       const note = `saved "${host.getActiveSceneName()}"`;
       if (verb !== "w" && verb !== "write") host.onAction("scene:close");
@@ -2913,7 +2940,7 @@ export class StudioTools {
     if (detached) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
-      if (this.host.singleDock()) this.setBottomPanel("closed");
+      if (this.host.workstation()?.singleDock()) this.setBottomPanel("closed");
       this.sidePanel = "reference";
       this.sideEl.hidden = false;
       if (!this.detachedHosts.has("knobs")) {
@@ -2936,7 +2963,7 @@ export class StudioTools {
     if (this.detachedHosts.has("reference")) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
-      if (this.host.singleDock()) this.setBottomPanel("closed");
+      if (this.host.workstation()?.singleDock()) this.setBottomPanel("closed");
       this.sidePanel = "reference";
       this.sideEl.hidden = false;
       if (!this.detachedHosts.has("knobs")) {
@@ -3319,7 +3346,7 @@ export class StudioTools {
   setSidePanel(id: SidePanelId, subTab?: "ref" | "sounds"): void {
     if (subTab === "sounds") this.browser.setTab("sounds");
     else if (subTab === "ref") this.browser.setTab("docs");
-    if (id !== "closed" && this.host.singleDock()) {
+    if (id !== "closed" && this.host.workstation()?.singleDock()) {
       this.setBottomPanel("closed");
     }
     this.sidePanel = id;
@@ -3360,7 +3387,7 @@ export class StudioTools {
   }
 
   setBottomPanel(id: BottomPanelId): void {
-    if (id !== "closed" && this.host.singleDock()) {
+    if (id !== "closed" && this.host.workstation()?.singleDock()) {
       this.setSidePanel("closed");
     }
     this.bottomPanel = id;
@@ -3445,7 +3472,7 @@ export class StudioTools {
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
     if (isPlaying) {
-      this.pointer.sync(t.generation, () => this.host.playingText(), this.host.sendFrame);
+      this.pointer.sync(t.generation, () => this.host.getPlaying()?.text ?? "", this.host.sendFrame);
     }
     this.completionMenu.onPeak(t.auditionPeak ?? 0);
     this.metrics.update(t, isPlaying);
@@ -4129,9 +4156,9 @@ export class StudioTools {
     this.lastOutlineText = text;
     const caret = this.host.getCaret();
     const rows = extractOutline(text);
-    const laneState = this.host.getLaneState();
+    const laneState = this.host.workstation()?.getLaneState();
     const laneByLine = new Map<number, number>();
-    for (const lane of laneState.lanes) {
+    for (const lane of laneState?.lanes ?? []) {
       if (!lane.codeMuted) laneByLine.set(lane.line, lane.index);
     }
 
@@ -4180,8 +4207,8 @@ export class StudioTools {
     ) => {
       msWrap.hidden = laneIdx < 0;
       if (laneIdx < 0) return;
-      const muted = laneState.muted.has(laneIdx);
-      const solo = laneState.solo === laneIdx;
+      const muted = laneState?.muted.has(laneIdx) ?? false;
+      const solo = laneState?.solo === laneIdx;
       mBtn.className = `lane-btn lane-m${muted ? " is-on" : ""}`;
       mBtn.setAttribute("aria-pressed", String(muted));
       sBtn.className = `lane-btn lane-s${solo ? " is-on" : ""}`;
@@ -4290,10 +4317,10 @@ export class StudioTools {
           this.host.onJumpOffset(item.offset);
         });
         mBtn.addEventListener("click", () => {
-          if (item.laneIdx >= 0) this.host.onToggleLaneMute(item.laneIdx);
+          if (item.laneIdx >= 0) this.host.workstation()?.toggleLaneMute(item.laneIdx);
         });
         sBtn.addEventListener("click", () => {
-          if (item.laneIdx >= 0) this.host.onToggleLaneSolo(item.laneIdx);
+          if (item.laneIdx >= 0) this.host.workstation()?.toggleLaneSolo(item.laneIdx);
         });
         this.outlineItems.push(item);
         frag.append(wrap);
@@ -6195,6 +6222,10 @@ export class StudioTools {
       inp.value = this.host.getActiveSceneName();
       const save = () => {
         const next = inp.value.trim();
+        if (next && this.host.workstation()?.onTape()) {
+          this.replayer.rename(next);
+          this.perfRecorder.store();
+        }
         if (next) this.host.onRenameScene(next);
         this.closeSheet();
       };
