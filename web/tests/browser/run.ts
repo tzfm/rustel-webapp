@@ -169,8 +169,9 @@ export interface Recovery {
   late?: number;
 }
 
-/** What the export sheet says, and the file that comes out of it. */
+/** What the export sheet shows, and the file that comes out of it. */
 interface SheetExport {
+  limiter: string;
   problem: string;
   seconds?: number;
   onset?: number;
@@ -810,7 +811,7 @@ async function exportTestWav(text: string, seconds: number): Promise<ArrayBuffer
     id: --sampleRequestId,
     text,
     length: { seconds },
-    limiter: false,
+    mix: { master: 1, orbits: new Array(16).fill(1), limitFlags: 0, limitCeiling: -1 },
   });
   if (reply.type !== "wavReady" || !reply.bytes)
     throw new Error("The engine did not return a WAV.");
@@ -838,6 +839,7 @@ async function exportOneCycle(): Promise<SheetExport> {
   try {
     key("X", window, { ctrlKey: true, shiftKey: true });
     for (let i = 0; i < 100 && part("select") === null; i += 1) await sleep(20);
+    const limiter = part("[data-export-limiter]")?.textContent ?? "";
     const length = part<HTMLInputElement>("[type=number]") as HTMLInputElement;
     length.value = "1";
     (part("select") as HTMLSelectElement).value = "c";
@@ -846,10 +848,10 @@ async function exportOneCycle(): Promise<SheetExport> {
     for (let i = 0; i < 500 && !file && !said(); i += 1) await sleep(20);
     const problem = said();
     key("Escape", window);
-    if (file === undefined) return { problem };
+    if (file === undefined) return { limiter, problem };
     const wav = await file.arrayBuffer();
     const { frames, rate } = wavPcm(wav);
-    return { problem, seconds: frames / rate, onset: wavOnset(wav) };
+    return { limiter, problem, seconds: frames / rate, onset: wavOnset(wav) };
   } finally {
     URL.createObjectURL = createObjectURL;
     removeEventListener("click", stopDownload, true);

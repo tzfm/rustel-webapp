@@ -55,8 +55,9 @@ browsers keep Ctrl+W, so the pane keys are under `Space w` too.
 
 Export (Ctrl+Shift+X) renders the open score through the mixer to a WAV file. Its
 length is in seconds, or in cycles at the tempo of that score, up to 120 seconds.
-In Vim, `:export 8` renders 8 seconds and `:export 8b` renders 8 cycles. MP3,
-MIDI, stems, and a length that runs until silence are in native rustel only.
+The limiter starts with the mixer setting, and a change to it is for that export
+only. In Vim, `:export 8` renders 8 seconds and `:export 8b` renders 8 cycles.
+MP3, MIDI, stems, and a length that runs until silence are in native rustel only.
 
 ## Features
 

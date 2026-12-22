@@ -127,6 +127,15 @@ export interface RawLintDiag {
   e?: number;
 }
 
+/** The gains and the limiter of the mixer. */
+export interface Mix {
+  master: number;
+  orbits: number[];
+  /** Bit 0 turns the limiter on. Bits 1 and 2 are its character, and bit 3 is its makeup gain. */
+  limitFlags: number;
+  limitCeiling: number;
+}
+
 /** The length of a WAV export. A cycle lasts as long as the exported score makes it. */
 export type ExportLength = { seconds: number } | { cycles: number };
 
@@ -146,14 +155,7 @@ export type ToFrame =
   | { type: "stop"; id: number }
   | { type: "allocations"; id: number }
   | { type: "slider"; id: number; sliderId: string; value: number }
-  | {
-      type: "mixer";
-      id: number;
-      master: number;
-      orbits: number[];
-      limitFlags?: number;
-      limitCeiling?: number;
-    }
+  | ({ type: "mixer"; id: number } & Mix)
   | { type: "visuals"; id: number; maskLo: number; maskHi: number; tap: boolean; stereo?: boolean }
   | {
       type: "lane";
@@ -199,7 +201,7 @@ export type ToFrame =
     }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
-  | { type: "exportWav"; id: number; text: string; length: ExportLength; limiter: boolean }
+  | { type: "exportWav"; id: number; text: string; length: ExportLength; mix: Mix }
   | { type: "importMidi"; id: number; bytes: ArrayBuffer }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }

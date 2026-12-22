@@ -2336,7 +2336,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       }),
     );
 
-    // 11. Export WAV dialog includes Master Limiter toggle enabled by default, and #rec-btn opens live performance recording
+    // 11. Export WAV dialog starts its Master Limiter toggle with the mixer, which is off, and #rec-btn opens live performance recording
     await page.locator('.menu-trigger[data-m="3"]').click();
     await page.waitForTimeout(150);
     await page.evaluate(() => {
@@ -2361,10 +2361,10 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     }));
     await page.keyboard.press("Escape");
     check(
-      "Export WAV has Master Limiter toggle ON by default and header rec button opens Live Performance recorder",
+      "Export WAV starts the Master Limiter toggle with the mixer and header rec button opens Live Performance recorder",
       exportLim.present &&
-        exportLim.before === "true" &&
-        exportLim.after === "false" &&
+        exportLim.before === "false" &&
+        exportLim.after === "true" &&
         recBtnDock.open &&
         recBtnDock.hasPerf,
       JSON.stringify({ exportLim, recBtnDock }),

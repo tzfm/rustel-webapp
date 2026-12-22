@@ -6,6 +6,7 @@ import { keepOffline } from "../offline.ts";
 import { dropOffline } from "../offline-reset.ts";
 import type {
   FromFrame,
+  Mix,
   RawLintDiag,
   SampleSourceConfig,
   Telemetry,
@@ -707,11 +708,18 @@ async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<Samp
   return catalogMgr;
 }
 
+function writeMix(mx: Int32Array, mix: Mix): void {
+  mx[MX_MASTER] = floatBits(fin(mix.master));
+  for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(mix.orbits[i]));
+  mx[MX_LIMIT_FLAGS] = mix.limitFlags;
+  mx[MX_LIMIT_CEILING] = floatBits(fin(mix.limitCeiling, -1));
+}
+
 async function runOfflineExport({
   id,
   text,
   length,
-  limiter,
+  mix,
 }: Extract<ToFrame, { type: "exportWav" }>): Promise<void> {
   if (startedReady !== undefined && !ready) await startedReady.catch(noop);
   const [engineModule, dspModule, transpilerModule] = await Promise.all(WASMS.map(getMod));
@@ -757,12 +765,8 @@ async function runOfflineExport({
       const variants = sharedCatalog?.variants();
       const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
       if (variants?.length) replays.push({ type: "vb", e: variants });
-      const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
-      if (!ready) {
-        mx.fill(floatBits(1), 0, MAX_ORBITS + 1);
-        mx[MX_LIMIT_CEILING] = floatBits(-1);
-      }
-      mx[MX_LIMIT_FLAGS] = limiter ? mx[MX_LIMIT_FLAGS] | 1 : mx[MX_LIMIT_FLAGS] & ~1;
+      const mx = new Int32Array(MX_LIMIT_CEILING + 1);
+      writeMix(mx, mix);
       worker.postMessage({
         type: "ow",
         id,
@@ -977,19 +981,12 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
           count: (await askWorklet(sNode, { type: "a" }, "a")).count,
         });
         return;
-      case "mixer": {
-        const mx = sMixer;
-        lastMasterBits = floatBits(fin(message.master));
-        mx[MX_MASTER] = silentSink ? 0 : lastMasterBits;
-        const orbits = Array.isArray(message.orbits) ? message.orbits : [];
-        for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(orbits[i]));
-        if (message.limitFlags !== undefined) mx[MX_LIMIT_FLAGS] = message.limitFlags | 0;
-        if (message.limitCeiling !== undefined) {
-          mx[MX_LIMIT_CEILING] = floatBits(fin(message.limitCeiling, -1));
-        }
-        lockWrite(sBridge.words, MIXER_SEQ, MIXER, mx);
+      case "mixer":
+        writeMix(sMixer, message);
+        lastMasterBits = sMixer[MX_MASTER];
+        if (silentSink) sMixer[MX_MASTER] = 0;
+        lockWrite(sBridge.words, MIXER_SEQ, MIXER, sMixer);
         break;
-      }
       case "visuals":
         sMixer[MX_VISUAL_LO] = message.maskLo | 0;
         sMixer[MX_VISUAL_HI] = message.maskHi | 0;

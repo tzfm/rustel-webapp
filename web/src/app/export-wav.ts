@@ -1,6 +1,6 @@
 // The WAV export: its length, the form of its sheet, the request and the download.
 
-import type { ExportLength, FromFrame } from "../protocol.ts";
+import type { ExportLength, FromFrame, Mix } from "../protocol.ts";
 import { type AskFrameFn, reportFailure } from "./ingest.ts";
 import { selectField } from "./select-field.ts";
 
@@ -10,6 +10,7 @@ export interface ExportHost {
   getActiveSceneName(): string;
   /** The focused score with its unsaved edits, as the engine reads it. */
   getScore(): string;
+  getMix(): Mix;
   /** The reason in an answer, with its place in the score. */
   describeFailure(reply: FromFrame): string;
   onLog(line: string, warn?: boolean): void;
@@ -18,6 +19,7 @@ export interface ExportHost {
 
 /** The app waits longer than the frame does, so the reason of the frame arrives. */
 const RENDER_MS = 55_000;
+const LIMITER_ON = 1;
 
 /** Reads a length with the units of `rustel render --duration`: `8` and `8s` are seconds, `8b` and
  * `8c` are cycles. */
@@ -29,19 +31,23 @@ function parseLength(text: string): ExportLength | null {
 
 let running = false;
 
-/** Renders the focused score to a file. */
+/** Renders the focused score to a file. Without `limiter`, the mixer decides on the limiter. */
 async function exportWav(
   host: ExportHost,
   length: ExportLength,
   filename: string,
-  limiter: boolean,
+  limiter?: boolean,
 ): Promise<void> {
   if (running) throw new Error("another export still renders");
   running = true;
   try {
     const text = host.getScore();
+    const mix = host.getMix();
+    if (limiter !== undefined) {
+      mix.limitFlags = limiter ? mix.limitFlags | LIMITER_ON : mix.limitFlags & ~LIMITER_ON;
+    }
     const reply = await host.askFrame(
-      (id) => ({ type: "exportWav", id, text, length, limiter }),
+      (id) => ({ type: "exportWav", id, text, length, mix }),
       undefined,
       RENDER_MS,
     );
@@ -62,7 +68,7 @@ async function exportWav(
 export function exportCommand(host: ExportHost, words: string): string {
   const length = parseLength(words.trim() || "8");
   if (length === null) return "Use :export 8 for seconds, or :export 8b for cycles";
-  exportWav(host, length, "rustel-export.wav", true).catch((error) =>
+  exportWav(host, length, "rustel-export.wav").catch((error) =>
     reportFailure(host, "Could not export", error),
   );
   return "exporting wav...";
@@ -113,7 +119,7 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
   nameInput.className = "sheet-input";
   nameInput.value = `${host.getActiveSceneName()}.wav`;
 
-  let includeLimiter = true;
+  let includeLimiter = (host.getMix().limitFlags & LIMITER_ON) !== 0;
   const limRow = document.createElement("div");
   limRow.className = "settings-row";
   const limInfo = document.createElement("div");
@@ -130,12 +136,14 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
   limBtn.type = "button";
   limBtn.className = "settings-toggle";
   limBtn.dataset.exportLimiter = "1";
-  limBtn.setAttribute("aria-pressed", "true");
-  limBtn.textContent = "on";
-  limBtn.addEventListener("click", () => {
-    includeLimiter = !includeLimiter;
+  const syncLimiter = () => {
     limBtn.setAttribute("aria-pressed", String(includeLimiter));
     limBtn.textContent = includeLimiter ? "on" : "off";
+  };
+  syncLimiter();
+  limBtn.addEventListener("click", () => {
+    includeLimiter = !includeLimiter;
+    syncLimiter();
   });
   limRow.append(limInfo, limBtn);
 

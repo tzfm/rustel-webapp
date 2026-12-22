@@ -6,6 +6,7 @@
 import {
   type Bench,
   type FromFrame,
+  type Mix,
   type Position,
   type Recovered,
   type Refusal,
@@ -383,9 +384,8 @@ function sendFireAndForget(build: (id: number) => ToFrame): void {
 }
 
 const LIMIT_CHARS = ["clean", "punch", "warm", "hard"];
-function pushMixerToEngine(): void {
-  const master = masterDock.getGain();
-  const effective = orbitGains.map((g, i) => {
+function getMix(): Mix {
+  const orbits = orbitGains.map((g, i) => {
     if (orbitSolo >= 0) return i === orbitSolo ? g : 0;
     return orbitMuted[i] ? 0 : g;
   });
@@ -394,14 +394,10 @@ function pushMixerToEngine(): void {
     (prefs.limiterOn && !prefs.limiterBypass ? 1 : 0) |
     (charIdx << 1) |
     (prefs.limiterMakeup ? 8 : 0);
-  sendFireAndForget((id) => ({
-    type: "mixer",
-    id,
-    master,
-    orbits: effective,
-    limitFlags,
-    limitCeiling: prefs.limiterCeilingDb,
-  }));
+  return { master: masterDock.getGain(), orbits, limitFlags, limitCeiling: prefs.limiterCeilingDb };
+}
+function pushMixerToEngine(): void {
+  sendFireAndForget((id) => ({ type: "mixer", id, ...getMix() }));
 }
 
 // ── Master Dock Meter & Mini Scope ───────────────────────────────────────────
@@ -695,6 +691,7 @@ function ensureTools(): Promise<StudioTools> {
           singleDock: () => workstationInstance?.singleDock() ?? false,
           getText: () => activeEditor()?.text() ?? "",
           getScore: wrappedText,
+          getMix,
           describeFailure: (reply) => describe(failureOf(reply)),
           getCaret: () => activeEditor()?.caret() ?? 0,
           getCps: () => currentCps.get(),

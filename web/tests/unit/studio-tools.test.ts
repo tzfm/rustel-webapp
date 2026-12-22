@@ -247,7 +247,7 @@ test("a sample folder loads its audio and opens no other file", async () => {
   );
 });
 
-test("the export command keeps its length as typed", async () => {
+test("the export command keeps its length as typed and the limiter of the mixer", async () => {
   const sent: ToFrame[] = [];
   const toasts: string[] = [];
   const host: ExportHost = {
@@ -257,6 +257,7 @@ test("the export command keeps its length as typed", async () => {
     },
     getActiveSceneName: () => "demo",
     getScore: () => 's("bd")',
+    getMix: () => ({ master: 1, orbits: [], limitFlags: 4, limitCeiling: -1 }),
     describeFailure: (reply) => (reply.type === "failed" ? reply.error : ""),
     onLog: () => {},
     onToast: (text) => toasts.push(text),
@@ -266,8 +267,12 @@ test("the export command keeps its length as typed", async () => {
     await new Promise(setImmediate);
   }
   assert.deepEqual(
-    sent.map((message) => message.type === "exportWav" && message.length),
-    [{ seconds: 8 }, { seconds: 0.25 }, { cycles: 1 }],
+    sent.map((message) => message.type === "exportWav" && [message.length, message.mix.limitFlags]),
+    [
+      [{ seconds: 8 }, 4],
+      [{ seconds: 0.25 }, 4],
+      [{ cycles: 1 }, 4],
+    ],
   );
   assert.equal(toasts[0], "Could not export: no such sound");
 });

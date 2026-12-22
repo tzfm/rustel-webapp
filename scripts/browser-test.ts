@@ -194,6 +194,7 @@ function scoreChecks(result: Result): Check[] {
       Math.abs(num(result.shortCycle?.seconds) - 1 / 3) < 1e-4,
     ],
     ["an export starts at its first cycle", num(result.shortCycle?.onset) < 0.005],
+    ["the export sheet takes the limiter of the mixer", result.shortCycle?.limiter === "off"],
     [
       "an export over 120 s is refused in the sheet",
       result.longCycle?.seconds === undefined &&
