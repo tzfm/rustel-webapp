@@ -960,6 +960,7 @@ async function initWorkstation(): Promise<void> {
     stageEditors,
     mountStageEditor,
     clearAutoEval,
+    askFrame: ask,
     onPlay: sendScore,
     onStop: stopScore,
     onToast: showToast,

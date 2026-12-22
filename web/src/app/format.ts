@@ -568,28 +568,45 @@ function formatExpr(src: string, baseIndent: string): string {
   return out;
 }
 
+interface Block {
+  kind: "blank" | "code";
+  raw: string;
+  from: number;
+  to: number;
+}
+
 /** Splits a full score into top-level statement blocks while keeping multi-line calls,
  * comments, strings, and blank lines intact. */
-function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string }[] {
+function splitTopStatements(text: string): Block[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  const blocks: { kind: "blank" | "code"; raw: string }[] = [];
+  const blocks: Block[] = [];
   const state: ScanState = { quote: "", blockComment: false, regexAllowed: true, tmplDepths: [] };
   let depth = 0;
   let buf: string[] = [];
+  let from = 0;
+  let lineStart = 0;
+  let nextLine = 0;
 
+  const add = (code: string, col = 0) => {
+    if (buf.length === 0) from = lineStart + col;
+    buf.push(code);
+  };
   const flush = () => {
     if (buf.length > 0) {
-      blocks.push({ kind: "code", raw: buf.join("\n") });
+      const raw = buf.join("\n");
+      blocks.push({ kind: "code", raw, from, to: from + raw.length });
       buf = [];
     }
   };
 
   for (const line of lines) {
     const trimmed = line.trim();
+    lineStart = nextLine;
+    nextLine += line.length + 1;
 
     if (depth === 0 && state.quote === "" && !state.blockComment && trimmed === "") {
       flush();
-      blocks.push({ kind: "blank", raw: "" });
+      blocks.push({ kind: "blank", raw: "", from: lineStart, to: nextLine - 1 });
       continue;
     }
 
@@ -615,7 +632,7 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
     }
 
     if (isLineComment) {
-      buf.push(line);
+      add(line);
       flush();
       continue;
     }
@@ -700,7 +717,7 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
         const rest = line.slice(i + 1).trimStart();
         if (rest && !rest.startsWith("//")) {
           const keep = ASI_SEMI_NEXT.includes(rest[0]);
-          buf.push(line.slice(start, keep ? i + 1 : i).trimEnd());
+          add(line.slice(start, keep ? i + 1 : i).trimEnd(), start);
           flush();
           start = line.length - rest.length;
         }
@@ -708,7 +725,7 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
         state.regexAllowed = REGEX_BEFORE.includes(ch);
       }
     }
-    buf.push(line.slice(start));
+    add(line.slice(start), start);
 
     if (state.quote !== "`") state.quote = "";
   }
@@ -719,8 +736,21 @@ function splitTopStatements(text: string): { kind: "blank" | "code"; raw: string
 /** Formats a Strudel/Rustel score for easy reading & editing on small screens.
  * Idempotent and preserves comments, mini-notation strings, decimals, and Tidal/Mondo blocks. */
 export function formatScore(text: string): string {
-  if (text.trim() === "") return text;
+  return text.trim() === "" ? text : formatBlocks(splitTopStatements(text));
+}
+
+/** Formats the statements that a selection touches. All other code stays as it is written. */
+export function formatSelection(text: string, from: number, to: number): string {
   const blocks = splitTopStatements(text);
+  const touched = (block: Block) => block.kind === "code" && block.from < to && from < block.to;
+  const first = blocks.findIndex(touched);
+  if (first < 0) return text;
+  const last = blocks.findLastIndex(touched);
+  const formatted = formatBlocks(blocks.slice(first, last + 1));
+  return text.slice(0, blocks[first].from) + formatted + text.slice(blocks[last].to);
+}
+
+function formatBlocks(blocks: readonly Block[]): string {
   const outLines: string[] = [];
 
   for (const blk of blocks) {

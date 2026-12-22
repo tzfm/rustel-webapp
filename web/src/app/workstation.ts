@@ -12,7 +12,7 @@ import type {
   Editor,
   EditorOptions,
 } from "./editor.ts";
-import { formatScore } from "./format.ts";
+import { formatScore, formatSelection } from "./format.ts";
 import { compactLayout, type PanelBounds, panelBounds } from "./layout/dimensions.ts";
 import {
   endExternalDrag,
@@ -47,6 +47,7 @@ import {
 } from "./layout/tree.ts";
 import { declaredLanguage, langFieldEdit, sceneTitle, scoreTitle } from "./metadata.ts";
 import type { SceneItem, ScoreLanguage, UserPrefs } from "./share.ts";
+import type { AskFrameFn } from "./studio-tools.ts";
 
 export type { LayoutPresetId, PanelTabId };
 export { sceneTitle };
@@ -119,6 +120,7 @@ export interface WorkstationHost {
   onOpenVizMode(): void;
   onOpenSettings(): void;
   onAction?(id: string): void;
+  askFrame: AskFrameFn;
   /** The settings of the player, as they are now. */
   prefs: UserPrefs;
   onLaneControl?(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
@@ -896,7 +898,7 @@ export class Workstation {
   /** Runs an action of the workspace. False leaves it to the app. */
   run(action: string, menu = false): boolean {
     const own: Record<string, () => void> = {
-      "edit:format": () => this.formatActive(),
+      "edit:format": () => void this.formatActive(),
       "view:reset-layout": () => this.resetLayout(),
       "viz:tab": () => this.toggleVisualsPane(),
       "viz:split": () => this.toggleVisualsPane(true),
@@ -976,18 +978,30 @@ export class Workstation {
     this.mobileAutoBtn.setAttribute("aria-pressed", String(on));
   }
 
-  formatActive(): void {
-    const activeId = this.host.getActiveSceneId();
+  /** Formats the statements that the selection touches, or the whole score without a selection. */
+  async formatActive(): Promise<void> {
+    const { host } = this;
+    const say = (text: string) => host.onToast?.(text);
+    const activeId = host.getActiveSceneId();
     const lang = this.scenes().find((s) => s.id === activeId)?.lang ?? "strudel";
-    if (lang !== "strudel") return;
-    const ed = this.host.getEditor?.();
+    if (lang !== "strudel") return say("Cannot format: the score is not Strudel");
+    const ed = host.getEditor?.();
     if (!ed) return;
     const prev = ed.text();
-    const next = formatScore(prev);
-    if (next === prev) return;
+    const [from, to] = ed.selection?.() ?? [0, 0];
+    // An open bracket hides where a statement ends.
+    const check = await host
+      .askFrame((id) => ({ type: "lint", id, text: prev, lang: 0 }), undefined, 2000)
+      .catch(() => null);
+    if (ed.text() !== prev) return;
+    if (check?.type === "linted" && check.diags.length > 0) {
+      return say(`Cannot format: ${check.diags[0].m}`);
+    }
+    const next = from < to ? formatSelection(prev, from, to) : formatScore(prev);
+    if (next === prev) return say("Already formatted");
     const { start, prevEnd, nextEnd } = changedPart(prev, next);
     const caret = ed.caret();
-    let pos: number | undefined;
+    let pos = caret <= start ? caret : caret + nextEnd - prevEnd;
     if (caret > start && caret < prevEnd) {
       pos = start;
       for (let i = start; i < caret; i += 1) {
@@ -998,7 +1012,7 @@ export class Workstation {
       }
     }
     ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", pos);
-    this.host.onToast?.("Formatted score");
+    say(from < to ? "Formatted selection" : "Formatted score");
   }
 
   /** The language to read a score in: the one its `@lang` names, else the one of its scene. */
@@ -1306,7 +1320,7 @@ export class Workstation {
         this.host.onAction?.("side:docs");
       }),
       mkBtn("fmt", "fmt", "mb-btn mb-fmt", "Format score", () => {
-        this.formatActive();
+        void this.formatActive();
         keepKbdFocus();
       }),
       mkBtn("↺", "undo", "mb-btn mb-ico", "Undo", () => {
