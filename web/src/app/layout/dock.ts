@@ -494,29 +494,20 @@ export class SplitDock {
     }
   }
 
-  /** Picks which leaf currently hosts the primary `#stage-wrap` / `#editor` / `#viz-canvas`. */
+  /** Picks which leaf currently hosts the primary `#stage-wrap` / `#editor` / `#viz-canvas`: the
+   * one with the playing scene, for its highlights and visuals, else the focused one. While a panel
+   * has the focus, the stage stays where it is. */
   private primarySceneLeafId(): string | null {
     const leaves = listLeaves(this.tree);
-    // Keep visualizations & live highlights pinned strictly to the playing scene's pane!
+    const shown = (l: LeafNode) => l.tabs.find((t) => t.id === l.activeTabId && t.kind === "scene");
     const playingId = this.host.getPlayingSceneId();
-    if (playingId !== null) {
-      const playingLeaf = leaves.find((l) => {
-        const active = l.tabs.find((t) => t.id === l.activeTabId);
-        return active?.kind === "scene" && active.sceneId === playingId;
-      });
-      if (playingLeaf) return playingLeaf.id;
-    }
-    const focused = leaves.find((l) => l.id === this.focusedLeafId);
-    if (focused) {
-      const active = focused.tabs.find((t) => t.id === focused.activeTabId);
-      if (active?.kind === "scene") return focused.id;
-    }
-    const anyActiveScene = leaves.find((l) => {
-      const active = l.tabs.find((t) => t.id === l.activeTabId);
-      return active?.kind === "scene";
-    });
-    if (anyActiveScene) return anyActiveScene.id;
-    return null;
+    const order = [
+      leaves.find((l) => shown(l)?.sceneId === playingId),
+      leaves.find((l) => l.id === this.focusedLeafId),
+      leaves.find((l) => l.id === this.lastPrimaryLeafId),
+      ...leaves,
+    ];
+    return order.find((l) => l !== undefined && shown(l) !== undefined)?.id ?? null;
   }
 
   render(): void {

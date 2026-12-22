@@ -1647,6 +1647,16 @@ export function mountLazyPanelTab(
 /** What the app gives to each score editor besides its scene. */
 export type EditorHooks = Pick<EditorOptions, "onStop" | "onCommand" | "onAction" | "onVimStatus">;
 
+const scrollerOf = (editor: HTMLElement): Element | null | undefined =>
+  editor.shadowRoot?.querySelector(".ed-scroller");
+
+/** The editors of panes that the layout took down. It builds each pane again in the same turn, and
+ * a pane that still shows its scene takes its editor back, with its undo history. */
+const parked = new Map<
+  SceneItem,
+  { wrap: HTMLElement; editor: Editor; scroll: [number, number] }
+>();
+
 export function mountScenePane(
   sceneId: number,
   container: HTMLElement,
@@ -1661,29 +1671,43 @@ export function mountScenePane(
   applyPrefs: (ed: Editor) => void,
   onFlush: () => void,
 ): () => void {
-  const wrap = document.createElement("div");
+  const back = scene && parked.get(scene);
+  const wrap = back?.wrap ?? document.createElement("div");
   wrap.className = "editor";
   container.replaceChildren(wrap);
   if (!scene || factory === null) return () => wrap.remove();
-  const secondary = factory({
-    ...hooks,
-    parent: wrap,
-    text: scene.text,
-    label: scene.name,
-    onPlay: (rewind) => onPlay(scene.id, rewind),
-    onChange: (text) => onChange(scene, text),
-    onDropInsert: (offset, raw) => onDropInsert(secondary, offset, raw),
-  });
+  const secondary =
+    back?.editor ??
+    factory({
+      ...hooks,
+      parent: wrap,
+      text: scene.text,
+      label: scene.name,
+      onPlay: (rewind) => onPlay(scene.id, rewind),
+      onChange: (text) => onChange(scene, text),
+      onDropInsert: (offset, raw) => onDropInsert(secondary, offset, raw),
+    });
   editors.set(sceneId, secondary);
-  applyPrefs(secondary);
-  secondary.setCompletionProvider(completions);
+  if (back) {
+    parked.delete(scene);
+    secondary.setText(scene.text);
+    // The pane is not in the page yet.
+    queueMicrotask(() => scrollerOf(wrap)?.scrollTo(...back.scroll));
+  } else {
+    applyPrefs(secondary);
+    secondary.setCompletionProvider(completions);
+  }
   return () => {
     if (editors.get(sceneId) === secondary) {
       scene.text = secondary.text();
       onFlush();
       editors.delete(sceneId);
     }
-    secondary.destroy?.();
+    const { scrollLeft = 0, scrollTop = 0 } = scrollerOf(wrap) ?? {};
+    parked.set(scene, { wrap, editor: secondary, scroll: [scrollLeft, scrollTop] });
     wrap.remove();
+    queueMicrotask(() => {
+      if (parked.delete(scene)) secondary.destroy?.();
+    });
   };
 }
