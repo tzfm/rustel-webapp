@@ -138,6 +138,8 @@ export interface OverlayMetrics {
 }
 
 export interface Editor {
+  /** The part of the editor that scrolls. */
+  readonly page: HTMLElement;
   text(): string;
   setText(text: string): void;
   caret(): number;
@@ -2805,6 +2807,7 @@ export function createEditor(options: EditorOptions): Editor {
   syncDOM();
 
   return {
+    page: scroller,
     text: () => docText,
     setText(rawText) {
       const text = normNl(rawText);

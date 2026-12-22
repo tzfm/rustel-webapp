@@ -226,6 +226,12 @@ function changedPart(
   return { start, prevEnd, nextEnd };
 }
 
+/** Where the line of an offset stands in the window. */
+function lineTop(editor: Editor, offset: number): number {
+  const line = editor.text().slice(0, offset).split("\n").length - 1;
+  return editor.page.querySelectorAll(".ed-line")[line].getBoundingClientRect().top;
+}
+
 /** Changes the text of an editor where it differs, so that the caret and the view stay. */
 function putText(editor: Editor, next: string): void {
   const prev = editor.text();
@@ -761,10 +767,10 @@ export class Workstation {
     if (wraps[next].hidden) {
       const last = wraps[1 - next];
       const held = document.activeElement === last;
-      const { scrollLeft = 0, scrollTop = 0 } = scrollerOf(last) ?? {};
+      const { scrollLeft, scrollTop } = stageEditors[1 - next].page;
       last.hidden = true;
       wraps[next].hidden = false;
-      scrollerOf(wraps[next])?.scrollTo(...this.hiddenScroll);
+      stageEditors[next].page.scrollTo(...this.hiddenScroll);
       this.hiddenScroll = [scrollLeft, scrollTop];
       if (held) stageEditors[next].focus();
     }
@@ -1000,18 +1006,25 @@ export class Workstation {
     const next = from < to ? formatSelection(prev, from, to) : formatScore(prev);
     if (next === prev) return say("Already formatted");
     const { start, prevEnd, nextEnd } = changedPart(prev, next);
-    const caret = ed.caret();
-    let pos = caret <= start ? caret : caret + nextEnd - prevEnd;
-    if (caret > start && caret < prevEnd) {
-      pos = start;
-      for (let i = start; i < caret; i += 1) {
-        if (prev.charCodeAt(i) > 32) {
-          while (pos < nextEnd && next.charCodeAt(pos) <= 32) pos += 1;
-        }
-        if (pos < nextEnd && prev[i] === next[pos]) pos += 1;
+    // Where the code at an offset stands after the format, which only moves spacing and separators.
+    const follow = (at: number): number => {
+      if (at < start) return at;
+      if (at >= prevEnd) return at + nextEnd - prevEnd;
+      let pos = start;
+      for (let i = start; ; i += 1) {
+        if (prev.charCodeAt(i) > 32) while (next.charCodeAt(pos) <= 32) pos += 1;
+        if (i === at) return pos;
+        if (prev[i] === next[pos]) pos += 1;
       }
-    }
-    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", pos);
+    };
+    // The caret keeps its place on the page, or the first line does when the caret is off the page.
+    const caret = ed.caret();
+    const { left, top, bottom } = ed.page.getBoundingClientRect();
+    const caretTop = lineTop(ed, caret);
+    const held = caretTop >= top && caretTop < bottom ? caret : ed.offsetFromPoint(left, top);
+    const before = lineTop(ed, held);
+    ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", follow(caret));
+    ed.page.scrollTop += lineTop(ed, follow(held)) - before;
     say(from < to ? "Formatted selection" : "Formatted score");
   }
 
@@ -1814,9 +1827,6 @@ export function mountLazyPanelTab(
 /** What the app gives to each score editor besides its scene. */
 export type EditorHooks = Pick<EditorOptions, "onStop" | "onCommand" | "onAction" | "onVimStatus">;
 
-const scrollerOf = (editor: HTMLElement): Element | null | undefined =>
-  editor.shadowRoot?.querySelector(".ed-scroller");
-
 /** The editors of panes that the layout took down. It builds each pane again in the same turn, and
  * a pane that still shows its scene takes its editor back, with its undo history. */
 const parked = new Map<
@@ -1859,7 +1869,7 @@ export function mountScenePane(
     parked.delete(scene);
     secondary.setText(scene.text);
     // The pane is not in the page yet.
-    queueMicrotask(() => scrollerOf(wrap)?.scrollTo(...back.scroll));
+    queueMicrotask(() => secondary.page.scrollTo(...back.scroll));
   } else {
     applyPrefs(secondary);
     secondary.setCompletionProvider(completions);
@@ -1870,7 +1880,7 @@ export function mountScenePane(
       onFlush();
       editors.delete(sceneId);
     }
-    const { scrollLeft = 0, scrollTop = 0 } = scrollerOf(wrap) ?? {};
+    const { scrollLeft, scrollTop } = secondary.page;
     parked.set(scene, { wrap, editor: secondary, scroll: [scrollLeft, scrollTop] });
     wrap.remove();
     queueMicrotask(() => {
