@@ -37,24 +37,22 @@ export interface Registrations {
 }
 
 /**
- * Define `register` on the surface. A name the engine installed is refused,
- * except the names of its extensions. A name which a score took from the
- * engine goes back at the start of the next score. A new name stays once
- * committed, and rolls back if the score fails.
+ * Define `register` on the surface. A name which a score takes from the
+ * engine goes back at the start of the next score, and the log says so once.
+ * A new name stays once committed, and rolls back if the score fails.
  */
 export function installRegister(binding: Binding, surface: Surface): Registrations {
-  const { proto } = surface;
-  const extensions = new Set(
-    surface.rows.filter((row) => row.flags & EXTENSION).map((row) => row.name),
-  );
-  const sealed = new Set(Object.getOwnPropertyNames(proto).filter((name) => !extensions.has(name)));
-  // Extension descriptors replaced by the last committed score, restored before the next score.
+  const { proto, scope } = surface;
+  const builtin = new Set(Object.getOwnPropertyNames(proto));
+  const unnoticed = new Set(builtin);
+  // Engine descriptors replaced by the last committed score, restored before the next score.
   const displaced = new Map<string, PropertyDescriptor | undefined>();
   // Any descriptors touched during the in-progress score before commit.
   const staged = new Map<string, PropertyDescriptor | undefined>();
 
-  function remember(name: string): void {
+  function method(name: string, call: ScoreFunction): void {
     if (!staged.has(name)) staged.set(name, Object.getOwnPropertyDescriptor(proto, name));
+    define(proto, name, call);
   }
 
   function one(name: unknown, options: Options): unknown {
@@ -69,16 +67,20 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
       return Object.fromEntries(name.map((item) => [String(item), one(item, options)]));
     }
     const text = String(name);
-    if (sealed.has(text) || text in Object.prototype) {
+    if (text in Object.prototype) {
       throw new Error(
         `register('${text}') would replace the existing built-in '${text}'. Pick a different name.`,
       );
     }
-    remember(text);
-    if (!extensions.has(text)) binding.pin(text);
+    if (!builtin.has(text)) binding.pin(text);
+    if (unnoticed.delete(text)) {
+      (scope.logger as ScoreFunction)(
+        `register('${text}') replaces the built-in '${text}'. remove the call to get it back.`,
+      );
+    }
     const registered = { name: text, ...options };
     const arity = Number(options.fn.length);
-    define(proto, text, function (this: PatternObject, ...args: unknown[]) {
+    method(text, function (this: PatternObject, ...args: unknown[]) {
       return binding.callRegistered(registered, this, args);
     });
     return curry(
@@ -111,7 +113,7 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     },
     commit() {
       for (const [name, before] of staged) {
-        if (extensions.has(name) && !displaced.has(name)) displaced.set(name, before);
+        if (builtin.has(name)) displaced.set(name, before);
       }
       staged.clear();
     },
@@ -119,6 +121,3 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     restore: () => applyMap(displaced, false),
   };
 }
-
-/** The flag of a row for an extension name, see `crates/engine/src/binding/install.rs`. */
-const EXTENSION = 16;

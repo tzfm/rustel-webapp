@@ -43,8 +43,6 @@ pub const VALUE: u32 = 9;
 pub const TAKES_FUNCTION: u32 = 1;
 pub const METHOD: u32 = 2;
 pub const GLOBAL: u32 = 4;
-/// The name belongs to an extension of the engine. A score registers the name anew.
-pub const EXTENSION: u32 = 16;
 /// The free form is a curry with no tag, as the engine runtime installs
 /// the compatibility registrations.
 pub const PLAIN_CURRY: u32 = 8;
@@ -215,16 +213,11 @@ fn combinators(rows: &mut Vec<Row>, wanted: impl Fn(DeclaredIn) -> bool) {
         } else {
             0
         };
-        let extension = if registration.declared_in.is_extension() {
-            EXTENSION
-        } else {
-            0
-        };
         rows.push(Row {
             kind: COMBINATOR,
             name: name.as_str(),
             arity: callable.arity() as u32,
-            flags: surface | function | extension,
+            flags: surface | function,
             index: index as u32,
         });
     }

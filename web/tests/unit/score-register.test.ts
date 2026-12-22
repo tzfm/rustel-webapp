@@ -18,15 +18,20 @@ describe("a registered name", () => {
     // The same name again takes the new function.
     scope.register("twice", ((_n: unknown, pat: Pattern) => pat.rev()) as never);
     assert.notEqual(lines(base().twice(2)), method);
-    // A name of the engine is refused, and a name as a pattern too.
-    assert.throws(() => scope.register("fast", (() => 1) as never), {
-      message:
-        "register('fast') would replace the existing built-in 'fast'. Pick a different name.",
-    });
+    // A name as a pattern is refused.
     assert.throws(
       () => scope.register(scope.m("x", 0), (() => 1) as never),
       /try using single quotes/,
     );
+  });
+
+  test("takes a built-in name until the next score", async () => {
+    const { host, lines } = await open();
+    const result = async (body: string) => lines(await host.evaluate(body, false));
+    const engine = await result("return n(0).fast(2);");
+    const taken = "register('fast', (x, pat) => pat.gain(x)); return n(0).fast(2);";
+    assert.match(await result(taken), /gain:2/);
+    assert.equal(await result("return n(0).fast(2);"), engine);
   });
 
   test("with a patterned argument runs when the pattern is queried", async () => {
