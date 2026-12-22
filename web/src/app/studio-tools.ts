@@ -8,7 +8,6 @@
 
 import { dropOffline } from "../offline-reset.ts";
 import type {
-  FromFrame,
   RawLintDiag,
   SampleCacheStats,
   SampleCatalogEntry,
@@ -54,7 +53,7 @@ import {
   stackedExample,
   tokenizeExampleCode,
 } from "./example-helpers.ts";
-import { downloadBlob, exportForm } from "./export-wav.ts";
+import { downloadBlob, type ExportHost, exportCommand, exportForm } from "./export-wav.ts";
 import {
   findPlainStringsFromBytes,
   HighlightTracker,
@@ -111,7 +110,6 @@ import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
-export { runExportWav } from "./export-wav.ts";
 export { hydrateSamples, ingestFilesIntoStudio, ingestSamples } from "./ingest.ts";
 export type {
   AuditionReq,
@@ -390,7 +388,7 @@ export type BottomPanelId =
   | "log";
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
-export interface ToolsHost {
+export interface ToolsHost extends ExportHost {
   singleDock(): boolean;
   getText(): string;
   playingText(): string;
@@ -398,7 +396,6 @@ export interface ToolsHost {
   getCps(): number;
   getSceneCount(): number;
   getSceneBytes(): number;
-  getActiveSceneName(): string;
   getTelemetry(): Telemetry | null;
   getLogs(): readonly string[];
   getMixerState(): {
@@ -433,14 +430,7 @@ export interface ToolsHost {
   isPlaying(): boolean;
   isPlayingActiveScene?(): boolean;
   sendFrame(build: (id: number) => ToFrame): void;
-  askFrame(
-    build: (id: number) => ToFrame,
-    transfer?: Transferable[],
-    timeoutMs?: number,
-  ): Promise<FromFrame>;
   setRecChunkSink(fn: ((pcm: Float32Array, sr: number) => void) | null): void;
-  onToast(msg: string): void;
-  onLog(line: string, warn?: boolean): void;
   onSetWebcamVideo(video: HTMLVideoElement | null): void;
   getLaneState(): {
     lanes: readonly { index: number; line: number; codeMuted: boolean }[];
@@ -452,7 +442,6 @@ export interface ToolsHost {
   onReplayEval(text: string, rewind?: boolean): void;
   onReplayStop(): void;
   onReplayLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
-  onExportWav(seconds: number, filename: string, limiter: boolean): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
   onAction(action: string): void;
@@ -2699,11 +2688,7 @@ export class StudioTools {
       host.onAction(arg === "md" || arg === "discord" ? "file:share-md" : "file:share");
       return "sharing...";
     }
-    if (verb === "export" || verb === "wav") {
-      const seconds = arg ? Math.max(1, Math.min(120, Number(arg) || 8)) : 8;
-      host.onExportWav(seconds, "rustel-export.wav", true);
-      return "exporting wav...";
-    }
+    if (verb === "export" || verb === "wav") return exportCommand(host, cmd.slice(verb.length));
     return null;
   }
 

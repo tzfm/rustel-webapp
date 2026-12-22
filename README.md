@@ -53,9 +53,10 @@ Settings > Editor takes the lines of a vimrc. In command mode, type `:w` to save
 `:theme nord`, `:viz spectrum`, `:share`, `:export 8`, or `:offline 256m`. Most
 browsers keep Ctrl+W, so the pane keys are under `Space w` too.
 
-Export (Ctrl+Shift+X) renders the master to a WAV file, for a length in seconds
-or cycles. MP3, MIDI, stems, and a length that runs until silence are in native
-rustel only.
+Export (Ctrl+Shift+X) renders the open score through the mixer to a WAV file. Its
+length is in seconds, or in cycles at the tempo of that score, up to 120 seconds.
+In Vim, `:export 8` renders 8 seconds and `:export 8b` renders 8 cycles. MP3,
+MIDI, stems, and a length that runs until silence are in native rustel only.
 
 ## Features
 

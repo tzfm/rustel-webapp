@@ -154,7 +154,6 @@ const lintErr = signal<{ count: number; msg: string; pos: Position } | null>(nul
 const recovered = signal<Recovered | null>(null);
 const broken = signal<string | null>(null);
 const currentCps = signal(0.5);
-const exporting = signal(false);
 const warnCount = signal(0);
 const zenMode = signal(false);
 const audioState = signal<string>("idle");
@@ -695,6 +694,8 @@ function ensureTools(): Promise<StudioTools> {
         {
           singleDock: () => workstationInstance?.singleDock() ?? false,
           getText: () => activeEditor()?.text() ?? "",
+          getScore: wrappedText,
+          describeFailure: (reply) => describe(failureOf(reply)),
           getCaret: () => activeEditor()?.caret() ?? 0,
           getCps: () => currentCps.get(),
           getSceneCount: () => set.scenes.length,
@@ -836,9 +837,6 @@ function ensureTools(): Promise<StudioTools> {
           onReplayLane(action, lane, value) {
             if (action === "clear") workstationInstance?.clearLaneControls(true);
             else sendFireAndForget((id) => ({ type: "lane", id, action, lane, value }));
-          },
-          onExportWav(seconds, filename, limiter) {
-            void exportWav(seconds, filename, limiter);
           },
           onRenameScene(name) {
             activeScene().name = name;
@@ -1711,32 +1709,6 @@ const saveFile = (name: string, data: BlobPart, mime: string, note = `Exported $
   void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
   showToast(note);
 };
-
-async function exportWav(
-  seconds = 8,
-  filename = "rustel-export.wav",
-  limiter = true,
-): Promise<void> {
-  if (exporting.get()) return;
-  exporting.set(true);
-  try {
-    await (await loadToolsMod()).runExportWav(
-      seconds,
-      filename,
-      wrappedText(),
-      limiter,
-      ask,
-      (r) => {
-        throw failureOf(r);
-      },
-      showToast,
-    );
-  } catch (error) {
-    errorText.set(describe(error as Refusal));
-  } finally {
-    exporting.set(false);
-  }
-}
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
   const text = activeText();

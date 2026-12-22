@@ -707,12 +707,12 @@ async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<Samp
   return catalogMgr;
 }
 
-async function runOfflineExport(
-  id: number,
-  text: string,
-  seconds: number,
-  lim = true,
-): Promise<void> {
+async function runOfflineExport({
+  id,
+  text,
+  length,
+  limiter,
+}: Extract<ToFrame, { type: "exportWav" }>): Promise<void> {
   if (startedReady !== undefined && !ready) await startedReady.catch(noop);
   const [engineModule, dspModule, transpilerModule] = await Promise.all(WASMS.map(getMod));
   let scalesJson = getLoadedScalesJson();
@@ -762,7 +762,7 @@ async function runOfflineExport(
         mx.fill(floatBits(1), 0, MAX_ORBITS + 1);
         mx[MX_LIMIT_CEILING] = floatBits(-1);
       }
-      mx[MX_LIMIT_FLAGS] = lim ? mx[MX_LIMIT_FLAGS] | 1 : mx[MX_LIMIT_FLAGS] & ~1;
+      mx[MX_LIMIT_FLAGS] = limiter ? mx[MX_LIMIT_FLAGS] | 1 : mx[MX_LIMIT_FLAGS] & ~1;
       worker.postMessage({
         type: "ow",
         id,
@@ -770,7 +770,7 @@ async function runOfflineExport(
         d: dspModule,
         t: transpilerModule,
         text,
-        sec: seconds,
+        length,
         sr,
         sj: scalesJson,
         mx,
@@ -779,7 +779,9 @@ async function runOfflineExport(
     });
     if (result.type === "wavReady") {
       send({ type: "wavReady", id, bytes: result.bytes }, [result.bytes]);
-    } else if (result.type === "failed" || result.type === "fatal") {
+    } else if (result.type === "failed") {
+      send(result);
+    } else if (result.type === "fatal") {
       send({ type: "failed", id, error: result.error });
     }
   } finally {
@@ -852,12 +854,7 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         return;
       }
       case "exportWav":
-        await runOfflineExport(
-          message.id,
-          message.text,
-          message.seconds,
-          message.limiter !== false,
-        );
+        await runOfflineExport(message);
         return;
       case "getSampleCatalog":
         send({

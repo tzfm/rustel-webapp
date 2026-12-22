@@ -190,6 +190,16 @@ function scoreChecks(result: Result): Check[] {
     ["timeStretch keeps a 1 kHz tone sounding in an exported WAV", result.timeStretch === true],
     ["a 250 ms region plays for 50 ms at its original pitch", result.timeStretchShort === true],
     [
+      "an export of one cycle has the length of the cycle in the open score",
+      Math.abs(num(result.shortCycle?.seconds) - 1 / 3) < 1e-4,
+    ],
+    ["an export starts at its first cycle", num(result.shortCycle?.onset) < 0.005],
+    [
+      "an export over 120 s is refused in the sheet",
+      result.longCycle?.seconds === undefined &&
+        result.longCycle?.problem.includes("takes 200 s") === true,
+    ],
+    [
       "timeStretch renders a live score through the stretcher worker",
       result.timeStretchLive === true,
     ],

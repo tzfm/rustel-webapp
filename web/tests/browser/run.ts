@@ -169,6 +169,13 @@ export interface Recovery {
   late?: number;
 }
 
+/** What the export sheet says, and the file that comes out of it. */
+interface SheetExport {
+  problem: string;
+  seconds?: number;
+  onset?: number;
+}
+
 /** The numbers of one run. scripts/browser-test.ts checks them. */
 export interface Result {
   error?: string;
@@ -223,6 +230,9 @@ export interface Result {
   largeLocalSample?: boolean;
   /** The same take is stretched whole, as an 86 s horn would be. */
   largeLocalStretch?: boolean;
+  /** One cycle of a third of a second, and one of 200 s, exported through the sheet. */
+  shortCycle?: SheetExport;
+  longCycle?: SheetExport;
 }
 
 const PLAY_MS = 2000;
@@ -799,12 +809,51 @@ async function exportTestWav(text: string, seconds: number): Promise<ArrayBuffer
     type: "exportWav",
     id: --sampleRequestId,
     text,
-    seconds,
+    length: { seconds },
     limiter: false,
   });
   if (reply.type !== "wavReady" || !reply.bytes)
     throw new Error("The engine did not return a WAV.");
   return reply.bytes;
+}
+
+/** Exports one cycle of the open score through the sheet, from the keyboard. */
+async function exportOneCycle(): Promise<SheetExport> {
+  let file: Blob | undefined;
+  const { createObjectURL } = URL;
+  URL.createObjectURL = (object) => {
+    if (object instanceof Blob) file = object;
+    return createObjectURL.call(URL, object);
+  };
+  const stopDownload = (event: Event): void => {
+    if (event.target instanceof HTMLAnchorElement) event.preventDefault();
+  };
+  addEventListener("click", stopDownload, true);
+  const key = (key: string, on: EventTarget, more?: KeyboardEventInit) =>
+    on.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more }),
+    );
+  const part = <T extends Element>(selector: string) =>
+    document.querySelector<T>(`.sheet-form ${selector}`);
+  try {
+    key("X", window, { ctrlKey: true, shiftKey: true });
+    for (let i = 0; i < 100 && part("select") === null; i += 1) await sleep(20);
+    const length = part<HTMLInputElement>("[type=number]") as HTMLInputElement;
+    length.value = "1";
+    (part("select") as HTMLSelectElement).value = "c";
+    key("Enter", length);
+    const said = () => part("[role=alert]")?.textContent ?? "";
+    for (let i = 0; i < 500 && !file && !said(); i += 1) await sleep(20);
+    const problem = said();
+    key("Escape", window);
+    if (file === undefined) return { problem };
+    const wav = await file.arrayBuffer();
+    const { frames, rate } = wavPcm(wav);
+    return { problem, seconds: frames / rate, onset: wavOnset(wav) };
+  } finally {
+    URL.createObjectURL = createObjectURL;
+    removeEventListener("click", stopDownload, true);
+  }
 }
 
 interface Report {
@@ -1466,6 +1515,12 @@ async function scores(result: Result): Promise<void> {
     largeLocalSample = false;
     largeLocalStretch = false;
   }
+
+  // The scores before this one played at another tempo.
+  setEd('setcpm(180)\nnote("c3").s("sawtooth")');
+  result.shortCycle = await exportOneCycle();
+  setEd('setcpm(0.3)\nnote("c3").s("sawtooth")');
+  result.longCycle = await exportOneCycle();
 
   const content = getComputedStyle(root.querySelector(".ed-code") as Element);
   result.editor = {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { type ExportHost, exportCommand } from "../../src/app/export-wav.ts";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
 import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../../src/app/ingest.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
@@ -24,7 +25,7 @@ import {
 } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
 import { importMidi } from "../../src/engine/midi.ts";
-import type { WidgetInfo } from "../../src/protocol.ts";
+import type { ToFrame, WidgetInfo } from "../../src/protocol.ts";
 
 const ENGINE = new WebAssembly.Module(
   readFileSync(
@@ -244,6 +245,31 @@ test("a sample folder loads its audio and opens no other file", async () => {
     seen.log.includes("Skipped, not audio: pack/README.txt, pack/strudel.json, pack/loop.mid"),
     seen.log.join("\n"),
   );
+});
+
+test("the export command keeps its length as typed", async () => {
+  const sent: ToFrame[] = [];
+  const toasts: string[] = [];
+  const host: ExportHost = {
+    askFrame: async (build) => {
+      sent.push(build(1));
+      return { type: "failed", id: 1, error: "no such sound" };
+    },
+    getActiveSceneName: () => "demo",
+    getScore: () => 's("bd")',
+    describeFailure: (reply) => (reply.type === "failed" ? reply.error : ""),
+    onLog: () => {},
+    onToast: (text) => toasts.push(text),
+  };
+  for (const words of ["", " 0.25", " 1b", " 8 bars"]) {
+    exportCommand(host, words);
+    await new Promise(setImmediate);
+  }
+  assert.deepEqual(
+    sent.map((message) => message.type === "exportWav" && message.length),
+    [{ seconds: 8 }, { seconds: 0.25 }, { cycles: 1 }],
+  );
+  assert.equal(toasts[0], "Could not export: no such sound");
 });
 
 test("VisualEngine decodes flat x trace byte ranges for ASCII and UTF-8 scores", () => {

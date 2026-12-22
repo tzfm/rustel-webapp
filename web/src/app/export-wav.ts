@@ -1,19 +1,75 @@
-// The WAV export: the form of its sheet, the request and the download.
+// The WAV export: its length, the form of its sheet, the request and the download.
 
-import type { FromFrame } from "../protocol.ts";
-import type { AskFrameFn } from "./ingest.ts";
+import type { ExportLength, FromFrame } from "../protocol.ts";
+import { type AskFrameFn, reportFailure } from "./ingest.ts";
 import { selectField } from "./select-field.ts";
 
-/** What the export form needs from the Studio. */
-interface ExportHost {
-  getCps(): number;
+/** What an export needs from the Studio. */
+export interface ExportHost {
+  askFrame: AskFrameFn;
   getActiveSceneName(): string;
-  onExportWav(seconds: number, filename: string, limiter: boolean): void;
+  /** The focused score with its unsaved edits, as the engine reads it. */
+  getScore(): string;
+  /** The reason in an answer, with its place in the score. */
+  describeFailure(reply: FromFrame): string;
+  onLog(line: string, warn?: boolean): void;
+  onToast(text: string): void;
+}
+
+/** The app waits longer than the frame does, so the reason of the frame arrives. */
+const RENDER_MS = 55_000;
+
+/** Reads a length with the units of `rustel render --duration`: `8` and `8s` are seconds, `8b` and
+ * `8c` are cycles. */
+function parseLength(text: string): ExportLength | null {
+  const value = Number(text.replace(/[sbc]$/, ""));
+  if (!(value > 0)) return null;
+  return /[bc]$/.test(text) ? { cycles: value } : { seconds: value };
+}
+
+let running = false;
+
+/** Renders the focused score to a file. */
+async function exportWav(
+  host: ExportHost,
+  length: ExportLength,
+  filename: string,
+  limiter: boolean,
+): Promise<void> {
+  if (running) throw new Error("another export still renders");
+  running = true;
+  try {
+    const text = host.getScore();
+    const reply = await host.askFrame(
+      (id) => ({ type: "exportWav", id, text, length, limiter }),
+      undefined,
+      RENDER_MS,
+    );
+    if (reply.type !== "wavReady") throw new Error(host.describeFailure(reply));
+    const { bytes } = reply;
+    downloadBlob(filename, bytes, "audio/wav");
+    // A frame of the file is 4 bytes, after a header of 44 with the rate at 24.
+    const secs = (bytes.byteLength - 44) / 4 / new DataView(bytes).getUint32(24, true);
+    host.onToast(
+      `Exported ${filename} (${secs.toFixed(2)} s, ${Math.round(bytes.byteLength / 1024)} KB)`,
+    );
+  } finally {
+    running = false;
+  }
+}
+
+/** Runs `:export` with the words after it. Returns the answer of the command line. */
+export function exportCommand(host: ExportHost, words: string): string {
+  const length = parseLength(words.trim() || "8");
+  if (length === null) return "Use :export 8 for seconds, or :export 8b for cycles";
+  exportWav(host, length, "rustel-export.wav", true).catch((error) =>
+    reportFailure(host, "Could not export", error),
+  );
+  return "exporting wav...";
 }
 
 /** The form of the export sheet. `close` closes the sheet. */
 export function exportForm(host: ExportHost, close: () => void): HTMLElement {
-  const cps = host.getCps();
   const form = document.createElement("div");
   form.className = "sheet-form";
 
@@ -22,13 +78,14 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
   const durInput = document.createElement("input");
   durInput.type = "number";
   durInput.className = "sheet-input";
-  durInput.min = "1";
-  durInput.max = "120";
+  durInput.min = "0";
+  durInput.step = "any";
   durInput.value = "8";
+  durInput.setAttribute("aria-label", "Length");
   const unitSel = document.createElement("select");
   for (const [val, lbl] of [
-    ["sec", "seconds"],
-    ["cyc", `cycles (${(1 / Math.max(0.01, cps)).toFixed(2)}s each)`],
+    ["s", "seconds"],
+    ["c", "cycles"],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -45,7 +102,7 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
     b.className = "chip";
     b.textContent = `${s}s`;
     b.addEventListener("click", () => {
-      unitSel.value = "sec";
+      unitSel.value = "s";
       durInput.value = String(s);
     });
     presets.append(b);
@@ -82,19 +139,43 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
   });
   limRow.append(limInfo, limBtn);
 
+  const problem = document.createElement("p");
+  problem.className = "sheet-msg";
+  problem.setAttribute("role", "alert");
+  problem.hidden = true;
+  const showProblem = (text: string) => {
+    problem.textContent = text;
+    problem.hidden = text === "";
+  };
+
   const goBtn = document.createElement("button");
   goBtn.type = "button";
   goBtn.className = "tui-act is-accent";
-  goBtn.textContent = "[render & download wav]";
-  goBtn.addEventListener("click", () => {
-    const raw = Math.max(1, Number(durInput.value) || 8);
-    const seconds =
-      unitSel.value === "cyc"
-        ? Math.min(120, Math.max(1, Math.round(raw / Math.max(0.01, cps))))
-        : Math.min(120, Math.max(1, Math.round(raw)));
+  let busy = false;
+  const setBusy = (on: boolean) => {
+    busy = on;
+    goBtn.textContent = on ? "rendering..." : "[render & download wav]";
+  };
+  setBusy(false);
+  goBtn.addEventListener("click", async () => {
+    if (busy) return;
+    const length = parseLength(durInput.value + unitSel.value);
+    if (length === null) {
+      showProblem("The length is a number above 0.");
+      durInput.focus();
+      return;
+    }
     const fname = `${(nameInput.value.trim() || "rustel-export.wav").replace(/\.wav$/i, "")}.wav`;
-    close();
-    host.onExportWav(seconds, fname, includeLimiter);
+    showProblem("");
+    setBusy(true);
+    try {
+      await exportWav(host, length, fname, includeLimiter);
+      if (form.isConnected) close();
+    } catch (error) {
+      showProblem(reportFailure(host, "Could not export", error));
+    } finally {
+      setBusy(false);
+    }
   });
 
   goBtn.dataset.keys = "";
@@ -103,7 +184,7 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
     e.preventDefault();
     goBtn.click();
   });
-  form.append(modeRow, presets, nameInput, limRow, goBtn);
+  form.append(modeRow, presets, nameInput, limRow, problem, goBtn);
   return form;
 }
 
@@ -117,27 +198,4 @@ export function downloadBlob(filename: string, data: BlobPart, mime: string): vo
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export async function runExportWav(
-  seconds: number,
-  filename: string,
-  text: string,
-  limiter: boolean,
-  askFrame: AskFrameFn,
-  onFail: (reply: FromFrame) => never,
-  onToast: (msg: string) => void,
-): Promise<void> {
-  onToast(`Rendering ${seconds}s WAV...`);
-  const reply = await askFrame(
-    (id) => ({ type: "exportWav", id, text, seconds, limiter }),
-    undefined,
-    55_000,
-  );
-  if (reply.type === "wavReady" && reply.bytes !== undefined) {
-    downloadBlob(filename, reply.bytes, "audio/wav");
-    onToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);
-  } else {
-    onFail(reply);
-  }
 }

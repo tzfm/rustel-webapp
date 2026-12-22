@@ -16,11 +16,12 @@ use std::sync::Arc;
 use rustel_audio::{AudioEvent, ModTarget, OscillatorControls, SampleHold, SampleId};
 use rustel_core::controls::{ControlSpec, default_control_registry};
 use rustel_core::{OrderedMap, Pattern, Value, pure, silence};
+use rustel_fraction::Fraction;
 use rustel_scheduler::{Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock};
 use rustel_voice::{VoiceError, resolve_hap_value};
 use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
 
-use frames::onset_frame_edge;
+use frames::{onset_frame_at, onset_frame_edge};
 use samples::{FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
@@ -853,6 +854,16 @@ pub extern "C" fn engine_set_cps(cps: f64, frame: f64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_cps() -> f64 {
     engine().map_or(DEFAULT_CPS, |engine| engine.cps)
+}
+
+/// The frame of the start of `cycle`. A score which sets its tempo as it plays moves the frames
+/// of the cycles ahead.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_cycle_frame(cycle: f64) -> f64 {
+    let (Some(engine), Some(cycle)) = (engine(), Fraction::from_f64(cycle)) else {
+        return f64::INFINITY;
+    };
+    onset_frame_at(engine.scheduler.time_at_cycle(cycle), engine.sample_rate) as f64
 }
 
 #[unsafe(no_mangle)]

@@ -63,8 +63,10 @@ function report(host: Reporter, line: string, warn = false): void {
 }
 
 /** Says what did not work, and why. The open score has no part in it, so it gets no error mark. */
-function reportFailure(host: Reporter, what: string, error: unknown): void {
-  report(host, `${what}: ${error instanceof Error ? error.message : String(error)}`, true);
+export function reportFailure(host: Reporter, what: string, error: unknown): string {
+  const line = `${what}: ${error instanceof Error ? error.message : String(error)}`;
+  report(host, line, true);
+  return line;
 }
 
 /** Imports scores and MIDI files as scenes, a set as the set, and audio as samples. */

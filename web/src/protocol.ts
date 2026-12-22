@@ -127,6 +127,9 @@ export interface RawLintDiag {
   e?: number;
 }
 
+/** The length of a WAV export. A cycle lasts as long as the exported score makes it. */
+export type ExportLength = { seconds: number } | { cycles: number };
+
 /** A MIDI file as a score. */
 export interface MidiScore {
   source: string;
@@ -196,7 +199,7 @@ export type ToFrame =
     }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
-  | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
+  | { type: "exportWav"; id: number; text: string; length: ExportLength; limiter: boolean }
   | { type: "importMidi"; id: number; bytes: ArrayBuffer }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }

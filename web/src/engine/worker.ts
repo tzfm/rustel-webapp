@@ -12,6 +12,7 @@
 
 import {
   BUNDLED_STRETCH_VARIANT,
+  type ExportLength,
   type FromFrame,
   type Position,
   type ToFrame,
@@ -66,6 +67,7 @@ const TURN_MS = 10;
 const READ_TRIES = 100;
 const PROBE = "data:text/javascript,export default 0";
 const NO_POLICY = "Worker has no content security policy.";
+const MAX_EXPORT_SECS = 120;
 
 type WorkerPhase = "uninit" | "standby" | "active" | "dead";
 
@@ -119,7 +121,7 @@ export type ToWorker =
       d: WebAssembly.Module;
       t: WebAssembly.Module;
       text: string;
-      sec: number;
+      length: ExportLength;
       sr: number;
       sj?: string | null;
       mx?: Int32Array;
@@ -167,6 +169,7 @@ interface EngineExports {
   engine_scratch_ptr(): number;
   engine_set_score(handle: number, frame: number): number;
   engine_set_cps(cps: number, frame: number): void;
+  engine_cycle_frame(cycle: number): number;
   engine_play(frame: number): void;
   engine_stop(): void;
   engine_turn(frame: number, freeRecords: number): number;
@@ -586,7 +589,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     return;
   }
   const sr = Math.min(96000, Math.max(8000, message.sr | 0 || 48000));
-  const duration = Math.min(120, Math.max(0.5, +message.sec || 8));
+  const { length } = message;
   const tp = createTranspiler(message.t);
   const host = await openScoreHost(message.e, () => tp);
   engine = host.binding.exports as unknown as EngineExports;
@@ -621,10 +624,6 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
   const [, dspInbox, dspControl, dspOutput, , , dspOrbitGains, dspMasterGain, , dspReverbNeed] = df;
-
-  const totalFrames = Math.ceil(duration * sr);
-  const totalSamples = totalFrames * 2;
-  const totalQuanta = Math.ceil(totalFrames / 128);
 
   let nextSlot = 1;
   const installPcm = (sampleRate: number, channels: number, pcm: Float32Array): number => {
@@ -701,15 +700,34 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   if (outcome.sampleSpecs.length > 0 || outcome.bankAliases?.length) {
     await fetchAndApply(outcome.sampleSpecs, [], outcome.bankAliases);
   }
+  // The engine puts cycle 0 after the lead of a live start. The file starts at cycle 0.
+  let first = 0;
+  let frames = 0;
+  const maxFrames = MAX_EXPORT_SECS * sr;
+  const measure = () => {
+    frames =
+      "cycles" in length
+        ? engine.engine_cycle_frame(length.cycles) - first
+        : Math.round(length.seconds * sr);
+  };
   for (let pass = 0; pass < 8; pass += 1) {
     const needed: SampleRequest[] = [];
     engine.engine_play(0);
-    for (let f = 0; f < totalFrames; f += 512) {
+    first = engine.engine_cycle_frame(0);
+    measure();
+    for (let f = 0; f < first + Math.min(frames, maxFrames); f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
       const reqs = takeSampleReqs();
       if (reqs) needed.push(...reqs);
+      // A score can set its tempo as it plays, which moves the end.
+      measure();
     }
     engine.engine_stop();
+    if (frames > maxFrames) {
+      const secs = Math.ceil(frames / sr);
+      fail(message.id, `An export holds up to ${MAX_EXPORT_SECS} s, and this one takes ${secs} s.`);
+      return;
+    }
     if (!needed.length) break;
     // A source arrives in one pass and its stretch is asked for in the next,
     // so keep turning while a pass installs anything new.
@@ -725,6 +743,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     dsp.dsp_set_limiter(mx[MX_LIMIT_FLAGS] >>> 0, bitsFloat(mx[MX_LIMIT_CEILING]));
   }
   engine.engine_play(0);
+  const lead = first * 2;
+  const totalSamples = frames * 2;
   const dataBytes = totalSamples * 2;
   const wav = new ArrayBuffer(44 + dataBytes);
   new Uint32Array(wav, 0, 11).set([
@@ -762,7 +782,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   syncDsp();
 
   let more = false;
-  for (let q = 0; q < totalQuanta; q += 1) {
+  for (let q = 0; q * 256 < lead + totalSamples; q += 1) {
     const frame = q * 128;
     let count = 0;
     if ((q & 3) === 0 || more) {
@@ -780,9 +800,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
       dsp.dsp_service_reverb();
       syncDsp();
     }
-    const base = q * 256;
+    const base = q * 256 - lead;
     const end = Math.min(256, totalSamples - base);
-    for (let i = 0; i < end; i += 1) {
+    for (let i = Math.max(0, -base); i < end; i += 1) {
       const s = mixView[i];
       pcm16[base + i] = (s < -1 ? -1 : s > 1 ? 1 : s) * 32767;
     }
