@@ -1,5 +1,8 @@
 name: Deploy
 
+# This workflow is the only way to production. vercel.json turns off the
+# deploys which Vercel makes from Git. Such a deploy runs no build, so
+# engine.rustel.cc would have no engine from a merge until this workflow ends.
 on:
   workflow_run:
     workflows: ["CI"]
