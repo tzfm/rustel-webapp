@@ -526,10 +526,10 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     });
     try {
       const rec = new PerformanceRecorder();
-      rec.start("live", 's("bd")', true);
+      rec.start({ name: "live", text: 's("bd")', lang: "strudel" });
       rec.recordSlider("s0", 420);
       rec.recordLane("mute", 0, 1);
-      rec.recordEval("live", 's("bd sd")', false);
+      rec.recordEval({ name: "live", text: "s [bd sd]", lang: "mondo" });
       rec.recordStop();
       const tape = rec.stop("live", { sound: "recordings", variant: 0 });
       assert.ok(tape !== null);
@@ -538,12 +538,20 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
 
       const reimported = parseImportedTape(JSON.stringify({ version: 1, ...tape }));
       assert.equal(reimported.cues.length, 5);
+      // A replay reads each save in the language it was played in.
+      assert.deepEqual(
+        reimported.cues.filter((cue) => cue.kind === "eval").map(({ text, lang }) => [text, lang]),
+        [
+          ['s("bd")', undefined],
+          ["s [bd sd]", "mondo"],
+        ],
+      );
 
       const appliedEvals: string[] = [];
       const appliedLanes: string[] = [];
       let stopped = 0;
       const replayer = new PerformanceReplayer({
-        onApplyEval: (txt) => appliedEvals.push(txt),
+        onApplyEval: ({ text }) => appliedEvals.push(text),
         onApplySlider() {},
         onApplyMixer() {},
         onApplyLane: (a, l) => appliedLanes.push(`${a}:${l ?? ""}`),

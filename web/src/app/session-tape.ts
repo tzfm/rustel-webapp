@@ -7,9 +7,25 @@
 
 import { listKey } from "./panel-keys.ts";
 import { formatRecDuration } from "./recorder.ts";
+import type { ScoreLanguage } from "./share.ts";
+
+/** A score as an update read it: the name of its scene, its text and its language. */
+export interface PlayedScore {
+  name: string;
+  text: string;
+  lang?: ScoreLanguage;
+}
 
 export type PerfCue =
-  | { tMs: number; kind: "eval"; scene: string; text: string; rewind?: boolean }
+  | {
+      tMs: number;
+      kind: "eval";
+      scene: string;
+      text: string;
+      /** Left out for Strudel. */
+      lang?: ScoreLanguage;
+      rewind?: boolean;
+    }
   | { tMs: number; kind: "slider"; sliderId: string; value: number }
   | {
       tMs: number;
@@ -93,6 +109,7 @@ function sanitizeCues(rawCues: readonly unknown[]): PerfCue[] {
         kind: "eval",
         scene: typeof c.scene === "string" ? c.scene : "scene",
         text: c.text,
+        ...(c.lang === "mondo" || c.lang === "tidal" ? { lang: c.lang } : {}),
         ...(c.rewind === true ? { rewind: true } : {}),
       });
     } else if (
@@ -200,6 +217,19 @@ export function parseImportedTape(raw: string, fallbackName = "imported-set"): P
   };
 }
 
+const evalCue = (
+  tMs: number,
+  { name, text, lang }: PlayedScore,
+  rewind: boolean,
+): Extract<PerfCue, { kind: "eval" }> => ({
+  tMs,
+  kind: "eval",
+  scene: name,
+  text,
+  ...(lang && lang !== "strudel" ? { lang } : {}),
+  ...(rewind ? { rewind: true } : {}),
+});
+
 export class PerformanceRecorder {
   private tapes: PerformanceTape[] = loadStoredTapes();
   private active = false;
@@ -224,20 +254,15 @@ export class PerformanceRecorder {
     return this.tapes;
   }
 
-  start(initialScene: string, initialText: string, isPlaying: boolean): void {
+  /** Starts a tape. It begins with the score that plays, if there is one. */
+  start(playing: PlayedScore | null): void {
     this.active = true;
     this.startedAt = Date.now();
     this.cues = [];
     this.lastSliderMs.clear();
     this.lastMixerMs = 0;
-    if (isPlaying && initialText.trim() !== "") {
-      this.cues.push({
-        tMs: 0,
-        kind: "eval",
-        scene: initialScene,
-        text: initialText,
-        rewind: true,
-      });
+    if (playing !== null && playing.text.trim() !== "") {
+      this.cues.push(evalCue(0, playing, true));
     }
   }
 
@@ -245,12 +270,19 @@ export class PerformanceRecorder {
     return Math.max(0, Date.now() - this.startedAt);
   }
 
-  recordEval(scene: string, text: string, rewind?: boolean): void {
+  recordEval(score: PlayedScore, rewind = false): void {
     if (!this.active || this.cues.length >= MAX_CUES_PER_TAPE) return;
-    const tMs = this.elapsed();
+    const cue = evalCue(this.elapsed(), score, rewind);
     const prev = this.cues[this.cues.length - 1];
-    if (prev && prev.kind === "eval" && prev.text === text && tMs - prev.tMs < 150) return;
-    this.cues.push({ tMs, kind: "eval", scene, text, ...(rewind ? { rewind: true } : {}) });
+    if (
+      prev?.kind === "eval" &&
+      prev.text === cue.text &&
+      prev.lang === cue.lang &&
+      cue.tMs - prev.tMs < 150
+    ) {
+      return;
+    }
+    this.cues.push(cue);
   }
 
   recordSlider(sliderId: string, value: number): void {
@@ -359,7 +391,7 @@ export class PerformanceRecorder {
 // ── Performance Replay Timeline Controller (mounted above #editor) ───────────
 
 export interface ReplayHost {
-  onApplyEval(text: string, rewind?: boolean): void;
+  onApplyEval(score: PlayedScore, rewind?: boolean): void;
   onApplySlider(sliderId: string, value: number): void;
   onApplyMixer(master: number, orbits: number[], muted: boolean[], solo: number): void;
   onApplyLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
@@ -367,6 +399,12 @@ export interface ReplayHost {
   onDownloadTape(tape: PerformanceTape): void;
   onToast(msg: string): void;
 }
+
+const playedScore = ({ scene, text, lang }: Extract<PerfCue, { kind: "eval" }>): PlayedScore => ({
+  name: scene,
+  text,
+  lang,
+});
 
 export class PerformanceReplayer {
   private readonly host: ReplayHost;
@@ -489,7 +527,7 @@ export class PerformanceReplayer {
       if (stoppedAtEnd) {
         this.host.onApplyStop();
       } else if (lastEval) {
-        this.host.onApplyEval(lastEval.text, true);
+        this.host.onApplyEval(playedScore(lastEval), true);
       }
     }
   }
@@ -535,7 +573,7 @@ export class PerformanceReplayer {
   }
 
   private dispatchCue(cue: PerfCue): void {
-    if (cue.kind === "eval") this.host.onApplyEval(cue.text, cue.rewind);
+    if (cue.kind === "eval") this.host.onApplyEval(playedScore(cue), cue.rewind);
     else if (cue.kind === "slider") this.host.onApplySlider(cue.sliderId, cue.value);
     else if (cue.kind === "mixer") {
       this.host.onApplyMixer(cue.master, cue.orbits, cue.muted, cue.solo);

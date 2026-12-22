@@ -170,7 +170,8 @@ let setDirty = false;
 let evalSeq = 0;
 let stopSeq = 0;
 let statusSeq = 0;
-let lastEvalText = "";
+/** The score of the last update, with the code that plays it in any language. */
+let nowPlaying: { name: string; text: string; lang?: ScoreLanguage; code: string } | null = null;
 let cancelHashSyncFn: (() => void) | null = null;
 let hashSyncSeq = 0;
 const recChunkSink: { fn: ((pcm: Float32Array, sr: number) => void) | null } = { fn: null };
@@ -446,7 +447,7 @@ if (vizMode === "hydra") {
   savePrefs(prefs);
 }
 const hydraOn = (): boolean => scoreHasHydra || previewHydra !== null || vizMode === "hydra";
-const hydraSrc = (): string => previewHydra ?? (lastEvalText || editor?.text() || "");
+const hydraSrc = (): string => previewHydra ?? nowPlaying?.text ?? editor?.text() ?? "";
 
 function ensureStageHydra(): void {
   if (stageHydra !== null || stageHydraCanvas !== null) return;
@@ -756,8 +757,7 @@ function ensureTools(): Promise<StudioTools> {
               return [];
             }
           },
-          playingText: () =>
-            wrapScoreLanguage(lastEvalText, sceneById(playingSceneId ?? set.activeId)?.lang),
+          getPlaying: () => nowPlaying,
           onPreview(code, isHydra) {
             if (isHydra) {
               previewHydra = code;
@@ -818,11 +818,12 @@ function ensureTools(): Promise<StudioTools> {
             },
           onToggleLaneMute: (lane) => workstationInstance?.toggleLaneMute(lane),
           onToggleLaneSolo: (lane) => workstationInstance?.toggleLaneSolo(lane),
-          onReplayEval(text, rewind) {
+          onReplayEval({ text, lang }, rewind) {
             const ed = activeEditor();
             if (!ed) return;
             ed.setText(text);
             const cur = activeScene();
+            cur.lang = lang;
             cur.text = cur.savedText = text;
             workstationInstance?.syncLanes(text);
             const task: Promise<unknown> =
@@ -1548,7 +1549,6 @@ async function runScore(
   }
   const gen = handleDone(reply, text, cur.id);
   playingSceneId = cur.id;
-  lastEvalText = text;
   const ed = editorForScene(cur.id);
   const liveText = ed?.text();
   const editedDuringEval = liveText !== undefined && liveText !== text;
@@ -1559,13 +1559,14 @@ async function runScore(
     cur.text = cur.savedText = text;
   }
   workstationInstance?.syncMetadata(cur, lang);
+  nowPlaying = { name: cur.name, text, lang, code };
   saveSet();
   workstationInstance?.syncPrimary();
   if (type === "play") {
     void ensureTools();
     pushMixerToEngine();
   }
-  toolsInstance?.onPerfEval(cur.name, text, type === "play");
+  toolsInstance?.onPerfEval(nowPlaying, type === "play");
   renderSceneTabs();
   if (flash && prefs.evalAnim !== "off") ed?.flashEval(prefs.evalAnim);
   if (cur.id === set.activeId && !editedDuringEval) syncShareHash(0);
@@ -1596,7 +1597,7 @@ async function stop(): Promise<void> {
   previewScore = previewHydra = null;
   evalSeq += 1;
   stopSeq += 1;
-  lastEvalText = "";
+  nowPlaying = null;
   clearTimeout(bannerTimer);
   showUnlockBanner = false;
   try {
@@ -1753,7 +1754,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
     clearAutoEval();
   } else if (patch.autoEvaluate === true && phase.get() === "playing" && playingSceneId !== null) {
     const txt = editorForScene(playingSceneId)?.text();
-    if (txt !== undefined && txt !== lastEvalText) scheduleAutoEval(playingSceneId);
+    if (txt !== undefined && txt !== nowPlaying?.text) scheduleAutoEval(playingSceneId);
   }
   if (patch.evalAnim !== undefined && patch.evalAnim !== "off") {
     editor?.flashEval(patch.evalAnim);

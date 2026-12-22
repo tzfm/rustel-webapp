@@ -95,6 +95,7 @@ import {
   PerformanceRecorder,
   PerformanceReplayer,
   type PerformanceTape,
+  type PlayedScore,
   parseImportedTape,
 } from "./session-tape.ts";
 import type {
@@ -397,7 +398,8 @@ export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "abo
 export interface ToolsHost extends ExportHost {
   singleDock(): boolean;
   getText(): string;
-  playingText(): string;
+  /** The score of the last update, with the code that plays it in any language. */
+  getPlaying(): (PlayedScore & { code: string }) | null;
   getCaret(): number;
   getCps(): number;
   getSceneCount(): number;
@@ -445,7 +447,7 @@ export interface ToolsHost extends ExportHost {
   };
   onToggleLaneMute(lane: number): void;
   onToggleLaneSolo(lane: number): void;
-  onReplayEval(text: string, rewind?: boolean): void;
+  onReplayEval(score: PlayedScore, rewind?: boolean): void;
   onReplayStop(): void;
   onReplayLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
   onRenameScene(name: string): void;
@@ -2017,7 +2019,7 @@ export class StudioTools {
 
     this.perfRecorder = new PerformanceRecorder();
     this.replayer = new PerformanceReplayer({
-      onApplyEval: (text, rewind) => host.onReplayEval(text, rewind),
+      onApplyEval: (score, rewind) => host.onReplayEval(score, rewind),
       onApplySlider: (sliderId, value) =>
         host.sendFrame((id) => ({ type: "slider", id, sliderId, value })),
       onApplyMixer: (master, orbits, muted, solo) =>
@@ -2318,11 +2320,7 @@ export class StudioTools {
       return;
     }
     this.replayer.close();
-    this.perfRecorder.start(
-      this.host.getActiveSceneName(),
-      this.host.getText(),
-      this.host.isPlaying(),
-    );
+    this.perfRecorder.start(this.host.isPlaying() ? this.host.getPlaying() : null);
     void this.recorder.startTake().catch(() => {});
     this.syncHeaderIndicators();
     this.deviceDock.refresh();
@@ -2392,9 +2390,9 @@ export class StudioTools {
     this.tapePickerEl.click();
   }
 
-  onPerfEval(scene: string, text: string, rewind?: boolean): void {
+  onPerfEval(score: PlayedScore, rewind: boolean): void {
     this.clearExamplePreview();
-    this.perfRecorder.recordEval(scene, text, rewind);
+    this.perfRecorder.recordEval(score, rewind);
   }
 
   onPerfSlider(sliderId: string, value: number): void {
@@ -5266,7 +5264,7 @@ export class StudioTools {
         if (this.exPreviewKind === "hydra" && this.exPreviewId !== null) {
           this.host.onPreview(null, true);
         }
-        this.exPreviewBase = this.host.isPlaying() ? this.host.playingText() : null;
+        this.exPreviewBase = this.host.isPlaying() ? (this.host.getPlaying()?.code ?? null) : null;
       }
       const composite = composeExamplePreview(this.exPreviewBase, ex.code, ex.bpm);
       if (!composite) {
