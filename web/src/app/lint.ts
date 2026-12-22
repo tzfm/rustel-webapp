@@ -11,7 +11,7 @@
 import type { RawLintDiag } from "../protocol.ts";
 import { editDistance } from "./edit-distance.ts";
 import type { OverlayMetrics } from "./editor.ts";
-
+import { readScaleName, readScaleNames } from "./scale-name.ts";
 import { appliedBanks, type SoundLibrary } from "./sound-library.ts";
 
 export type DiagnosticSeverity = "error" | "warning";
@@ -718,45 +718,43 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
         });
       });
     } else if (checkScales && isMethod && callee === "scale") {
-      const rawContent = text.slice(contentStart, contentEnd);
-      const lead = rawContent.length - rawContent.trimStart().length;
-      const content = rawContent.trim();
-      if (content.length === 0 || /[<>[\],]/.test(content)) continue;
-      const openQuote = text[contentStart - 1];
-      const colon = content.indexOf(":");
-      const rawScale = (colon >= 0 ? content.slice(colon + 1) : content).trim();
-      const scaleName = rawScale.replaceAll(":", " ").replace(/\s+/g, " ").toLowerCase();
-      if (scaleName.length === 0) continue;
-      const scaleFrom = contentStart + lead + (colon >= 0 ? colon + 1 : 0);
-      if (openQuote !== "'" && /\s/.test(rawScale) && catalog.scales.has(scaleName)) {
-        const lc = offsetToLineCol(starts, scaleFrom);
+      const content = text.slice(contentStart, contentEnd);
+      const plain = text[contentStart - 1] === "'";
+      const warn = (message: string, from: number, to: number) => {
+        const lc = offsetToLineCol(starts, contentStart + from);
         diags.push({
           severity: "warning",
-          message: `scale name "${rawScale}" cannot contain spaces — use "${rawScale.replace(/\s+/g, ":")}"`,
+          message,
           line: lc.line,
           column: lc.col,
-          from: scaleFrom,
-          to: contentEnd,
+          from: contentStart + from,
+          to: contentStart + to,
           source: "lint",
         });
+      };
+      const spaced = content.trim();
+      const joined = spaced.replace(/\s+/g, ":");
+      if (!plain && joined !== spaced && catalog.scales.has(readScaleName(joined).name)) {
+        const from = content.indexOf(spaced);
+        warn(
+          `scale name "${spaced}" cannot contain spaces — use "${joined}"`,
+          from,
+          from + spaced.length,
+        );
         continue;
       }
-      if (catalog.scales.has(scaleName)) continue;
-      const hint = cachedSuggest("sc", scaleName, catalog.scaleList);
-      const from = scaleFrom;
-      const to = contentEnd;
-      const lc = offsetToLineCol(starts, from);
-      diags.push({
-        severity: "warning",
-        message: hint
-          ? `unknown scale "${rawScale}" — did you mean "${hint.replaceAll(" ", ":")}"?`
-          : `unknown scale "${rawScale}"`,
-        line: lc.line,
-        column: lc.col,
-        from,
-        to,
-        source: "lint",
-      });
+      for (const { name, from, to } of readScaleNames(content, plain)) {
+        if (name === "" || catalog.scales.has(name)) continue;
+        const hint = cachedSuggest("sc", name, catalog.scaleList);
+        const written = content.slice(from, to);
+        warn(
+          hint
+            ? `unknown scale "${written}" — did you mean "${hint.replaceAll(" ", ":")}"?`
+            : `unknown scale "${written}"`,
+          from,
+          to,
+        );
+      }
     } else if (checkChords && callee === "chord") {
       const content = text.slice(contentStart, contentEnd);
       CHORD_TOKEN_RE.lastIndex = 0;

@@ -54,3 +54,41 @@ test("only the missing sound in the selected bank gets an error", () => {
   assert.equal(wrapped[0].severity, "warning");
   assert.match(wrapped[0].message, /bd:0/);
 });
+
+const scales = ["major", "minor", "dorian", "minor pentatonic", "messiaen's mode #6"];
+
+test("the linter reads a scale name as the engine does", () => {
+  const catalog = { ...lint, scales: new Set(scales), scaleList: scales };
+  const report = (name: string) =>
+    lintScore(`n("0").scale(${name})`, catalog).map((d) => d.message)[0];
+  for (const name of [
+    String.raw`'C:messiaen\'s:mode:#6'`,
+    "'A minor'",
+    "'Cb2 minor pentatonic'",
+    '"C:major D:dorian"',
+    '"<C:major D:minor:pentatonic>*2"',
+    '"<C D>:major"',
+  ]) {
+    assert.equal(report(name), undefined, name);
+  }
+  assert.match(report("'A minorr'"), /"minorr".*"minor"/);
+  assert.match(report('"<C:major D:minorr>"'), /"minorr".*"minor"/);
+  assert.match(report('"A minor"'), /use "A:minor"/);
+});
+
+test("scale completion replaces the last name after its note", () => {
+  const catalog = { ...complete, scales: scales.map((name) => ({ name, semis: [0] })) };
+  const accept = (code: string) => {
+    const caret = code.indexOf("|");
+    const text = code.replace("|", "");
+    const result = computeCompletions(text, caret, catalog, 14, true);
+    assert.ok(result, code);
+    return text.slice(0, result.replaceFrom) + result.items[0].insert + text.slice(caret);
+  };
+  assert.equal(accept(`n("0").scale('A dor|')`), `n("0").scale('A dorian')`);
+  assert.equal(accept('n("0").scale("C:major D:dor|")'), 'n("0").scale("C:major D:dorian")');
+  assert.equal(
+    accept(String.raw`n("0").scale('C:messiaen\'s:m|')`),
+    String.raw`n("0").scale('C:messiaen\'s:mode:#6')`,
+  );
+});
