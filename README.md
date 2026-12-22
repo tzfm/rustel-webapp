@@ -103,9 +103,10 @@ with native rustel to use them.
 | `gamepad()` | The web app reads no gamepad. |
 | `websocket()`, `.mqtt()`, `.robot()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
 
-The other outputs do not stop the score. An event with `.superdirt()` is silent.
-An event with `.osc()` or `.serial()` plays in the app and sends nothing. The log
-gives the reason one time.
+Other calls do not stop the score. An event with `.superdirt()` is silent. An
+event with `.osc()` or `.serial()` plays in the app and sends nothing. A synth
+with `partials()`, `phases()` or `n` plays its plain wave. The log gives the
+reason one time.
 
 ## How the page is built
 

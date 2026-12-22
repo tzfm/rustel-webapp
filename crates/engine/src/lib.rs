@@ -188,13 +188,14 @@ fn bind_live_controls(record: &mut AudioEvent, live_controls: [u64; 4]) {
     }
 }
 
+/// The event for the renderer, and what its voice leaves out.
 fn audio_event(
     event: &Event,
     sample_rate: u32,
     cps: f64,
     generation_base: u64,
     catalog: &SampleCatalog,
-) -> Result<WireEvent, VoiceError> {
+) -> Result<(WireEvent, Option<&'static str>), VoiceError> {
     let event_cps = event
         .cps
         .filter(|c| c.is_finite() && *c > 0.0)
@@ -207,6 +208,7 @@ fn audio_event(
         event_cps,
         catalog,
     )?;
+    let left_out = outlet::left_out(&onset);
     let mut record = AudioEvent {
         onset_id: event.onset_id,
         generation: event.generation.wrapping_add(generation_base),
@@ -223,7 +225,7 @@ fn audio_event(
         cut: onset.cut,
     };
     bind_live_controls(&mut record, event.live_controls);
-    Ok(pack(record))
+    Ok((pack(record), left_out))
 }
 
 fn voice_end(event: &WireEvent, sample_rate: u32) -> u64 {
@@ -617,7 +619,10 @@ impl Engine {
                 }
             }
             match voice {
-                Ok(record) => {
+                Ok((record, left_out)) => {
+                    if let Some(reason) = left_out {
+                        self.tell(frame, "voice notice", reason);
+                    }
                     if self.pending.is_empty()
                         && *written < max_out
                         && (record.controls.group_update.is_some() || self.held.len() < SEND_BUDGET)
@@ -1579,7 +1584,7 @@ mod tests {
 
     /// An event for another output makes no sound here, and neither does one
     /// with a control which is no number. A note for a MIDI port is no
-    /// refusal, as the page sends it.
+    /// refusal, as the page sends it. A voice which lacks a part says so.
     #[test]
     fn an_event_which_the_app_cannot_play_has_no_voice_and_a_reason() {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1597,19 +1602,23 @@ mod tests {
             event(&[("s", text("bd")), ("midiport", text("out"))]),
             event(&[("s", text("bd")), ("superdirt", Value::Bool(true))]),
             event(&[("s", text("sine")), ("gain", Value::F64(f64::NAN))]),
+            event(&[("s", text("sawtooth")), ("n", Value::F64(4.0))]),
         ]);
         assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
         engine_play(0.0);
+        let mut voices = 0;
         let mut logs = String::new();
         for turn in 0..20u64 {
-            assert_eq!(engine_turn((turn * 4800) as f64, RECORD_CAPACITY as u32), 0);
+            voices += engine_turn((turn * 4800) as f64, RECORD_CAPACITY as u32);
             logs.push_str(&engine().unwrap().trace_json);
         }
+        assert_eq!(voices, 2, "the synth of two cycles is all that plays");
         assert_eq!(logs.matches("[voice refused]").count(), 3, "{logs}");
         for reason in [
             "midi() has no message to send",
             "superdirt() runs only in native rustel",
             "gain must be a finite number",
+            "[voice notice] partials() and the n of a synth",
         ] {
             assert_eq!(logs.matches(reason).count(), 1, "{reason}: {logs}");
         }

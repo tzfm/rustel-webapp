@@ -70,6 +70,14 @@ pub fn unsent(value: &Value) -> Option<&'static str> {
     }
 }
 
+/// What the voice of an event leaves out. No wave table reaches the renderer,
+/// which is a module of its own.
+pub fn left_out(onset: &OnsetEvent) -> Option<&'static str> {
+    onset.controls.partials.map(|_| {
+        "partials() and the n of a synth run only in native rustel: the web app plays the plain wave."
+    })
+}
+
 /// A control which stops its voice because it is no finite number.
 struct NonFinite<'a> {
     name: &'a str,
