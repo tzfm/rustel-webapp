@@ -23,6 +23,7 @@ import {
 } from "./sample-catalog.ts";
 
 export { setAudioCacheLimit } from "./audio-cache.ts";
+export { liveBank, quietBank } from "./live-bank.ts";
 export {
   createSampleCatalog,
   decoder,
@@ -171,6 +172,8 @@ export interface SampleManagerCallbacks {
   ): Promise<boolean> | boolean | undefined;
   evictFromWorklet(id: number): void;
   clearWorkletSamples(): void;
+  /** Ends the jobs of an audio graph that goes away. */
+  close?(): void;
   notifyWorkersVariantsBatch(entries: [string, number][]): void;
   notifyWorkersReady(meta: ReadySampleMeta): void;
   notifyWorkersFontReady(meta: ReadyFontMeta): void;
@@ -310,6 +313,7 @@ export class SampleManager {
   clearCache: () => Promise<void>;
   cacheStats: () => Promise<SampleCacheStats>;
   clearAll: () => void;
+  close: () => void;
 
   constructor(
     cb: SampleManagerCallbacks,
@@ -317,6 +321,7 @@ export class SampleManager {
   ) {
     this.catalog = catalog;
     const { resolveSource } = catalog;
+    this.close = () => cb.close?.();
     this.registerSpecs = catalog.registerSpecs;
     this.setScoreSpecs = catalog.setScoreSpecs;
     this.setGlobalSources = catalog.setGlobalSources;

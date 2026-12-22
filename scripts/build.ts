@@ -644,7 +644,7 @@ export async function bundle(options: Options): Promise<void> {
   });
   await build({
     ...common,
-    entryPoints: ["frame", "samples", "midi"].map((name) =>
+    entryPoints: ["frame", "samples", "midi", "export"].map((name) =>
       join(root, `web/src/engine/${name}.ts`),
     ),
     splitting: true,
