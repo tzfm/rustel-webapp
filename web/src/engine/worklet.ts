@@ -71,7 +71,6 @@ const STAGE_MASK = STAGE_SLOTS - 1;
 const PEAK_WINDOW = 32;
 const MODULE_TELEMETRY_WORDS = 8;
 const MODULE_CONTROL_WORDS = CONTROL_WORDS + 1;
-const REVERB_NEED_WORDS = 10;
 
 export type ToWorklet =
   | { type: "c"; bytes: Uint8Array }
@@ -160,7 +159,7 @@ function createRenderer(
     vOrbitGainsI32 = new Int32Array(b, f[6], MAX_ORBITS);
     vMasterGainI32 = new Int32Array(b, f[7], 1);
     vVisualMask = new Uint32Array(b, f[8], 2);
-    vReverbNeed = new Uint32Array(b, f[9], REVERB_NEED_WORDS);
+    vReverbNeed = new Uint32Array(b, f[9], 1);
     vOutL = new Float32Array(b, f[10], QUANTUM);
     vOutR = new Float32Array(b, f[11], QUANTUM);
     vMeters = new Float32Array(b, f[12], 5);

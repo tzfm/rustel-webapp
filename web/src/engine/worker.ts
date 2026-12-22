@@ -808,7 +808,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
       }
     }
     dsp.dsp_render(frame, count);
-    if (revNeed[0] !== 0) {
+    while (revNeed[0] !== 0) {
       dsp.dsp_service_reverb();
       syncDsp();
     }

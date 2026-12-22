@@ -106,10 +106,11 @@ reason.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit
-with a new reverb configuration it records parameters in a fixed word slot and
+with a new reverb configuration it records the parameters of that orbit and
 stays strictly allocation-free inside `audio_scope`. The worklet invokes
-`dsp_service_reverb` outside `audio_scope` immediately after rendering to build
-and cache the partitioned impulse response (capped at 20 MiB and 8 responses).
+`dsp_service_reverb` outside `audio_scope` immediately after rendering. Each
+call builds one partitioned impulse response, so the rooms of several orbits
+are ready before the first notes. A cache holds up to 4 responses and 8 MiB.
 
 The 3,304 Tune.js microtonal scales live in `dist/engine/scales.json.gz`
 rather than inside `engine.wasm`. When a score calls `tune` or `xen`, the frame
