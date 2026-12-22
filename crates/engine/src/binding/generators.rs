@@ -27,6 +27,7 @@ pub fn begin_score() {
         let _ = state.take();
     });
     crate::sliders::begin_score();
+    crate::binding::state::begin_score();
     rustel_core::compose::set_default_alignment(rustel_core::compose::Alignment::In);
 }
 

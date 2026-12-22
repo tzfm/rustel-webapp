@@ -259,6 +259,11 @@ describe("a score which plays", () => {
     const { log } = await played("console.log('take', 2)\nconsole.warn('dry')\nn(0)");
     assert.deepEqual(log, ["take 2", "[warn] dry"]);
   });
+
+  test("logs a chord which nothing can voice", async () => {
+    const { log } = await played("chord('CmM7').voicing()");
+    assert.deepEqual(log, ['[query error] unknown chord "CmM7" in the ireal voicings']);
+  });
 });
 
 describe("the transpiler instance", () => {
