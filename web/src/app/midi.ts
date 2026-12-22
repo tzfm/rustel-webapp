@@ -17,12 +17,16 @@ export interface MidiCallbacks {
   onNoteInput?(channel: number, note: number, velocity: number): void;
   onClockCps?(cps: number): void;
   onClockTransport?(action: "start" | "stop"): void;
+  /** Why the notes of a score reach no port, one time until the next stop. */
+  onUnsent?(reason: string): void;
 }
 
 export class MidiBridge {
   private readonly cb: MidiCallbacks;
   private state: MidiState;
   private access: MIDIAccess | null = null;
+  private opening: Promise<boolean> | undefined;
+  private unsent = "";
   private selectedOutputId: string | null = null;
   private defaultOutput: MIDIOutput | null = null;
   private outputList: MIDIOutput[] = [];
@@ -223,6 +227,13 @@ export class MidiBridge {
   async enable(): Promise<boolean> {
     if (this.state === "unsupported") return false;
     if (this.access !== null) return true;
+    this.opening ??= this.open();
+    const opened = await this.opening;
+    this.opening = undefined;
+    return opened;
+  }
+
+  private async open(): Promise<boolean> {
     try {
       const access = await navigator.requestMIDIAccess({ sysex: false });
       this.access = access;
@@ -361,11 +372,28 @@ export class MidiBridge {
     return resolved;
   }
 
-  /** Schedules MIDI note/CC messages from a batch of engine trace events. */
+  /** Why no message leaves the page, or an empty text. */
+  private blocked(): string {
+    if (this.state === "unsupported") return "This browser has no Web MIDI.";
+    if (this.state === "denied") return "The browser gives this page no access to MIDI.";
+    if (this.state === "ready" && this.outputList.length === 0) return "There is no MIDI output.";
+    return "";
+  }
+
+  /**
+   * Schedules MIDI note/CC messages from a batch of engine trace events. The
+   * first one asks for the ports, as native rustel opens a port on first use.
+   */
   scheduleTraces(events: readonly TraceEvent[], nowFrame: number, sampleRate: number): void {
-    if (this.access === null) return;
-    if (this.outputList.length === 0 && this.access.outputs.size > 0) {
+    if (!events.some((ev) => ev.m !== undefined)) return;
+    if (this.state === "idle") void this.enable();
+    if (this.access !== null && this.outputList.length === 0 && this.access.outputs.size > 0) {
       this.syncOutputsFromAccess();
+    }
+    const blocked = this.blocked();
+    if (blocked !== this.unsent) {
+      this.unsent = blocked;
+      if (blocked !== "") this.cb.onUnsent?.(`midi() sends no message. ${blocked}`);
     }
     if (this.outputList.length === 0) return;
     const nowMs = performance.now();
@@ -422,6 +450,7 @@ export class MidiBridge {
 
   /** Sends All Notes Off (CC 123) on every channel of every connected output. */
   panic(): void {
+    this.unsent = "";
     if (this.access === null) return;
     if (this.outputList.length === 0 && this.access.outputs.size > 0) {
       this.syncOutputsFromAccess();

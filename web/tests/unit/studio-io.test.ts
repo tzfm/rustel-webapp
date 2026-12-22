@@ -205,6 +205,52 @@ describe("recorder WAV encoding, silence trimming, and live take capture", () =>
 });
 
 describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
+  test("the first note for a port opens the ports, and a page with no output says why", async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const outputs = new Map<string, unknown>();
+    let asked = 0;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        requestMIDIAccess: async () => {
+          asked += 1;
+          return { inputs: new Map(), outputs, onstatechange: null };
+        },
+      },
+    });
+    try {
+      const unsent: string[] = [];
+      const sent: number[][] = [];
+      const bridge = new MidiBridge({
+        onStateChange() {},
+        onCcInput() {},
+        onUnsent: (reason) => unsent.push(reason),
+      });
+      const note = [{ f: 0, d: 4800, g: 1, m: { ch: 1, n: 60, v: 0.8 } }];
+      const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+      bridge.scheduleTraces([{ f: 0, d: 4800, g: 1 }], 0, 48_000);
+      assert.equal(asked, 0, "a score with no MIDI must not ask for the ports");
+      bridge.scheduleTraces(note, 0, 48_000);
+      bridge.scheduleTraces(note, 0, 48_000);
+      await settled();
+      assert.equal(asked, 1);
+      bridge.scheduleTraces(note, 0, 48_000);
+      bridge.scheduleTraces(note, 0, 48_000);
+      assert.deepEqual(unsent, ["midi() sends no message. There is no MIDI output."]);
+      outputs.set("a", {
+        id: "a",
+        name: "Synth",
+        send: (data: Uint8Array) => sent.push([...data]),
+      });
+      bridge.scheduleTraces(note, 0, 48_000);
+      assert.equal(sent.length, 2);
+      bridge.dispose();
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
   test("MidiBridge gates per-port input/output and tracks 24 PPQN MIDI clock sync", async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const sentOut: { port: string; data: number[] }[] = [];
