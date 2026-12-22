@@ -116,6 +116,8 @@ struct Engine {
     needs_fill: bool,
     traces_enabled: bool,
     events_scratch: Vec<Event>,
+    /// The gain of the voice of each event in `events_scratch`.
+    gains_scratch: Vec<Option<f32>>,
     trace_scratch: Vec<ScheduleTraceEvent>,
     trace_json: String,
     /// The log lines since the score changed, started or stopped.
@@ -576,24 +578,9 @@ impl Engine {
             .or(contained)
             .or(limit_msg)
             .or(host_refusal);
-        if self.traces_enabled {
-            self.trace_scratch.clear();
-            self.scheduler
-                .drain_trace_events_into(&mut self.trace_scratch);
-            trace::encode_turn_traces(
-                &self.trace_scratch,
-                &events,
-                self.sample_rate,
-                self.cps,
-                self.generation_base,
-                &mut self.trace_json,
-            );
-        }
         if let Some(message) = query_error {
             self.tell(frame, "query error", &message);
         }
-        // An event whose function takes the place of its sound has no voice.
-        events.retain(|event| event.is_part_update || !self.hooks.add(event, self.cps));
         let queried_reach = self.queried_secs(now).min(through);
         let queried = (queried_reach * f64::from(self.sample_rate)).floor() as u64;
         self.state = PlaybackState::Playing {
@@ -602,9 +589,15 @@ impl Engine {
             reach: next_reach,
         };
         let mut reserved_overflow = false;
-        let mut iter = events.drain(..);
-        while let Some(event) = iter.next() {
-            if event.is_part_update || before_the_start(event.target_time, self.sample_rate) {
+        let mut gains = std::mem::take(&mut self.gains_scratch);
+        gains.clear();
+        for (at, event) in events.iter().enumerate() {
+            gains.push(None);
+            // An event whose function takes the place of its sound has no voice.
+            if event.is_part_update
+                || self.hooks.add(event, self.cps)
+                || before_the_start(event.target_time, self.sample_rate)
+            {
                 continue;
             }
             match outlet::of(&event.value) {
@@ -620,7 +613,7 @@ impl Engine {
             }
             let (voice, notices) = with_diagnostic_policy(false, || {
                 audio_event(
-                    &event,
+                    event,
                     self.sample_rate,
                     self.cps,
                     self.generation_base,
@@ -637,6 +630,7 @@ impl Engine {
             }
             match voice {
                 Ok((record, left_out)) => {
+                    gains[at] = Some(record.gain);
                     if let Some(reason) = left_out {
                         self.tell(frame, "voice notice", reason);
                     }
@@ -653,7 +647,7 @@ impl Engine {
                     } else {
                         if !reserved_overflow {
                             reserved_overflow = true;
-                            let needed = 1 + iter.len();
+                            let needed = events.len() - at;
                             if self.pending.capacity() == 0 {
                                 self.pending.reserve_exact(PENDING_CAP.max(needed));
                             } else if needed > self.pending.capacity() - self.pending.len() {
@@ -671,8 +665,23 @@ impl Engine {
                 Err(error) => self.refuse(frame, &error.to_string()),
             }
         }
-        drop(iter);
+        if self.traces_enabled {
+            self.trace_scratch.clear();
+            self.scheduler
+                .drain_trace_events_into(&mut self.trace_scratch);
+            trace::encode_turn_traces(
+                &self.trace_scratch,
+                &events,
+                &gains,
+                self.sample_rate,
+                self.cps,
+                self.generation_base,
+                &mut self.trace_json,
+            );
+        }
+        events.clear();
         self.events_scratch = events;
+        self.gains_scratch = gains;
     }
 
     fn count_refused(&self) {
@@ -828,6 +837,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         needs_fill: true,
         traces_enabled: true,
         events_scratch: Vec::new(),
+        gains_scratch: Vec::new(),
         trace_scratch: Vec::with_capacity(64),
         trace_json: String::new(),
         told: Vec::new(),

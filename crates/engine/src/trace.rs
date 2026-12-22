@@ -141,65 +141,46 @@ pub(crate) fn push_json_str(out: &mut String, text: &str) {
     out.push('"');
 }
 
-/// Encodes scheduled traces, log lines, and MIDI events into compact JSON.
+/// Encodes scheduled traces, log lines, and MIDI events into compact JSON,
+/// after the traces which `out` holds. `gains` has the gain of the voice of
+/// each event, or `None` for an event which plays none.
 pub fn encode_turn_traces(
     traces: &[ScheduleTraceEvent],
     events: &[Event],
+    gains: &[Option<f32>],
     sample_rate: u32,
     cps: f64,
     generation_base: u64,
     out: &mut String,
 ) {
-    out.clear();
     if !cps.is_finite() || cps <= 0.0 || (traces.is_empty() && events.is_empty()) {
         return;
     }
     let total = traces.len();
-    let any_event_extra = events.iter().any(|e| {
-        e.cps.is_some()
-            || e.log_line.is_some()
-            || matches!(&e.value, Value::Object(map) if map.contains_key("midiport"))
-    });
     let count = total.min(MAX_TRACE_PER_TURN);
     let est = count * 96 + 2;
-    if out.capacity() < est {
-        out.reserve(est - out.capacity());
-    }
-    out.push('[');
+    out.reserve(est);
+    let mut separator = open_array(out);
     let sr = f64::from(sample_rate);
     let inv_cps = 1.0 / cps;
     let sampling = total > MAX_TRACE_PER_TURN;
     let mut ev_cursor = 0usize;
-    let mut written = 0usize;
     // Bresenham accumulator emits `MAX_TRACE_PER_TURN` evenly across `[0..total)` when dense
     // so tail lanes/timestamps are never starved, while always preserving MIDI & log traces.
     let mut stride_acc = if sampling { total } else { 0 };
     for trace in traces {
-        let matched = if any_event_extra {
-            if let Some(ev) = events.get(ev_cursor)
-                && ev.onset_id == trace.onset_id
-            {
-                ev_cursor += 1;
-                Some(ev)
-            } else if let Some(rel) = events[ev_cursor..]
-                .iter()
-                .position(|e| e.onset_id == trace.onset_id)
-            {
-                let pos = ev_cursor + rel;
-                ev_cursor = pos + 1;
-                Some(&events[pos])
-            } else if let Some(pos) = events[..ev_cursor]
-                .iter()
-                .position(|e| e.onset_id == trace.onset_id)
-            {
-                ev_cursor = pos + 1;
-                Some(&events[pos])
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // The events stand in the order of the traces, so the next one matches.
+        let is_match = |e: &Event| e.onset_id == trace.onset_id;
+        let at = events[ev_cursor..]
+            .iter()
+            .position(is_match)
+            .map(|rel| ev_cursor + rel)
+            .or_else(|| events[..ev_cursor].iter().position(is_match));
+        if let Some(at) = at {
+            ev_cursor = at + 1;
+        }
+        let matched = at.map(|at| &events[at]);
+        let gain = at.and_then(|at| gains.get(at).copied().flatten());
         let has_log = matched.is_some_and(|ev| ev.log_line.is_some());
         if trace.group_update && !has_log {
             continue;
@@ -213,10 +194,10 @@ pub fn encode_turn_traces(
             }
             stride_acc -= total;
         }
-        if written > 0 {
+        if separator {
             out.push(',');
         }
-        written += 1;
+        separator = true;
         let frame = onset_frame_at(trace.target_time, sample_rate);
         let event_inv_cps = matched
             .and_then(|ev| ev.cps)
@@ -251,9 +232,7 @@ pub fn encode_turn_traces(
             out.push_str(",\"l\":");
             push_json_str(out, label);
         }
-        if let Some(gain) = trace.gain
-            && gain.is_finite()
-        {
+        if let Some(gain) = gain.filter(|gain| gain.is_finite()) {
             out.push_str(",\"a\":");
             push_fixed(out, f64::from(gain), 1000, 3);
         }
@@ -328,17 +307,22 @@ pub fn encode_turn_traces(
     out.push(']');
 }
 
+/// Opens the JSON array in `out` for more traces, and says whether it holds
+/// any, so that the next one needs a comma.
+fn open_array(out: &mut String) -> bool {
+    match out.pop() {
+        Some(_) => out.len() > 1,
+        None => {
+            out.push('[');
+            false
+        }
+    }
+}
+
 /// Appends a single runtime diagnostic log trace onto `out`, preserving valid JSON array framing.
 pub(crate) fn append_log_trace(out: &mut String, frame: u64, generation: u64, message: &str) {
-    if out.is_empty() {
-        out.push('[');
-    } else if out.ends_with(']') {
-        out.pop();
-        if out.len() > 1 {
-            out.push(',');
-        }
-    } else {
-        return;
+    if open_array(out) {
+        out.push(',');
     }
     out.push_str("{\"f\":");
     push_u64(out, frame);
@@ -456,7 +440,7 @@ mod tests {
         }
 
         let mut json = String::new();
-        encode_turn_traces(&traces, &events, 48_000, 0.5, 0, &mut json);
+        encode_turn_traces(&traces, &events, &[], 48_000, 0.5, 0, &mut json);
         assert!(json.starts_with('[') && json.ends_with(']'));
         // Tail lane (`hh` at index >= 200) must be represented, not truncated past index 127.
         assert!(json.contains("\"s\":\"hh\""), "tail lane was starved");
@@ -535,7 +519,8 @@ mod tests {
             is_part_update: false,
         }];
         let mut json = String::new();
-        encode_turn_traces(&traces, &events, 48_000, 0.5, 0, &mut json);
+        encode_turn_traces(&traces, &events, &[Some(0.4)], 48_000, 0.5, 0, &mut json);
+        assert!(json.contains("\"a\":0.400"), "got {json}");
         // One cycle at event cps 2.0 is 0.5 s = 24000 frames, not 96000 at session cps 0.5.
         assert!(json.contains("\"d\":24000"), "got {json}");
     }
