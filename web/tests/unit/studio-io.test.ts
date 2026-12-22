@@ -24,7 +24,7 @@ import {
   parseImportedTape,
   type ReplayHost,
 } from "../../src/app/session-tape.ts";
-import { parseScoreLanes } from "../../src/app/workstation.ts";
+import { parseScoreLanes, pictureStrength } from "../../src/app/workstation.ts";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
 import { createTranspiler } from "../../src/engine/transpiler.ts";
 import { open } from "./score-fixture.ts";
@@ -481,6 +481,17 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     } finally {
       g.window = origWin;
     }
+  });
+
+  test("the code area caps the picture behind it, and hides it when solid", () => {
+    assert.equal(pictureStrength(65, 0), 0.65);
+    assert.equal(pictureStrength(0, 0), 0);
+    assert.equal(pictureStrength(100, 100), 0);
+    const steps = [0, 25, 50, 75, 100].map((editor) => pictureStrength(100, editor));
+    assert.deepEqual(
+      steps.map((strength) => strength.toFixed(2)),
+      ["1.00", "0.53", "0.22", "0.05", "0.00"],
+    );
   });
 
   test("IoPrefs persistence validates and round-trips cleanly", () => {

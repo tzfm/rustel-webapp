@@ -3291,6 +3291,19 @@
   font-weight: 700;
 }
 
+.settings-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 190px;
+  font-size: 12px;
+}
+
+.settings-range output {
+  flex: 0 0 4ch;
+  text-align: right;
+}
+
 .piano-bar {
   display: inline-flex;
   align-items: center;

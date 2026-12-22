@@ -3472,7 +3472,11 @@ export class StudioTools {
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
     if (isPlaying) {
-      this.pointer.sync(t.generation, () => this.host.getPlaying()?.text ?? "", this.host.sendFrame);
+      this.pointer.sync(
+        t.generation,
+        () => this.host.getPlaying()?.text ?? "",
+        this.host.sendFrame,
+      );
     }
     this.completionMenu.onPeak(t.auditionPeak ?? 0);
     this.metrics.update(t, isPlaying);
@@ -6423,6 +6427,30 @@ export class StudioTools {
         return grp;
       };
 
+      const makePercent = (key: "vizOpacity" | "editorOpacity", label: string): HTMLElement => {
+        const wrap = document.createElement("div");
+        wrap.className = "settings-range";
+        const range = document.createElement("input");
+        range.type = "range";
+        range.className = "knob-range";
+        range.max = "100";
+        range.step = "5";
+        range.value = String(this.host.getPrefs()[key]);
+        range.setAttribute("aria-label", label);
+        const shown = document.createElement("output");
+        const sync = () => {
+          shown.value = `${range.value}%`;
+          range.setAttribute("aria-valuetext", shown.value);
+        };
+        sync();
+        range.addEventListener("input", () => {
+          this.host.onUpdatePrefs({ [key]: Number(range.value) });
+          sync();
+        });
+        wrap.append(range, shown);
+        return wrap;
+      };
+
       startTab("appearance", "Appearance");
       const themeSel = document.createElement("select");
       for (const [id, lbl] of [
@@ -6667,6 +6695,24 @@ export class StudioTools {
         makeToggle(
           () => this.host.getPrefs().vizBackdrop,
           (v) => this.host.onUpdatePrefs({ vizBackdrop: v }),
+        ),
+      );
+      addRow(
+        "Visuals opacity",
+        "How strongly Hydra and other pictures behind the code appear. 0% hides them",
+        makePercent("vizOpacity", "Visuals opacity"),
+      );
+      addRow(
+        "Editor opacity",
+        "How solid the code area is over them. 100% hides them. Panels are always solid here",
+        makePercent("editorOpacity", "Editor opacity"),
+      );
+      addRow(
+        "Visuals in the score",
+        "Show _pianoroll(), _scope() and the like below their code",
+        makeToggle(
+          () => this.host.getPrefs().inlineViz,
+          (v) => this.host.onUpdatePrefs({ inlineViz: v }),
         ),
       );
 

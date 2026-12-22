@@ -41,6 +41,10 @@ export interface UserPrefs {
   inlineViz: boolean;
   vizMode: string;
   vizBackdrop: boolean;
+  /** How strongly a picture behind the code appears, in percent. */
+  vizOpacity: number;
+  /** How solid the code area is over it, in percent. */
+  editorOpacity: number;
   lineNumbers: boolean;
   minimap: boolean;
   wordWrap: boolean;
@@ -100,6 +104,8 @@ const DEFAULT_PREFS: UserPrefs = {
   inlineViz: true,
   vizMode: "pianoroll",
   vizBackdrop: false,
+  vizOpacity: 65,
+  editorOpacity: 0,
   lineNumbers: true,
   minimap: false,
   wordWrap: true,
@@ -310,6 +316,8 @@ export function loadPrefs(): UserPrefs {
       Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fb;
     prefs.masterGain = clampNum(prefs.masterGain, 0, 2, 1);
     prefs.limiterCeilingDb = clampNum(prefs.limiterCeilingDb, -24, 0, -1);
+    prefs.vizOpacity = clampNum(prefs.vizOpacity, 0, 100, 65);
+    prefs.editorOpacity = clampNum(prefs.editorOpacity, 0, 100, 0);
     return prefs;
   } catch {
     return mob ? { ...DEFAULT_PREFS, laneControls: true } : { ...DEFAULT_PREFS };

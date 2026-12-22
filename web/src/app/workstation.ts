@@ -199,6 +199,10 @@ export function parseScoreLanes(src: string): ScoreLaneInfo[] {
   return out;
 }
 
+/** The strength of a picture behind the code. The code area caps it, and hides it when solid. */
+export const pictureStrength = (visuals: number, editor: number): number =>
+  Math.min(visuals / 100, (1 - editor / 100) ** 2.2);
+
 /** What differs between two texts: all between the start and the end that they share. */
 function changedPart(
   prev: string,
@@ -265,6 +269,7 @@ export class Workstation {
 
     this.applyDimensions = this.wireSplitters();
     this.applyDimensions();
+    this.syncPicture();
 
     this.dock = new SplitDock(host.splitRoot, this.sheet, this.layout.tree, {
       stageWrap: host.stageWrap,
@@ -1039,6 +1044,14 @@ export class Workstation {
     if (!editor || !this.host.prefs.syncNameFromTitle) return;
     const edit = langFieldEdit(editor.text(), language);
     if (edit) editor.replaceSlice(edit.from, edit.to, edit.insert);
+  }
+
+  /** Applies the opacity settings to the pictures behind the code. */
+  syncPicture(): void {
+    const { vizOpacity, editorOpacity } = this.host.prefs;
+    const strength = pictureStrength(vizOpacity, editorOpacity);
+    this.sheet.setRule(".stage-wrap.viz-backdrop .viz-canvas", `opacity:${strength}`);
+    this.sheet.flush();
   }
 
   syncLaneControls(on: boolean): void {

@@ -1762,6 +1762,7 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
   if (patch.vizBackdrop !== undefined) {
     syncVizVisibility();
   }
+  if (hasAny("vizOpacity", "editorOpacity")) workstationInstance?.syncPicture();
   if (hasAny("showHeader", "showFooter", "showScope", "showMetrics")) {
     syncChromeVisibility();
     syncVisualConfig();
