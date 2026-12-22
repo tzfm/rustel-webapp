@@ -311,6 +311,7 @@ describe("a score which plays", () => {
       ["logValues((value) => value.s)", "bd"],
       ["print({ round: 1 })", "[print(line:1)] 0    : s:bd"],
       ["_print({ round: 1 })", "[print(line:1)] 0    : s:bd"],
+      ["video()", "[warn] video() draws only in native rustel: the web app plays no video clip."],
     ]) {
       assert.equal((await played(`s("bd").${call}`)).log[0], line, call);
     }

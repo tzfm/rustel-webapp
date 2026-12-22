@@ -209,7 +209,7 @@ const BASE: &[Native] = &[
     native!("_fscope", METHOD, 0, Late, visual),
     // The page has no widget for `_print`, so the log gets its text.
     native!("_print", METHOD, 0, Late, print),
-    native!("_video", METHOD, 0, Late, visual),
+    native!("_video", METHOD, 0, Late, |call| undrawn(call, VIDEO)),
     native!("scope", BOTH | WAITS, 0, Late, visual),
     native!("tscope", BOTH | WAITS, 0, Late, visual),
     native!("pianoroll", BOTH | WAITS, 0, Late, visual),
@@ -219,10 +219,19 @@ const BASE: &[Native] = &[
     native!("pitchwheel", BOTH | WAITS, 0, Late, visual),
     native!("spectrum", BOTH | WAITS, 0, Late, visual),
     native!("fscope", BOTH | WAITS, 0, Late, visual),
-    native!("video", BOTH | WAITS, 0, Late, visual),
-    native!("animate", METHOD, 0, Late, |call| undrawn(call, "animate")),
-    native!("draw", METHOD, 0, Late, |call| undrawn(call, "draw")),
-    native!("onPaint", METHOD, 0, Late, |call| undrawn(call, "onPaint")),
+    native!("video", BOTH | WAITS, 0, Late, |call| undrawn(call, VIDEO)),
+    native!("animate", METHOD, 0, Late, |call| undrawn(
+        call,
+        "animate is not supported in rustel"
+    )),
+    native!("draw", METHOD, 0, Late, |call| undrawn(
+        call,
+        "draw is not supported in rustel"
+    )),
+    native!("onPaint", METHOD, 0, Late, |call| undrawn(
+        call,
+        "onPaint is not supported in rustel"
+    )),
     native!("webaudio", METHOD, 0, Late, same),
     native!("csound", METHOD, 0, Late, same),
     native!("tone", METHOD, 0, Late, same),
@@ -456,11 +465,22 @@ fn same(call: &Call) -> Result<Pattern, String> {
     Ok(call.receiver()?.clone())
 }
 
-/// A method which draws with a function of the score. The pattern plays, and
-/// the log says that nothing is drawn.
-fn undrawn(call: &Call, name: &str) -> Result<Pattern, String> {
-    log_once(format!("[warn] {name} is not supported in rustel"));
-    same(call)
+const VIDEO: &str = "video() draws only in native rustel: the web app plays no video clip.";
+
+/// A picture which the page does not draw. The pattern plays, and the log says
+/// why nothing is drawn.
+fn undrawn(call: &Call, reason: &str) -> Result<Pattern, String> {
+    log_once(format!("[warn] {reason}"));
+    Ok(drawn(call)?.clone())
+}
+
+/// The pattern of a visual. The free form is called with the pattern, as in
+/// `all(pianoroll)`.
+fn drawn<'a>(call: &'a Call) -> Result<&'a Pattern, String> {
+    match (call.this, call.arg(0)) {
+        (None, Arg::Pattern(pattern)) => Ok(pattern),
+        _ => call.receiver(),
+    }
 }
 
 /// `theme` and its siblings change the page, which reads them off the score
@@ -499,13 +519,9 @@ fn set_steps(call: &Call) -> Result<Pattern, String> {
 
 /// `visual_pattern` (`install/repl/visuals.rs`): the pattern, with the slot
 /// of its painter when the transpiler gave one as the second argument. No
-/// painter is drawn. The free form is called with the pattern, as in
-/// `all(pianoroll)`.
+/// painter is drawn.
 fn visual(call: &Call) -> Result<Pattern, String> {
-    let receiver = match (call.this, call.arg(0)) {
-        (None, Arg::Pattern(pattern)) => pattern,
-        _ => call.receiver()?,
-    };
+    let receiver = drawn(call)?;
     let slot = match call.arg(1) {
         // Slot 63 is reserved for audition routing.
         Arg::Num(number) if number.fract() == 0.0 && (0.0..63.0).contains(number) => {
