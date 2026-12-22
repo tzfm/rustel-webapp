@@ -98,3 +98,16 @@ test("completion lists each name of a register call", () => {
   const names = computeCompletions(code, code.length, complete)?.items.map((item) => item.label);
   assert.deepEqual(names, ["fuzzOne", "fuzzTwo"]);
 });
+
+test("the linter warns about Hydra pictures that the web app does not load", () => {
+  const warnings = (score: string) =>
+    lintScore(score, null).map((d) => `${d.severity} ${d.line}:${d.column} ${d.message}`);
+  assert.deepEqual(
+    warnings("await initHydra({ feedStrudel: 1 })\ns1.initVideo('a.webm')\nsrc(s0).out()"),
+    [
+      "warning 1:19 feedStrudel works only in native rustel: the web app has no terminal picture",
+      "warning 2:4 initVideo works only in native rustel: the web app loads no video for Hydra",
+    ],
+  );
+  assert.deepEqual(warnings("await initHydra({ feedStrudel: 0 })\n// s0.initImage('a.png')"), []);
+});
