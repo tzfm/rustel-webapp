@@ -240,7 +240,7 @@ const SHEET_CSS =
   ".ed-gutters .ed-active-line{color:var(--editor-fg);font-weight:600}" +
   ".ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,.035))}" +
   ".ed-gutters .ed-err-line{color:var(--editor-error);font-weight:700}" +
-  ".ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}" +
+  ".ed-stage{position:relative;overflow:clip;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}" +
   ".ed-wrap .ed-stage{flex:1 1 0;min-width:0}" +
   ".ed-hl{z-index:1}" +
   "@keyframes ed-blink{0%,49%{opacity:1}50%,to{opacity:0}}" +
@@ -1340,7 +1340,7 @@ export function createEditor(options: EditorOptions): Editor {
     const { lineH } = measureMetrics();
     const top = lineTopOf(ln);
     const vh = cachedScrollerH > 0 ? cachedScrollerH : scroller.clientHeight;
-    setScrollTop(Math.max(0, top - vh / 2 + lineH / 2));
+    setScrollTop(top - vh / 2 + lineH / 2);
   }
 
   function syncScrollCache(): void {
@@ -1470,9 +1470,9 @@ export function createEditor(options: EditorOptions): Editor {
     const viewH = cachedScrollerH;
     const bottomPad = 24;
     if (viewH > 0) {
-      if (top < cachedScrollTop + 2) setScrollTop(Math.max(0, top - 4));
+      if (top < cachedScrollTop + 2) setScrollTop(top - 4);
       else if (bottom > cachedScrollTop + viewH - bottomPad) {
-        setScrollTop(Math.max(0, bottom - viewH + bottomPad + 4));
+        setScrollTop(bottom - viewH + bottomPad + 4);
       }
     }
     if (wordWrap) {
