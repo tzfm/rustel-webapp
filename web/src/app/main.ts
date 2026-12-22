@@ -62,7 +62,8 @@ const ENGINE_ORIGIN = __ENGINE_ORIGIN__;
 const ANSWER_MS = 20_000;
 const MAX_LOGS = 200;
 
-type AppPhase = "booting" | "ready" | "playing" | "broken";
+/** "stopping" is a stopped score whose sound still rings out. */
+type AppPhase = "booting" | "ready" | "playing" | "stopping" | "broken";
 
 const el = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const lsGet = (k: string): string | null => {
@@ -1170,10 +1171,13 @@ function stepScene(delta: number): void {
 // ── Telemetry & HUD ──────────────────────────────────────────────────────────
 
 let lastStatMs = 0;
-let lastHudPlaying = false;
+let lastHudPhase: AppPhase | undefined;
 let lastDotClass = "";
 let lastTempoText = "";
 let lastStatusText = "";
+
+const statusOf = (p: AppPhase): string =>
+  p === "playing" ? p : p === "stopping" ? "ringing out, stop again to cut" : "ready";
 
 function setStatusText(text: string): void {
   if (text !== lastStatusText) {
@@ -1204,12 +1208,14 @@ function updateHud(t: Telemetry): void {
     syncEngineFramePlacement();
   }
   if (document.hidden) return;
-  const isPlaying = phase.get() === "playing";
+  const p = phase.get();
+  const isPlaying = p === "playing";
+  const sounds = isPlaying || p === "stopping";
   const clockPlaying = isPlaying && t.playing === true;
   const now = performance.now();
-  const hudDue = now - lastStatMs >= 160 || isPlaying !== lastHudPlaying;
-  masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, isPlaying, hudDue);
-  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks, isPlaying);
+  const hudDue = now - lastStatMs >= 160 || p !== lastHudPhase;
+  masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, sounds, hudDue);
+  if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks, sounds);
   toolsInstance?.onTelemetry(t, isPlaying);
 
   const cps = currentCps.get();
@@ -1227,14 +1233,14 @@ function updateHud(t: Telemetry): void {
     }
   } else if (!isPlaying && lastDotClass !== "") {
     lastDotClass = "";
-    stateDot.className = phase.get() === "broken" ? "pulse-dot is-broken" : "pulse-dot";
+    stateDot.className = p === "broken" ? "pulse-dot is-broken" : "pulse-dot";
   }
 
   if (!hudDue) return;
   lastStatMs = now;
-  lastHudPlaying = isPlaying;
+  lastHudPhase = p;
 
-  setStatusText(t.audio !== "running" ? `audio ${t.audio}` : isPlaying ? "playing" : "ready");
+  setStatusText(t.audio !== "running" ? `audio ${t.audio}` : statusOf(p));
 
   const tempoText = formatTempoText(cps, cycle);
   if (tempoText !== lastTempoText) {
@@ -1294,6 +1300,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
     case "telemetry":
       hasTelemetry = true;
       latest.set(data);
+      if (phase.get() === "stopping" && !data.stopping) phase.set("ready");
       updateHud(data);
       if (phase.get() === "playing" && !document.hidden) {
         const { frame: f, sampleRate: sr, audioTap, audioTapL, audioTapR, slotTaps } = data;
@@ -1543,7 +1550,9 @@ async function play(text: string, targetId = activeId): Promise<void> {
   }, 180);
 }
 
+/** The first stop of a score lets its sound ring out, and the next one cuts it. */
 async function stop(): Promise<void> {
+  const tail = phase.get() === "playing" && audioState.get() === "running";
   clearAutoEval();
   previewScore = previewHydra = null;
   evalSeq += 1;
@@ -1552,11 +1561,11 @@ async function stop(): Promise<void> {
   clearTimeout(bannerTimer);
   showUnlockBanner = false;
   try {
-    handleDone(await ask((id) => ({ type: "stop", id })));
+    handleDone(await ask((id) => ({ type: "stop", id, tail })));
   } finally {
     playingSceneId = null;
     scoreHasHydra = false;
-    if (phase.get() !== "broken") phase.set("ready");
+    if (phase.get() !== "broken") phase.set(tail ? "stopping" : "ready");
     pendingTraces.length = 0;
     highlightTracker?.clear();
     forViz((v) => v.clear());
@@ -2185,7 +2194,7 @@ effect(() => {
   } else if (a !== "running") {
     setStatusText(`audio ${a}`);
   } else if (p !== "playing") {
-    setStatusText("ready");
+    setStatusText(statusOf(p));
   }
   toolsInstance?.syncMetricsPlaying(p === "playing", a);
 });
@@ -2203,18 +2212,18 @@ effect(() => {
   const unavailable = p === "booting" || !armed;
   playBtn.disabled = unavailable;
   rewindBtn.disabled = unavailable;
-  stopBtn.disabled = unavailable || p !== "playing";
-  workstationInstance?.syncTransport(p === "playing", unavailable);
+  const sounds = p === "playing" || p === "stopping";
+  stopBtn.disabled = unavailable || !sounds;
+  workstationInstance?.syncTransport(p === "playing", unavailable, sounds);
   playTag.textContent = p === "playing" ? "▶ eval" : "▶ play";
-  stateWord.className = p === "playing" ? "state-word playing" : "state-word";
-  stateWord.textContent =
-    p === "playing"
-      ? "PLAYING"
-      : p === "broken"
-        ? "ERROR"
-        : p === "booting" || !armed
-          ? "BOOT"
-          : "STOPPED";
+  stateWord.className = sounds ? `state-word ${p}` : "state-word";
+  stateWord.textContent = sounds
+    ? p.toUpperCase()
+    : p === "broken"
+      ? "ERROR"
+      : p === "booting" || !armed
+        ? "BOOT"
+        : "STOPPED";
   if (p !== "playing") {
     stateDot.className = p === "broken" ? "pulse-dot is-broken" : "pulse-dot";
   }

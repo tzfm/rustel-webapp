@@ -970,12 +970,12 @@ export class Workstation {
     }
   }
 
-  syncTransport(playing: boolean, unavailable = false): void {
+  syncTransport(playing: boolean, unavailable = false, sounds = playing): void {
     if (this.mobilePlayBtn === null || this.mobileStopBtn === null) return;
     this.mobilePlayBtn.textContent = playing ? "▶ eval" : "▶ play";
     this.mobilePlayBtn.classList.toggle("is-live", playing);
     this.mobilePlayBtn.disabled = unavailable;
-    this.mobileStopBtn.disabled = unavailable || !playing;
+    this.mobileStopBtn.disabled = unavailable || !sounds;
   }
 
   syncAutoEval(on: boolean): void {

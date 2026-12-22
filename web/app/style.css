@@ -398,6 +398,10 @@ input:focus-visible {
   color: var(--ok);
 }
 
+.state-word.stopping {
+  color: var(--warn);
+}
+
 .go-chip {
   padding: 0 3px;
   font-weight: 700;
