@@ -1,5 +1,6 @@
 // The Knobs panel: a rail for each number of the score, beside the score.
 
+import type { InlineSliderManager } from "./inline-sliders.ts";
 import { arrowNames, keepFocus, listKey } from "./panel-keys.ts";
 import { maskCommentsAndStrings } from "./score-text.ts";
 
@@ -255,8 +256,8 @@ export interface KnobsHost {
     liveEval: boolean,
     coalesceKey?: string,
   ): void;
-  onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
-  hasLiveSlider?(from: number, to: number): boolean;
+  /** The sliders that play, when their score is the focused one. */
+  liveSliders(): Pick<InlineSliderManager, "matchByRange" | "setById"> | null;
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
 }
 
@@ -400,7 +401,7 @@ export class KnobsPanel {
     let layoutSig = `${this.scope}:${fellBackToAll ? "1" : "0"}:${knobs.length}`;
     for (let i = 0; i < knobs.length; i += 1) {
       const k = knobs[i];
-      const live = this.host.hasLiveSlider?.(k.from, k.to) ?? false;
+      const live = Boolean(this.host.liveSliders()?.matchByRange(k.from, k.to));
       liveFlags[i] = live;
       layoutSig += `|${k.context ?? ""}:${k.label}:${k.min}:${k.max}:${k.step}:${k.log ? 1 : 0}:${live ? 1 : 0}`;
     }
@@ -608,7 +609,9 @@ export class KnobsPanel {
         let handledLive = false;
         try {
           // If backed by a live slider cell, push straight to lock-free DSP without re-eval!
-          if (this.host.onSliderLive?.(prevFrom, prevTo, finalVal, fine)) {
+          const sliders = this.host.liveSliders();
+          const slider = sliders?.matchByRange(prevFrom, prevTo);
+          if (slider && sliders?.setById(slider.id, finalVal, true)) {
             handledLive = true;
           } else {
             this.host.onReplaceSlice(prevFrom, prevTo, formatted, false, `knob:${idx}`);

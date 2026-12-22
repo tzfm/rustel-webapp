@@ -4,6 +4,7 @@
 
 import type { TraceEvent } from "../protocol.ts";
 import type { HighlightSpan } from "./editor.ts";
+import type { TextEdit } from "./score-text.ts";
 
 const MAX_HL_EVENTS = 4096;
 const MIN_HOLD_FRAMES = 2400; // ~50 ms at 48 kHz
@@ -227,13 +228,21 @@ export function findPlainStringStarts(
   return plain;
 }
 
-/** Converts transpiler byte ranges directly into UTF-16 opening-quote offsets for plain strings. */
+/** Converts transpiler byte ranges directly into UTF-16 opening-quote offsets for plain strings,
+ * at their places after `edits` of the text. */
 export function findPlainStringsFromBytes(
   text: string,
   byteRanges: readonly [number, number][] | undefined,
+  edits: readonly TextEdit[] = [],
 ): Set<number> | null {
   const ranges = convertByteRangesToUtf16(text, byteRanges);
-  return ranges === null ? null : findPlainStringStarts(text, ranges);
+  if (ranges === null) return null;
+  let starts = findPlainStringStarts(text, ranges);
+  for (const { from, to, insertLen } of edits) {
+    const kept = [...starts].filter((at) => at < from || at >= to);
+    starts = new Set(kept.map((at) => (at < from ? at : at + insertLen - (to - from))));
+  }
+  return starts;
 }
 
 interface TrackedHighlight {

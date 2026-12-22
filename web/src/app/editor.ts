@@ -72,7 +72,8 @@ export interface EditorOptions {
   onPlay(rewind?: boolean): void;
   onStop(): void;
   onChange?(text: string): void;
-  onEdit?(from: number, to: number, insertLen: number): void;
+  /** `history` marks an undo or a redo. */
+  onEdit?(from: number, to: number, insertLen: number, history: boolean): void;
   onCursor?(line: number, col: number, offset: number, selStart: number, selEnd: number): void;
   onHover?(offset: number | null): void;
   onTipClick?(tip: EditorHoverTip): void;
@@ -760,7 +761,13 @@ export function createEditor(options: EditorOptions): Editor {
     plainStringStarts = shifted;
   }
 
-  function finishEdit(from: number, to: number, insertLen: number, scroll = true): void {
+  function finishEdit(
+    from: number,
+    to: number,
+    insertLen: number,
+    scroll = true,
+    history = false,
+  ): void {
     clearHover();
     rememberSel();
     vim?.edited(from, to, insertLen);
@@ -769,7 +776,7 @@ export function createEditor(options: EditorOptions): Editor {
       shiftPlainStringStarts(from, to, insertLen);
       shiftInlineWidgetOffsets(from, to, insertLen);
       syncDOM();
-      options.onEdit?.(from, to, insertLen);
+      options.onEdit?.(from, to, insertLen, history);
     } else {
       syncDOM();
     }
@@ -793,7 +800,7 @@ export function createEditor(options: EditorOptions): Editor {
       nextEnd -= 1;
     }
     if (forceFinish || prevEnd !== start || nextEnd !== start) {
-      finishEdit(start, prevEnd, nextEnd - start);
+      finishEdit(start, prevEnd, nextEnd - start, true, forceFinish);
     }
   }
 

@@ -14,7 +14,6 @@ import {
   type Telemetry,
   type ToFrame,
   type TraceEvent,
-  type WidgetInfo,
 } from "../protocol.ts";
 import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
 import type { HighlightTracker } from "./highlights.ts";
@@ -433,19 +432,15 @@ syncChromeVisibility();
 // ── Visuals & Live Sliders ───────────────────────────────────────────────────
 
 let highlightTracker: HighlightTracker | null = null;
-let pendingHighlightGen: {
-  gen: number;
-  text: string;
-  miniLocations?: [number, number][];
-  sceneId: number;
-} | null = null;
+/** What an evaluation gave, until the tools are there to show it. */
+let unshown: [reply: Extract<FromFrame, { type: "done" }>, text: string, sceneId: number] | null =
+  null;
 const sceneMiniLocations = new Map<number, Set<number>>();
 let visualsInstance: VisualEngine | null = null;
 let inlineVizInstance: InlineVizManager | null = null;
 let stageHydra: HydraEngine | null = null;
 let stageHydraCanvas: HTMLCanvasElement | null = null;
 let activeWebcamVideo: HTMLVideoElement | null = null;
-let pendingWidgets: { widgets: WidgetInfo[]; text: string } | null = null;
 let menuBarInstance: StudioMenuBar | null = null;
 const pendingTraces: TraceEvent[] = [];
 let scoreHasHydra = false;
@@ -531,12 +526,6 @@ function syncVisualConfig(): void {
 
 window.matchMedia("(max-width: 920px)").addEventListener("change", syncVisualConfig);
 
-function renderSliders(widgets: readonly WidgetInfo[]): void {
-  inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, (sliderId, value) =>
-    sendFireAndForget((id) => ({ type: "slider", id, sliderId, value })),
-  );
-}
-
 // ── Lazy Studio Tools Loader (0 first-load bytes!) ───────────────────────────
 
 let toolsInstance: StudioTools | null = null;
@@ -617,16 +606,28 @@ const provideCompletions: CompletionProvider = (text, caret, auto) => {
   return toolsInstance?.completions(text, caret, auto);
 };
 
-function applyMiniLocations(
-  sceneId: number,
-  text: string,
-  locs: [number, number][] | undefined,
-): void {
-  const starts = toolsMod?.findPlainStringsFromBytes(text, locs) ?? null;
+/** Shows what the last evaluation gave, at its places in the text of now. */
+function showEvaluation(): void {
+  if (!unshown || !toolsMod || !highlightTracker || !inlineVizInstance) return;
+  const [{ generation, miniLocations, widgets = [] }, text, sceneId] = unshown;
+  unshown = null;
+  inlineSlidersInstance?.setWidgets(widgets, text, sceneById(sceneId));
+  inlineVizInstance.setWidgets(widgets, text);
+  highlightTracker.setGeneration(generation, text);
+  const edits = toolsMod.textEdits(text, editorForScene(sceneId)?.text() ?? text);
+  for (const e of edits) {
+    highlightTracker.onEdit(e.from, e.to, e.insertLen);
+    inlineVizInstance.onEdit(e.from, e.to, e.insertLen, e.text);
+  }
+  const starts = toolsMod.findPlainStringsFromBytes(text, miniLocations, edits);
   if (starts !== null) {
     sceneMiniLocations.set(sceneId, starts);
     if (sceneId === primarySceneId) editor?.setMiniLocations(starts);
   }
+  syncEditorWidgets(sceneId === primarySceneId);
+  inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, (sliderId, value) =>
+    sendFireAndForget((id) => ({ type: "slider", id, sliderId, value })),
+  );
 }
 
 function ensureTools(): Promise<StudioTools> {
@@ -647,6 +648,8 @@ function ensureTools(): Promise<StudioTools> {
         v.setScopeSamples(prefs.scopeSamples);
       });
       inlineSlidersInstance = new mod.InlineSliderManager({
+        scene: () => sceneById(primarySceneId),
+        text: () => editor?.text(),
         onLiveValue(sliderId, value) {
           sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
           toolsInstance?.onPerfSlider(sliderId, value);
@@ -663,22 +666,7 @@ function ensureTools(): Promise<StudioTools> {
         },
       });
       editor?.setCompletionProvider(provideCompletions);
-      if (pendingWidgets !== null) {
-        inlineSlidersInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
-        inlineVizInstance.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
-        syncEditorWidgets();
-        renderSliders(pendingWidgets.widgets);
-        pendingWidgets = null;
-      }
-      if (pendingHighlightGen !== null) {
-        highlightTracker.setGeneration(pendingHighlightGen.gen, pendingHighlightGen.text);
-        applyMiniLocations(
-          pendingHighlightGen.sceneId,
-          pendingHighlightGen.text,
-          pendingHighlightGen.miniLocations,
-        );
-        pendingHighlightGen = null;
-      }
+      showEvaluation();
       if (pendingTraces.length > 0) {
         highlightTracker.push(pendingTraces);
         visualsInstance.pushTraces(pendingTraces);
@@ -731,18 +719,7 @@ function ensureTools(): Promise<StudioTools> {
               show(evaluate(text), text);
             }
           },
-          hasLiveSlider(from, to) {
-            return (
-              activeId === primarySceneId && inlineSlidersInstance?.matchByRange(from, to) !== null
-            );
-          },
-          onSliderLive(from, to, value, fine) {
-            if (activeId !== primarySceneId) return false;
-            const matched = inlineSlidersInstance?.matchByRange(from, to);
-            return matched
-              ? (inlineSlidersInstance?.setById(matched.id, value, true, fine) ?? false)
-              : false;
-          },
+          liveSliders: () => (activeId === primarySceneId ? inlineSlidersInstance : null),
           onJumpOffset(offset, selectEnd, focus = true) {
             const ed = activeEditor();
             if (ed === undefined) return;
@@ -1083,7 +1060,7 @@ function syncEditorWidgets(showForScene = primarySceneId === playingSceneId): vo
   editor.setBlockWidgets(
     showForScene && prefs.inlineViz ? (inlineVizInstance?.getBlockWidgets() ?? []) : [],
   );
-  editor.setInlineWidgets(showForScene ? (inlineSlidersInstance?.getEditorWidgets() ?? []) : []);
+  editor.setInlineWidgets(inlineSlidersInstance?.getEditorWidgets() ?? []);
   if (showForScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
 }
 
@@ -1432,19 +1409,6 @@ function describe(error: Refusal): string {
 
 function handleDone(reply: FromFrame, evaluatedText?: string, targetId = activeId): number {
   if (reply.type !== "done") throw failureOf(reply);
-  if (reply.widgets !== undefined) {
-    if (evaluatedText !== undefined) {
-      inlineSlidersInstance?.setWidgets(reply.widgets, evaluatedText);
-      if (inlineVizInstance !== null) {
-        inlineVizInstance.setWidgets(reply.widgets, evaluatedText);
-      } else if (reply.widgets.length > 0) {
-        pendingWidgets = { widgets: reply.widgets, text: evaluatedText };
-        void ensureTools();
-      }
-      syncEditorWidgets(targetId === primarySceneId);
-    }
-    renderSliders(reply.widgets);
-  }
   if (reply.cps !== undefined) {
     currentCps.set(reply.cps);
     forViz((v) => v.setCps(reply.cps as number));
@@ -1457,18 +1421,9 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = activeI
         /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText)) &&
       !/^\s*clearHydra\(/m.test(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
-    if (highlightTracker !== null && toolsMod !== null) {
-      highlightTracker.setGeneration(reply.generation, evaluatedText);
-      applyMiniLocations(targetId, evaluatedText, reply.miniLocations);
-    } else {
-      pendingHighlightGen = {
-        gen: reply.generation,
-        text: evaluatedText,
-        miniLocations: reply.miniLocations,
-        sceneId: targetId,
-      };
-      void ensureTools();
-    }
+    unshown = [reply, evaluatedText, targetId];
+    showEvaluation();
+    void ensureTools();
   }
   return reply.generation;
 }
@@ -1598,7 +1553,6 @@ async function stop(): Promise<void> {
     scoreHasHydra = false;
     if (phase.get() !== "broken") phase.set("ready");
     pendingTraces.length = 0;
-    pendingHighlightGen = null;
     highlightTracker?.clear();
     forViz((v) => v.clear());
     toolsInstance?.clearDetachedVisuals();
@@ -2036,17 +1990,14 @@ function mountStageEditor(parent: HTMLElement, text = ""): Editor {
       scheduleAutoSave();
       scheduleAutoEval(owner.id);
     },
-    onEdit(from, to, insertLen) {
+    onEdit(from, to, insertLen, history) {
       // The sliders, the highlights and the visuals follow the text of the score that plays.
       if (playingSceneId !== null && primarySceneId !== playingSceneId) return;
       const txt = created.text();
-      if (inlineSlidersInstance?.onEdit(from, to, insertLen, txt)) {
+      if (inlineSlidersInstance?.onEdit(from, to, insertLen, txt, history)) {
         created.setInlineWidgets(inlineSlidersInstance.getEditorWidgets());
       }
-      if (playingSceneId !== null) {
-        if (pendingHighlightGen?.sceneId === primarySceneId) pendingHighlightGen = null;
-        highlightTracker?.onEdit(from, to, insertLen);
-      }
+      if (playingSceneId !== null) highlightTracker?.onEdit(from, to, insertLen);
       if (inlineVizInstance?.onEdit(from, to, insertLen, txt)) {
         if (prefs.inlineViz) created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
         syncVisualConfig();
@@ -2064,8 +2015,8 @@ function mountStageEditor(parent: HTMLElement, text = ""): Editor {
         void setBottom("problems");
       }
     },
-    onStepSlider(dir, fine) {
-      return inlineSlidersInstance?.stepAtCaret(created.caret(), dir, fine) ?? false;
+    onStepSlider(dir) {
+      return inlineSlidersInstance?.stepAtCaret(created.caret(), dir) ?? false;
     },
     onDropInsert(offset, rawPayload) {
       applyDropInsert(created, offset, rawPayload);

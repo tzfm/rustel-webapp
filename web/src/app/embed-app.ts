@@ -708,9 +708,9 @@ async function boot(): Promise<void> {
     label: "Rustel score",
     onPlay: () => void runEval(false),
     onStop: () => void stopPlayback(),
-    onStepSlider: (dir, fine) => {
+    onStepSlider: (dir) => {
       if (sliders === null || editor === null) return false;
-      return sliders.stepAtCaret(editor.caret(), dir, fine);
+      return sliders.stepAtCaret(editor.caret(), dir);
     },
     onChange: (nextText) => {
       updateOpenLink(nextText);
@@ -720,11 +720,11 @@ async function boot(): Promise<void> {
         autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
       }
     },
-    onEdit: (from, to, insertLen) => {
+    onEdit: (from, to, insertLen, history) => {
       const nextText = ed.text();
       highlights.onEdit(from, to, insertLen);
       let widgetsChanged = false;
-      if (sliders?.onEdit(from, to, insertLen, nextText)) {
+      if (sliders?.onEdit(from, to, insertLen, nextText, history)) {
         widgetsChanged = true;
       } else if (sliders === null && HAS_WIDGET_RE.test(nextText)) {
         void ensureWidgetsLoaded();

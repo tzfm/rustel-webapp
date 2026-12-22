@@ -84,7 +84,7 @@ import {
   loadSampleSources,
   saveSampleSources,
 } from "./sample-store.ts";
-import { maskCommentsAndStrings, skipQuotedEnd } from "./score-text.ts";
+import { maskCommentsAndStrings, skipQuotedEnd, textEdits } from "./score-text.ts";
 import { selectField } from "./select-field.ts";
 import {
   PerformanceRecorder,
@@ -144,6 +144,7 @@ export {
   resolveDocTarget,
   resolveHoverTarget,
   StudioMenuBar,
+  textEdits,
   VisualEngine,
 };
 
@@ -419,8 +420,8 @@ export interface ToolsHost extends ExportHost {
     liveEval: boolean,
     coalesceKey?: string,
   ): void;
-  onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
-  hasLiveSlider?(from: number, to: number): boolean;
+  /** The sliders that play, when their score is the focused one. */
+  liveSliders(): InlineSliderManager | null;
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
   onInsertSnippet(snippet: string): void;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;

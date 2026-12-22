@@ -74,18 +74,17 @@ function makeWidget(
 }
 
 describe("P4 inline sliders", () => {
-  test("formats and snaps slider values with normal and fine precision", () => {
+  test("formats slider values and snaps them to the step grid", () => {
     assert.equal(formatSliderValue(4000, 1), "4000");
     assert.equal(formatSliderValue(0.5, 0.05), "0.5");
     assert.equal(formatSliderValue(0.25, 0.05), "0.25");
     assert.equal(formatSliderValue(-0, 0.1), "0");
-    assert.equal(snapSliderValue(0.37, 0, 1, 0.1, false), 0.4);
-    assert.equal(Number(snapSliderValue(0.37, 0, 1, 0.1, true).toFixed(4)), 0.37);
+    assert.equal(snapSliderValue(0.37, 0, 1, 0.1), 0.4);
   });
 
   test("stepAtCaret updates DSP lock-free, rewrites source, and remaps sibling sliders", () => {
     const state = {
-      doc: 's("bd").gain(slider(0.5, 0, 1, 0.1)).lpf(slider(400, 100, 4000, 50))',
+      doc: 's("bd").gain(slider(0.5, 0, 1, 0.05)).lpf(slider(400, 100, 4000, 50))',
     };
     const liveCalls: [string, number][] = [];
     const mgr = new InlineSliderManager({
@@ -98,25 +97,25 @@ describe("P4 inline sliders", () => {
       onRedraw() {},
     });
 
-    const w0 = makeWidget("s0", state.doc, "0.5", "slider(0.5, 0, 1, 0.1)", 0, 1, 0.1);
+    const w0 = makeWidget("s0", state.doc, "0.5", "slider(0.5, 0, 1, 0.05)", 0, 1, 0.05);
     const w1 = makeWidget("s1", state.doc, "400", "slider(400, 100, 4000, 50)", 100, 4000, 50);
     mgr.setWidgets([w0, w1], state.doc);
 
-    // Step first slider with fine=true (0.5 -> 0.51, changing literal length 3 -> 4)
-    const ok = mgr.stepAtCaret(state.doc.indexOf("0.5"), 1, true);
+    // Step the first slider (0.5 -> 0.55, changing literal length 3 -> 4)
+    const ok = mgr.stepAtCaret(state.doc.indexOf("0.5"), 1);
     assert.equal(ok, true);
     assert.equal(
       state.doc,
-      's("bd").gain(slider(0.51, 0, 1, 0.1)).lpf(slider(400, 100, 4000, 50))',
+      's("bd").gain(slider(0.55, 0, 1, 0.05)).lpf(slider(400, 100, 4000, 50))',
     );
-    assert.deepEqual(liveCalls.at(-1), ["s0", 0.51]);
+    assert.deepEqual(liveCalls.at(-1), ["s0", 0.55]);
 
     // Sibling slider's offsets shifted by +1 and still steps cleanly!
-    const ok2 = mgr.stepAtCaret(state.doc.indexOf("400"), 1, false);
+    const ok2 = mgr.stepAtCaret(state.doc.indexOf("400"), 1);
     assert.equal(ok2, true);
     assert.equal(
       state.doc,
-      's("bd").gain(slider(0.51, 0, 1, 0.1)).lpf(slider(450, 100, 4000, 50))',
+      's("bd").gain(slider(0.55, 0, 1, 0.05)).lpf(slider(450, 100, 4000, 50))',
     );
     assert.deepEqual(liveCalls.at(-1), ["s1", 450]);
 
@@ -134,10 +133,91 @@ describe("P4 inline sliders", () => {
     const entries = [...mgr.getEntries()];
     remapSlidersOnEdit(entries, 0, 0, 4);
     assert.equal(entries[1].from, lpfFrom + 4);
+  });
 
-    // Fine setById preserves 10x step resolution
-    assert.equal(mgr.setById("s1", 455, true, true), true);
-    assert.deepEqual(liveCalls.at(-1), ["s1", 455]);
+  test("a slider plays the number that an undo brings back, and no typed one", () => {
+    let doc = 's("bd").gain(slider(0.45, 0, 1, 0.01)).lpf(800)';
+    const played: number[] = [];
+    const mgr = new InlineSliderManager({
+      onLiveValue: (_id, value) => played.push(value),
+      onRewriteLiteral(from, to, text) {
+        doc = doc.slice(0, from) + text + doc.slice(to);
+        mgr.onEdit(from, to, text.length, doc);
+      },
+      onRedraw() {},
+    });
+    const edit = (was: string, now: string, history: boolean) => {
+      const at = doc.indexOf(was);
+      doc = doc.replace(was, now);
+      mgr.onEdit(at, at + was.length, now.length, doc, history);
+    };
+    mgr.setWidgets([makeWidget("g", doc, "0.45", "slider(0.45, 0, 1, 0.01)", 0, 1, 0.01)], doc);
+    mgr.setById("g", 0, true);
+    assert.equal(doc, 's("bd").gain(slider(0, 0, 1, 0.01)).lpf(800)');
+    edit("slider(0,", "slider(0.45,", true);
+    assert.deepEqual(played, [0, 0.45]);
+    // A typed number waits for the evaluation, also when an undo takes other text back.
+    edit("0.45", "0.85", false);
+    edit("800", "80", false);
+    edit("80", "800", true);
+    assert.deepEqual(played, [0, 0.45]);
+    assert.equal(mgr.playingText(), 's("bd").gain(slider(0.45, 0, 1, 0.01)).lpf(800)');
+  });
+
+  test("sliders stay with their score while the editor shows another one", () => {
+    const a = 'pad: s("saw").lpf(slider(1500, 300, 4200, 50)).gain(0.2)';
+    const b = 's("sine").gain(0.25).pan(0.5).s("sine").gain(0.4)';
+    const shown = { scene: "a", text: a };
+    const written: string[] = [];
+    const mgr = new InlineSliderManager({
+      scene: () => shown.scene,
+      text: () => shown.text,
+      onLiveValue() {},
+      onRewriteLiteral(from, to, text) {
+        shown.text = shown.text.slice(0, from) + text + shown.text.slice(to);
+        written.push(shown.text);
+      },
+      onRedraw() {},
+    });
+    mgr.setWidgets(
+      [makeWidget("p", a, "1500", "slider(1500, 300, 4200, 50)", 300, 4200, 50)],
+      a,
+      "a",
+    );
+    const at = a.indexOf("1500");
+    assert.equal(mgr.matchByRange(at, at + 4)?.id, "p");
+
+    Object.assign(shown, { scene: "b", text: b });
+    for (let i = 0; i < b.length; i += 1) assert.equal(mgr.matchByRange(i, i + 1), null);
+    assert.equal(mgr.setById("p", 2000, true), false);
+    assert.equal(mgr.stepAtCaret(at, 1), false);
+    mgr.onEdit(0, 0, 3, `$: ${b}`);
+    assert.deepEqual(written, []);
+
+    // Its text took a line in another pane meanwhile.
+    Object.assign(shown, { scene: "a", text: `setcpm(30)\n${a}` });
+    assert.equal(mgr.setById("p", 2000, true), true);
+    assert.equal(shown.text, `setcpm(30)\n${a.replace("1500", "2000")}`);
+  });
+
+  test("a slider that moved during an evaluation goes on from there", () => {
+    let doc = 's("bd").gain(slider(0.45, 0, 1, 0.01))';
+    const played: number[] = [];
+    const mgr = new InlineSliderManager({
+      text: () => doc,
+      onLiveValue: (_id, value) => played.push(value),
+      onRewriteLiteral(from, to, text) {
+        doc = doc.slice(0, from) + text + doc.slice(to);
+      },
+      onRedraw() {},
+    });
+    const sent = doc;
+    const widgets = [makeWidget("g", sent, "0.45", "slider(0.45, 0, 1, 0.01)", 0, 1, 0.01)];
+    mgr.setWidgets(widgets, sent);
+    mgr.setById("g", 0.3, true);
+    mgr.setWidgets(widgets, sent);
+    assert.deepEqual(played, [0.3, 0.3]);
+    assert.equal(mgr.getEntries()[0].value, 0.3);
   });
 
   test("only spawns sliders when evaluated and valid, detects log travel, and drops invalid/deleted calls", () => {

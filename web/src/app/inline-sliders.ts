@@ -11,6 +11,7 @@ import type { WidgetInfo } from "../protocol.ts";
 import type { EditorInlineWidget } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
 import { listKey } from "./panel-keys.ts";
+import { textEdits } from "./score-text.ts";
 
 /** Total inline horizontal footprint of `.ed-inline-slot` (`88px` + `4px` margin). */
 export const INLINE_SLIDER_WIDTH = 92;
@@ -37,18 +38,8 @@ function adoptSliderSheet(el: Element): void {
   root.adoptedStyleSheets = [...root.adoptedStyleSheets, sliderSheet];
 }
 
-const FREQ_CALLEES = new Set([
-  "lpf",
-  "hpf",
-  "bpf",
-  "lp",
-  "hp",
-  "bp",
-  "cutoff",
-  "freq",
-  "lpfreq",
-  "hpfreq",
-]);
+/** The controls that hear a frequency, as the transpiler lists them. */
+const FREQ_CALLEES = new Set("cutoff ctf lpf lp hcutoff hpf hp bandf bpf bp freq".split(" "));
 
 interface SliderTheme {
   track: string;
@@ -117,7 +108,21 @@ export interface InlineSliderEntry {
   formatted: string;
 }
 
+/** A slider of the playing score. */
+interface PlayingSlider {
+  id: string;
+  /** Its number in the evaluated text. */
+  from: number;
+  to: number;
+  value: number;
+  /** The number that it plays now, when a move changed it. */
+  moved?: string;
+}
+
 export interface InlineSliderCallbacks {
+  /** The score in the editor, and its text now. A page with one score needs neither. */
+  scene?(): unknown;
+  text?(): string | undefined;
   onLiveValue(sliderId: string, value: number): void;
   onRewriteLiteral(from: number, to: number, formatted: string, coalesceKey?: string): void;
   onRedraw(): void;
@@ -230,30 +235,23 @@ export function formatSliderValue(value: number, step: number): string {
   return trimmed === "-0" ? "0" : trimmed;
 }
 
-/** Clamps and snaps `raw` into `[min, max]` starting from `min` (10x finer when `fine` is true). */
-export function snapSliderValue(
-  raw: number,
-  min: number,
-  max: number,
-  step: number,
-  fine: boolean,
-): number {
+/** Clamps and snaps `raw` into `[min, max]` starting from `min`. */
+export function snapSliderValue(raw: number, min: number, max: number, step: number): number {
   const lo = Math.min(min, max);
   const hi = Math.max(min, max);
   const clamped = Number.isFinite(raw) ? Math.max(lo, Math.min(hi, raw)) : lo;
-  const effStep = step > 0 ? (fine ? step * 0.1 : step) : 0;
-  if (effStep <= 0) return clamped;
-  const pos = (clamped - lo) / effStep;
+  if (!(step > 0)) return clamped;
+  const pos = (clamped - lo) / step;
   if (!Number.isFinite(pos)) return clamped;
   const lower = Math.floor(pos);
   const frac = pos - lower;
   const roundoff = Math.min(0.125, Number.EPSILON * Math.max(1, Math.abs(pos)) * 4);
   let steps = frac >= 0.5 || Math.abs(frac - 0.5) <= roundoff ? lower + 1 : lower;
-  const dec = Math.min(6, Math.max(decimalPlaces(lo), decimalPlaces(effStep)));
-  let snapped = Number((lo + steps * effStep).toFixed(dec));
+  const dec = Math.min(6, Math.max(decimalPlaces(lo), decimalPlaces(step)));
+  let snapped = Number((lo + steps * step).toFixed(dec));
   if (snapped > hi) {
     steps = Math.max(0, steps - 1);
-    snapped = Number((lo + steps * effStep).toFixed(dec));
+    snapped = Number((lo + steps * step).toFixed(dec));
   }
   return Math.max(lo, Math.min(hi, snapped));
 }
@@ -474,6 +472,12 @@ export class InlineSliderManager {
           }
         })
       : null;
+  /** The score of the sliders, and the text that their places are in. */
+  private scene: unknown;
+  private text = "";
+  /** What the last evaluation made of the score. */
+  private evaluated: { text: string; entries: InlineSliderEntry[] } = { text: "", entries: [] };
+  private playing = new Map<string, PlayingSlider>();
   private internalRewrite = false;
   private theme: SliderTheme = readSliderTheme();
   private readonly cb: InlineSliderCallbacks;
@@ -498,6 +502,55 @@ export class InlineSliderManager {
       if (this.entries[i].id === id) return i;
     }
     return -1;
+  }
+
+  /** Whether the score of the sliders is in the editor. Brings them to its text of now. */
+  private inEditor(): boolean {
+    if (this.cb.scene?.() !== this.scene) return false;
+    this.follow(this.cb.text?.() ?? this.text);
+    return true;
+  }
+
+  /** The place of a slider that a hand can move. */
+  private liveIndex(id: string): number {
+    return this.inEditor() ? this.entryIndexById(id) : -1;
+  }
+
+  /** Takes the sliders along to a newer text of their score. */
+  private follow(text: string): boolean {
+    if (text === this.text) return false;
+    if (this.entries.length > 0) {
+      for (const { from, to, insertLen } of textEdits(this.text, text)) {
+        remapSlidersOnEdit(this.entries, from, to, insertLen);
+      }
+    }
+    this.text = text;
+    return this.syncFromText(text);
+  }
+
+  /** Puts each slider of the last evaluation where `text` has it. */
+  private place(text: string): void {
+    this.entries = this.evaluated.entries.map((e) => ({ ...e }));
+    this.text = this.evaluated.text;
+    this.follow(text);
+  }
+
+  /** Lets the sound play the number that the text has. */
+  private play(e: InlineSliderEntry): void {
+    const slider = this.playing.get(e.id);
+    if (slider === undefined || slider.value === e.value) return;
+    slider.value = e.value;
+    slider.moved = e.formatted;
+    this.cb.onLiveValue(slider.id, e.value);
+  }
+
+  /** The text of the last evaluation, with the numbers that its sliders play now. */
+  playingText(): string {
+    let { text } = this.evaluated;
+    for (const s of [...this.playing.values()].sort((a, b) => b.from - a.from)) {
+      if (s.moved !== undefined) text = text.slice(0, s.from) + s.moved + text.slice(s.to);
+    }
+    return text;
   }
 
   private ratioOf(e: InlineSliderEntry): number {
@@ -678,7 +731,7 @@ export class InlineSliderManager {
       if ((e.button ?? 0) !== 0 || slot.dragging) return;
       e.preventDefault();
       e.stopPropagation();
-      const idx = this.entryIndexById(slot.id);
+      const idx = this.liveIndex(slot.id);
       if (idx < 0) return;
       const cur = this.entries[idx];
       // Snapshot track geometry once on press so digit length edits never shift the drag rail.
@@ -693,7 +746,7 @@ export class InlineSliderManager {
         Math.abs(e.clientX - lastTouchTapX) <= 18
       ) {
         lastTouchTapMs = 0;
-        this.applyValue(idx, cur.initial, false, true);
+        this.applyValue(idx, cur.initial, true);
         return;
       }
       downX = e.clientX;
@@ -712,7 +765,7 @@ export class InlineSliderManager {
         : Math.max(0, Math.min(1, (e.clientX - trackLeft) / trackW));
       const log = isLogTravel(cur.frequency, cur.min, cur.max);
       const target = sliderTravelAt(ratio, cur.min, cur.max, log);
-      this.applyValue(idx, target, wasFine, true);
+      this.applyValue(idx, target, true);
       this.paintSlot(cur);
     });
 
@@ -721,14 +774,14 @@ export class InlineSliderManager {
       e.preventDefault();
       e.stopPropagation();
       if (Math.abs(e.clientX - downX) > 6) touchMoved = true;
-      const idx = this.entryIndexById(slot.id);
+      const idx = this.liveIndex(slot.id);
       if (idx < 0) return;
       const cur = this.entries[idx];
       const fine = e.shiftKey || e.altKey;
       const ratio = ratioFromClientX(e.clientX, fine, cur);
       const log = isLogTravel(cur.frequency, cur.min, cur.max);
       const target = sliderTravelAt(ratio, cur.min, cur.max, log);
-      this.applyValue(idx, target, fine, true);
+      this.applyValue(idx, target, true);
     });
 
     const endDrag = (e: PointerEvent, allowTap = false) => {
@@ -754,9 +807,9 @@ export class InlineSliderManager {
     wrap.addEventListener("dblclick", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const idx = this.entryIndexById(slot.id);
+      const idx = this.liveIndex(slot.id);
       if (idx < 0) return;
-      this.applyValue(idx, this.entries[idx].initial, false, true);
+      this.applyValue(idx, this.entries[idx].initial, true);
     });
 
     wrap.addEventListener(
@@ -764,9 +817,7 @@ export class InlineSliderManager {
       (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const idx = this.entryIndexById(slot.id);
-        if (idx < 0) return;
-        this.nudgeIndex(idx, e.deltaY < 0 ? 1 : -1, e.shiftKey || e.altKey);
+        this.nudgeIndex(this.liveIndex(slot.id), e.deltaY < 0 ? 1 : -1, e.shiftKey || e.altKey);
       },
       { passive: false },
     );
@@ -792,7 +843,7 @@ export class InlineSliderManager {
   private nudgeIndex(idx: number, dir: 1 | -1, fine: boolean): void {
     const e = this.entries[idx];
     if (e === undefined) return;
-    this.applyValue(idx, fine ? e.value + dir * e.step * 0.1 : railStepped(e, dir), fine, true);
+    this.applyValue(idx, fine ? e.value + dir * e.step : railStepped(e, dir), true);
   }
 
   private keyRun = { id: "", dir: 0, at: 0, count: 0 };
@@ -808,7 +859,7 @@ export class InlineSliderManager {
 
   /** The keys of the slider that has the keyboard. False leaves the key to the app. */
   private slotKey(slot: DomSliderSlot, event: KeyboardEvent): boolean {
-    const idx = this.entryIndexById(slot.id);
+    const idx = this.liveIndex(slot.id);
     const cur = this.entries[idx];
     if (cur === undefined || event.ctrlKey || event.metaKey || event.altKey) return false;
     const key = listKey(event);
@@ -816,15 +867,15 @@ export class InlineSliderManager {
     if (dir !== 0) {
       const notches = this.keyNotches(cur.id, dir);
       const next = event.shiftKey ? cur.value + notches * cur.step : railStepped(cur, notches);
-      this.applyValue(idx, next, false, true);
+      this.applyValue(idx, next, true);
     } else if (key === "ArrowDown" || key === "ArrowUp") {
       const order = [...this.entries].sort((a, b) => a.callFrom - b.callFrom);
       const at = order.indexOf(cur) + (key === "ArrowDown" ? 1 : -1) + order.length;
       this.focusEntry(order[at % order.length]);
     } else if (key === "Home" || key === "End") {
-      this.applyValue(idx, key === "Home" ? cur.min : cur.max, false, true);
+      this.applyValue(idx, key === "Home" ? cur.min : cur.max, true);
     } else if (key === "Backspace" || key === "Delete") {
-      this.applyValue(idx, cur.initial, false, true);
+      this.applyValue(idx, cur.initial, true);
     } else if (key === "Enter") this.openEntry(slot, cur.formatted, true);
     else if (/^[-.\d]$/.test(key)) this.openEntry(slot, key, false);
     else if (key === "Escape") this.cb.onEditCode?.(cur.callFrom, cur.callFrom);
@@ -850,7 +901,8 @@ export class InlineSliderManager {
       open = false;
       input.remove();
       if (returnFocus) slot.wrap.focus({ preventScroll: true });
-      if (keep) this.setById(slot.id, value, true);
+      const cur = this.entries[this.liveIndex(slot.id)];
+      if (keep && cur !== undefined) this.setBounds(cur.id, value, cur.min, cur.max, cur.step);
     };
     input.addEventListener("keydown", (e) => {
       e.stopPropagation();
@@ -875,6 +927,7 @@ export class InlineSliderManager {
   /** Gives the keyboard to the slider at `caret`, or to the nearest one: by lines first. False
    * without a slider. */
   focusNear(caret: number, text: string): boolean {
+    if (!this.inEditor()) return false;
     const rows = (from: number, to: number) => text.slice(from, to).split("\n").length - 1;
     let best: { entry: InlineSliderEntry; lines: number; chars: number } | undefined;
     for (const entry of this.entries) {
@@ -940,7 +993,7 @@ export class InlineSliderManager {
         const raw = log
           ? sliderTravelAt(Number(input.value) / 1000, min, max, true)
           : Number(input.value);
-        const val = log ? snapSliderValue(raw, min, max, step, false) : raw;
+        const val = log ? snapSliderValue(raw, min, max, step) : raw;
         syncReadout(val);
         if (!this.setById(w.id, val, true)) onDirectValue(w.id, val);
       });
@@ -951,7 +1004,7 @@ export class InlineSliderManager {
 
   /** Returns live DOM pills covering only `slider(` so `val, min, max, step)` stay editable text. */
   getEditorWidgets(): EditorInlineWidget[] {
-    if (typeof document === "undefined") return [];
+    if (typeof document === "undefined" || !this.inEditor()) return [];
     const alive = new Set<string>();
     const out: EditorInlineWidget[] = [];
     for (let i = 0; i < this.entries.length; i += 1) {
@@ -997,10 +1050,7 @@ export class InlineSliderManager {
         changed = true;
         continue;
       }
-      const formatted =
-        prev.value === p.value && prev.step === p.step
-          ? prev.formatted
-          : formatSliderValue(p.value, p.step);
+      const formatted = String(p.value);
       const entry: InlineSliderEntry = {
         id: prev.id,
         liveId: prev.liveId,
@@ -1041,7 +1091,16 @@ export class InlineSliderManager {
     return changed;
   }
 
-  setWidgets(rawWidgets: readonly WidgetInfo[], sourceText: string): void {
+  /** Takes the sliders of an evaluation of `sourceText`, a text of `scene`. */
+  setWidgets(rawWidgets: readonly WidgetInfo[], sourceText: string, scene?: unknown): void {
+    // The numbers that the score shows and the sound plays.
+    const heard = new Map<number, number>();
+    if (scene === this.scene && this.inEditor()) {
+      for (const e of this.entries) {
+        if (this.playing.get(e.id)?.value === e.value) heard.set(e.callFrom, e.value);
+      }
+    }
+    this.playing.clear();
     const map = buildByteToUtf16(sourceText);
     const maxByte = map === null ? sourceText.length : map.length - 1;
     const toUtf16 = (b: number) => {
@@ -1076,12 +1135,19 @@ export class InlineSliderManager {
         max,
         step,
         frequency: Boolean(w.frequency),
-        formatted: formatSliderValue(initial, step),
+        formatted: String(initial),
       };
       next.push(entry);
+      this.playing.set(w.id, { id: w.id, from, to, value: initial });
       this.paintSlot(entry);
     }
-    this.entries = next;
+    this.scene = scene;
+    this.evaluated = { text: sourceText, entries: next };
+    this.place(sourceText);
+    // A hand that moved a slider while the score was on its way still holds it.
+    if (this.inEditor()) {
+      for (const e of this.entries) if (heard.get(e.callFrom) === e.value) this.play(e);
+    }
   }
 
   hasSliders(): boolean {
@@ -1092,9 +1158,35 @@ export class InlineSliderManager {
     return this.entries;
   }
 
-  /** Keeps evaluated slider UTF-16 spans synced on user edits and drops deleted/invalid sliders immediately. */
-  onEdit(from: number, to: number, insertLen: number, newText?: string): boolean {
-    if (this.internalRewrite || this.entries.length === 0) return false;
+  /** Keeps evaluated slider UTF-16 spans synced on user edits and drops deleted/invalid sliders
+   * immediately. A number that an undo or a redo brings back plays at once. True when the pills
+   * have to be set again. */
+  onEdit(from: number, to: number, insertLen: number, newText?: string, history = false): boolean {
+    if (this.cb.scene?.() !== this.scene) return false;
+    const { text } = this;
+    if (newText !== undefined) this.text = newText;
+    if (this.internalRewrite) return false;
+    const shown = new Map(history ? this.entries.map((e) => [e.id, e.value]) : []);
+    let changed: boolean;
+    if (newText !== undefined && text.length + insertLen - (to - from) !== newText.length) {
+      // The editor took a whole new text since the last edit.
+      this.text = text;
+      changed = this.follow(newText);
+    } else {
+      changed = this.shift(from, to, insertLen, newText);
+    }
+    if (history && newText !== undefined) {
+      if (this.entries.length < this.evaluated.entries.length) {
+        this.place(newText);
+        changed = true;
+      }
+      for (const e of this.entries) if (shown.get(e.id) !== e.value) this.play(e);
+    }
+    return changed;
+  }
+
+  private shift(from: number, to: number, insertLen: number, newText?: string): boolean {
+    if (this.entries.length === 0) return false;
     let canSkipRescan = to === from && insertLen > 0 && newText !== undefined;
     if (canSkipRescan) {
       for (let i = 0; i < this.entries.length; i += 1) {
@@ -1132,6 +1224,7 @@ export class InlineSliderManager {
 
   /** Matches a Knobs panel literal range to an active live slider cell. */
   matchByRange(from: number, to: number): InlineSliderEntry | null {
+    if (!this.inEditor()) return null;
     for (let i = 0; i < this.entries.length; i += 1) {
       const e = this.entries[i];
       if (e.from === from && e.to === to) return e;
@@ -1141,25 +1234,32 @@ export class InlineSliderManager {
   }
 
   /** Updates a live slider by ID (e.g., from the Knobs panel or mobile fallback bar). */
-  setById(sliderId: string, nextValue: number, rewriteSource: boolean, fine = false): boolean {
-    const idx = this.entries.findIndex((e) => e.id === sliderId || e.liveId === sliderId);
+  setById(sliderId: string, nextValue: number, rewriteSource: boolean): boolean {
+    const idx = this.liveIndex(sliderId);
     if (idx < 0) return false;
-    this.applyValue(idx, nextValue, fine, rewriteSource);
+    this.applyValue(idx, nextValue, rewriteSource);
+    return true;
+  }
+
+  /** Writes a slider with its bounds. A value past one of them moves it. */
+  setBounds(sliderId: string, value: number, min: number, max: number, step: number): boolean {
+    const e = this.entries[this.liveIndex(sliderId)];
+    if (e === undefined) return false;
+    const [lo, hi] = [Math.min(min, value), Math.max(max, value)];
+    if (lo === e.min && hi === e.max && step === e.step) return this.setById(e.id, value, true);
+    this.cb.onRewriteLiteral(e.callFrom, e.callTo, `slider(${[value, lo, hi, step].join(", ")})`);
+    const written = this.entries[this.liveIndex(e.id)];
+    if (written !== undefined) this.play(written);
     return true;
   }
 
   /** Steps the slider whose `slider(...)` call contains `caret` (Alt+Up / Alt+Down). */
-  stepAtCaret(caret: number, dir: 1 | -1, fine: boolean): boolean {
-    for (let i = 0; i < this.entries.length; i += 1) {
-      const e = this.entries[i];
-      if (caret >= e.callFrom && caret <= e.callTo) {
-        const span = Math.abs(e.max - e.min) || 1;
-        const delta = (e.step > 0 ? e.step : span / 50) * (fine ? 0.1 : 1) * dir;
-        this.applyValue(i, e.value + delta, fine, true);
-        return true;
-      }
-    }
-    return false;
+  stepAtCaret(caret: number, dir: 1 | -1): boolean {
+    if (!this.inEditor()) return false;
+    const i = this.entries.findIndex((e) => caret >= e.callFrom && caret <= e.callTo);
+    if (i < 0) return false;
+    this.applyValue(i, this.entries[i].value + dir * this.entries[i].step, true);
+    return true;
   }
 
   /** Returns the total horizontal space reserved on `line` by inline sliders (for inline-viz). */
@@ -1171,18 +1271,17 @@ export class InlineSliderManager {
     return count > 0 ? count * INLINE_SLIDER_WIDTH : 0;
   }
 
-  private applyValue(index: number, raw: number, fine: boolean, rewriteSource: boolean): void {
+  private applyValue(index: number, raw: number, rewriteSource: boolean): void {
     const e = this.entries[index];
-    if (e === undefined) return;
-    const next = snapSliderValue(raw, e.min, e.max, e.step, fine);
-    const formatted = formatSliderValue(next, fine ? e.step * 0.1 : e.step);
-    const numVal = Number(formatted);
-    const finalVal = Number.isFinite(numVal) ? numVal : next;
-    if (finalVal === e.value && formatted === e.formatted) return;
-    e.value = finalVal;
+    // A number off the step grid stays while nothing moves it.
+    if (e === undefined || raw === e.value) return;
+    const next = snapSliderValue(raw, e.min, e.max, e.step) || 0;
+    if (next === e.value) return;
+    const formatted = String(next);
+    e.value = next;
     e.formatted = formatted;
     this.paintSlot(e);
-    if (e.liveId !== null) this.cb.onLiveValue(e.liveId, e.value);
+    this.play(e);
 
     if (rewriteSource && e.to >= e.from) {
       const oldLen = e.to - e.from;
@@ -1192,6 +1291,7 @@ export class InlineSliderManager {
       e.to = editFrom + newLen;
       e.callTo += newLen - oldLen;
       remapSlidersOnEdit(this.entries, editFrom, editTo, newLen, index);
+      this.text = this.text.slice(0, editFrom) + formatted + this.text.slice(editTo);
       this.internalRewrite = true;
       try {
         this.cb.onRewriteLiteral(editFrom, editTo, formatted, `slider:${e.id}`);
