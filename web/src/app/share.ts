@@ -1,5 +1,5 @@
-// localStorage persistence for multi-scene sets and studio preferences, score metadata
-// (`@title` sync), concise error formatting, and file download helpers.
+// localStorage persistence for multi-scene sets and studio preferences, and concise
+// error formatting.
 
 const STORAGE_SCORE = "rustel.score.v1";
 const STORAGE_SCENES = "rustel.scenes.v1";
@@ -127,32 +127,6 @@ const DEFAULT_PREFS: UserPrefs = {
   evalAnim: "flash",
   laneControls: false,
 };
-
-// ── Score Metadata & Scene Name Sync (matches rustel-studio/src/metadata.rs + scenes.rs) ──
-
-/** Reads leading `//` and `/* ... *\/` comments (allowing blank lines between them) and returns `@title`. */
-export function extractScoreTitle(text: string): string | null {
-  const head = /^(?:\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/))*/.exec(text)?.[0] ?? "";
-  for (const rawLine of head.split("\n")) {
-    const line = rawLine
-      .trim()
-      .replace(/^(?:\/\*|\/\/|\*)\s*/, "")
-      .replace(/\*\/$/, "")
-      .trim();
-    const m = /^@title\s+(.+)$/.exec(line);
-    if (m) return m[1];
-  }
-  return null;
-}
-
-/** Sanitizes a `@title` into a scene name identically to `rustel-studio/src/scenes.rs:sanitize_name`. */
-export function sanitizeSceneName(title: string): string | null {
-  const out = Array.from(title.trim().replace(/[^\p{L}\p{N} _]+/gu, "-"))
-    .slice(0, 40)
-    .join("")
-    .replace(/^[-\s]+|[-\s]+$/g, "");
-  return out.length > 0 ? out : null;
-}
 
 /** Strips nested engine routing wrappers for concise footer errors (matches rustel-studio evaluation.rs). */
 export function playerFacingError(message: string): string {

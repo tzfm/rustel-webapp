@@ -6539,8 +6539,8 @@ export class StudioTools {
         ),
       );
       addRow(
-        "Sync scene name from @title",
-        "Rename scene tab from leading // @title metadata (like Rustel Studio)",
+        "Sync with score metadata",
+        "An update names the scene after its @title and reads the score in its @lang",
         makeToggle(
           () => this.host.getPrefs().syncNameFromTitle,
           (v) => this.host.onUpdatePrefs({ syncNameFromTitle: v }),

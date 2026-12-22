@@ -1,7 +1,7 @@
 // Share links: the score in the address bar, the link a player copies, and the
 // score of a link that is opened.
 
-import type { SceneItem, StoredSet } from "./share.ts";
+import type { StoredSet } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 
 let shareHashSeq = 0;
@@ -104,7 +104,6 @@ export async function applyScoreHash(
   set: StoredSet,
   fallbackText: string,
   titleName: (text: string) => string | null,
-  syncName: (s: SceneItem) => boolean,
   onInvalid: () => void,
 ): Promise<boolean> {
   const hashScore = await decodeScoreHash(hash).catch(() => null);
@@ -118,7 +117,7 @@ export async function applyScoreHash(
     set.activeId = existing.id;
   } else if (set.scenes.length === 1 && cur.text === fallbackText) {
     cur.text = cur.savedText = hashScore;
-    syncName(cur);
+    cur.name = titleName(hashScore) ?? cur.name;
   } else {
     const id = set.nextId++;
     set.scenes.push({

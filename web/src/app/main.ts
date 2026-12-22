@@ -21,7 +21,6 @@ import type { HighlightTracker } from "./highlights.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
 import {
   defaultSet,
-  extractScoreTitle,
   isMobileViewport,
   loadPrefs,
   loadStoredSet,
@@ -29,7 +28,6 @@ import {
   type SceneItem,
   type ScoreLanguage,
   type StoredSet,
-  sanitizeSceneName,
   sanitizeStoredSet,
   savePrefs,
   saveStoredSet,
@@ -984,8 +982,7 @@ async function initWorkstation(): Promise<void> {
     },
     onOpenSettings: () => void openSheet("settings"),
     onAction: handleAction,
-    getAutoEval: () => prefs.autoEvaluate,
-    getLaneControls: () => prefs.laneControls,
+    prefs,
     onLaneControl(action, lane, value) {
       sendFireAndForget((id) => ({ type: "lane", id, action, lane, value }));
       toolsInstance?.onPerfLane(action, lane, value);
@@ -1520,21 +1517,6 @@ function scheduleAutoEval(ownerId: number): void {
   }, prefs.typingPauseMs);
 }
 
-function titleSceneName(text: string): string | null {
-  const raw = extractScoreTitle(text);
-  return raw !== null ? sanitizeSceneName(raw) : null;
-}
-
-/** Syncs a scene's tab name from its leading `@title` comment (matches rustel-studio scene_strip.rs). */
-function syncSceneNameFromTitle(scene: SceneItem): boolean {
-  if (!prefs.syncNameFromTitle) return false;
-  const next = titleSceneName(scene.text);
-  if (next === null || next === scene.name) return false;
-  if (set.scenes.some((other) => other.id !== scene.id && other.name === next)) return false;
-  scene.name = next;
-  return true;
-}
-
 async function runScore(
   type: "set" | "play",
   text: string,
@@ -1547,7 +1529,8 @@ async function runScore(
   const myStop = stopSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = text;
-  const code = wrapScoreLanguage(text, cur.lang);
+  const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
+  const code = wrapScoreLanguage(text, lang);
   const reply = await ask((id) => ({ type, id, text: code }));
   if (
     reply.type === "done" &&
@@ -1575,7 +1558,7 @@ async function runScore(
   } else {
     cur.text = cur.savedText = text;
   }
-  syncSceneNameFromTitle(cur);
+  workstationInstance?.syncMetadata(cur, lang);
   saveSet();
   workstationInstance?.syncPrimary();
   if (type === "play") {
@@ -1711,11 +1694,10 @@ const saveFile = (name: string, data: BlobPart, mime: string, note = `Exported $
 };
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
-  const text = activeText();
   showToast(
     await loadToolsMod()
       .then((m) =>
-        m.shareScore(wrappedText(text), extractScoreTitle(text) ?? activeScene().name, asMarkdown),
+        m.shareScore(wrappedText(), workstationInstance?.titleOf(activeScene()) ?? "", asMarkdown),
       )
       .catch(() => "Could not build share URL"),
   );
@@ -1904,7 +1886,7 @@ const ACTIONS: Record<string, () => void> = {
   "scene:save": () => {
     const cur = activeScene();
     cur.text = cur.savedText = activeText();
-    syncSceneNameFromTitle(cur);
+    workstationInstance?.syncMetadata(cur, workstationInstance.languageOf(cur, cur.text));
     saveSet();
     renderSceneTabs();
     syncShareHash(0);
@@ -1958,9 +1940,8 @@ function handleAction(action: string, menu?: boolean): void {
   } else if (action.startsWith("side:")) void setSide(action.slice(5) as SidePanelId);
   else if (action.startsWith("panel:")) void setBottom(action.slice(6) as BottomPanelId);
   else if (action.startsWith("lang:")) {
-    const cur = activeScene();
     const lang = action.slice(5) as ScoreLanguage;
-    cur.lang = lang === "strudel" ? undefined : lang;
+    workstationInstance?.setLanguage(activeScene(), lang);
     clearErr();
     saveSet();
     renderSceneTabs();
@@ -2045,19 +2026,12 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   setLoaded = true;
   const selfHash = lsGet("rustel.selfHash") ?? "";
   if (location.hash.length > 1 && location.hash !== selfHash) {
-    const ok = await loadToolsMod()
-      .then((m) =>
-        m.applyScoreHash(
-          location.hash,
-          set,
-          fallbackText,
-          titleSceneName,
-          syncSceneNameFromTitle,
-          () => {
-            showToast("Invalid or corrupt share link");
-            clearStaleHash();
-          },
-        ),
+    const ok = await Promise.all([loadToolsMod(), workstationMod])
+      .then(([m, { sceneTitle }]) =>
+        m.applyScoreHash(location.hash, set, fallbackText, sceneTitle, () => {
+          showToast("Invalid or corrupt share link");
+          clearStaleHash();
+        }),
       )
       .catch(() => false);
     if (ok) saveStoredSet(set);
@@ -2170,7 +2144,7 @@ const flushSet = (refreshUi = false, force = false): void => {
     for (const s of set.scenes) {
       if (s.savedText !== s.text) clearedDirty = true;
       s.savedText = s.text;
-      if (syncSceneNameFromTitle(s)) clearedDirty = true;
+      if (workstationInstance?.syncMetadata(s)) clearedDirty = true;
     }
   }
   saveSet();

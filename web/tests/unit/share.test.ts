@@ -2,45 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
 import {
-  extractScoreTitle,
   loadPrefs,
   loadStoredSet,
   playerFacingError,
-  sanitizeSceneName,
   savePrefs,
   saveStoredSet,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
 import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/share-link.ts";
-
-test("extractScoreTitle parses leading line, block, and starred comments identically to rustel-studio", () => {
-  assert.equal(
-    extractScoreTitle('// @title night drive\n\n// @by me\n$: s("bd sd")'),
-    "night drive",
-  );
-  assert.equal(
-    extractScoreTitle("/*\n  @title distortedguitar\n  @by froos\n*/\nsaw(55).out()\n"),
-    "distortedguitar",
-  );
-  assert.equal(extractScoreTitle("/**\n * @title starred\n */\n$: s('bd')"), "starred");
-  assert.equal(extractScoreTitle("/* @title single */\n$: s('bd')"), "single");
-  assert.equal(extractScoreTitle('$: s("bd") // @title hidden\n'), null);
-  assert.equal(extractScoreTitle("//\n// @\n// @  spaced\n$: s('bd')"), null);
-});
-
-test("sanitizeSceneName matches rustel-studio scenes.rs rules", () => {
-  assert.equal(sanitizeSceneName("  night drive!! "), "night drive");
-  assert.equal(sanitizeSceneName("acid / 303: live"), "acid - 303- live");
-  assert.equal(sanitizeSceneName("---"), null);
-  assert.equal(sanitizeSceneName("a".repeat(60))?.length, 40);
-  // 45 two-UTF-16-unit astral letters (\p{L}) must truncate cleanly without splitting surrogates.
-  const longAstral = sanitizeSceneName("𐐷".repeat(45));
-  assert.ok(longAstral !== null);
-  assert.equal([...longAstral].length, 40);
-  assert.equal(longAstral, "𐐷".repeat(40));
-  const boundary = sanitizeSceneName(`${"a".repeat(39)}𐐷b`);
-  assert.equal(boundary, `${"a".repeat(39)}𐐷`);
-});
 
 test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
   const store = new Map<string, string>();

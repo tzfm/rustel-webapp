@@ -44,9 +44,11 @@ import {
   reconcileScenes,
   removeTab,
 } from "./layout/tree.ts";
-import type { SceneItem, ScoreLanguage } from "./share.ts";
+import { declaredLanguage, langFieldEdit, sceneTitle, scoreTitle } from "./metadata.ts";
+import type { SceneItem, ScoreLanguage, UserPrefs } from "./share.ts";
 
 export type { LayoutPresetId, PanelTabId };
+export { sceneTitle };
 
 export const PANEL_TITLES: Record<PanelTabId, string> = {
   reference: "browser",
@@ -84,14 +86,7 @@ export interface WorkstationHost {
   bottomSplitter: HTMLElement;
   activityRail: HTMLElement;
   presetBar: HTMLElement;
-  getScenes(): readonly {
-    id: number;
-    name: string;
-    text: string;
-    savedText: string;
-    rewind?: boolean;
-    lang?: ScoreLanguage;
-  }[];
+  getScenes(): readonly SceneItem[];
   getActiveSceneId(): number;
   getPlayingSceneId(): number | null;
   onPrimarySceneChanged?(sceneId: number | null): void;
@@ -116,8 +111,8 @@ export interface WorkstationHost {
   onOpenVizMode(): void;
   onOpenSettings(): void;
   onAction?(id: string): void;
-  getAutoEval?(): boolean;
-  getLaneControls?(): boolean;
+  /** The settings of the player, as they are now. */
+  prefs: UserPrefs;
   onLaneControl?(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
   onLaneChanged?(): void;
   modalHost?: HTMLElement;
@@ -215,6 +210,7 @@ export class Workstation {
   private soloLane = -1;
   private readonly laneDots = new Map<number, HTMLSpanElement>();
   private readonly laneTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private refusedName = "";
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
@@ -866,6 +862,51 @@ export class Workstation {
     this.host.onToast?.("Formatted score");
   }
 
+  /** The language to read a score in: the one its `@lang` names, else the one of its scene. */
+  languageOf(scene: SceneItem, text: string): ScoreLanguage {
+    const declared = this.host.prefs.syncNameFromTitle ? declaredLanguage(text) : undefined;
+    return declared ?? scene.lang ?? "strudel";
+  }
+
+  /** Gives a scene what its score says about itself: the language it was read in, and the name
+   * in its `@title`. True when the tab of the scene changed. */
+  syncMetadata(scene: SceneItem, language?: ScoreLanguage): boolean {
+    const { prefs, getScenes, onToast } = this.host;
+    if (!prefs.syncNameFromTitle) return false;
+    const moved = language !== undefined && language !== (scene.lang ?? "strudel");
+    if (moved) {
+      scene.lang = language;
+      onToast?.(`"${scene.name}" is written in ${languageLabel(language)} - its @lang`);
+    }
+    const name = sceneTitle(scene.text, scene.lang);
+    if (name === null || name === scene.name) return moved;
+    if (getScenes().some((other) => other !== scene && other.name === name)) {
+      // The score keeps its title, so each save would say it again.
+      if (this.refusedName !== name) {
+        onToast?.(`"${scene.name}" keeps its name - another scene has its @title "${name}"`);
+      }
+      this.refusedName = name;
+      return moved;
+    }
+    this.refusedName = "";
+    scene.name = name;
+    return true;
+  }
+
+  /** What to call a score: its `@title`, else the name of its scene. */
+  titleOf(scene: SceneItem): string {
+    return scoreTitle(scene.text, scene.lang) || scene.name;
+  }
+
+  /** Reads a scene in another language. Its `@lang` field follows, as one edit of its editor. */
+  setLanguage(scene: SceneItem, language: ScoreLanguage): void {
+    scene.lang = language;
+    const editor = this.host.getEditor?.();
+    if (!editor || !this.host.prefs.syncNameFromTitle) return;
+    const edit = langFieldEdit(editor.text(), language);
+    if (edit) editor.replaceSlice(edit.from, edit.to, edit.insert);
+  }
+
   syncLaneControls(on: boolean): void {
     this.laneControlsOn = on;
     this.renderLaneBar(true);
@@ -943,7 +984,7 @@ export class Workstation {
     if (editorEl && editorEl.parentNode === host) host.insertBefore(bar, editorEl);
     else host.append(bar);
     this.laneBarEl = bar;
-    this.laneControlsOn = this.host.getLaneControls?.() ?? false;
+    this.laneControlsOn = this.host.prefs.laneControls;
     const ed = this.host.getEditor?.();
     if (ed) this.syncLanes(ed.text());
   }
@@ -1097,7 +1138,7 @@ export class Workstation {
       keepKbdFocus();
     });
     this.mobileAutoBtn = autoBtn;
-    this.syncAutoEval(this.host.getAutoEval?.() ?? true);
+    this.syncAutoEval(this.host.prefs.autoEvaluate);
 
     strip.append(
       autoBtn,
@@ -1513,6 +1554,9 @@ export class Workstation {
     window.addEventListener("blur", reset);
   }
 }
+
+const languageLabel = (language: ScoreLanguage): string =>
+  language[0].toUpperCase() + language.slice(1);
 
 const isTouch = (): boolean => matchMedia("(pointer:coarse)").matches;
 
