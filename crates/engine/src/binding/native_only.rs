@@ -1,8 +1,9 @@
 //! Names which run only in native rustel. The browser build has no Csound,
 //! no SuperCollider, no VST3 host, no KabelSalat graph engine and no talkit
-//! voice, reads no SoundFont 2 file, and the score Worker opens no socket.
-//! Each name refuses with the reason, so a score written for native rustel
-//! stops with a clear message, and not with "is not defined".
+//! voice. It reads no SoundFont 2 file, no key of a MIDI device and no
+//! gamepad, and the score Worker opens no socket. Each name refuses with the
+//! reason, so a score written for native rustel stops with a clear message,
+//! and not with "is not defined".
 
 use crate::binding::install::{GLOBAL, METHOD};
 use crate::binding::natives::{Call, Native, Phase};
@@ -47,7 +48,14 @@ pub const TABLE: &[Native] = &[
         "the web app has no KabelSalat graph engine for K()."
     ),
     refuse!("talkit", BOTH, "the web app has no talkit voice."),
+    refuse!("speak", BOTH, "the web app has no talkit voice."),
     refuse!("loadSoundfont", GLOBAL, "the web app reads no .sf2 file."),
+    refuse!(
+        "midikeys",
+        GLOBAL,
+        "the web app reads the controls of a MIDI device, and not its keys."
+    ),
+    refuse!("gamepad", GLOBAL, "the web app reads no gamepad."),
     refuse!("websocket", GLOBAL, "the score Worker opens no socket."),
     refuse!("mqtt", METHOD, "the score Worker opens no socket."),
     refuse!("robot", METHOD, "the score Worker opens no socket."),

@@ -93,11 +93,19 @@ with native rustel to use them.
 
 | Call | Reason |
 | --- | --- |
-| `loadCSound`, `loadOrc` | The web app has no Csound. |
-| `.vst()`, `.vsti()` | The web app hosts no VST3 plugin. |
+| `csound()`, `csoundm()`, `loadCSound()`, `loadOrc()` | The web app has no Csound. |
+| `scsynth()`, `scd()`, `supercollider()`, `loadSuperCollider()` | The web app has no SuperCollider. |
+| `vst()`, `vsti()` | The web app hosts no VST3 plugin. |
 | `K()`, `worklet()` | The web app has no KabelSalat graph engine. |
-| `talkit()` | The web app has no talkit voice. |
-| `websocket()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
+| `talkit()`, `speak()` | The web app has no talkit voice. |
+| `loadSoundfont()` | The web app reads no `.sf2` file. |
+| `midikeys()` | The web app reads the controls of a MIDI device, and not its keys. |
+| `gamepad()` | The web app reads no gamepad. |
+| `websocket()`, `.mqtt()`, `.robot()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
+
+The other outputs do not stop the score. An event with `.superdirt()` is silent.
+An event with `.osc()` or `.serial()` plays in the app and sends nothing. The log
+gives the reason one time.
 
 ## How the page is built
 

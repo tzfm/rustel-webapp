@@ -227,7 +227,7 @@ describe("the output methods", () => {
     });
     assert.throws(() => scope.websocket("ws://127.0.0.1:8080"), { message: /opens no socket/ });
     // A control is a method and a free function. Mondo and Tidal call the free function.
-    for (const name of ["csound", "csoundm", "scsynth", "vst", "vsti"]) {
+    for (const name of ["csound", "csoundm", "scsynth", "vst", "vsti", "speak"]) {
       const message = new RegExp(`^${name}\\(\\) runs only in native rustel`);
       assert.throws(() => base[name]("x"), { message });
       assert.throws(() => scope[name]("x"), { message });
@@ -235,6 +235,8 @@ describe("the output methods", () => {
     for (const name of ["scd", "supercollider", "loadSuperCollider"]) {
       assert.throws(() => scope[name]("x"), { message: /has no SuperCollider/ });
     }
+    assert.throws(() => scope.midikeys("x"), { message: /a MIDI device, and not its keys/ });
+    assert.throws(() => scope.gamepad(0), { message: /reads no gamepad/ });
   });
 
   test("superdirt reads a default for each port left out", async () => {
