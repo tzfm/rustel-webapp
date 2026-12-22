@@ -302,9 +302,10 @@ impl Engine {
         FAILED
     }
 
-    fn start(&mut self, frame: u64) {
-        let first_onset =
-            frame.saturating_add(PLAY_LEAD_FRAMES) as f64 / f64::from(self.sample_rate);
+    /// Plays the score from its first cycle, and returns the frame of that cycle.
+    fn start(&mut self, frame: u64) -> u64 {
+        let first_frame = frame.saturating_add(PLAY_LEAD_FRAMES);
+        let first_onset = first_frame as f64 / f64::from(self.sample_rate);
         self.generation =
             self.scheduler
                 .replace_pattern(self.pattern.clone(), first_onset, Some(self.cps));
@@ -321,6 +322,7 @@ impl Engine {
             covered: 0,
             reach: FIRST_REACH_SECS.min(self.horizon_secs),
         };
+        first_frame
     }
 
     fn tempo_diverged(&self) -> bool {
@@ -931,11 +933,10 @@ pub extern "C" fn engine_cycle_frame(cycle: f64) -> f64 {
     onset_frame_at(engine.scheduler.time_at_cycle(cycle), engine.sample_rate) as f64
 }
 
+/// Starts the score, and returns the frame of its first cycle.
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_play(frame: f64) {
-    if let Some(engine) = engine() {
-        engine.start(whole_frame(frame));
-    }
+pub extern "C" fn engine_play(frame: f64) -> f64 {
+    engine().map_or(frame, |engine| engine.start(whole_frame(frame)) as f64)
 }
 
 #[unsafe(no_mangle)]

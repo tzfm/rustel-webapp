@@ -171,7 +171,7 @@ interface EngineExports {
   engine_set_score(handle: number, frame: number): number;
   engine_set_cps(cps: number, frame: number): void;
   engine_cycle_frame(cycle: number): number;
-  engine_play(frame: number): void;
+  engine_play(frame: number): number;
   engine_stop(): void;
   engine_turn(frame: number, freeRecords: number): number;
   engine_canonical_event(): number;
@@ -708,7 +708,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   if (outcome.sampleSpecs.length > 0 || outcome.bankAliases?.length) {
     await fetchAndApply(outcome.sampleSpecs, [], outcome.bankAliases);
   }
-  // The engine puts cycle 0 after the lead of a live start. The file starts at cycle 0.
+  // Cycle 0 comes after a lead, in which the reverb gets ready. The file starts at cycle 0.
   let first = 0;
   let frames = 0;
   const maxFrames = MAX_EXPORT_SECS * sr;
@@ -720,8 +720,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   };
   for (let pass = 0; pass < 8; pass += 1) {
     const needed: SampleRequest[] = [];
-    engine.engine_play(0);
-    first = engine.engine_cycle_frame(0);
+    first = engine.engine_play(0);
     measure();
     for (let f = 0; f < first + Math.min(frames, maxFrames); f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}

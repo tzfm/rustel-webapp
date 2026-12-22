@@ -223,7 +223,7 @@ suite in headless Chrome.
 - Sample memory in the renderer is capped at 64 MiB via LRU eviction, with a
   64 MiB local-sample limit and a 16 MiB download limit, and
   reverb responses are capped at 20 MiB and 8 entries.
-- Offline WAV export runs in a short-lived sandboxed Worker and holds up to
-  120 s. A longer one is refused.
+- Offline WAV export runs in a short-lived sandboxed Worker. The file starts at
+  the first cycle and holds up to 120 s. A longer one is refused.
 - The tokenizer treats `${...}` inside backtick strings as mini-notation and
   regular expression literals as division.
