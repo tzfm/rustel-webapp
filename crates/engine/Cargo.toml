@@ -14,6 +14,7 @@ rustel-audio.workspace = true
 rustel-core.workspace = true
 rustel-ext.workspace = true
 rustel-fraction.workspace = true
+rustel-midi.workspace = true
 rustel-mini.workspace = true
 rustel-scheduler.workspace = true
 rustel-voice.workspace = true

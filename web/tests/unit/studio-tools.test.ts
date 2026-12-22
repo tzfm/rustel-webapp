@@ -403,7 +403,7 @@ test("MidiBridge schedules note and CC messages from trace m payload", () => {
   };
   const bridge = new MidiBridge({
     onStateChange() {},
-    onCcInput() {},
+    onInput() {},
   });
   (bridge as unknown as { access: { outputs: Map<string, typeof fakeOut> } }).access = {
     outputs: new Map([["out-0", fakeOut]]),
@@ -439,7 +439,7 @@ test("MidiBridge caches port selector lookups and invalidates on selection chang
   };
   const bridge = new MidiBridge({
     onStateChange() {},
-    onCcInput() {},
+    onInput() {},
   });
   (bridge as unknown as { access: { outputs: Map<string, typeof outA> } }).access = {
     outputs: new Map([
@@ -498,7 +498,7 @@ test("extractOutline ignores comments/strings, parseHydra handles nested parens,
       throw new Error("device disconnected");
     },
   };
-  const bridge = new MidiBridge({ onStateChange() {}, onCcInput() {} });
+  const bridge = new MidiBridge({ onStateChange() {}, onInput() {} });
   (
     bridge as unknown as {
       access: {

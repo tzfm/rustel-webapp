@@ -101,7 +101,6 @@ export type ToWorker =
       lane?: number;
       value?: number;
     }
-  | { type: "midiCc"; channel: number; cc: number; value: number }
   | { type: "cps"; cps: number }
   | {
       type: "audition";
@@ -135,7 +134,7 @@ export type ToWorker =
       stretchModule?: WebAssembly.Module;
       variants: [string, number][];
     }
-  | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
+  | Extract<ToFrame, { type: "play" | "set" | "stop" | "midi" }>;
 
 export type FromWorker =
   | { type: "ly"; rb: number; cn: Uint8Array }
@@ -229,12 +228,12 @@ interface EngineExports {
   engine_clear_samples(): void;
   engine_take_sample_requests(): number;
   engine_set_slider(nameLen: number, value: number, frame: number): bigint;
+  engine_midi(namesLen: number, move: number, frame: number): void;
   engine_slider_bindings(): number;
   engine_set_lane_mute(lane: number, muted: number): void;
   engine_set_lane_solo(lane: number): void;
   engine_set_lane_transpose(lane: number, semitones: number): void;
   engine_clear_lane_controls(): void;
-  engine_set_midi_cc(channel: number, cc: number, value: number): void;
   engine_audition(
     soundLen: number,
     notesLen: number,
@@ -851,12 +850,13 @@ function runFast(message: ToWorker): boolean {
       engine.engine_audition_stop(audioFrame(bridge));
       turn();
     }
-  } else if (message.type === "sl") {
-    engine.engine_set_slider(
-      writeScratchStr(message.sliderId),
-      message.value,
-      phase === "active" ? audioFrame(bridge) : 0,
-    );
+  } else if (message.type === "sl" || message.type === "midi") {
+    const frame = phase === "active" ? audioFrame(bridge) : 0;
+    if (message.type === "sl") {
+      engine.engine_set_slider(writeScratchStr(message.sliderId), message.value, frame);
+    } else {
+      engine.engine_midi(writeScratchStr(message.names), message.move, frame);
+    }
     if (phase === "active" && generation() !== lastGen) turn();
   } else {
     return false;
@@ -975,9 +975,6 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
       if (phase === "active" && generation() !== lastGen) turn();
       break;
     }
-    case "midiCc":
-      engine.engine_set_midi_cc(message.channel, message.cc, message.value);
-      break;
     case "cps":
       if (message.cps > 0) {
         engine.engine_set_cps(message.cps, phase === "active" ? audioFrame(bridge) : 0);

@@ -428,6 +428,7 @@ mod tests {
                 lane: Some((i % 6) as u32),
                 sound: Some(if i < 200 { "sawtooth" } else { "hh" }.into()),
                 ui_visuals: 0,
+                score_part: None,
                 context: Vec::new(),
             });
             let mut map = OrderedMap::new();
@@ -513,6 +514,7 @@ mod tests {
             lane: None,
             sound: None,
             ui_visuals: 0,
+            score_part: None,
             context: Vec::new(),
         }];
         let events = [Event {

@@ -235,8 +235,6 @@ describe("the output methods", () => {
     for (const name of ["scd", "supercollider", "loadSuperCollider"]) {
       assert.throws(() => scope[name]("x"), { message: /has no SuperCollider/ });
     }
-    assert.throws(() => scope.midikeys("x"), { message: /a MIDI device, and not its keys/ });
-    assert.throws(() => scope.gamepad(0), { message: /reads no gamepad/ });
   });
 
   test("superdirt reads a default for each port left out", async () => {

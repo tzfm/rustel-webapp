@@ -14,7 +14,9 @@ import {
   type Player,
   placeOfByte,
 } from "../../src/engine/evaluate.ts";
+import type { Binding } from "../../src/engine/score/binding.ts";
 import { createTranspiler, type Exports } from "../../src/engine/transpiler.ts";
+import type { TraceEvent } from "../../src/protocol.ts";
 import { open } from "./score-fixture.ts";
 
 const TRANSPILER = new URL(
@@ -42,6 +44,46 @@ async function setup(make?: (module: WebAssembly.Module) => Exports) {
   const queryLast = (start: number, end: number) =>
     binding.query(new binding.Pattern(lastHandle), start, end);
   return { evaluate, calls, transpiler, queryLast, binding, handle: () => lastHandle };
+}
+
+/** The engine at 48 kHz, and what the page tells it of the hands of a player. */
+function stage(binding: Binding) {
+  const engine = binding.exports as unknown as {
+    memory: WebAssembly.Memory;
+    engine_init(rate: number): number;
+    engine_scratch(bytes: number): number;
+    engine_set_slider(idLength: number, value: number, frame: number): bigint;
+    engine_midi(namesLength: number, move: number, frame: number): void;
+    engine_set_traces(enabled: number): void;
+    engine_set_score(handle: number, frame: number): number;
+    engine_play(frame: number): void;
+    engine_turn(frame: number, freeRecords: number): number;
+    engine_trace_ptr(): number;
+    engine_trace_len(): number;
+  };
+  engine.engine_init(48_000);
+  engine.engine_set_traces(1);
+  const text = (value: string) => {
+    const at = engine.engine_scratch(value.length);
+    new TextEncoder().encodeInto(value, new Uint8Array(engine.memory.buffer, at, value.length));
+    return value.length;
+  };
+  return {
+    engine,
+    slide: (id: string, value: number) => engine.engine_set_slider(text(id), value, 0),
+    /** A message of the second of two inputs, or the names of the inputs alone. */
+    midi: (frame: number, [status, first, second] = [0, 0, 0]) => {
+      const move = status && (1 << 24) | (status << 16) | (first << 8) | second;
+      engine.engine_midi(text("Launchpad\nArturia KeyStep 32"), move, frame);
+    },
+    /** The next turn: how many events go to the renderer, and their traces. */
+    turn: (frame: number): { events: number; traces: TraceEvent[] } => {
+      const events = engine.engine_turn(frame, 64);
+      const length = engine.engine_trace_len();
+      const bytes = new Uint8Array(engine.memory.buffer, engine.engine_trace_ptr(), length);
+      return { events, traces: length ? JSON.parse(new TextDecoder().decode(bytes)) : [] };
+    },
+  };
 }
 
 function refusal(outcome: Outcome) {
@@ -199,28 +241,56 @@ describe("a setup call of native rustel", () => {
   });
 });
 
-describe("the pointer of the page", () => {
-  test("moves a score which reads it", async () => {
+describe("the hands of a player", () => {
+  async function held(score: string) {
     const { evaluate, queryLast, binding } = await setup();
-    const engine = binding.exports as unknown as {
-      memory: WebAssembly.Memory;
-      engine_init(rate: number): number;
-      engine_scratch(bytes: number): number;
-      engine_set_slider(idLength: number, value: number, frame: number): bigint;
-    };
-    engine.engine_init(48_000);
-    await evaluate("n(0).pan(mousex).lpf(mousey.range(100, 500))");
-    const haps = () => new TextDecoder().decode(queryLast(0, 1).bytes);
+    const hands = stage(binding);
+    assert.equal((await evaluate(score)).ok, true, score);
+    return { ...hands, haps: () => new TextDecoder().decode(queryLast(0, 1).bytes) };
+  }
+
+  test("move a score which reads the pointer", async () => {
+    const { haps, slide } = await held("n(0).pan(mousex).lpf(mousey.range(100, 500))");
     assert.match(haps(), /pan:0 cutoff:100/);
-    for (const [id, value] of [
-      ["pointer x", 0.25],
-      ["pointer y", 0.5],
-    ] as const) {
-      const at = engine.engine_scratch(id.length);
-      new TextEncoder().encodeInto(id, new Uint8Array(engine.memory.buffer, at, id.length));
-      engine.engine_set_slider(id.length, value, 0);
-    }
+    slide("pointer x", 0.25);
+    slide("pointer y", 0.5);
     assert.match(haps(), /pan:0.25 cutoff:300/);
+  });
+
+  test("move a score which reads a gamepad", async () => {
+    const { haps, slide } = await held(
+      "const gp = gamepad(0)\n$: note('c3').mask(gp.a).lpf(gp.x1.range(100, 4000)).pan(gp.y2_2)",
+    );
+    assert.equal(haps(), "", "a pad with no button down");
+    slide("pad 0 0", 1);
+    assert.match(haps(), /cutoff:2050 pan:0 /);
+    slide("pad 0 17", 1);
+    slide("pad 0 20", -1);
+    assert.match(haps(), /cutoff:4000 pan:-1 /);
+  });
+
+  test("open a lane with a run of buttons", async () => {
+    const { haps, slide } = await held("n(0).mask(gamepad(1).btnSequence('ab'))");
+    for (const [part, down] of [
+      ["pad 1 0", 1],
+      ["pad 1 0", 0],
+      ["pad 1 1", 1],
+    ] as const) {
+      assert.equal(haps(), "");
+      slide(part, down);
+    }
+    assert.notEqual(haps(), "");
+  });
+
+  test("move a score which reads a control of a MIDI input", async () => {
+    const { haps, midi } = await held(
+      "const cc = await midin('KeyStep')\n$: n(0).pan(cc(74)).gain(cc(74, 2))",
+    );
+    assert.match(haps(), /pan:0 gain:0/);
+    midi(0, [0xb0, 74, 127]);
+    assert.match(haps(), /pan:1 gain:0/);
+    midi(0, [0xb1, 74, 127]);
+    assert.match(haps(), /pan:1 gain:1/);
   });
 });
 
@@ -271,34 +341,57 @@ describe("a score which plays", () => {
   /** The events for the renderer and the lines of the log, over most of cycle 0. */
   async function played(score: string) {
     const { evaluate, binding, handle } = await setup();
-    const engine = binding.exports as unknown as {
-      memory: WebAssembly.Memory;
-      engine_init(rate: number): number;
-      engine_set_traces(enabled: number): void;
-      engine_set_score(handle: number, frame: number): number;
-      engine_play(frame: number): void;
-      engine_turn(frame: number, freeRecords: number): number;
-      engine_trace_ptr(): number;
-      engine_trace_len(): number;
-    };
-    engine.engine_init(48_000);
-    engine.engine_set_traces(1);
+    const { engine, turn } = stage(binding);
     assert.equal((await evaluate(score)).ok, true, score);
     engine.engine_set_score(handle(), 0);
     engine.engine_play(0);
     const log: string[] = [];
     let events = 0;
     for (let frame = 0; frame < 86_400; frame += 480) {
-      events += engine.engine_turn(frame, 64);
-      const length = engine.engine_trace_len();
-      if (length === 0) continue;
-      const bytes = new Uint8Array(engine.memory.buffer, engine.engine_trace_ptr(), length);
-      for (const { log: line } of JSON.parse(new TextDecoder().decode(bytes))) {
-        if (line !== undefined) log.push(line);
-      }
+      const next = turn(frame);
+      events += next.events;
+      for (const { log: line } of next.traces) if (line !== undefined) log.push(line);
     }
     return { events, log };
   }
+
+  test("plays each key of a MIDI input one time, at once, also when the score changes", async () => {
+    const { evaluate, binding, handle } = await setup();
+    const { engine, turn, midi } = stage(binding);
+    const run = async (sound: string, frame: number) => {
+      const score = `const kb = await midikeys('KeyStep')\n$: kb(0.5).s("${sound}")`;
+      assert.equal((await evaluate(score)).ok, true);
+      engine.engine_set_score(handle(), frame);
+    };
+    await run("sine", 0);
+    engine.engine_play(0);
+    const heard: string[] = [];
+    for (let frame = 0; frame < 192_000; frame += 480) {
+      if (frame === 24_000) midi(frame, [0x90, 60, 100]);
+      if (frame === 96_000) await run("square", frame);
+      if (frame === 120_000) midi(frame, [0x90, 64, 100]);
+      if (frame === 121_440) midi(frame, [0x80, 64, 0]);
+      for (const { s, n, f } of turn(frame).traces) {
+        const late = f - (n === 60 ? 24_000 : 120_000);
+        assert.ok(late > 0 && late < 960, `${n} sounds ${late} frames after the key`);
+        heard.push(`${s} ${n}`);
+      }
+    }
+    assert.deepEqual(heard, ["sine 60", "square 64"]);
+  });
+
+  test("names the MIDI input which is not there", async () => {
+    const { evaluate, binding, handle } = await setup();
+    const { engine, turn, midi } = stage(binding);
+    await evaluate("const kb = await midikeys('Rocket')\n$: kb().s('sine')");
+    engine.engine_set_score(handle(), 0);
+    engine.engine_play(0);
+    midi(0);
+    assert.deepEqual(
+      turn(0).traces.map((trace) => trace.log),
+      ['[midi] MIDI input "Rocket" not found; available: Launchpad, Arturia KeyStep 32'],
+    );
+  });
 
   test("logs what the score prints", async () => {
     const { log } = await played("console.log('take', 2)\nconsole.warn('dry')\nn(0)");

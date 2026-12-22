@@ -85,6 +85,7 @@ pub static TABLE: LazyLock<Vec<Native>> = LazyLock::new(|| {
         crate::binding::generators::TABLE,
         crate::binding::haps::TABLE,
         crate::binding::languages::TABLE,
+        crate::binding::inputs::TABLE,
         crate::binding::native_only::TABLE,
     ]
     .concat()
@@ -233,10 +234,8 @@ const BASE: &[Native] = &[
         "onPaint is not supported in rustel"
     )),
     native!("webaudio", METHOD, 0, Late, same),
-    native!("csound", METHOD, 0, Late, same),
     native!("tone", METHOD, 0, Late, same),
     native!("webdirt", METHOD, 0, Late, same),
-    native!("speak", METHOD, 0, Late, same),
     native!("wave", METHOD, 0, Late, same),
     native!("soundfont", METHOD, 0, Late, same),
     native!("dough", METHOD, 0, Late, same),
@@ -1002,6 +1001,7 @@ pub static VALUES: LazyLock<Vec<ValueNative>> = LazyLock::new(|| {
         crate::binding::values::VALUES,
         crate::binding::stepwise::VALUES,
         crate::binding::languages::VALUES,
+        crate::binding::inputs::VALUES,
     ]
     .concat()
 });

@@ -54,6 +54,7 @@ import {
   tokenizeExampleCode,
 } from "./example-helpers.ts";
 import { downloadBlob, type ExportHost, exportCommand, exportForm } from "./export-wav.ts";
+import { GamepadFeed } from "./gamepad.ts";
 import {
   findPlainStringsFromBytes,
   HighlightTracker,
@@ -1539,6 +1540,7 @@ export class StudioTools {
   private readonly completionMenu = new CompletionMenu();
   private readonly metrics: MetricsHud;
   private readonly pointer = new PointerFeed();
+  private readonly gamepad = new GamepadFeed();
   private ioPrefs: IoPrefs;
   private readonly midi: MidiBridge;
   private midiState: MidiState = "idle";
@@ -1643,8 +1645,8 @@ export class StudioTools {
         }
         this.onMidiUpdated();
       },
-      onCcInput: (channel, cc, value) =>
-        host.sendFrame((id) => ({ type: "midiCc", id, channel, cc, value })),
+      onInput: (names, move) => host.sendFrame((id) => ({ type: "midi", id, names, move })),
+      onSilent: (reason) => host.onLog(reason, true),
       onClockCps: (cps) => {
         host.onMidiClockCps(cps);
         host.sendFrame((id) => ({ type: "cps", id, cps }));
@@ -1780,6 +1782,10 @@ export class StudioTools {
         if (host.isPlaying()) host.onEvaluate();
         host.onToast("Inserted Hydra webcam snippet at top of score");
       },
+      onInsertGamepad: (at) => {
+        host.onInsertSnippet(`gamepad(${at})`);
+        host.onToast(`Inserted gamepad(${at})`);
+      },
       onOpenMemory: () => this.setBottomPanel("memory"),
       onResetAudio: () => {
         host.sendFrame((id) => ({ type: "resetAudio", id }));
@@ -1798,6 +1804,12 @@ export class StudioTools {
 
     this.mountHeaderIndicators();
     this.syncAudioChip(host.getTelemetry());
+    this.greetMidi();
+  }
+
+  /** Tells the engine of the MIDI inputs: these tools, the score or the engine are new. */
+  greetMidi(): void {
+    void this.midi.greet(this.host.getPlaying()?.text ?? "");
   }
 
   destroy(): void {
@@ -2073,6 +2085,7 @@ export class StudioTools {
   }
 
   onPerfEval(score: PlayedScore, rewind: boolean): void {
+    this.greetMidi();
     this.clearExamplePreview();
     this.perfRecorder.recordEval(score, rewind);
     this.syncKnobs();
@@ -3111,11 +3124,9 @@ export class StudioTools {
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
     if (isPlaying) {
-      this.pointer.sync(
-        t.generation,
-        () => this.host.getPlaying()?.text ?? "",
-        this.host.sendFrame,
-      );
+      const score = () => this.host.getPlaying()?.text ?? "";
+      this.pointer.sync(t.generation, score, this.host.sendFrame);
+      this.gamepad.sync(t.generation, score, this.host.sendFrame);
     }
     this.completionMenu.onPeak(t.auditionPeak ?? 0);
     this.metrics.update(t, isPlaying);
@@ -4937,7 +4948,7 @@ export class StudioTools {
       const p = document.createElement("p");
       p.className = "panel-muted";
       p.textContent =
-        "No MIDI controllers or ports detected. Connect one to use midin() or .midi().";
+        "No MIDI controllers or ports detected. Connect one to use midin(), midikeys() or .midi().";
       body.append(p);
       return;
     }
@@ -6026,7 +6037,7 @@ export class StudioTools {
       }
       addRow(
         "MIDI Input & Output",
-        "Enable Web MIDI controllers, per-device In/Out routing, and midin()",
+        "Enable Web MIDI controllers, per-device In/Out routing, midin() and midikeys()",
         midiCtrl,
       );
 

@@ -787,6 +787,10 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         else if (sharedCatalog) sharedCatalog.clearLocal();
         doneMsg(message.id);
         return;
+      case "midi":
+        // A key does not start the audio.
+        if (ready) sPair.bc(message);
+        return;
       case "resetAudio":
         resetAudio();
         staleAudio = true;
@@ -852,7 +856,6 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         else lReplays.set(`${message.action}:${message.lane}`, message);
         sPair.bc(message);
         break;
-      case "midiCc":
       case "cps":
         sPair.bc(message);
         return;

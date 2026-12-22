@@ -1,7 +1,7 @@
 // Host-state score names: `.p`/`.q`/`all` lanes, tempo setters and
-// `getCps`, gain curve, `samples`, `preload`, `midin`, `sliderValues`, and
-// `setGainCurve`. The rules of a tempo, a lane, a MIDI control and a slider are
-// functions of the module, with a space in their name.
+// `getCps`, gain curve, `samples`, `preload`, `midin`, `midikeys`, `gamepad`,
+// `sliderValues`, and `setGainCurve`. The rules of a tempo, a lane, a device and
+// a slider are functions of the module, with a space in their name.
 
 import type { SampleRequest } from "../samples.ts";
 import type { Binding, PatternObject } from "./binding.ts";
@@ -225,9 +225,21 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     return Promise.resolve();
   };
 
-  // `midin`: resolves to a CC accessor function returning a native Rust pattern.
-  scope.midin = () =>
-    Promise.resolve((cc: unknown, channel: unknown) => library["host cc"](cc, channel));
+  // A MIDI input: a function that gives a control, or the keys, as a pattern.
+  for (const [name, read] of Object.entries({ midin: "host cc", midikeys: "host keys" })) {
+    scope[name] = (input?: unknown) => {
+      const device = library["host input"](name, input);
+      return Promise.resolve((...args: unknown[]) => library[read](device, ...args));
+    };
+  }
+  // A gamepad: a pattern for each button and stick, and one for a run of buttons.
+  scope.gamepad = (index?: unknown) => {
+    const pad = library["host pad"](index) as Record<string, unknown>;
+    for (const name of ["btnSequence", "btnSeq", "btnseq", "checkSequence"]) {
+      pad[name] = (buttons: unknown) => library["host sequence"](index, buttons);
+    }
+    return pad;
+  };
 
   // The value of each slider and `sliderWithID` by its id, as it stands when read.
   script.sliderValues = new Proxy(Object.freeze({}), {

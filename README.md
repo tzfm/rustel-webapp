@@ -77,7 +77,9 @@ MP3, MIDI, stems, and a length that runs until silence are in native rustel only
 - Seven Canvas 2D visualizers (`pianoroll`, `punchcard`, `scope`, `spectrum`,
   `spiral`, `pitchwheel`, `wordfall`) in docked or translucent backdrop mode.
 - 16-orbit mixer with live VU meters, mute, solo, and master gain.
-- Web MIDI output (`.midi()`) and CC input (`midin()`).
+- Web MIDI output (`.midi()`), and input from the controls (`midin()`) and the
+  keys (`midikeys()`) of a MIDI device.
+- Buttons and sticks of up to four gamepads (`gamepad()`).
 - Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
   examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
 - Works offline: the app, the engine and each played sample stay in the browser. A
@@ -99,8 +101,6 @@ with native rustel to use them.
 | `K()`, `worklet()` | The web app has no KabelSalat graph engine. |
 | `talkit()`, `speak()` | The web app has no talkit voice. |
 | `loadSoundfont()` | The web app reads no `.sf2` file. |
-| `midikeys()` | The web app reads the controls of a MIDI device, and not its keys. |
-| `gamepad()` | The web app reads no gamepad. |
 | `websocket()`, `.mqtt()`, `.robot()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
 
 Other calls do not stop the score. An event with `.superdirt()` is silent. An

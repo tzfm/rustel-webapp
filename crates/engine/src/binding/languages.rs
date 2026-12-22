@@ -75,36 +75,6 @@ fn mondo_range(call: &Call) -> Result<Pattern, String> {
         .squeeze_join())
 }
 
-/// `cc(number, channel)` of `midin` (`install/compat/midi.rs`): a live MIDI
-/// control. Without a channel it reads any channel, which is channel 0 here.
-/// A number which no control has reads 0.
-fn midi_control(call: &Call) -> Result<Pattern, String> {
-    let channel = match call.arg(1) {
-        Arg::Undefined | Arg::Null => 0.0,
-        Arg::Num(channel) if channel.fract() == 0.0 && (1.0..=16.0).contains(channel) => *channel,
-        other => {
-            let shown = match other {
-                Arg::Num(number) => number.to_string(),
-                Arg::Str(text) => text.clone(),
-                Arg::Bool(flag) => flag.to_string(),
-                _ => "that value".to_owned(),
-            };
-            return Err(format!(
-                "cc() reads MIDI channels 1 to 16, got {shown}; leave the channel out to read any channel"
-            ));
-        }
-    };
-    let number = match call.arg(0) {
-        Arg::Undefined => 0.0,
-        number => js_number(number).trunc(),
-    };
-    Ok(if (0.0..128.0).contains(&number) {
-        crate::sliders::midi_cc_pattern(number as i32, channel as i32)
-    } else {
-        pure(Value::F64(0.0))
-    })
-}
-
 macro_rules! native {
     ($name:literal, $length:literal, $run:expr) => {
         Native {
@@ -128,7 +98,6 @@ pub const TABLE: &[Native] = &[
             index(call.arg(1)),
             index(call.arg(2))
         )]))),
-    native!("host cc", 2, midi_control),
     native!("mondo nope", 0, |call| call
         .args
         .last()

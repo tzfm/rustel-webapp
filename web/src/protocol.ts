@@ -165,7 +165,9 @@ export type ToFrame =
       lane?: number;
       value?: number;
     }
-  | { type: "midiCc"; id: number; channel: number; cc: number; value: number }
+  /** `names` holds a MIDI input on each line. A `move` is a key or a control: the line of its
+   * input, the status and two values, a byte each. No move, 0, tells a new score of the inputs. */
+  | { type: "midi"; id: number; names: string; move: number }
   | {
       type: "audition";
       id: number;

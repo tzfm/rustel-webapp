@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustel_core::host_value::Pointer;
 use rustel_core::{Pattern, Value, pure};
 
+use crate::binding::inputs;
 use crate::binding::tape::Fnv;
 use crate::trace::push_json_str;
 
 const SLIDER_REF_BASE: usize = 1 << 29;
-const MIDI_CC_REF_BASE: usize = SLIDER_REF_BASE + (1 << 20);
 const MAX_SLIDERS: usize = 256;
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
 
@@ -105,21 +105,7 @@ pub fn register(id: &str, value: f64) -> Pattern {
     }
 }
 
-pub fn midi_cc_pattern(cc: i32, channel: i32) -> Pattern {
-    let c = cc.clamp(0, 127) as usize;
-    let ch = channel.clamp(0, 16) as usize;
-    rustel_core::ref_pattern(MIDI_CC_REF_BASE + ((ch << 7) | c))
-}
-
 pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
-    if let Some(packed) = callback_id.checked_sub(MIDI_CC_REF_BASE)
-        && packed < (17 << 7)
-    {
-        let ch = (packed >> 7) as i32;
-        let cc = (packed & 0x7f) as i32;
-        let value = crate::midi_input_port().read_cc(cc, ch);
-        return Some(pure(Value::F64(value)));
-    }
     let index = callback_id.checked_sub(SLIDER_REF_BASE)?;
     SLIDERS.with_borrow(|store| {
         store
@@ -137,14 +123,17 @@ pub fn value_of(id: &str) -> Option<f64> {
     })
 }
 
-/// Updates the value of a slider or of an axis of the pointer. Returns
-/// `(live DSP binding token, value changed)`.
+/// Updates the value of a slider, of an axis of the pointer or of a part of a
+/// gamepad. Returns `(live DSP binding token, value changed)`.
 pub fn set_value(id: &str, value: f64) -> (u64, bool) {
     if let Some(axis) = id.strip_prefix("pointer ") {
         let axis = if axis == "x" { &POINTER.x } else { &POINTER.y };
         let changes = axis.changes();
         axis.set(value);
         return (0, axis.changes() != changes);
+    }
+    if let Some(part) = id.strip_prefix("pad ") {
+        return (0, inputs::move_pad(part, value));
     }
     SLIDERS.with_borrow_mut(|store| {
         let Some(&index) = store.by_id.get(id) else {

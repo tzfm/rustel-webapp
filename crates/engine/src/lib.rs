@@ -3,6 +3,7 @@
 pub mod binding;
 mod frames;
 mod outlet;
+mod requery;
 pub mod samples;
 pub mod sliders;
 mod trace;
@@ -21,8 +22,10 @@ use rustel_scheduler::{Event, ScheduleTraceEvent, Scheduler, TickStatus, Transpo
 use rustel_voice::{VoiceError, resolve_hap_value, with_diagnostic_policy};
 use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
 
+use binding::inputs;
 use frames::{before_the_start, onset_frame_at, onset_frame_edge};
 use outlet::Outlet;
+use requery::{CONTROL_SECS, Requery};
 use samples::{Expected, FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
@@ -46,7 +49,6 @@ const SAMPLE_VOICE_SECS: f64 = 0.3;
 const FIRST_REACH_SECS: f64 = 0.5;
 const REACH_STEP_SECS: f64 = 0.5;
 const DEFAULT_CPS: f64 = 0.5;
-const SLIDER_REQUERY_SECS: f64 = 0.1;
 /// Reasons the log tells for one score. A pattern can make a new one with each event.
 const MAX_TOLD: usize = 64;
 const AUDITION_VISUAL_BIT: u64 = 1u64 << 63;
@@ -108,8 +110,7 @@ struct Engine {
     audition_onset_id: u64,
     held: Vec<(u64, u64)>,
     turned: u64,
-    slider_requery_frame: Option<u64>,
-    slider_requery_pending: bool,
+    requery: Requery,
     catalog: SampleCatalog,
     horizon_secs: f64,
     needs_fill: bool,
@@ -260,28 +261,36 @@ impl Engine {
     fn adopt(&mut self, pattern: Pattern, frame: f64) -> i32 {
         self.layout.error_len.set(0);
         self.told.clear();
-        self.slider_requery_frame = None;
-        self.slider_requery_pending = false;
+        self.requery = Requery::default();
         self.hooks.clear();
         self.pattern = pattern;
         self.catalog.reset_stretched_usage();
         if self.state.is_playing() {
             self.take_over(whole_frame(frame));
+            inputs::retire_keys(self.takeover_cycle());
         }
         i32::try_from(self.engine_generation()).unwrap_or(i32::MAX)
     }
 
-    fn slider_requery_due(&self, frame: u64) -> bool {
-        let Some(prev) = self.slider_requery_frame else {
-            return true;
-        };
-        let interval = (SLIDER_REQUERY_SECS * f64::from(self.sample_rate)).round() as u64;
-        frame < prev || frame.saturating_sub(prev) >= interval
+    /// Takes a move by hand, which waits until the last query for a move is
+    /// `gap_secs` old.
+    fn moved(&mut self, gap_secs: f64, frame: u64) {
+        if self.state.is_playing() {
+            self.requery.moved(gap_secs);
+            self.hear_moves(frame);
+            self.publish();
+        }
+    }
+
+    fn hear_moves(&mut self, frame: u64) {
+        if self.state.is_playing() && self.requery.take_due(frame, self.sample_rate) {
+            self.take_over(frame);
+        }
     }
 
     fn apply_lane_change(&mut self) {
         if self.state.is_playing() {
-            self.slider_requery_pending = false;
+            self.requery.covered();
             self.take_over(self.turned);
             self.publish();
         } else {
@@ -317,8 +326,8 @@ impl Engine {
         self.held.clear();
         self.told.clear();
         binding::state::begin_score();
-        self.slider_requery_frame = None;
-        self.slider_requery_pending = false;
+        self.requery = Requery::default();
+        inputs::clear_keys();
         self.state = PlaybackState::Playing {
             takeover_frame: 0,
             covered: 0,
@@ -348,6 +357,7 @@ impl Engine {
                 .replace_pattern(self.pattern.clone(), edge, Some(self.cps));
         let (second, cycle) = self.anchor;
         self.scheduler.rebase_anchor_from(second, cycle, edge);
+        inputs::replay_keys_from(self.scheduler.cycle_at_time(edge));
         self.held.retain(|(onset, _)| *onset < takeover);
         if !self.pending.is_empty() {
             self.pending_dirty = true;
@@ -361,6 +371,12 @@ impl Engine {
             covered: prev_covered,
             reach: FIRST_REACH_SECS.min(self.horizon_secs),
         };
+    }
+
+    /// The cycle at which the score last took over.
+    fn takeover_cycle(&self) -> f64 {
+        let edge = onset_frame_edge(self.state.takeover_frame(), self.sample_rate);
+        self.scheduler.cycle_at_time(edge)
     }
 
     fn queried_secs(&self, now: f64) -> f64 {
@@ -382,8 +398,9 @@ impl Engine {
         self.anchor = (second, cycle);
         self.pending.clear();
         self.pending_dirty = false;
-        self.slider_requery_frame = None;
-        self.slider_requery_pending = false;
+        self.requery = Requery::default();
+        // The engine that played has sounded the keys of the last seconds.
+        inputs::clear_keys();
         if self.position[10] != 0 {
             let takeover = covered.max(frame.saturating_add(LEAD_FRAMES));
             let edge = onset_frame_edge(takeover, self.sample_rate);
@@ -805,8 +822,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         audition_onset_id: 1 << 60,
         held: Vec::new(),
         turned: 0,
-        slider_requery_frame: None,
-        slider_requery_pending: false,
+        requery: Requery::default(),
         catalog: SampleCatalog::default(),
         horizon_secs: HORIZON_SECS,
         needs_fill: true,
@@ -955,8 +971,7 @@ pub extern "C" fn engine_stop() {
         engine.held.clear();
         engine.trace_json.clear();
         engine.told.clear();
-        engine.slider_requery_frame = None;
-        engine.slider_requery_pending = false;
+        engine.requery = Requery::default();
         engine.hooks.clear();
         binding::state::CYCLE.set(0.0);
     }
@@ -967,14 +982,8 @@ pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
     let Some(engine) = engine() else { return 0 };
     let frame_u64 = whole_frame(frame);
     engine.trace_json.clear();
-    if engine.slider_requery_pending
-        && engine.state.is_playing()
-        && engine.slider_requery_due(frame_u64)
-    {
-        engine.slider_requery_pending = false;
-        engine.slider_requery_frame = Some(frame_u64);
-        engine.take_over(frame_u64);
-    }
+    inputs::set_clock(frame_u64, engine.sample_rate);
+    engine.hear_moves(frame_u64);
     engine.prune_pending();
     engine.prune_held(frame_u64);
     engine.turned = frame_u64;
@@ -1267,19 +1276,35 @@ pub extern "C" fn engine_set_slider(name_len: u32, value: f64, frame: f64) -> u6
     let Some(id) = scratch_str(&engine.scratch, name_len) else {
         return 0;
     };
+    let frame = whole_frame(frame);
+    inputs::set_clock(frame, engine.sample_rate);
     let (binding, changed) = sliders::set_value(id, value);
-    if changed && engine.state.is_playing() && frame.is_finite() && frame >= 0.0 {
-        let frame_u64 = whole_frame(frame);
-        if engine.slider_requery_due(frame_u64) {
-            engine.slider_requery_pending = false;
-            engine.slider_requery_frame = Some(frame_u64);
-            engine.take_over(frame_u64);
-            engine.publish();
-        } else {
-            engine.slider_requery_pending = true;
-        }
+    if changed {
+        engine.moved(CONTROL_SECS, frame);
     }
     binding
+}
+
+/// Takes a message of a MIDI input: the place of the input in the list, the
+/// status and its two values, one byte each. The scratch holds the names of
+/// the inputs, one on each line. With no message, the log tells which input of
+/// the score is not in the list.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_midi(names_len: u32, message: u32, frame: f64) {
+    let Some(engine) = engine() else { return };
+    let Some(names) = scratch_str(&engine.scratch, names_len) else {
+        return;
+    };
+    let names: Vec<String> = names.lines().map(str::to_owned).collect();
+    if message == 0 {
+        return inputs::check(&names);
+    }
+    let [device, message @ ..] = message.to_be_bytes();
+    let frame = whole_frame(frame);
+    inputs::set_clock(frame, engine.sample_rate);
+    if let Some(gap_secs) = inputs::hear(&names, usize::from(device), message) {
+        engine.moved(gap_secs, frame);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1329,24 +1354,6 @@ pub extern "C" fn engine_clear_lane_controls() {
         engine.scheduler.lane_controls_mut().clear();
         engine.apply_lane_change();
     }
-}
-
-static MIDI_IN: std::sync::OnceLock<rustel_core::midi_in::InputPort> = std::sync::OnceLock::new();
-
-pub(crate) fn midi_input_port() -> &'static rustel_core::midi_in::InputPort {
-    MIDI_IN.get_or_init(|| rustel_core::midi_in::InputPort::new(String::new()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn engine_set_midi_cc(channel: u32, cc: u32, value: u32) {
-    if channel <= 16 && cc <= 127 && value <= 127 {
-        midi_input_port().observe_control_change(channel as u8, cc as u8, value as u8);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn engine_midi_cc_value(cc: i32, channel: i32) -> f64 {
-    midi_input_port().read_cc(cc, channel)
 }
 
 /// Queues real Rustel-DSP audition voices (synths, default/local samples, GM soundfonts,
@@ -1884,7 +1891,7 @@ mod tests {
         assert_eq!(
             engine().unwrap().engine_generation(),
             gen1,
-            "moves inside SLIDER_REQUERY_SECS must coalesce instead of flipping every 16ms"
+            "moves inside CONTROL_SECS must coalesce instead of flipping every 16ms"
         );
 
         // Once 100ms elapses (4800 + 4800 = 9600), engine_turn flushes the final value (0.7).

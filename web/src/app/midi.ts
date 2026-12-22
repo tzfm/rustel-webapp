@@ -1,10 +1,13 @@
 // Web MIDI API input/output bridge with explicit state machine.
 // Schedules `.midi()` trace events synced to audio clock and forwards incoming
-// MIDI CC messages to the engine Worker for `midin()`. Works in Chrome and Firefox.
+// controls and keys to the engine Worker for `midin()` and `midikeys()`. Works
+// in Chrome and Firefox.
 
 import type { TraceEvent } from "../protocol.ts";
 
 export type MidiState = "unsupported" | "idle" | "ready" | "denied";
+
+const READS_MIDI = /\bmidi(in|keys)\b/;
 
 export interface MidiDeviceInfo {
   id: string;
@@ -13,12 +16,13 @@ export interface MidiDeviceInfo {
 
 export interface MidiCallbacks {
   onStateChange(state: MidiState, outputs: MidiDeviceInfo[], inputs: MidiDeviceInfo[]): void;
-  onCcInput(channel: number, cc: number, value: number): void;
-  onNoteInput?(channel: number, note: number, velocity: number): void;
+  /** A key or a control moved, as the engine takes it. `names` has an input on each line. */
+  onInput(names: string, move: number): void;
   onClockCps?(cps: number): void;
   onClockTransport?(action: "start" | "stop"): void;
-  /** Why the notes of a score reach no port, one time until the next stop. */
-  onUnsent?(reason: string): void;
+  /** Why the notes of a score reach no port, one time until the next stop, or
+   * why it hears no input. */
+  onSilent?(reason: string): void;
 }
 
 export class MidiBridge {
@@ -32,6 +36,9 @@ export class MidiBridge {
   private outputList: MIDIOutput[] = [];
   private outputNamesLower: string[] = [];
   private readonly selectorCache = new Map<string, MIDIOutput | null>();
+  private inputNames = "";
+  /** The last move of each control, for a score that starts after it. */
+  private readonly controls = new Map<number, number>();
   private readonly inDisabled = new Set<string>();
   private readonly outDisabled = new Set<string>();
   private clockInPort = "";
@@ -248,6 +255,17 @@ export class MidiBridge {
     }
   }
 
+  /** Tells a new score that reads MIDI of the inputs and the controls. As in
+   * native rustel, such a score opens the inputs. */
+  async greet(score: string): Promise<void> {
+    if (!READS_MIDI.test(score)) return;
+    if (!(await this.enable())) {
+      this.cb.onSilent?.(`midin() and midikeys() hear nothing. ${this.blocked()}`);
+      return;
+    }
+    for (const move of [0, ...this.controls.values()]) this.cb.onInput(this.inputNames, move);
+  }
+
   private syncOutputsFromAccess(): void {
     if (this.access === null) return;
     this.outputList = [];
@@ -280,8 +298,14 @@ export class MidiBridge {
     const inputs: MidiDeviceInfo[] = [];
     for (const input of this.access.inputs.values()) {
       const name = input.name || input.id;
-      inputs.push({ id: input.id, name });
-      input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(name, event);
+      const line = inputs.push({ id: input.id, name }) - 1;
+      input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(name, line, event);
+    }
+    const names = inputs.map((input) => input.name).join("\n");
+    if (names !== this.inputNames) {
+      this.inputNames = names;
+      this.controls.clear();
+      this.cb.onInput(names, 0);
     }
     if (this.clockOutPlaying) {
       if (this.resolveClockOut() === null) this.stopClockOut(false);
@@ -290,7 +314,7 @@ export class MidiBridge {
     this.cb.onStateChange(this.state, outputs, inputs);
   }
 
-  private handleInput(portName: string, event: MIDIMessageEvent): void {
+  private handleInput(portName: string, line: number, event: MIDIMessageEvent): void {
     const data = event.data;
     if (data === null || data.length < 1) return;
     const status = data[0];
@@ -332,14 +356,13 @@ export class MidiBridge {
     }
     if (!this.isInputEnabled(portName) || data.length < 3) return;
     const kind = status & 0xf0;
-    const channel = (status & 0x0f) + 1;
-    if (kind === 0xb0) {
-      this.lastInActivity = performance.now();
-      this.cb.onCcInput(channel, data[1] & 0x7f, data[2] & 0x7f);
-    } else if (kind === 0x90 && (data[2] & 0x7f) > 0) {
-      this.lastInActivity = performance.now();
-      this.cb.onNoteInput?.(channel, data[1] & 0x7f, data[2] & 0x7f);
-    }
+    const isKey = kind === 0x90 && data[2] > 0;
+    if (kind !== 0xb0 && !isKey) return;
+    this.lastInActivity = performance.now();
+    const control = (line << 16) | (status << 8) | data[1];
+    const move = (control << 8) | data[2];
+    if (!isKey) this.controls.set(control, move);
+    this.cb.onInput(this.inputNames, move);
   }
 
   private resolveOutput(portSelector?: string): MIDIOutput | null {
@@ -393,7 +416,7 @@ export class MidiBridge {
     const blocked = this.blocked();
     if (blocked !== this.unsent) {
       this.unsent = blocked;
-      if (blocked !== "") this.cb.onUnsent?.(`midi() sends no message. ${blocked}`);
+      if (blocked !== "") this.cb.onSilent?.(`midi() sends no message. ${blocked}`);
     }
     if (this.outputList.length === 0) return;
     const nowMs = performance.now();

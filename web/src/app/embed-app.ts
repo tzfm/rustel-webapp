@@ -11,6 +11,7 @@ import {
 } from "../protocol.ts";
 import { createEditor, type Editor } from "./editor.ts";
 import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
+import { GamepadFeed } from "./gamepad.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
 import { PointerFeed } from "./pointer.ts";
 import { playerFacingError } from "./share.ts";
@@ -403,6 +404,7 @@ let evalSeq = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let lastGoodCode = "";
 const pointer = new PointerFeed();
+const gamepad = new GamepadFeed();
 
 function clearAutoEval(): void {
   clearTimeout(autoEvalTimer);
@@ -568,6 +570,7 @@ addEventListener("message", (event: MessageEvent) => {
         if (playing && !document.hidden) {
           const { frame: f, sampleRate: sr, audioTap, slotTaps } = data;
           pointer.sync(data.generation, () => lastGoodCode, sendEngine);
+          gamepad.sync(data.generation, () => lastGoodCode, sendEngine);
           inlineViz?.updateFrame(f, sr, audioTap, slotTaps);
           if (inlineViz?.hasStageWidgets()) inlineViz.paintStage(vizCanvas);
           if (editor !== null) {

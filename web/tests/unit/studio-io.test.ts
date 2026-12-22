@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { loadIoPrefs, saveIoPrefs } from "../../src/app/device-dock.ts";
+import { GamepadFeed } from "../../src/app/gamepad.ts";
 import { HydraEngine, parseHydraFromScore } from "../../src/app/hydra.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import {
@@ -225,8 +226,8 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       const sent: number[][] = [];
       const bridge = new MidiBridge({
         onStateChange() {},
-        onCcInput() {},
-        onUnsent: (reason) => unsent.push(reason),
+        onInput() {},
+        onSilent: (reason) => unsent.push(reason),
       });
       const note = [{ f: 0, d: 4800, g: 1, m: { ch: 1, n: 60, v: 0.8 } }];
       const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -253,10 +254,47 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     }
   });
 
+  test("a gamepad gives a score each part that moved, and a pad that left is at rest", () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let pads: unknown[] = [];
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { getGamepads: () => pads },
+    });
+    const up = { value: 0, pressed: false };
+    const down = { value: 1, pressed: true };
+    const feed = new GamepadFeed();
+    const moves = (generation: number, score = "n(0).mask(gamepad(1).b)") => {
+      const sent: string[] = [];
+      feed.sync(
+        generation,
+        () => score,
+        (build) => {
+          const message = build(0);
+          if (message.type === "slider") sent.push(`${message.sliderId} = ${message.value}`);
+        },
+      );
+      return sent;
+    };
+    try {
+      assert.deepEqual(moves(1), []);
+      pads = [null, { buttons: [up, down], axes: [0.004, -1] }];
+      assert.deepEqual(moves(1, "s('bd')"), [], "a score with no gamepad gets nothing");
+      assert.deepEqual(moves(1), ["pad 1 1 = 1", "pad 1 18 = -1"]);
+      assert.deepEqual(moves(2), [], "the engine keeps the values for the next score");
+      assert.deepEqual(moves(1), ["pad 1 1 = 1", "pad 1 18 = -1"], "a new engine knows no pad");
+      pads = [null, null];
+      assert.deepEqual(moves(1), ["pad 1 1 = 0", "pad 1 18 = 0"]);
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
   test("MidiBridge gates per-port input/output and tracks 24 PPQN MIDI clock sync", async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const sentOut: { port: string; data: number[] }[] = [];
-    const ccIn: [number, number, number][] = [];
+    const moves: [string, number][] = [];
     const clockCps: number[] = [];
     const clockTrans: string[] = [];
 
@@ -285,9 +323,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     try {
       const bridge = new MidiBridge({
         onStateChange() {},
-        onCcInput(ch, cc, v) {
-          ccIn.push([ch, cc, v]);
-        },
+        onInput: (names, move) => moves.push([names, move]),
         onClockCps(cps) {
           clockCps.push(cps);
         },
@@ -295,21 +331,27 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
           clockTrans.push(a);
         },
       });
-      assert.equal(await bridge.enable(), true);
+      // A score that reads MIDI opens the ports, and it gets the controls that moved before it.
+      await bridge.greet("note('c3').midi()");
+      assert.equal(bridge.getState(), "idle");
+      await bridge.greet("const kb = await midikeys(0)");
+      assert.deepEqual(moves.splice(0).pop(), ["KeyStep", 0]);
 
-      // CC input works when enabled and is gated when toggled off
+      // A control works when enabled and is gated when toggled off
       mockInput.onmidimessage?.({
         data: new Uint8Array([0xb0, 74, 100]),
         timeStamp: 100,
       } as unknown as MIDIMessageEvent);
-      assert.equal(ccIn.length, 1);
+      assert.deepEqual(moves, [["KeyStep", 0xb04a64]]);
+      await bridge.greet("const cc = await midin(0)");
+      assert.deepEqual(moves.splice(0).pop(), ["KeyStep", 0xb04a64]);
 
       assert.equal(bridge.toggleInput("KeyStep"), false);
       mockInput.onmidimessage?.({
         data: new Uint8Array([0xb0, 74, 50]),
         timeStamp: 110,
       } as unknown as MIDIMessageEvent);
-      assert.equal(ccIn.length, 1, "disabled MIDI input port must ignore CC");
+      assert.deepEqual(moves, [], "a MIDI input which is off gives no control");
 
       // MIDI Clock Sync In (24 PPQN -> 120 BPM = 0.5 cps -> ~20.833 ms per clock pulse)
       bridge.setClockIn("KeyStep");

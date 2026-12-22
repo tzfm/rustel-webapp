@@ -1378,7 +1378,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       recChunkSink.fn?.(data.pcm, data.sampleRate);
       break;
     case "recovered": {
-      if (!data.kept) {
+      if (data.kept) {
+        toolsInstance?.greetMidi();
+      } else {
         playingSceneId = null;
         phase.set("ready");
       }

@@ -25,6 +25,7 @@
 //! | `extras.rs` | The compatibility registrations. |
 //! | `extensions.rs` | The names the extension crate declares. |
 //! | `languages.rs` | The words of Mondo, the operators and lanes of Tidal. |
+//! | `inputs.rs` | What a player does by hand: `midin`, `midikeys`, `gamepad`. |
 //! | `modulators.rs` | `lfo`, `env`, `bmod`, `modulate`. |
 //! | `native_only.rs` | The names which refuse: they run only in native rustel. |
 //! | `host.rs` | The callback host and the import. |
@@ -38,6 +39,7 @@ pub mod generators;
 pub mod haps;
 pub mod hooks;
 pub mod host;
+pub mod inputs;
 pub mod install;
 pub mod json;
 pub mod languages;
