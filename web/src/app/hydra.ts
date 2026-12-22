@@ -6,7 +6,6 @@
 export type HydraPresetId = "kaleid" | "plasma" | "voronoi" | "tunnel" | "waves" | "score";
 
 export interface HydraUniformState {
-  preset: number;
   oscFreq: number;
   oscSync: number;
   oscOffset: number;
@@ -45,7 +44,6 @@ export const HYDRA_PRESETS: readonly [HydraPresetId, string][] = [
 
 function defaultUniforms(): HydraUniformState {
   return {
-    preset: 0,
     oscFreq: 14,
     oscSync: 0.12,
     oscOffset: 0.8,
@@ -132,25 +130,48 @@ function extractCallArgs(code: string, headRe: RegExp): string | null {
   return code.slice(start, i);
 }
 
-/** Parses Strudel/Hydra source chains safely without eval into uniform parameters. */
-export function parseHydraFromScore(source: string): {
+/** What the text of a score asks Hydra to draw. */
+export interface HydraSketch {
+  /** The score calls Hydra, also when it draws nothing. */
+  isSketch: boolean;
+  /** The score draws a picture. */
   hasHydra: boolean;
+  /** A camera is in the picture. */
   usesCam: boolean;
+  /** The picture has more in it than a camera. */
+  hasGenerator: boolean;
   state: HydraUniformState;
-} {
+}
+
+/** Parses Strudel/Hydra source chains safely without eval into uniform parameters. */
+export function parseHydraFromScore(source: string): HydraSketch {
   const s = defaultUniforms();
+  const sketch: HydraSketch = {
+    isSketch: false,
+    hasHydra: false,
+    usesCam: false,
+    hasGenerator: false,
+    state: s,
+  };
   if (!source.includes(".out") && !source.includes("initCam") && !source.includes("initHydra")) {
-    return { hasHydra: false, usesCam: false, state: s };
+    return sketch;
   }
   const code = stripCommentsAndStrings(source);
-  const usesCam = /\binitCam\s*\(/.test(code) || /\bsrc\s*\(\s*s0\s*\)/.test(code);
-  const hasHydra =
-    usesCam ||
-    (/\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code) &&
-      /\.out\s*\(/.test(code));
-  if (!hasHydra) return { hasHydra: false, usesCam, state: s };
+  const draws = /\.out\s*\(/.test(code);
+  sketch.isSketch = draws || /\binit(?:Cam|Hydra)\s*\(/.test(code);
+  if (!draws) return sketch;
 
-  s.preset = 5;
+  // Only `initCam` fills a source here. Another source stays empty, and so
+  // does an output that nothing draws to.
+  const cams = new Set<string>();
+  for (const m of code.matchAll(/(?:\b(s[0-3])\s*\.\s*)?\binitCam\s*\(/g)) cams.add(m[1] ?? "s0");
+  for (const m of code.matchAll(/\bsrc\s*\(\s*(s[0-3])\s*\)/g)) {
+    if (cams.has(m[1])) sketch.usesCam = true;
+  }
+  sketch.hasGenerator = /(?:^|[^.\w$])(?:osc|noise|voronoi|shape|gradient|solid)\s*\(/.test(code);
+  sketch.hasHydra = sketch.hasGenerator || sketch.usesCam;
+  if (!sketch.hasHydra) return sketch;
+
   const nums = (headRe: RegExp): number[] | null => {
     const raw = extractCallArgs(code, headRe);
     if (raw === null) return null;
@@ -222,7 +243,7 @@ export function parseHydraFromScore(source: string): {
   const sat = nums(/\.saturate\s*\(/);
   if (sat?.[0] !== undefined) s.saturate = Math.max(0, Math.min(4, sat[0]));
 
-  return { hasHydra: true, usesCam, state: s };
+  return sketch;
 }
 
 const VERT_SRC = `#version 300 es
@@ -414,7 +435,7 @@ export class HydraEngine {
   private lastExtRender = 0;
   private locs: Record<string, WebGLUniformLocation | null> = {};
   private preset: HydraPresetId = "kaleid";
-  private state: HydraUniformState = defaultUniforms();
+  private sketch: HydraSketch = parseHydraFromScore("");
   private uniformsDirty = true;
   private lastPw = 0;
   private lastPh = 0;
@@ -462,7 +483,6 @@ export class HydraEngine {
   private initContext(): void {
     try {
       const gl = this.canvas.getContext("webgl2", {
-        alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
@@ -578,24 +598,23 @@ export class HydraEngine {
 
   setPreset(preset: HydraPresetId): void {
     this.preset = preset;
-    this.state.preset = PRESET_MAP[preset];
     this.uniformsDirty = true;
   }
 
+  /** Follows the sketch of a score. Returns whether the score draws a picture. */
   syncScore(source: string): boolean {
-    const parsed = parseHydraFromScore(source);
-    if (parsed.hasHydra) {
-      this.state = parsed.state;
-      this.preset = "score";
-      this.uniformsDirty = true;
-      return true;
-    }
-    if (this.preset === "score") {
-      this.state = defaultUniforms();
-      this.preset = "kaleid";
-      this.uniformsDirty = true;
-    }
-    return false;
+    this.sketch = parseHydraFromScore(source);
+    if (this.sketch.isSketch) this.preset = "score";
+    else if (this.preset === "score") this.preset = "kaleid";
+    this.uniformsDirty = true;
+    return this.sketch.hasHydra;
+  }
+
+  /** The camera, when it has a frame and the picture reads it. */
+  private camera(): HTMLVideoElement | null {
+    const video = this.camVideo;
+    if (video === null || video.readyState < 2 || video.videoWidth <= 0) return null;
+    return this.preset !== "score" || this.sketch.usesCam ? video : null;
   }
 
   private updateAudioBands(audioTap?: Float32Array): number {
@@ -665,6 +684,8 @@ export class HydraEngine {
     }
     const peak = this.updateAudioBands(audioTap);
     const t = (performance.now() - this.startMs) * 0.001;
+    const camera = this.camera();
+    const isEmpty = this.preset === "score" && !this.sketch.hasGenerator && camera === null;
 
     if (!this.contextLost && this.gl && this.program && this.vao && !this.gl.isContextLost()) {
       const gl = this.gl;
@@ -674,8 +695,12 @@ export class HydraEngine {
         gl.viewport(0, 0, pw, ph);
         gl.uniform2f(this.locs.u_res, pw, ph);
       }
+      if (isEmpty) {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        return;
+      }
       if (this.uniformsDirty) {
-        const st = this.state;
+        const st = this.sketch.state;
         gl.uniform1i(this.locs.u_preset, PRESET_MAP[this.preset]);
         gl.uniform4f(this.locs.u_osc, st.oscFreq, st.oscSync, st.oscOffset, st.kaleid);
         gl.uniform4f(this.locs.u_xform, st.rotate, st.scale, st.modulate, st.pixelate);
@@ -683,15 +708,10 @@ export class HydraEngine {
         gl.uniform4f(this.locs.u_extra, st.noiseScale, st.voronoiScale, st.contrast, st.saturate);
         this.uniformsDirty = false;
       }
-      const camReady =
-        this.camVideo !== null &&
-        this.camVideo.readyState >= 2 &&
-        this.camVideo.videoWidth > 0 &&
-        this.camTex !== null;
-      if (camReady && this.camVideo && this.camTex) {
+      if (camera !== null && this.camTex) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.camTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.camVideo);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, camera);
         gl.uniform1f(this.locs.u_hasCam, 1);
       } else {
         gl.uniform1f(this.locs.u_hasCam, 0);
@@ -707,10 +727,14 @@ export class HydraEngine {
     const ctx = this.ctx2d;
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (this.camVideo !== null && this.camVideo.readyState >= 2 && this.camVideo.videoWidth > 0) {
+    if (isEmpty) {
+      ctx.clearRect(0, 0, w, h);
+      return;
+    }
+    if (camera !== null) {
       ctx.save();
       ctx.scale(-1, 1);
-      ctx.drawImage(this.camVideo, -w, 0, w, h);
+      ctx.drawImage(camera, -w, 0, w, h);
       ctx.restore();
       return;
     }

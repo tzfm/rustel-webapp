@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { loadIoPrefs, saveIoPrefs } from "../../src/app/device-dock.ts";
-import { parseHydraFromScore } from "../../src/app/hydra.ts";
+import { HydraEngine, parseHydraFromScore } from "../../src/app/hydra.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import {
   encodeWav16,
@@ -325,6 +325,55 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
 
     const noCam = "osc(10).out()";
     assert.equal(parseHydraFromScore(noCam).usesCam, false);
+  });
+
+  test("a Hydra source without a picture draws nothing, and the camera needs initCam()", () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origWin = g.window;
+    g.window = { devicePixelRatio: 1 };
+    try {
+      const calls: string[] = [];
+      const ctx = new Proxy({} as Record<string, unknown>, {
+        get: (_, name) => () => {
+          calls.push(String(name));
+          return { addColorStop() {} };
+        },
+        set: () => true,
+      });
+      const canvas = {
+        clientWidth: 320,
+        clientHeight: 180,
+        addEventListener() {},
+        removeEventListener() {},
+        getContext: (type: string) => (type === "2d" ? ctx : null),
+      };
+      const hydra = new HydraEngine(canvas as unknown as HTMLCanvasElement);
+      hydra.setWebcamVideo({ readyState: 4, videoWidth: 640 } as HTMLVideoElement);
+      const paint = (score: string) => {
+        calls.length = 0;
+        const draws = hydra.syncScore(score);
+        hydra.render();
+        return { draws, camera: calls.includes("drawImage"), generator: calls.includes("arc") };
+      };
+
+      for (const empty of [
+        "await initHydra()\ns0.initScreen()\nsrc(s0).out()",
+        "s0.initImage('a.png')\nsrc(s0).kaleid(4).out()\n$: s('bd').shape(0.5)",
+        "s0.initCam()\nsrc(s1).out()",
+        "mySource().out()",
+      ]) {
+        assert.deepEqual(paint(empty), { draws: false, camera: false, generator: false }, empty);
+      }
+      assert.deepEqual(paint("s1.initCam()\nsrc(s1).out()"), {
+        draws: true,
+        camera: true,
+        generator: false,
+      });
+      assert.deepEqual(paint("osc(10).out()"), { draws: true, camera: false, generator: true });
+      hydra.destroy();
+    } finally {
+      g.window = origWin;
+    }
   });
 
   test("IoPrefs persistence validates and round-trips cleanly", () => {
