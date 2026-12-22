@@ -25,7 +25,7 @@ const LAZY = new Set([
   "app/embed-app.js",
   "app/embed-widgets.js",
   "app/hydra.js",
-  "app/vim.js",
+  "app/vim-host.js",
   "app/studio-tools.js",
   "app/workstation.js",
   "app/tools.css",

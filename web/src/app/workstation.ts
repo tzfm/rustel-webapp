@@ -6,7 +6,12 @@
 // - Activity rail, 1-click Layout Presets (Code / Studio / Visual / Live), and localStorage persistence
 
 import { keepOffline } from "../offline.ts";
-import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
+import type {
+  CompletionProvider,
+  createEditor as CreateEditorFn,
+  Editor,
+  EditorOptions,
+} from "./editor.ts";
 import { formatScore } from "./format.ts";
 import { compactLayout, type PanelBounds, panelBounds } from "./layout/dimensions.ts";
 import {
@@ -232,6 +237,10 @@ export class Workstation {
       onClearScore: () => host.onAction?.("edit:clear"),
       onRenameScene: (sceneId) => host.onRenameScene(sceneId),
       onClosePanelTab: () => this.syncRailAndPresets(),
+      onDockPanel: (panelId) => {
+        this.dock.removePanelTab(panelId);
+        void this.togglePanel(SIDE_PANELS.has(panelId), panelId, false);
+      },
       mountSecondaryScene: (sceneId, el) => host.mountSecondaryScene(sceneId, el),
       mountPanelTab: (panelId, el, tabId) => host.mountPanelTab(panelId, el, tabId),
       onTreeChanged: (tree) => {
@@ -239,17 +248,25 @@ export class Workstation {
         saveLayout(this.layout);
         this.syncRailAndPresets();
       },
+      onFocusPane: (tab, pane) => {
+        if (isTouch()) return;
+        if (tab?.kind === "panel") focusPanel(pane);
+        else host.getEditor?.()?.focus();
+      },
     });
 
     this.wireDockDragHandles();
     this.wireActivityRail();
     this.wirePresetBar();
+    this.wireMasterKeys();
     this.mountMobileBar();
     this.mountLaneBar();
     this.wireGlobalKeys();
     this.wireFileDrop();
 
     this.restored = this.restorePanels();
+    // As in the terminal Studio, the score has the keyboard from the start.
+    if (document.activeElement === document.body && !isTouch()) host.getEditor?.()?.focus();
   }
 
   private async restorePanels(): Promise<void> {
@@ -283,7 +300,8 @@ export class Workstation {
         playing,
         dirty,
         closable: scenes.length > 1,
-        title: "Drag tab to reorder or drop on any pane edge to split · Double-click to rename",
+        title:
+          "Drag tab to reorder or drop on any pane edge to split · Shift+arrow reorders, Alt+arrow moves it to a pane · Double-click or F2 to rename",
       };
     }
     const pid = tab.panelId ?? "visuals";
@@ -297,7 +315,7 @@ export class Workstation {
       title:
         pid === "visuals"
           ? "Drag onto any pane edge to split/stack · Use ◫ or ⬓ to add more visuals panes"
-          : "Drag panel tab onto any pane edge to split, or drop onto side/bottom dock",
+          : "Drag panel tab onto any pane edge to split, or drop onto side/bottom dock · Alt+arrow moves it",
     };
   }
 
@@ -379,6 +397,8 @@ export class Workstation {
 
   private wireDockDragHandles(): void {
     // Allow dragging the Side Dock header directly into the center split-tree!
+    this.addPaneButton(this.host.sideHead, () => this.host.getSidePanel());
+    this.addPaneButton(this.host.bottomHead, () => this.host.getBottomPanel());
     this.host.sideHead.draggable = true;
     this.host.sideHead.title = "Drag into workspace to split as a tab";
     this.host.sideHead.addEventListener("dragstart", (e) => {
@@ -449,6 +469,52 @@ export class Workstation {
     bindDockDrop(this.host.bottomDock, "bottom");
   }
 
+  /** Adds the button that does what a drag of the head does. */
+  private addPaneButton(head: HTMLElement, panel: () => string): void {
+    const close = head.querySelector("button");
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "tui-x dock-pane-btn";
+    open.textContent = "◫";
+    open.title = "Open as a pane";
+    open.setAttribute("aria-label", open.title);
+    open.addEventListener("click", () => {
+      const id = panel();
+      if (id !== "closed") this.dock.openPanelPane(id as PanelTabId);
+    });
+    close?.before(open);
+    // The panel that closes had the keyboard. A finger would open the keyboard of the screen.
+    close?.addEventListener("click", () => {
+      if (!isTouch()) this.host.getEditor?.()?.focus();
+    });
+  }
+
+  /** Gives the master meter the keys of a slider. */
+  private wireMasterKeys(): void {
+    const meter = document.getElementById("master-canvas");
+    if (!meter) return;
+    meter.tabIndex = 0;
+    const name = { role: "slider", "aria-label": "Master volume in dB" };
+    for (const [key, value] of Object.entries(name)) meter.setAttribute(key, value);
+    const sync = (): void => {
+      const text = document.getElementById("master-db")?.textContent ?? "";
+      meter.setAttribute("aria-valuetext", text);
+      meter.setAttribute("aria-valuenow", String(Number.parseFloat(text) || 0));
+    };
+    meter.addEventListener("focus", sync);
+    meter.addEventListener("keydown", (event) => {
+      const { key } = event;
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      if (key === "ArrowRight") this.host.onAction?.("master:up");
+      else if (key === "ArrowLeft") this.host.onAction?.("master:down");
+      else if (/^(?:0|Backspace|Delete)$/.test(key)) this.host.onAction?.("master:reset");
+      else if (key === "m") this.host.onAction?.("master:mute");
+      else return;
+      event.preventDefault();
+      sync();
+    });
+  }
+
   private wireActivityRail(): void {
     // Make every panel icon on the Activity Rail directly draggable onto ANY pane's 5 drop zones!
     for (const btn of this.host.activityRail.querySelectorAll<HTMLButtonElement>("[data-rail]")) {
@@ -475,8 +541,14 @@ export class Workstation {
         this.host.onOpenSettings();
         return;
       }
+      // A key on the rail goes on to the panel that it opens.
+      const enter = (): void => {
+        const opened = e.detail === 0 && this.panelEl(target);
+        if (opened) focusPanel(opened);
+      };
       if (target === "visuals") {
         this.toggleVisualsPane(e.shiftKey);
+        enter();
         return;
       }
       const closeVizOnPhone = () => {
@@ -493,7 +565,9 @@ export class Workstation {
           this.dock.removePanelTab(target);
         } else {
           if (this.host.getSidePanel() !== target) closeVizOnPhone();
-          this.host.onToggleSide(target as "knobs" | "outline" | "reference");
+          void Promise.resolve(
+            this.host.onToggleSide(target as "knobs" | "outline" | "reference"),
+          ).then(enter);
         }
         return;
       }
@@ -502,9 +576,11 @@ export class Workstation {
           this.dock.removePanelTab(target);
         } else {
           if (this.host.getBottomPanel() !== target) closeVizOnPhone();
-          this.host.onToggleBottom(
-            target as "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
-          );
+          void Promise.resolve(
+            this.host.onToggleBottom(
+              target as "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
+            ),
+          ).then(enter);
         }
       }
     });
@@ -633,8 +709,80 @@ export class Workstation {
     }
   }
 
-  hopPane(): void {
-    this.dock.hopPane();
+  /** The part of the page that shows a panel, or null while the panel is closed. */
+  private panelEl(panel: PanelTabId): HTMLElement | null {
+    const { host } = this;
+    const pane = findTab(this.dock.getTree(), `panel:${panel}`);
+    if (pane)
+      return host.splitRoot.querySelector(`.pane-leaf[data-leaf="${CSS.escape(pane.leaf.id)}"]`);
+    if (host.getSidePanel() === panel) return host.sideDock;
+    return host.getBottomPanel() === panel ? host.bottomDock : null;
+  }
+
+  /** Opens a panel and gives it the keyboard. A key gives an open panel the keyboard first, and
+   * closes the panel that has it. A menu entry closes an open panel at once. */
+  private async togglePanel(side: boolean, name: string, menu: boolean): Promise<void> {
+    const { host } = this;
+    const shown = side ? host.getSidePanel() : host.getBottomPanel();
+    const whole = name === "toggle";
+    const first = side ? "reference" : "mixer";
+    const panel = (whole ? (shown === "closed" ? first : shown) : name) as PanelTabId;
+    const pane = !whole ? findTab(this.dock.getTree(), `panel:${panel}`) : null;
+    const inPane = pane !== null;
+    const el = this.panelEl(panel);
+    const shownInPane = !inPane || pane.leaf.activeTabId === pane.tab.id;
+    const held = shownInPane && (el?.contains(document.activeElement) ?? false);
+    if (el && !held && !menu && !whole) {
+      if (inPane) this.dock.openPanelTab(panel);
+    } else if (inPane) {
+      if (menu) this.dock.removePanelTab(panel);
+    } else if (side) {
+      await host.onToggleSide(panel as Parameters<WorkstationHost["onToggleSide"]>[0]);
+    } else {
+      await host.onToggleBottom(panel as Parameters<WorkstationHost["onToggleBottom"]>[0]);
+    }
+    // A finger would open the keyboard of the screen.
+    if (menu && isTouch()) return;
+    const open = this.panelEl(panel);
+    if (!open || held) host.getEditor?.()?.focus();
+    else focusPanel(open);
+  }
+
+  /** Runs an action of the workspace. False leaves it to the app. */
+  run(action: string, menu = false): boolean {
+    const own: Record<string, () => void> = {
+      "edit:format": () => this.formatActive(),
+      "view:reset-layout": () => this.resetLayout(),
+      "viz:tab": () => this.toggleVisualsPane(),
+      "viz:split": () => this.toggleVisualsPane(true),
+      "pane:split": () => this.splitRight(),
+      "pane:hop": () => this.dock.hopPane(),
+      "focus:panel": () => this.nextPanel(),
+      "menu:open": () => document.querySelector<HTMLElement>(".menu-trigger")?.click(),
+    };
+    const [dock, panel] = action.split(":");
+    if (Object.hasOwn(own, action)) own[action]();
+    else if ((dock === "side" && panel !== "docs") || dock === "panel")
+      void this.togglePanel(dock === "side", panel, menu);
+    else if (action.startsWith("layout:")) this.applyPreset(action.slice(7) as LayoutPresetId);
+    else if (action.startsWith("pane:")) {
+      const note = this.dock.paneCommand(action.slice(5));
+      if (note) this.host.onToast?.(note);
+    } else return false;
+    return true;
+  }
+
+  /** Gives the keyboard to the next panel on screen, then to the rail, then to the score. */
+  private nextPanel(): void {
+    const { splitRoot, sideDock, bottomDock, activityRail } = this.host;
+    const more = ".device-dock,.replay-bar,.sliders-bar,.lane-bar";
+    const panels = [...splitRoot.querySelectorAll<HTMLElement>(".pane-leaf")]
+      .filter((pane) => pane.querySelector(".pane-tab.is-active.is-panel-tab"))
+      .concat(sideDock, bottomDock, ...document.querySelectorAll<HTMLElement>(more), activityRail)
+      .filter((panel) => panel.getClientRects().length > 0);
+    const at = panels.findIndex((panel) => panel.contains(document.activeElement));
+    if (panels[at + 1]) focusPanel(panels[at + 1]);
+    else this.host.getEditor?.()?.focus();
   }
 
   private syncRailAndPresets(): void {
@@ -1240,6 +1388,8 @@ export class Workstation {
       "side:toggle": "M+b",
       "pane:split": "M+e M+\\",
       "pane:hop": "F10",
+      "focus:panel": "S+F10 S+F4",
+      "menu:open": "A+/",
       "view:zen": "F11 M+k",
       "view:piano": "A+p",
       "file:import-score": "M+o",
@@ -1282,6 +1432,11 @@ export class Workstation {
         event.preventDefault();
         return;
       }
+      if (key === "Escape" && document.activeElement === document.body) {
+        this.host.getEditor?.()?.focus();
+        event.preventDefault();
+        return;
+      }
       const k = normKey(event);
       if (mod && !altKey && (k === "z" || (k === "y" && !shiftKey))) {
         const t = event.composedPath()[0];
@@ -1296,6 +1451,14 @@ export class Workstation {
           else ed?.undo();
           return;
         }
+      }
+      const field = event.composedPath()[0];
+      if (/^Page(?:Up|Down)$/.test(key) && !mod && !altKey && isScoreField(field)) {
+        const editor = this.host.getEditor?.();
+        if (editor && pageCaret(editor, field, key === "PageDown", shiftKey)) {
+          event.preventDefault();
+        }
+        return;
       }
       const scenes = this.host.getScenes();
       if (altKey && !mod && !shiftKey && k >= "1" && k <= "9" && scenes[Number(k) - 1]) {
@@ -1351,6 +1514,49 @@ export class Workstation {
   }
 }
 
+const isTouch = (): boolean => matchMedia("(pointer:coarse)").matches;
+
+const isScoreField = (target: EventTarget | undefined): target is HTMLTextAreaElement =>
+  target instanceof HTMLTextAreaElement && target.classList.contains("ed-input");
+
+/** Moves the caret of the score by a page. The browser pages by the height of the text field,
+ * which is one pixel. */
+function pageCaret(
+  editor: Editor,
+  field: HTMLTextAreaElement,
+  down: boolean,
+  extend: boolean,
+): boolean {
+  const root = field.getRootNode() as ShadowRoot;
+  const caret = root.querySelector(".ed-caret")?.getBoundingClientRect();
+  const view = root.querySelector(".ed-scroller")?.clientHeight;
+  if (!caret || !view || caret.height === 0) return false;
+  const page = Math.max(caret.height, view - caret.height) * (down ? 1 : -1);
+  const to = editor.offsetFromPoint(caret.left, caret.top + caret.height / 2 + page);
+  const { selectionStart: start, selectionEnd: end } = field;
+  const anchor = field.selectionDirection === "backward" ? end : start;
+  const from = extend ? anchor : to;
+  const side = to < from ? "backward" : "forward";
+  field.setSelectionRange(Math.min(from, to), Math.max(from, to), side);
+  return true;
+}
+
+/** Gives the keyboard to a panel: to its list, or to its first control. */
+function focusPanel(panel: HTMLElement): void {
+  const body =
+    panel.querySelector<HTMLElement>(".pane-panel-scroll") ??
+    panel.querySelector<HTMLElement>(".pane-body, .dock-body") ??
+    panel;
+  const controls = "[data-keys],button,input,select,textarea,a[href],[tabindex='0']";
+  const shown = [...body.querySelectorAll<HTMLElement>(controls)].filter(
+    (el) => el.getClientRects().length > 0 && !el.hasAttribute("disabled"),
+  );
+  const target = shown.find((el) => el.dataset.keys !== undefined) ?? shown[0];
+  // A panel without a control yet keeps the keyboard for the first one it gets.
+  if (!target) body.tabIndex = -1;
+  (target ?? body).focus();
+}
+
 export function createWorkstation(host: WorkstationHost): Workstation {
   keepOffline();
   return new Workstation(host);
@@ -1397,16 +1603,18 @@ export function mountLazyPanelTab(
   };
 }
 
+/** What the app gives to each score editor besides its scene. */
+export type EditorHooks = Pick<EditorOptions, "onStop" | "onCommand" | "onAction" | "onVimStatus">;
+
 export function mountScenePane(
   sceneId: number,
   container: HTMLElement,
   scene: SceneItem | undefined,
   factory: typeof CreateEditorFn | null,
   editors: Map<number, Editor>,
-  vim: boolean,
   completions: CompletionProvider,
+  hooks: EditorHooks,
   onPlay: (id: number, rewind?: boolean) => void,
-  onStop: () => void,
   onChange: (scene: SceneItem, text: string) => void,
   onDropInsert: (ed: Editor, offset: number, raw: string) => void,
   applyPrefs: (ed: Editor) => void,
@@ -1417,17 +1625,16 @@ export function mountScenePane(
   container.replaceChildren(wrap);
   if (!scene || factory === null) return () => wrap.remove();
   const secondary = factory({
+    ...hooks,
     parent: wrap,
     text: scene.text,
     label: scene.name,
     onPlay: (rewind) => onPlay(scene.id, rewind),
-    onStop,
     onChange: (text) => onChange(scene, text),
     onDropInsert: (offset, raw) => onDropInsert(secondary, offset, raw),
   });
   editors.set(sceneId, secondary);
   applyPrefs(secondary);
-  secondary.setVimEnabled(vim);
   secondary.setCompletionProvider(completions);
   return () => {
     if (editors.get(sceneId) === secondary) {

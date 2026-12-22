@@ -6,6 +6,7 @@
 // single constructed CSSStyleSheet adopted by the open shadow root, so the app
 // page's `style-src 'self'` CSP sees zero violations.
 
+import { commentEdit } from "./comment.ts";
 import { indentAfter } from "./indent.ts";
 import type { MinimapController } from "./minimap.ts";
 import {
@@ -15,7 +16,7 @@ import {
   type TokenState,
   tokenizeLine,
 } from "./tokens.ts";
-import type { VimBuffer, VimController, VimStatus } from "./vim.ts";
+import type { EditorVim, VimPrefs } from "./vim-host.ts";
 
 const clamp = (v: number, lo: number, hi: number): number =>
   v < lo || hi <= lo ? lo : v > hi ? hi : v;
@@ -30,14 +31,6 @@ function oddSlash(text: string, pos: number): boolean {
 function hasPairAt(text: string, idx: number): boolean {
   return (text.codePointAt(idx) ?? 0) > 0xffff;
 }
-
-const VIM_OFF: VimStatus = {
-  enabled: false,
-  mode: "normal",
-  pending: "",
-  commandLine: "",
-  message: "",
-};
 
 export interface OverlayPointerHandler {
   onHover?(x: number, y: number): boolean;
@@ -84,8 +77,10 @@ export interface EditorOptions {
   onHover?(offset: number | null): void;
   onTipClick?(tip: EditorHoverTip): void;
   onStepSlider?(dir: 1 | -1, fine: boolean): boolean;
-  onVimStatus?(status: VimStatus): void;
+  onVimStatus?(enabled: boolean, mode: string): void;
   onCommand?(cmd: string): string | null;
+  /** Runs an action of the app, as the menus name it. */
+  onAction?(action: string): void;
   onDropInsert?(offset: number, rawPayload: string): void;
   completions?: string[];
 }
@@ -158,8 +153,7 @@ export interface Editor {
   setInlineWidgets(widgets: readonly EditorInlineWidget[]): void;
   redrawOverlay(): void;
   setMiniLocations(starts: ReadonlySet<number> | null): void;
-  setVimEnabled(enabled: boolean): void;
-  vimStatus(): VimStatus;
+  setVimEnabled(enabled: boolean, prefs?: VimPrefs): void;
   setCompletionProvider(provider: CompletionProvider | null): void;
   setDocHint(text: string | null): void;
   setHoverTip(tip: EditorHoverTip | null): void;
@@ -189,10 +183,13 @@ export interface Editor {
   destroy?(): void;
 }
 
+type Selected = [start: number, end: number];
+
+/** An undo step: the text on its other side, and the selection on both sides. */
 interface Snapshot {
   text: string;
-  start: number;
-  end: number;
+  before: Selected;
+  after: Selected;
 }
 
 interface CachedLine {
@@ -595,12 +592,10 @@ export function createEditor(options: EditorOptions): Editor {
   let cachedCaretPos: [number, number] | null = null;
   let tileLayoutDirty = true;
   let scratchRange: Range | null = null;
-  let lastSelStart = 0;
-  let lastSelEnd = 0;
+  let lastSel: Selected = [0, 0];
   let lastSelDir: string | null = null;
   let tipCtrl: { set(tip: EditorHoverTip | null): void; contains(node: Node): boolean } | null =
     null;
-  let tipLoading = false;
   let pendingTip: EditorHoverTip | null = null;
   let lastCoalesceKey = "";
   let lastCoalesceAt = 0;
@@ -631,7 +626,8 @@ export function createEditor(options: EditorOptions): Editor {
   let ro: ResizeObserver | undefined;
   const isFocused = () => frame.classList.contains("ed-focused");
   const activeCaret = () =>
-    input.selectionDirection === "backward" ? input.selectionStart : input.selectionEnd;
+    vim?.shownCaret() ??
+    (input.selectionDirection === "backward" ? input.selectionStart : input.selectionEnd);
   const setSel = (a: number, b = a, dir?: "forward" | "backward" | "none") =>
     input.setSelectionRange(a, b, dir);
 
@@ -647,31 +643,22 @@ export function createEditor(options: EditorOptions): Editor {
   input.value = docText;
 
   function rememberSel(): void {
-    lastSelStart = input.selectionStart;
-    lastSelEnd = input.selectionEnd;
+    lastSel = selected();
     lastSelDir = input.selectionDirection;
   }
 
   function pushUndo(prev: Snapshot, coalesceKey = ""): void {
     const now = performance.now();
-    if (
-      coalesceKey !== "" &&
-      coalesceKey === lastCoalesceKey &&
-      now - lastCoalesceAt < 450 &&
-      undoStack.length > 0
-    ) {
-      lastCoalesceAt = now;
-      redoStack.length = 0;
-      return;
-    }
     const top = undoStack.at(-1);
-    if (top !== undefined && top.text === prev.text) {
-      lastCoalesceKey = coalesceKey;
-      lastCoalesceAt = now;
-      return;
+    const joins =
+      coalesceKey === ""
+        ? vim?.joins(...prev.before)
+        : top && coalesceKey === lastCoalesceKey && now - lastCoalesceAt < 450;
+    if (!joins) {
+      // A step without a change has an old caret.
+      if (top?.text === prev.text) undoStack.pop();
+      if (undoStack.push(prev) > MAX_UNDO) undoStack.shift();
     }
-    undoStack.push(prev);
-    if (undoStack.length > MAX_UNDO) undoStack.shift();
     redoStack.length = 0;
     lastCoalesceKey = coalesceKey;
     lastCoalesceAt = now;
@@ -774,6 +761,7 @@ export function createEditor(options: EditorOptions): Editor {
   function finishEdit(from: number, to: number, insertLen: number, scroll = true): void {
     clearHover();
     rememberSel();
+    vim?.edited(from, to, insertLen);
     errorMark = null;
     if (from !== to || insertLen > 0) {
       shiftPlainStringStarts(from, to, insertLen);
@@ -788,6 +776,7 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function emitDiffEdit(prev: string, next: string, forceFinish = false): void {
+    if (!forceFinish) noteCaret();
     let start = 0;
     const minLen = Math.min(prev.length, next.length);
     while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) start += 1;
@@ -820,25 +809,29 @@ export function createEditor(options: EditorOptions): Editor {
     return v;
   }
 
-  const snapNow = (): Snapshot => ({
-    text: docText,
-    start: input.selectionStart,
-    end: input.selectionEnd,
-  });
+  const selected = (): Selected => [input.selectionStart, input.selectionEnd];
+  const snapNow = (before = selected()): Snapshot => ({ text: docText, before, after: before });
 
-  function stepHistory(src: Snapshot[], dst: Snapshot[]): void {
+  /** Redo puts the caret where the last edit of the step left it. */
+  function noteCaret(): void {
+    const top = undoStack.at(-1);
+    if (top) top.after = selected();
+  }
+
+  function stepHistory(src: Snapshot[], dst: Snapshot[], side: "before" | "after"): boolean {
     const snap = src.pop();
-    if (snap === undefined) return;
-    dst.push(snapNow());
+    if (snap === undefined) return false;
+    dst.push({ ...snap, text: docText });
     const prev = docText;
     docText = snap.text;
     input.value = docText;
-    selectInDocument(snap.start, snap.end);
+    selectInDocument(...snap[side]);
     lastCoalesceKey = "";
     emitDiffEdit(prev, docText, true);
+    return true;
   }
-  const doUndo = () => stepHistory(undoStack, redoStack);
-  const doRedo = () => stepHistory(redoStack, undoStack);
+  const doUndo = () => stepHistory(undoStack, redoStack, "before");
+  const doRedo = () => stepHistory(redoStack, undoStack, "after");
 
   function replaceRange(
     from: number,
@@ -855,53 +848,30 @@ export function createEditor(options: EditorOptions): Editor {
     docText = docText.slice(0, from) + insert + docText.slice(to);
     input.value = docText;
     selectInDocument(caretA, nextB ?? caretA);
+    noteCaret();
     if (from !== to || insert.length > 0) closeAutocomplete();
     finishEdit(from, to, insert.length, scroll);
   }
 
-  const vimBuf: VimBuffer = {
-    text: () => docText,
-    caret: () => input.selectionStart,
-    selection: () => [input.selectionStart, input.selectionEnd],
-    setSelection(start, end) {
-      setSel(start, end);
-      updateCursorVisuals();
-      ensureCaretVisible();
-    },
-    replace: replaceRange,
-    indentAfter,
-    matchBracket: (offset) => matchBracketCached(docText, cached, lineStarts, offset),
-    toggleComment: () => toggleLineComment(),
-    undo: doUndo,
-    redo: doRedo,
-    onPlay: options.onPlay,
-    onStop: options.onStop,
-    onCommand: (cmd) => options.onCommand?.(cmd),
-  };
-
-  let vim: VimController | null = null;
+  let vim: EditorVim | null = null;
   let vimWanted = false;
-  let vimLoading: Promise<void> | null = null;
+  let vimPrefs: VimPrefs | undefined;
   let destroyed = false;
 
-  function getVimStatus(): VimStatus {
-    return vim?.status() ?? (vimWanted ? { ...VIM_OFF, enabled: true } : VIM_OFF);
+  function syncBar(): void {
+    const [mode, note] = vimWanted ? (vim?.bar() ?? ["-- NORMAL --"]) : [];
+    bar.classList.toggle("ed-bar-open", vimWanted || docHint !== null);
+    barLeft.textContent = mode ?? "";
+    barRight.className = note ? "" : "ed-bar-doc";
+    barRight.textContent = note || docHint;
   }
 
-  function syncBar(): void {
-    const st = getVimStatus();
-    const open = st.enabled || docHint !== null;
-    bar.classList.toggle("ed-bar-open", open);
-    if (st.enabled) {
-      barLeft.textContent =
-        st.commandLine !== "" ? st.commandLine : `-- ${st.mode.toUpperCase()} --`;
-      barRight.className = docHint !== null && !st.pending && !st.message ? "ed-bar-doc" : "";
-      barRight.textContent = [st.pending, st.message].filter(Boolean).join("  ") || (docHint ?? "");
-    } else if (docHint !== null) {
-      barLeft.textContent = "";
-      barRight.className = "ed-bar-doc";
-      barRight.textContent = docHint;
-    }
+  function showVim(): void {
+    vimWanted = vim?.isEnabled() ?? vimWanted;
+    syncBar();
+    updateCaretLayer();
+    drawOverlay();
+    options.onVimStatus?.(vimWanted, vim?.mode() ?? "normal");
   }
 
   const hlCtx = hlCanvas.getContext("2d");
@@ -925,7 +895,6 @@ export function createEditor(options: EditorOptions): Editor {
   let dropCaretOffset: number | null = null;
   let cachedAccent = "";
   let minimapCtrl: MinimapController | null = null;
-  let minimapLoading: Promise<void> | null = null;
   let lastActiveLine = -1;
   let lastErrorLine = -1;
   let bracketLinesRendered: number[] = [];
@@ -1091,8 +1060,7 @@ export function createEditor(options: EditorOptions): Editor {
 
   function lineTopOf(ln: number): number {
     const { lineH, padY } = measureMetrics();
-    if (ln >= 0 && ln < lineTops.length) return lineTops[ln];
-    return padY + Math.max(0, ln) * lineH;
+    return lineTops[ln] ?? padY + Math.max(0, ln) * lineH;
   }
 
   function domPosForCol(ln: number, targetCol: number, preferAfter = false): [Node, number] | null {
@@ -1132,6 +1100,16 @@ export function createEditor(options: EditorOptions): Editor {
     return [el, kids.length];
   }
 
+  function domRange(ln: number, c0: number, c1: number): Range | null {
+    const a = domPosForCol(ln, c0, true);
+    const b = domPosForCol(ln, c1);
+    if (a === null || b === null) return null;
+    scratchRange ??= document.createRange();
+    scratchRange.setStart(...a);
+    scratchRange.setEnd(...b);
+    return scratchRange;
+  }
+
   function charStageRect(
     ln: number,
     col: number,
@@ -1156,14 +1134,9 @@ export function createEditor(options: EditorOptions): Editor {
     const text = cached[ln]?.text ?? "";
     if (col < 0 || col >= text.length) return null;
     const step = hasPairAt(text, col) ? 2 : 1;
-    const a = domPosForCol(ln, col, true);
-    const b = domPosForCol(ln, col + step, false);
-    if (a === null || b === null) return null;
-    scratchRange ??= document.createRange();
-    scratchRange.setStart(a[0], a[1]);
-    scratchRange.setEnd(b[0], b[1]);
-    const rects = scratchRange.getClientRects();
-    const r = rects[0] ?? rectOf(scratchRange);
+    const range = domRange(ln, col, col + step);
+    if (range === null) return null;
+    const r = range.getClientRects()[0] ?? rectOf(range);
     if (r.height <= 0) return null;
     return { l: r.left - stageRect.left, r: r.right - stageRect.left, t: r.top - stageRect.top };
   }
@@ -1214,14 +1187,10 @@ export function createEditor(options: EditorOptions): Editor {
     const key = `${ln}:${c0}:${c1}`;
     const hit = wrapRectCache.get(key);
     if (hit !== undefined) return hit;
-    const a = domPosForCol(ln, c0, true);
-    const b = domPosForCol(ln, c1, false);
-    if (a === null || b === null) return [];
-    scratchRange ??= document.createRange();
-    scratchRange.setStart(a[0], a[1]);
-    scratchRange.setEnd(b[0], b[1]);
+    const range = domRange(ln, c0, c1);
+    if (range === null) return [];
     const sr = getSr(stageRectOrFn);
-    const rects = scratchRange.getClientRects();
+    const rects = range.getClientRects();
     const out: number[] = [];
     for (let i = 0; i < rects.length; i += 1) {
       const r = rects[i];
@@ -1311,20 +1280,14 @@ export function createEditor(options: EditorOptions): Editor {
   function resetCaretBlink(): void {
     if (touchNative) return;
     clearTimeout(caretBlinkTimer);
-    if (isFocused()) {
-      caretEl.classList.add("ed-caret-solid");
-      caretBlinkTimer = setTimeout(() => {
-        caretEl.classList.remove("ed-caret-solid");
-      }, 530);
-    } else {
-      caretEl.classList.remove("ed-caret-solid");
-    }
+    caretEl.classList.toggle("ed-caret-solid", isFocused());
+    caretBlinkTimer = setTimeout(() => caretEl.classList.remove("ed-caret-solid"), 530);
   }
 
   function updateCaretLayer(): void {
     if (touchNative || !isFocused()) return;
     const { charW, lineH } = measureMetrics();
-    const showVimBlock = (vim?.isEnabled() ?? vimWanted) && (vim?.mode() ?? "normal") !== "insert";
+    const showVimBlock = vimWanted && vim?.mode() !== "insert";
     const caret = activeCaret();
     const ln = findLineIndex(lineStarts, caret);
     const col = caret - (lineStarts[ln] ?? 0);
@@ -1870,13 +1833,8 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function syncCursorIfMoved(ensureVisible = true): void {
-    if (
-      input.selectionStart === lastSelStart &&
-      input.selectionEnd === lastSelEnd &&
-      input.selectionDirection === lastSelDir
-    ) {
-      return;
-    }
+    const [s, e] = selected();
+    if (s === lastSel[0] && e === lastSel[1] && input.selectionDirection === lastSelDir) return;
     updateCursorVisuals();
     if (ensureVisible) ensureCaretVisible();
   }
@@ -1886,8 +1844,7 @@ export function createEditor(options: EditorOptions): Editor {
     syncOverlayTile(forceTile);
     const w = tileW;
     const h = tileH;
-    const selStart = input.selectionStart;
-    const selEnd = input.selectionEnd;
+    const [selStart, selEnd] = selected();
     const hasSel = selEnd > selStart;
     hadSelDrawn = hasSel;
     const hasDraw =
@@ -2069,11 +2026,10 @@ export function createEditor(options: EditorOptions): Editor {
   }
 
   function ensureMinimapLoaded(): void {
-    if (minimapCtrl !== null || minimapLoading !== null) return;
-    minimapLoading = import("./studio-tools.ts")
+    if (minimapCtrl !== null) return;
+    import("./studio-tools.ts")
       .then(({ createEditorMinimap }) => {
-        minimapLoading = null;
-        if (destroyed || !minimapEnabled) return;
+        if (destroyed || !minimapEnabled || minimapCtrl !== null) return;
         minimapCtrl = createEditorMinimap({
           viewport,
           root,
@@ -2087,9 +2043,7 @@ export function createEditor(options: EditorOptions): Editor {
         relayout(true);
         minimapCtrl.draw();
       })
-      .catch(() => {
-        minimapLoading = null;
-      });
+      .catch(() => {});
   }
 
   // Exact-caret Drag-and-Drop for Browser Sounds/Scales/Chords/Docs
@@ -2149,13 +2103,11 @@ export function createEditor(options: EditorOptions): Editor {
       tipCtrl.set(tip);
       return;
     }
-    if (tip === null || tipLoading) return;
-    tipLoading = true;
-    void import("./studio-tools.ts")
+    if (tip === null) return;
+    import("./studio-tools.ts")
       .then(({ createEditorTip }) => {
-        tipLoading = false;
         if (destroyed) return;
-        tipCtrl = createEditorTip({
+        tipCtrl ??= createEditorTip({
           root,
           frame,
           stage,
@@ -2167,9 +2119,7 @@ export function createEditor(options: EditorOptions): Editor {
         });
         tipCtrl.set(pendingTip);
       })
-      .catch(() => {
-        tipLoading = false;
-      });
+      .catch(() => {});
   }
   const clearHover = () => {
     clearTimeout(hoverTimer);
@@ -2271,41 +2221,33 @@ export function createEditor(options: EditorOptions): Editor {
     );
   }
 
-  function mapBlock(fn: (lines: string[]) => string[], preserveCaret: boolean): void {
-    const s = input.selectionStart;
-    const e = input.selectionEnd;
-    const l0 = findLineIndex(lineStarts, s);
-    const l1 = findLineIndex(lineStarts, Math.max(s, e - 1));
-    const from = lineStarts[l0];
-    const to = lineStarts[l1] + (cached[l1]?.text.length ?? 0);
-    const next = fn(docText.slice(from, to).split("\n")).join("\n");
-    const end = from + next.length;
-    replaceRange(from, to, next, preserveCaret ? Math.max(from, end - (to - s)) : end);
-  }
-
   function toggleLineComment(): void {
-    mapBlock((slice) => {
-      if (slice.length === 1 && !slice[0].trim()) return [`${slice[0]}// `];
-      const all = slice.every((l) => /^\s*(\/\/|$)/.test(l));
-      return slice.map((l) => (all ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.trim() ? `// ${l}` : l));
-    }, true);
+    const [s, e] = selected();
+    const { from, to, insert, map } = commentEdit(docText, s, e);
+    // On a blank line a comment starts.
+    if (s === e && insert === docText.slice(from, to)) insertAt(s, s, "// ");
+    else replaceRange(from, to, insert, map(s), map(e));
   }
 
   function indentSelection(outdent: boolean): void {
-    const s = input.selectionStart;
-    if (s === input.selectionEnd && !outdent) {
-      replaceRange(s, s, "  ");
+    const [s, e] = selected();
+    if (s === e && !outdent) {
+      insertAt(s, s, "  ");
       return;
     }
-    mapBlock(
-      (slice) => slice.map((l) => (outdent ? l.replace(/^ {1,2}|^\t/, "") : `  ${l}`)),
-      false,
+    const from = lineStarts[findLineIndex(lineStarts, s)];
+    const last = findLineIndex(lineStarts, Math.max(s, e - 1));
+    const to = lineStarts[last] + (cached[last]?.text.length ?? 0);
+    const rows = docText.slice(from, to).split("\n");
+    insertAt(
+      from,
+      to,
+      rows.map((l) => (outdent ? l.replace(/^ {1,2}|^\t/, "") : `  ${l}`)).join("\n"),
     );
   }
 
   function insertNewline(): void {
-    const s = input.selectionStart;
-    const e = input.selectionEnd;
+    const [s, e] = selected();
     const ln = findLineIndex(lineStarts, s);
     const start = lineStarts[ln];
     const row = cached[ln].text;
@@ -2396,7 +2338,7 @@ export function createEditor(options: EditorOptions): Editor {
       insertNewline();
       return;
     }
-    const snap = { text: prev, start: lastSelStart, end: lastSelEnd };
+    const snap = snapNow(lastSel);
     if (isComp) compSnap ??= snap;
     else pushUndo(snap);
     docText = next;
@@ -2417,6 +2359,9 @@ export function createEditor(options: EditorOptions): Editor {
     const { key, ctrlKey, altKey: alt, shiftKey: shift, code } = event;
     const mod = ctrlKey || event.metaKey;
     if (!/^(Shift|Control|Alt|Meta)$/.test(key)) clearHover();
+    // A held key of a mapping comes before this one.
+    const held = vim?.holding;
+    if (held && vim?.handleKeyDown(event)) return;
     if (completion) {
       if (ctrlKey && shift && (key === " " || code === "Space")) {
         event.preventDefault();
@@ -2478,8 +2423,7 @@ export function createEditor(options: EditorOptions): Editor {
         return;
       }
       event.preventDefault();
-      const s = input.selectionStart;
-      const e = input.selectionEnd;
+      const [s, e] = selected();
       const sLn = findLineIndex(lineStarts, s);
       const eLn = findLineIndex(lineStarts, e > s && docText[e - 1] === "\n" ? e - 1 : e);
       const endOff = lineStarts[eLn] + (cached[eLn]?.text.length ?? 0);
@@ -2500,7 +2444,10 @@ export function createEditor(options: EditorOptions): Editor {
       return;
     }
 
-    if (vim?.handleKeyDown(event, vimBuf)) return;
+    if (!held && vim?.handleKeyDown(event)) {
+      escapeArmed = key === "Escape";
+      return;
+    }
 
     const low = key.toLowerCase();
     if (mod && !alt) {
@@ -2536,12 +2483,11 @@ export function createEditor(options: EditorOptions): Editor {
         return;
       }
       event.preventDefault();
-      if (vimWanted && (!vim || vim.mode() === "normal")) return;
+      if (vimWanted && vim?.mode() !== "insert") return;
       indentSelection(shift);
       return;
     }
-    const s = input.selectionStart;
-    const e = input.selectionEnd;
+    const [s, e] = selected();
     if (key === "Enter" && !mod && !alt && !shift) {
       event.preventDefault();
       insertNewline();
@@ -2573,7 +2519,7 @@ export function createEditor(options: EditorOptions): Editor {
     }
     escapeArmed = false;
 
-    if (!mod && !alt && event.isTrusted && key.length === 1) {
+    if (!mod && !alt && key.length === 1) {
       const oi = OPENS.indexOf(key);
       const nextCh = docText[s];
       if (s === e && nextCh === key && CLOSES.includes(key) && !oddSlash(docText, s)) {
@@ -2597,18 +2543,6 @@ export function createEditor(options: EditorOptions): Editor {
     }
 
     if (/^(Arrow|Home|End|Page)/.test(key)) scheduleNavSync();
-
-    if (!event.isTrusted) {
-      if (key === "End" && mod) {
-        event.preventDefault();
-        setSel(docText.length);
-        updateCursorVisuals();
-      } else if (key === "Backspace") {
-        event.preventDefault();
-        if (s !== e) replaceRange(s, e, "");
-        else if (s > 0) replaceRange(s - 1, s, "");
-      }
-    }
   });
 
   // Pointer selection, double/triple-click (+ word/line drag), inline-widget passthrough, & hover lookup
@@ -2759,7 +2693,10 @@ export function createEditor(options: EditorOptions): Editor {
   const flushCompUndo = (next: string) => {
     const snap = compSnap;
     compSnap = null;
-    if (snap !== null && snap.text !== next) pushUndo(snap);
+    if (snap !== null && snap.text !== next) {
+      pushUndo(snap);
+      noteCaret();
+    }
   };
   on(input, "compositionstart", () => {
     composing = true;
@@ -2769,7 +2706,7 @@ export function createEditor(options: EditorOptions): Editor {
     composing = false;
     const prev = docText;
     const next = input.value;
-    compSnap ??= { text: prev, start: lastSelStart, end: lastSelEnd };
+    compSnap ??= snapNow(lastSel);
     flushCompUndo(next);
     if (next !== prev) {
       docText = next;
@@ -2804,9 +2741,7 @@ export function createEditor(options: EditorOptions): Editor {
     composing = false;
     flushCompUndo(docText);
     frame.classList.remove("ed-focused");
-    clearTimeout(caretBlinkTimer);
-    caretBlinkTimer = undefined;
-    caretEl.classList.remove("ed-caret-solid");
+    resetCaretBlink();
     if (acY === 0) closeAutocomplete();
     clearHover();
     updateCursorVisuals();
@@ -2889,11 +2824,11 @@ export function createEditor(options: EditorOptions): Editor {
       redoStack.length = 0;
       lastCoalesceKey = "";
       syncDOM();
-      if (vim?.isEnabled()) vim.reset(vimBuf);
+      vim?.reset();
       updateCursorVisuals();
     },
     caret: () => input.selectionStart,
-    selection: () => [input.selectionStart, input.selectionEnd],
+    selection: selected,
     focus: focusInput,
     blur: () => input.blur(),
     mark(line, column) {
@@ -2923,19 +2858,15 @@ export function createEditor(options: EditorOptions): Editor {
         lo = lineStarts[findLineIndex(lineTops, tileY)] ?? 0;
         hi = lineStarts[findLineIndex(lineTops, tileY + tileH) + 1] ?? hi;
       }
-      const nextVis = (arr: readonly HighlightSpan[], cur: { i: number }) => {
-        while (cur.i < arr.length) {
-          const s = arr[cur.i++];
-          if (s.to > s.from && s.to > lo && s.from < hi) return s;
-        }
-        return undefined;
-      };
-      const ci = { i: 0 };
-      const cj = { i: 0 };
+      const vis = (s: HighlightSpan) => s.to > s.from && s.to > lo && s.from < hi;
+      let i = 0;
+      let j = 0;
       let same = true;
       for (;;) {
-        const a = nextVis(spans, ci);
-        const b = nextVis(highlights, cj);
+        while (i < spans.length && !vis(spans[i])) i += 1;
+        while (j < highlights.length && !vis(highlights[j])) j += 1;
+        const a = spans[i++];
+        const b = highlights[j++];
         if (!a || !b) {
           same = a === b;
           break;
@@ -2991,33 +2922,46 @@ export function createEditor(options: EditorOptions): Editor {
       forceRetokenize = true;
       syncDOM();
     },
-    setVimEnabled(enabled) {
+    setVimEnabled(enabled, prefs) {
       vimWanted = enabled;
-      if (vim !== null) {
-        vim.setEnabled(enabled, vimBuf);
+      vimPrefs = prefs;
+      if (vim) {
+        vim.use(enabled, prefs);
         return;
       }
-      const syncVimUi = (st: VimStatus) => {
-        syncBar();
-        updateCaretLayer();
-        drawOverlay();
-        options.onVimStatus?.(st);
-      };
-      syncVimUi(getVimStatus());
-      if (enabled && vimLoading === null) {
-        vimLoading = import("./vim.ts")
-          .then(({ VimController: VC }) => {
-            if (destroyed) return;
-            const ctrl = new VC(() => syncVimUi(ctrl.status()));
-            vim = ctrl;
-            if (vimWanted) ctrl.setEnabled(true, vimBuf);
-          })
-          .catch(() => {
-            vimLoading = null;
+      showVim();
+      if (!enabled) return;
+      import("./vim-host.ts")
+        .then(({ EditorVim }) => {
+          if (destroyed) return;
+          vim ??= new EditorVim({
+            input,
+            stage,
+            scroller,
+            options,
+            text: () => docText,
+            show() {
+              updateCursorVisuals();
+              ensureCaretVisible();
+            },
+            replace: replaceRange,
+            undo: doUndo,
+            redo: doRedo,
+            newline: insertNewline,
+            indent: indentSelection,
+            indentAfter,
+            commentEdit: (start, end) => commentEdit(docText, start, end),
+            matchBracket: (at) => matchBracketCached(docText, cached, lineStarts, at),
+            widgets: () => inlineWidgets,
+            lineTop: lineTopOf,
+            lineAt: (y) => findLineIndex(lineTops, y),
+            rowHeight: () => measureMetrics().lineH,
+            changed: showVim,
           });
-      }
+          vim.use(vimWanted, vimPrefs);
+        })
+        .catch(() => {});
     },
-    vimStatus: getVimStatus,
     setCompletionProvider(provider) {
       completionProvider = provider;
     },
@@ -3028,8 +2972,7 @@ export function createEditor(options: EditorOptions): Editor {
     },
     setHoverTip,
     insertSnippet(snippet, cursorBack = 0) {
-      const s = input.selectionStart;
-      const e = input.selectionEnd;
+      const [s, e] = selected();
       if (s < e && cursorBack > 0 && cursorBack < snippet.length) {
         wrap(s, e, snippet.slice(0, -cursorBack), snippet.slice(-cursorBack));
       } else {
@@ -3040,8 +2983,7 @@ export function createEditor(options: EditorOptions): Editor {
     },
     replaceSlice(from, to, rawInsert, coalesceKey = "", nextCaret) {
       const insert = normNl(rawInsert);
-      const s = input.selectionStart;
-      const e = input.selectionEnd;
+      const [s, e] = selected();
       const d = insert.length - (to - from);
       const map = (p: number) => (p >= to ? p + d : Math.min(p, from + insert.length));
       replaceRange(from, to, insert, nextCaret ?? map(s), nextCaret ?? map(e), coalesceKey, false);
@@ -3111,6 +3053,7 @@ export function createEditor(options: EditorOptions): Editor {
     redo: doRedo,
     destroy() {
       destroyed = true;
+      vim?.destroy();
       closeAutocomplete();
       endStageDrag();
       cancelAnimationFrame(navSyncRaf);

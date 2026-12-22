@@ -54,7 +54,7 @@ import type {
   VisualEngine,
   VisualMode,
 } from "./studio-tools.ts";
-import type { Workstation } from "./workstation.ts";
+import type { EditorHooks, Workstation } from "./workstation.ts";
 
 type ToolsMod = typeof import("./studio-tools.ts");
 let toolsMod: ToolsMod | null = null;
@@ -852,6 +852,7 @@ function ensureTools(): Promise<StudioTools> {
             pianoText.textContent = text ?? "";
             pianoInsertBtn.hidden = chord === null;
           },
+          onAction: handleAction,
           onCloseSide: () => void setSide("closed"),
           onCloseBottom: () => void setBottom("closed"),
           onFocusEditor: () => activeEditor()?.focus(),
@@ -1010,13 +1011,12 @@ async function initWorkstation(): Promise<void> {
         sceneById(sceneId),
         createEditorFactory,
         secondaryEditors,
-        prefs.vim && !isMobileViewport(),
         provideCompletions,
+        editorHooks,
         (id, rewind) => {
           set.activeId = id;
           sendScore(rewind);
         },
-        stopScore,
         (scene, text) => {
           clearStaleHash();
           set.activeId = scene.id;
@@ -1082,11 +1082,14 @@ function applyEditorPrefs(ed: Editor): void {
   ed.setMinimap(prefs.minimap && !zenMode.get());
   ed.setWordWrap(prefs.wordWrap);
   ed.setAutoSuggest(prefs.intellisense);
+  ed.setVimEnabled(prefs.vim && !isMobileViewport(), prefs);
 }
 
 function syncEditorWidgets(showForScene = primarySceneId === playingSceneId): void {
   if (editor === undefined) return;
-  editor.setBlockWidgets(showForScene ? (inlineVizInstance?.getBlockWidgets() ?? []) : []);
+  editor.setBlockWidgets(
+    showForScene && prefs.inlineViz ? (inlineVizInstance?.getBlockWidgets() ?? []) : [],
+  );
   editor.setInlineWidgets(showForScene ? (inlineSlidersInstance?.getEditorWidgets() ?? []) : []);
   if (showForScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
 }
@@ -1110,12 +1113,6 @@ function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
 function syncActiveText(): void {
   const ed = activeEditor();
   if (ed !== undefined) activeScene().text = ed.text();
-}
-
-function syncVimBtn(on: boolean): void {
-  const active = on && !isMobileViewport();
-  vimToggleBtn.hidden = !active;
-  vimToggleBtn.setAttribute("aria-pressed", String(active));
 }
 
 function switchScene(id: number, fromDock = false): void {
@@ -1807,14 +1804,14 @@ function updatePrefs(patch: Partial<UserPrefs>): void {
     editor?.flashEval(patch.evalAnim);
   }
   if (patch.theme !== undefined) applyThemeDom(prefs.theme);
-  if (hasAny("lineNumbers", "minimap", "wordWrap", "intellisense")) eachEditor(applyEditorPrefs);
+  if (
+    hasAny("lineNumbers", "minimap", "wordWrap", "intellisense", "vim", "vimrc", "vimClipboard")
+  ) {
+    eachEditor(applyEditorPrefs);
+  }
+  if (patch.inlineViz !== undefined) syncEditorWidgets();
   if (patch.autoEvaluate !== undefined) workstationInstance?.syncAutoEval(prefs.autoEvaluate);
   if (patch.laneControls !== undefined) workstationInstance?.syncLaneControls(prefs.laneControls);
-  if (patch.vim !== undefined) {
-    if (isMobileViewport()) prefs.vim = false;
-    syncVimBtn(prefs.vim);
-    eachEditor((ed) => ed.setVimEnabled(prefs.vim));
-  }
   if (patch.vizBackdrop !== undefined) {
     syncVizVisibility();
   }
@@ -1875,6 +1872,7 @@ const FLIP_ACTIONS: Record<string, keyof UserPrefs> = {
   "view:minimap": "minimap",
   "view:wordwrap": "wordWrap",
   "view:lanes": "laneControls",
+  "view:visualizers": "inlineViz",
   "opt:autoeval": "autoEvaluate",
   "opt:intellisense": "intellisense",
   "chrome:header": "showHeader",
@@ -1918,7 +1916,6 @@ const ACTIONS: Record<string, () => void> = {
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),
-  "edit:format": () => workstationInstance?.formatActive(),
   "edit:find": () => {
     if (toolsInstance) return toolsInstance.openFind();
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -1926,11 +1923,20 @@ const ACTIONS: Record<string, () => void> = {
   },
   "edit:autocomplete": withTools(() => activeEditor()?.openAutocomplete()),
   "edit:jump-error": jumpToError,
+  "edit:slider": () => editor && inlineSlidersInstance?.focusNear(editor.caret(), editor.text()),
   "scene:new": () => createScene(),
   "scene:duplicate": duplicateScene,
   "scene:close": () => closeScene(set.activeId),
   "scene:prev": () => stepScene(-1),
   "scene:next": () => stepScene(1),
+  "scene:save": () => {
+    const cur = activeScene();
+    cur.text = cur.savedText = activeText();
+    syncSceneNameFromTitle(cur);
+    saveSet();
+    renderSceneTabs();
+    syncShareHash(0);
+  },
   "scene:rewind": () => {
     const cur = activeScene();
     cur.rewind = !cur.rewind;
@@ -1951,7 +1957,6 @@ const ACTIONS: Record<string, () => void> = {
   "master:mute": () => updatePrefs({ masterMuted: !masterDock.isMuted() }),
   "view:piano": withTools((t) => t.togglePianoMode()),
   "view:zen": () => setZen(!zenMode.get()),
-  "view:reset-layout": () => workstationInstance?.resetLayout(),
   "opt:themes": () => void openSheet("settings", "theme"),
   "opt:vim": () => {
     if (isMobileViewport()) return;
@@ -1963,13 +1968,11 @@ const ACTIONS: Record<string, () => void> = {
     void setSide((toolsInstance?.getSidePanel() ?? "closed") === "closed" ? "reference" : "closed"),
   "panel:toggle": () =>
     void setBottom((toolsInstance?.getBottomPanel() ?? "closed") === "closed" ? "mixer" : "closed"),
-  "pane:split": () => workstationInstance?.splitRight(),
-  "pane:hop": () => workstationInstance?.hopPane(),
   "viz:toggle": () => handleAction(vizMode === "off" ? "viz:pianoroll" : "viz:off"),
-  "viz:tab": () => workstationInstance?.toggleVisualsPane(),
 };
 
-function handleAction(action: string): void {
+function handleAction(action: string, menu?: boolean): void {
+  if (workstationInstance?.run(action, menu)) return;
   if (action === "opt:limiter") {
     updatePrefs({ limiterOn: !(prefs.limiterOn && !prefs.limiterBypass), limiterBypass: false });
   } else if (action in ACTIONS) ACTIONS[action]();
@@ -2001,7 +2004,8 @@ menuBarEl.addEventListener("click", (e) => {
   const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".menu-trigger");
   if (!btn) return;
   const idx = Number(btn.dataset.m ?? "0");
-  void ensureTools().then(() => menuBarInstance?.open(idx));
+  const fromKey = e.detail === 0;
+  void ensureTools().then(() => menuBarInstance?.open(idx, fromKey));
 });
 
 // ── UI Wire-Up & Global Shortcuts ────────────────────────────────────────────
@@ -2049,6 +2053,19 @@ async function toggleDocs(): Promise<void> {
 
 // ── Boot Editor ──────────────────────────────────────────────────────────────
 
+const editorHooks: EditorHooks = {
+  onStop: stopScore,
+  onAction: handleAction,
+  onCommand: (cmd) => toolsInstance?.runExCommand(cmd) ?? null,
+  onVimStatus(on, mode) {
+    const shown = on && !isMobileViewport();
+    vimToggleBtn.hidden = vimBadge.hidden = !shown;
+    vimToggleBtn.setAttribute("aria-pressed", String(shown));
+    vimBadge.textContent = `VIM ${mode.toUpperCase()}`;
+    if (prefs.vim !== on && !isMobileViewport()) updatePrefs({ vim: on });
+  },
+};
+
 const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createEditor }) => {
   createEditorFactory = createEditor;
   const fallbackText = editorHost.textContent ?? "";
@@ -2079,11 +2096,11 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     parent: editorHost,
     text: initialText,
     label: el("score-label").textContent ?? "Score",
+    ...editorHooks,
     onPlay(rewind) {
       set.activeId = primarySceneId;
       sendScore(rewind);
     },
-    onStop: stopScore,
     onChange(text) {
       clearStaleHash();
       const owner = sceneById(primarySceneId) ?? activeScene();
@@ -2108,7 +2125,7 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
         (playingSceneId === null || primarySceneId === playingSceneId) &&
         inlineVizInstance?.onEdit(from, to, insertLen, txt)
       ) {
-        created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
+        if (prefs.inlineViz) created.setBlockWidgets(inlineVizInstance.getBlockWidgets());
         syncVisualConfig();
       }
     },
@@ -2137,49 +2154,12 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
       toolsInstance?.onCursorChanged();
       syncHoverAndDoc(null);
     },
-    onVimStatus(st) {
-      const en = st.enabled && !isMobileViewport();
-      syncVimBtn(en);
-      vimBadge.hidden = !en;
-      vimBadge.textContent = `VIM ${st.mode.toUpperCase()}`;
-      if (prefs.vim !== en) {
-        prefs.vim = en;
-        savePrefs(prefs);
-      }
-    },
-    onCommand: (cmd) =>
-      toolsInstance?.runExCommand(cmd, {
-        text: () => created.text(),
-        replaceSlice: (f, t, ins) => created.replaceSlice(f, t, ins),
-        setCps: (cps) => {
-          currentCps.set(cps);
-          clearStaleHash();
-        },
-        play: () => sendScore(false),
-        commitTheme,
-        setViz: setVizMode,
-        toggleZen: () => handleAction("view:zen"),
-        saveScene: () => {
-          const cur = activeScene();
-          cur.text = cur.savedText = created.text();
-          syncSceneNameFromTitle(cur);
-          saveSet();
-          renderSceneTabs();
-          syncShareHash(0);
-          return cur.name;
-        },
-        share: (md) => void copyShareLink(md),
-        exportWav: (secs) => void exportWav(secs),
-      }) ?? null,
   });
   editorHost.replaceChildren();
   editor = created;
   created.setCompletionProvider(provideCompletions);
   applyEditorPrefs(created);
   if (prefs.masterMuted && !masterDock.isMuted()) masterDock.toggleMute();
-  const vimOn = prefs.vim && !isMobileViewport();
-  syncVimBtn(vimOn);
-  if (vimOn) created.setVimEnabled(true);
   await initWorkstation().catch(() => {});
   if (toolsPromise !== null) {
     await toolsPromise.catch(() => {});

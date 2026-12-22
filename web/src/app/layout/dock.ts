@@ -6,21 +6,27 @@ import type { LayoutStyleSheet } from "./sheets.ts";
 import {
   activateTab,
   clampRatio,
+  closeLeaf,
   type DropZone,
+  evenSplits,
   findLeaf,
   findTab,
+  growLeaf,
   type LayoutNode,
   type LayoutTab,
   type LeafNode,
+  leafToward,
   listLeaves,
   moveTab,
   nextVisualsTab,
   type PanelTabId,
   panelTab,
   removeTab,
+  reorderTab,
   sceneTab,
   setSplitRatio,
   splitLeafWithTab,
+  type Toward,
   VALID_PANELS,
 } from "./tree.ts";
 
@@ -45,10 +51,32 @@ export interface DockHost {
   onClearScore?(): void;
   onRenameScene(sceneId: number): void;
   onClosePanelTab(panelId: PanelTabId): void;
+  /** Moves a panel from its pane back to the side or bottom dock. */
+  onDockPanel(panelId: PanelTabId): void;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
   mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
   onTreeChanged(tree: LayoutNode, focusedLeafId: string): void;
+  /** The keyboard goes to a pane that shows `tab`. */
+  onFocusPane(tab: LayoutTab | undefined, pane: HTMLElement): void;
 }
+
+/** How far one key moves the border of a pane, as a share of its split. */
+const PANE_STEP = 0.05;
+
+const SIDES: Record<Toward, string> = {
+  left: "to the left",
+  down: "below",
+  up: "above",
+  right: "to the right",
+};
+
+const TOWARD: Record<string, Toward> = {
+  ArrowLeft: "left",
+  ArrowDown: "down",
+  ArrowUp: "up",
+  ArrowRight: "right",
+};
+const ZONES = { left: "left", down: "bottom", up: "top", right: "right" } as const;
 
 let activeDrag: LayoutTab | null = null;
 
@@ -146,6 +174,8 @@ export class SplitDock {
   private lastPrimaryLeafId: string | null = null;
   private suppressBarDblclickUntil = 0;
   private cleanups: (() => void)[] = [];
+  /** Moves the border of each split without a new render. */
+  private readonly borders = new Map<string, (ratio: number) => void>();
   private readonly rootEl: HTMLElement;
   private readonly sheet: LayoutStyleSheet;
   private readonly host: DockHost;
@@ -173,6 +203,9 @@ export class SplitDock {
   }
 
   setTree(next: LayoutNode, focusedLeafId?: string): void {
+    if (listLeaves(next).length !== listLeaves(this.tree).length) {
+      this.rootEl.classList.remove("is-zoomed");
+    }
     this.tree = next;
     if (focusedLeafId !== undefined && findLeaf(next, focusedLeafId) !== null) {
       this.focusedLeafId = focusedLeafId;
@@ -225,6 +258,10 @@ export class SplitDock {
   openPanelTab(panelId: PanelTabId, splitDir?: "row" | "col"): void {
     const tab = panelTab(panelId);
     const existing = findTab(this.tree, tab.id);
+    if (existing?.leaf.activeTabId === tab.id) {
+      this.focusPane(existing.leaf.id);
+      return;
+    }
     if (existing !== null) {
       this.focusedLeafId = existing.leaf.id;
       this.setTree(activateTab(this.tree, existing.leaf.id, tab.id), existing.leaf.id);
@@ -277,19 +314,131 @@ export class SplitDock {
     return true;
   }
 
-  /** Cycles keyboard focus to the next leaf pane in the split-tree (Studio F10). */
+  /** Gives the keyboard to the next pane (Studio F10). */
   hopPane(): void {
     const leaves = listLeaves(this.tree);
-    if (leaves.length <= 1) return;
-    const idx = leaves.findIndex((l) => l.id === this.focusedLeafId);
-    const next = leaves[(idx + 1 + leaves.length) % leaves.length];
-    this.focusedLeafId = next.id;
+    const at = leaves.findIndex((l) => l.id === this.focusedLeafId);
+    this.focusPane(leaves[(at + 1) % leaves.length].id);
+  }
+
+  private focusPane(leafId: string): void {
+    const leaf = findLeaf(this.tree, leafId);
+    if (leaf === null) return;
+    this.focusedLeafId = leafId;
+    const tab = leaf.tabs.find((t) => t.id === leaf.activeTabId);
+    if (tab?.kind === "scene" && tab.sceneId !== undefined) this.host.onActivateScene(tab.sceneId);
     for (const el of this.rootEl.querySelectorAll<HTMLElement>(".pane-leaf")) {
-      el.classList.toggle("is-focused", el.dataset.leaf === next.id);
+      el.classList.toggle("is-focused", el.dataset.leaf === leafId);
     }
-    const active = next.tabs.find((t) => t.id === next.activeTabId);
-    if (active?.kind === "scene" && active.sceneId !== undefined) {
-      this.host.onActivateScene(active.sceneId);
+    this.giveKeyboard();
+  }
+
+  /** Runs a pane key of the Studio and gives what to tell the player. */
+  paneCommand(name: string): string {
+    const single = this.tree.type === "leaf";
+    const zoomed = this.rootEl.classList.contains("is-zoomed");
+    const from = this.focusedLeafId;
+    if (name in SIDES) {
+      const toward = name as Toward;
+      const next = leafToward(this.tree, from, toward);
+      if (next === null) return `no pane ${SIDES[toward]}`;
+      this.focusPane(next);
+      return "";
+    }
+    if (name === "open" || name === "open-down") {
+      this.splitPane(from, name === "open" ? "row" : "col");
+      this.focusPane(this.focusedLeafId);
+      return "";
+    }
+    if (name === "close") {
+      const closed = closeLeaf(this.tree, from);
+      if (closed === null) return "one pane - nothing to close";
+      this.setTree(closed.tree, closed.focus);
+      this.focusPane(closed.focus);
+      const count = listLeaves(closed.tree).length;
+      return count === 1 ? "single pane" : `pane closed - ${count} panes`;
+    }
+    if (name === "zoom") {
+      if (single) return "one pane - it already fills the room";
+      this.rootEl.classList.toggle("is-zoomed", !zoomed);
+      return zoomed ? "every pane on screen" : "zoomed - the same key shows every pane";
+    }
+    if (name === "equal") {
+      this.moveBorders(evenSplits(this.tree));
+      return "equal panes";
+    }
+    if (single) return "one pane - nothing to resize";
+    if (zoomed) return "zoomed - show every pane to resize";
+    const wide = name === "wider" || name === "narrower";
+    const grow = name === "wider" || name === "taller";
+    const next = growLeaf(this.tree, from, wide ? "row" : "col", grow ? PANE_STEP : -PANE_STEP);
+    if (next === null) {
+      return wide ? "this pane has its row to itself" : "one row of panes - nothing to make taller";
+    }
+    if (next === this.tree) {
+      return `pane is as ${wide ? (grow ? "wide" : "narrow") : grow ? "tall" : "short"} as it goes`;
+    }
+    this.moveBorders(next);
+    return "";
+  }
+
+  /** Moves a tab to the pane on that side, or to a new pane there. */
+  private carryTab(tab: LayoutTab, leaf: LeafNode, toward: Toward): void {
+    const to = leafToward(this.tree, leaf.id, toward);
+    const next = moveTab(this.tree, tab, to ?? leaf.id, to ? "center" : ZONES[toward]);
+    const home = findTab(next, tab.id)?.leaf.id;
+    if (next === this.tree || !home) return;
+    this.setTree(activateTab(next, home, tab.id), home);
+    this.tabOf(tab.id)?.focus();
+  }
+
+  private tabOf(tabId: string): HTMLElement | null {
+    return this.rootEl.querySelector(`.pane-tab[data-tab-id="${CSS.escape(tabId)}"]`);
+  }
+
+  /** Opens a panel in a new pane on the right of the focused one. */
+  openPanelPane(panelId: PanelTabId): void {
+    const tab = panelTab(panelId);
+    const next = moveTab(this.tree, tab, this.focusedLeafId, "right");
+    const home = findTab(next, tab.id)?.leaf.id;
+    if (!home) return;
+    this.setTree(next, home);
+    this.focusPane(home);
+  }
+
+  /** Takes the borders of `next`, which has the same panes. */
+  private moveBorders(next: LayoutNode): void {
+    const walk = (node: LayoutNode): void => {
+      if (node.type === "leaf") return;
+      this.borders.get(node.id)?.(node.ratio);
+      walk(node.a);
+      walk(node.b);
+    };
+    walk(next);
+    this.tree = next;
+    this.host.onTreeChanged(next, this.focusedLeafId);
+  }
+
+  /** Splits a pane: its shown tab moves to the new half, or a new scene or visual opens there. */
+  splitPane(leafId: string, dir: "row" | "col"): void {
+    const leaf = findLeaf(this.tree, leafId);
+    if (leaf === null) return;
+    this.focusedLeafId = leafId;
+    const active = leaf.tabs.find((t) => t.id === leaf.activeTabId) ?? leaf.tabs[0];
+    if (active?.panelId === "visuals") {
+      this.openNewVisualsTab(dir, leafId);
+    } else if (leaf.tabs.length > 1) {
+      this.splitFocused(dir);
+    } else {
+      const before = new Set(listLeaves(this.tree).flatMap((l) => l.tabs.map((t) => t.id)));
+      this.host.onNewScene();
+      const created = listLeaves(this.tree)
+        .flatMap((l) => l.tabs)
+        .find((t) => !before.has(t.id));
+      if (created !== undefined) {
+        const next = moveTab(this.tree, created, leafId, dir === "row" ? "right" : "bottom");
+        this.setTree(next, findTab(next, created.id)?.leaf.id ?? leafId);
+      }
     }
   }
 
@@ -363,9 +512,12 @@ export class SplitDock {
     const savedTop = primaryScroller?.scrollTop ?? 0;
     const savedLeft = primaryScroller?.scrollLeft ?? 0;
 
+    const keyboard = this.rootEl.contains(document.activeElement);
+
     // Tear down prior splitters and secondary pane mounts (never destroys primary #stage-wrap).
     for (const fn of this.cleanups) fn();
     this.cleanups = [];
+    this.borders.clear();
 
     const primaryLeafId = this.primarySceneLeafId();
     this.lastPrimaryLeafId = primaryLeafId;
@@ -393,6 +545,16 @@ export class SplitDock {
         primaryScroller.scrollLeft = savedLeft;
       }
     }
+    // A new pane tree must not leave the keyboard nowhere.
+    if (keyboard && !this.rootEl.contains(document.activeElement)) this.giveKeyboard();
+  }
+
+  /** Gives the keyboard to the focused pane. */
+  private giveKeyboard(): void {
+    const leaf = findLeaf(this.tree, this.focusedLeafId);
+    const pane = this.rootEl.querySelector<HTMLElement>(".pane-leaf.is-focused");
+    const tab = leaf?.tabs.find((t) => t.id === leaf.activeTabId);
+    if (pane !== null) this.host.onFocusPane(tab, pane);
   }
 
   private buildNode(node: LayoutNode, primaryLeafId: string | null): HTMLElement {
@@ -435,6 +597,10 @@ export class SplitDock {
       this.sheet.flush();
     };
     applyRatio(node.ratio);
+    this.borders.set(node.id, (ratio) => {
+      node.ratio = ratio;
+      applyRatio(ratio);
+    });
 
     const isStacked = (): boolean => getComputedStyle(box).flexDirection === "column";
     let dragStacked: boolean | null = null;
@@ -453,9 +619,8 @@ export class SplitDock {
       setSize: (px) => {
         const total = boxSpan();
         if (total <= 20) return;
-        const nextRatio = clampRatio(px / total);
-        node.ratio = nextRatio;
-        applyRatio(nextRatio);
+        node.ratio = clampRatio(px / total);
+        applyRatio(node.ratio);
       },
       min: 90,
       max: () => Math.max(90, boxSpan() - 90),
@@ -477,18 +642,20 @@ export class SplitDock {
     pane.className = leaf.id === this.focusedLeafId ? "pane-leaf is-focused" : "pane-leaf";
     pane.dataset.leaf = leaf.id;
 
-    pane.addEventListener("pointerdown", () => {
-      if (this.focusedLeafId !== leaf.id) {
-        this.focusedLeafId = leaf.id;
-        for (const el of this.rootEl.querySelectorAll(".pane-leaf")) {
-          el.classList.toggle("is-focused", el === pane);
-        }
-        const active = leaf.tabs.find((t) => t.id === leaf.activeTabId);
-        if (active?.kind === "scene" && active.sceneId !== undefined) {
-          this.host.onActivateScene(active.sceneId);
-        }
+    const focusLeaf = () => {
+      if (this.focusedLeafId === leaf.id) return;
+      this.focusedLeafId = leaf.id;
+      for (const el of this.rootEl.querySelectorAll(".pane-leaf")) {
+        el.classList.toggle("is-focused", el === pane);
       }
-    });
+      const live = findLeaf(this.tree, leaf.id) ?? leaf;
+      const active = live.tabs.find((t) => t.id === live.activeTabId);
+      if (active?.kind === "scene" && active.sceneId !== undefined) {
+        this.host.onActivateScene(active.sceneId);
+      }
+    };
+    pane.addEventListener("pointerdown", focusLeaf);
+    pane.addEventListener("focusin", focusLeaf);
 
     // ── Tab Bar ──────────────────────────────────────────────────────────────
     const bar = document.createElement("div");
@@ -521,8 +688,27 @@ export class SplitDock {
       tabEl.title = meta.title ?? "Drag tab onto any pane edge to split";
 
       tabEl.addEventListener("keydown", (e) => {
+        if (e.target !== tabEl) return;
         const tabs = [...tabList.querySelectorAll<HTMLElement>(".pane-tab")];
         const cur = tabs.indexOf(tabEl);
+        const toward = TOWARD[e.key];
+        // What a drag does: Alt moves the tab to another pane, Shift along its bar.
+        if (toward && e.altKey && !e.ctrlKey && !e.metaKey) {
+          e.preventDefault();
+          this.carryTab(tab, leaf, toward);
+          return;
+        }
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        if (e.shiftKey && (toward === "left" || toward === "right")) {
+          e.preventDefault();
+          const at = toward === "left" ? cur - 1 : cur + 2;
+          const next = reorderTab(this.tree, leaf.id, cur, at);
+          if (next !== this.tree) {
+            this.setTree(next, leaf.id);
+            this.tabOf(tab.id)?.focus();
+          }
+          return;
+        }
         let nextIdx = -1;
         if (e.key === "ArrowRight") nextIdx = (cur + 1) % tabs.length;
         else if (e.key === "ArrowLeft") nextIdx = (cur - 1 + tabs.length) % tabs.length;
@@ -537,9 +723,7 @@ export class SplitDock {
               this.host.onActivateScene(targetTab.sceneId);
             }
             this.setTree(activateTab(this.tree, leaf.id, targetId), leaf.id);
-            this.rootEl
-              .querySelector<HTMLElement>(`.pane-tab[data-tab-id="${CSS.escape(targetId)}"]`)
-              ?.focus();
+            this.tabOf(targetId)?.focus();
           } else {
             tabs[nextIdx].focus();
           }
@@ -566,7 +750,7 @@ export class SplitDock {
         if (tab.kind === "scene" && tab.sceneId !== undefined) {
           this.host.onActivateScene(tab.sceneId);
         }
-        if (leaf.activeTabId !== tab.id) {
+        if (findLeaf(this.tree, leaf.id)?.activeTabId !== tab.id) {
           this.setTree(activateTab(this.tree, leaf.id, tab.id), leaf.id);
         }
       });
@@ -707,26 +891,6 @@ export class SplitDock {
       addTabHere();
     });
 
-    const splitPane = (dir: "row" | "col"): void => {
-      this.focusedLeafId = leaf.id;
-      if (isVisualsLeaf) {
-        this.openNewVisualsTab(dir, leaf.id);
-      } else if (leaf.tabs.length > 1) {
-        this.splitFocused(dir);
-      } else {
-        const beforeIds = new Set(listLeaves(this.tree).flatMap((l) => l.tabs.map((t) => t.id)));
-        this.host.onNewScene();
-        const created = listLeaves(this.tree)
-          .flatMap((l) => l.tabs)
-          .find((t) => !beforeIds.has(t.id));
-        if (created !== undefined) {
-          const next = moveTab(this.tree, created, leaf.id, dir === "row" ? "right" : "bottom");
-          const placed = findTab(next, created.id);
-          this.setTree(next, placed?.leaf.id ?? leaf.id);
-        }
-      }
-    };
-
     const splitR = document.createElement("button");
     splitR.type = "button";
     splitR.className = "pane-act pane-act-split";
@@ -735,7 +899,7 @@ export class SplitDock {
       ? "Split right with another visuals pane"
       : "Split right (Ctrl+\\)";
     splitR.setAttribute("aria-label", splitR.title);
-    splitR.addEventListener("click", () => splitPane("row"));
+    splitR.addEventListener("click", () => this.splitPane(leaf.id, "row"));
 
     const splitD = document.createElement("button");
     splitD.type = "button";
@@ -743,9 +907,20 @@ export class SplitDock {
     splitD.textContent = "⬓";
     splitD.title = isVisualsLeaf ? "Stack another visuals pane below" : "Split down";
     splitD.setAttribute("aria-label", splitD.title);
-    splitD.addEventListener("click", () => splitPane("col"));
+    splitD.addEventListener("click", () => this.splitPane(leaf.id, "col"));
 
     actions.append(addBtn, splitR, splitD);
+    if (activeTab?.kind === "panel" && activeTab.panelId && !isVisualsLeaf) {
+      const { panelId } = activeTab;
+      const dockBtn = document.createElement("button");
+      dockBtn.type = "button";
+      dockBtn.className = "pane-act pane-act-split";
+      dockBtn.textContent = "dock";
+      dockBtn.title = "Move this panel back to its dock";
+      dockBtn.setAttribute("aria-label", dockBtn.title);
+      dockBtn.addEventListener("click", () => this.host.onDockPanel(panelId));
+      actions.append(dockBtn);
+    }
     if (!isVisualsLeaf && this.host.onClearScore) {
       const clrBtn = document.createElement("button");
       clrBtn.type = "button";

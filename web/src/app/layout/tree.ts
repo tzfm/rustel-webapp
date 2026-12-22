@@ -319,6 +319,114 @@ export function splitLeafWithTab(
   return moveTab(root, tab, targetLeafId, dir === "row" ? "right" : "bottom");
 }
 
+export type Toward = "left" | "down" | "up" | "right";
+
+/** Where a leaf stands, in shares of the workspace. */
+interface Area {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function leafAreas(
+  node: LayoutNode,
+  { x, y, w, h }: Area = { x: 0, y: 0, w: 1, h: 1 },
+  out = new Map<string, Area>(),
+): Map<string, Area> {
+  if (node.type === "leaf") return out.set(node.id, { x, y, w, h });
+  const first = clampRatio(node.ratio);
+  if (node.dir === "row") {
+    leafAreas(node.a, { x, y, w: w * first, h }, out);
+    return leafAreas(node.b, { x: x + w * first, y, w: w * (1 - first), h }, out);
+  }
+  leafAreas(node.a, { x, y, w, h: h * first }, out);
+  return leafAreas(node.b, { x, y: y + h * first, w, h: h * (1 - first) }, out);
+}
+
+/** The nearest leaf on one side of `fromId`, the one whose middle is closest first. */
+export function leafToward(root: LayoutNode, fromId: string, toward: Toward): string | null {
+  const areas = leafAreas(root);
+  const here = areas.get(fromId);
+  if (here === undefined) return null;
+  const across = toward === "left" || toward === "right";
+  const back = toward === "left" || toward === "up";
+  // An area as a place and a size, along the way to go and across it.
+  const along = (a: Area) => (across ? [a.x, a.w, a.y, a.h] : [a.y, a.h, a.x, a.w]);
+  const [at, size, side, width] = along(here);
+  let best: { id: string; gap: number; off: number } | null = null;
+  for (const [id, area] of areas) {
+    const [there, length, edge, breadth] = along(area);
+    const gap = back ? at - (there + length) : there - (at + size);
+    const beside = edge < side + width - 1e-6 && side < edge + breadth - 1e-6;
+    if (id === fromId || gap < -1e-6 || !beside) continue;
+    const off = Math.abs(edge + breadth / 2 - (side + width / 2));
+    if (best === null || gap < best.gap - 1e-6 || (gap < best.gap + 1e-6 && off < best.off)) {
+      best = { id, gap, off };
+    }
+  }
+  return best?.id ?? null;
+}
+
+/** Moves the border a leaf shares along `dir` by `step`, or gives null when it has none.
+ * The border is the one after the leaf, or the one before it when the leaf comes last. */
+export function growLeaf(
+  root: LayoutNode,
+  leafId: string,
+  dir: "row" | "col",
+  step: number,
+): LayoutNode | null {
+  let after: SplitNode | null = null;
+  let before: SplitNode | null = null;
+  for (let node = root; node.type === "split"; ) {
+    const first = findLeaf(node.a, leafId) !== null;
+    if (node.dir === dir) {
+      if (first) after = node;
+      else before = node;
+    }
+    node = first ? node.a : node.b;
+  }
+  const split = after ?? before;
+  if (split === null) return null;
+  return setSplitRatio(root, split.id, split.ratio + (split === after ? step : -step));
+}
+
+/** Gives every leaf the same room along each direction. */
+export function evenSplits(root: LayoutNode): LayoutNode {
+  const count = (node: LayoutNode, dir: "row" | "col"): number => {
+    if (node.type === "leaf") return 1;
+    const [a, b] = [count(node.a, dir), count(node.b, dir)];
+    return node.dir === dir ? a + b : Math.max(a, b);
+  };
+  const even = (node: LayoutNode): LayoutNode => {
+    if (node.type === "leaf") return node;
+    const first = count(node.a, node.dir);
+    const ratio = clampRatio(first / (first + count(node.b, node.dir)));
+    return { ...node, ratio, a: even(node.a), b: even(node.b) };
+  };
+  return even(root);
+}
+
+/** Closes a leaf: its scenes go to the leaf after it, and its panels close. A leaf that shows a
+ * panel then shows the scene. Null for the only leaf. */
+export function closeLeaf(
+  root: LayoutNode,
+  leafId: string,
+): { tree: LayoutNode; focus: string } | null {
+  const leaves = listLeaves(root);
+  const at = leaves.findIndex((leaf) => leaf.id === leafId);
+  const next = leaves[at + 1] ?? leaves[at - 1];
+  if (at < 0 || next === undefined) return null;
+  const shown = ({ tabs, activeTabId }: LeafNode) => tabs.find((tab) => tab.id === activeTabId);
+  const [closed, kept] = [shown(leaves[at]), shown(next)];
+  let tree = root;
+  for (const tab of leaves[at].tabs) {
+    tree = tab.kind === "scene" ? moveTab(tree, tab, next.id, "center") : removeTab(tree, tab.id);
+  }
+  const active = closed?.kind === "scene" && kept?.kind === "panel" ? closed.id : next.activeTabId;
+  return { tree: activateTab(tree, next.id, active), focus: next.id };
+}
+
 /** Ensures every scene ID appears in at least one leaf and removes deleted scene IDs. */
 export function reconcileScenes(
   root: LayoutNode,

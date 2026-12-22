@@ -247,6 +247,10 @@ function editorChecks(result: Result): Check[] {
     ],
     ["Vim mode edits and undoes cleanly", editor?.vimWorked === true],
     [
+      "keys alone reach the browser, the menus, a panel and the settings, and a double-click inserts nothing",
+      editor?.keyboardFailures.length === 0,
+    ],
+    [
       "live slider + convolution reverb renders slider and sounds",
       num(editor?.sliderCount) >= 1 && num(editor?.sliderReverbPeak) > 0,
     ],

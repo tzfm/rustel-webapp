@@ -38,10 +38,20 @@ Open `http://127.0.0.1:8080/` in Firefox or Chrome.
 | Ctrl+/ or Cmd+/ | Toggle line comment |
 | Tab, Shift+Tab | Indent and dedent by two spaces |
 | Escape, then Tab | Leave the editor |
+| Alt+/ | Open the menus |
+| Alt+R, Alt+K, Alt+O, F4, F9 | Open the browser, the knobs, the outline, the mixer or the log, go to it, or close it |
+| F10, Shift+F10 | Go to the next pane, the next panel |
+| Escape in a panel | Go back to the score |
+| F1 | List all keys |
 
-Toggle Vim mode from the toolbar or type `:w`, `:stop`, `:bpm 120`, `:cps 0.5`,
-`:theme nord`, `:viz spectrum`, `:share`, `:export 8`, or `:offline 256m` in
-command mode.
+No part of the app needs a mouse. In each panel, menu and dialog the arrows move
+and change values. With Vim mode on, `j k h l` do the same.
+
+Toggle Vim mode from the toolbar. Vim has the keys of the terminal Studio, and
+Settings > Editor takes the lines of a vimrc. In command mode, type `:w` to save,
+`:wq` to save and close the scene, `:stop`, `:bpm 120`, `:cps 0.5`,
+`:theme nord`, `:viz spectrum`, `:share`, `:export 8`, or `:offline 256m`. Most
+browsers keep Ctrl+W, so the pane keys are under `Space w` too.
 
 Export (Ctrl+Shift+X) renders the master to a WAV file, for a length in seconds
 or cycles. MP3, MIDI, stems, and a length that runs until silence are in native

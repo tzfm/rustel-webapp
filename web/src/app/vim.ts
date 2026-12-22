@@ -1,7 +1,20 @@
-// Explicit Vim modal state machine for the score editor.
-// Supports Normal, Insert, Visual, Visual-Line, Command (:), and Search (/) modes,
-// numeric counts, operators (d, c, y, >, <), text objects (iw, aw, i", a", i', i(, i[, i{, i<),
-// bracket jump (%), undo/redo, repeat (.), and studio ex commands.
+// The Vim keys of the score editor. They follow the terminal Studio key by key:
+// its counts, operators, text objects, register, repeats, searches and mappings.
+// These keys exist only here: W B E, f F t T with ; and , { } % ~ * s S > <.
+
+import {
+  eventKey,
+  isChar,
+  keyParts,
+  type MapMode,
+  type MapStep,
+  parseVimrc,
+  VIM_ACTIONS,
+  type VimMap,
+  type VimMaps,
+} from "./vim-maps.ts";
+import { findAll } from "./vim-regex.ts";
+import { Doc, paragraphTarget, type Range, textObject, wordTarget } from "./vim-text.ts";
 
 export type VimMode = "normal" | "insert" | "visual" | "visual-line" | "command" | "search";
 
@@ -13,90 +26,144 @@ export interface VimStatus {
   message: string;
 }
 
+/** The newest yank or delete. Every score shares one. */
+export interface VimRegister {
+  text: string;
+  linewise: boolean;
+}
+
+/** The score as Vim reads and edits it. Offsets are UTF-16 units. */
 export interface VimBuffer {
   text(): string;
+  /** The end of the selection that moves. */
   caret(): number;
-  selection(): [number, number];
-  setSelection(start: number, end: number): void;
+  selection(): Range;
+  /** Selects, and scrolls the caret into view. `backward` puts it at `start`. */
+  setSelection(start: number, end: number, backward?: boolean): void;
   replace(from: number, to: number, insert: string, nextCaret: number): void;
   indentAfter(text: string, start: number, end: number): string;
+  /** The edit that toggles the comment of the lines of a range. */
+  commentEdit(
+    start: number,
+    end: number,
+  ): { from: number; to: number; insert: string; map(at: number): number };
   matchBracket(offset: number): { a: number; b: number; matched: boolean } | null;
-  /** Comments the selected lines, or uncomments them when all are comments. */
-  toggleComment(): void;
-  undo(): void;
-  redo(): void;
+  /** False when no step is left. */
+  undo(): boolean | undefined;
+  redo(): boolean | undefined;
   onPlay(): void;
   onStop(): void;
   onCommand(cmd: string): string | null | undefined;
+  /** The slider a caret at `offset` is on, up to the end of its chip and of its
+   * call. */
+  slider?(offset: number): { start: number; end: number; callEnd: number } | null;
+  /** How many rows the view shows. */
+  pageRows?(): number;
+  /** The line `rows` screen rows below `line`, or above it. It counts from the
+   * edge of the view when the view does not show `line`. */
+  lineBeyond?(line: number, rows: number): number;
+  scrollRows?(rows: number): void;
+  /** Runs a key as if Vim were off. */
+  pressKey?(key: string): void;
+  newline?(): void;
+  outdent?(): void;
+  copy?(): void;
+  /** False when the app has no such action. */
+  runAction?(action: string): boolean;
+  /** The system clipboard, for a player who shares it with Vim. */
+  readClipboard?(): Promise<string> | null;
+  writeClipboard?(text: string): void;
 }
 
-interface NormalState {
-  mode: "normal";
-  count: string;
-  op:
-    | ""
-    | "d"
-    | "c"
-    | "y"
-    | ">"
-    | "<"
-    | "g"
-    | "gc"
-    | "r"
-    | "f"
-    | "F"
-    | "t"
-    | "T"
-    | "i_obj"
-    | "a_obj";
-  opCount: string;
-  objOp: "" | "d" | "c" | "y";
-}
+type Operator = "d" | "c" | "y" | "gc" | ">" | "<";
 
-interface InsertState {
-  mode: "insert";
-}
-
-interface VisualState {
-  mode: "visual" | "visual-line";
+/** Visual covers both of its ends. */
+interface Visual {
   anchor: number;
   head: number;
-  pendingObj: "" | "i" | "a" | "g";
+  linewise: boolean;
 }
 
-interface CommandState {
-  mode: "command";
-  buffer: string;
+type Awaiting =
+  | { kind: "g" }
+  | { kind: "object"; around: boolean }
+  | { kind: "find"; key: string }
+  | { kind: "replace"; count: number }
+  | { kind: "command"; text: string };
+
+/** What the keys of a command gave so far. A count of 0 is no count. */
+interface Pending {
+  count: number;
+  operator: { op: Operator; count: number } | null;
+  /** A prefix that reads the next key before every other rule. */
+  awaiting: Awaiting | null;
 }
 
-interface SearchState {
-  mode: "search";
-  direction: 1 | -1;
-  buffer: string;
+/** One step of an insert, as `.` types it again. An edit takes `before` and
+ * `after` characters around the caret, and leaves it `back` units before the end
+ * of `text`. */
+type InsertStep =
+  | { text: string; before: number; after: number; back: number }
+  | { over: string }
+  | "newline"
+  | "outdent"
+  | "word-back"
+  | "word-forward";
+
+/** A change that `.` repeats. */
+interface Change {
+  run(count: number): unknown;
+  count: number;
+  steps: InsertStep[];
+  /** How a count repeats an insert: `o` opens a line each time, `i` types on. */
+  insert?: "open" | "type";
+  puts?: boolean;
 }
 
-type State = NormalState | InsertState | VisualState | CommandState | SearchState;
-
-interface Repeatable {
-  run: (buf: VimBuffer, count: number) => void;
+/** The size of a Visual selection, for `.` to cover from another place. */
+interface Shape {
+  linewise: boolean;
+  /** The lines of V-LINE, or the line breaks the characters cross. */
+  lines: number;
+  chars: number;
 }
 
-const MAX_COUNT_DIGITS = 6;
-const MAX_COUNT = 1_000_000;
-const MAX_REPEAT_LEN = 1024 * 1024;
-
-function normalState(): NormalState {
-  return { mode: "normal", count: "", op: "", opCount: "", objOp: "" };
+interface Prompt {
+  forward: boolean;
+  text: string;
+  count: number;
+  message: string;
 }
 
-function lineBounds(text: string, offset: number): { start: number; end: number } {
-  const clamped = Math.max(0, Math.min(offset, text.length));
-  const prevNl = text.lastIndexOf("\n", Math.max(0, clamped - 1));
-  const start = clamped === 0 ? 0 : prevNl < 0 ? 0 : prevNl + 1;
-  const nextNl = text.indexOf("\n", clamped);
-  const end = nextNl < 0 ? text.length : nextNl;
-  return { start, end };
-}
+const MAX_COUNT = 4 * 1024 * 1024;
+const MAX_TEXT = 4 * 1024 * 1024;
+const MAX_REPLAYS = 1000;
+const MAX_PATTERN = 256;
+const MAX_COMMAND = 64;
+const MAP_WAIT_MS = 1000;
+const NO_REGISTER_KEY = "Register insertion is not supported";
+
+const CARET_KEY = /^(?:Left|Right|Up|Down|Home|End|PageUp|PageDown)$/;
+const NAMED_KEYS: Record<string, string> = {
+  Left: "h",
+  Right: "l",
+  Up: "k",
+  Down: "j",
+  Home: "0",
+  End: "$",
+  Del: "x",
+};
+
+export const sharedRegister: VimRegister = { text: "", linewise: false };
+const shippedMaps = parseVimrc("").maps;
+
+const noPending = (): Pending => ({ count: 0, operator: null, awaiting: null });
+const bytes = (text: string): number => new TextEncoder().encode(text).length;
+const chop = (text: string): string => text.replace(/\n$/, "");
+const sorted = ([a, b]: Range): Range => (a <= b ? [a, b] : [b, a]);
+/** The counts before and after an operator multiply. */
+const times = (before: number, after: number): number =>
+  before > 0 && after > 0 ? Math.min(before * after, MAX_COUNT) : before || after;
 
 export function hasPairAt(text: string, idx: number): boolean {
   return (
@@ -104,228 +171,57 @@ export function hasPairAt(text: string, idx: number): boolean {
   );
 }
 
-function stepChar(text: string, pos: number, dir: 1 | -1, bound: number, count = 1): number {
-  let p = pos;
-  for (let i = 0; i < count; i += 1) {
-    if (dir > 0) {
-      if (p >= bound) return bound;
-      p = Math.min(bound, p + (hasPairAt(text, p) ? 2 : 1));
-    } else {
-      if (p <= bound) return bound;
-      p = Math.max(bound, p - (hasPairAt(text, p - 2) ? 2 : 1));
-    }
-  }
-  return p;
-}
-
-function firstNonBlank(text: string, start: number, end: number): number {
-  let at = start;
-  while (at < end && (text[at] === " " || text[at] === "\t")) at += 1;
-  return at;
-}
-
-function lineCol(text: string, offset: number): { line: number; col: number } {
-  let line = 0;
-  let lastNl = -1;
-  for (let i = 0; i < offset && i < text.length; i += 1) {
-    if (text[i] === "\n") {
-      line += 1;
-      lastNl = i;
-    }
-  }
-  return { line, col: offset - (lastNl + 1) };
-}
-
-function offsetOfLineCol(text: string, targetLine: number, targetCol: number): number {
-  let line = 0;
-  let start = 0;
-  while (line < targetLine && start < text.length) {
-    const nl = text.indexOf("\n", start);
-    if (nl < 0) break;
-    start = nl + 1;
-    line += 1;
-  }
-  const nl = text.indexOf("\n", start);
-  const end = nl < 0 ? text.length : nl;
-  const maxCol = Math.max(0, end - start);
-  return start + Math.min(Math.max(0, targetCol), maxCol);
-}
-
-function isWordChar(ch: string): boolean {
-  return /[\p{L}\p{N}_]/u.test(ch);
-}
-
-function charClass(ch: string): number {
-  if (/\s/.test(ch)) return 0;
-  if (isWordChar(ch)) return 1;
-  return 2;
-}
-
-function nextWord(text: string, offset: number, big: boolean, forOperator = false): number {
-  let i = offset;
-  const n = text.length;
-  if (i >= n) return forOperator ? n : Math.max(0, n - 1);
-  if (big) {
-    while (i < n && !/\s/.test(text[i])) i += 1;
-  } else {
-    const c = charClass(text[i]);
-    if (c !== 0) {
-      while (i < n && charClass(text[i]) === c) i += 1;
-    }
-  }
-  while (i < n && /\s/.test(text[i])) i += 1;
-  return forOperator ? i : Math.min(i, Math.max(0, n - 1));
-}
-
-function prevWord(text: string, offset: number, big: boolean): number {
-  let i = Math.max(0, offset - 1);
-  while (i > 0 && /\s/.test(text[i])) i -= 1;
-  if (big) {
-    while (i > 0 && !/\s/.test(text[i - 1])) i -= 1;
-  } else {
-    const c = charClass(text[i]);
-    while (i > 0 && charClass(text[i - 1]) === c) i -= 1;
-  }
-  return i;
-}
-
-function endWord(text: string, offset: number, big: boolean): number {
-  const n = text.length;
-  if (n === 0) return 0;
-  let i = Math.min(n - 1, offset + 1);
-  while (i < n && /\s/.test(text[i])) i += 1;
-  if (i >= n) return Math.max(0, n - 1);
-  if (big) {
-    while (i + 1 < n && !/\s/.test(text[i + 1])) i += 1;
-  } else {
-    const c = charClass(text[i]);
-    while (i + 1 < n && charClass(text[i + 1]) === c) i += 1;
-  }
-  return i;
-}
-
-function textObjectRange(
-  text: string,
-  offset: number,
-  key: string,
-  around: boolean,
-): [number, number] | null {
-  if (key === "w" || key === "W") {
-    if (text.length === 0) return null;
-    const i = Math.min(offset, text.length - 1);
-    const big = key === "W";
-    const match = (ch: string) => (big ? !/\s/.test(ch) : isWordChar(ch));
-    if (!match(text[i])) return null;
-    let from = i;
-    let to = i + 1;
-    while (from > 0 && match(text[from - 1])) from -= 1;
-    while (to < text.length && match(text[to])) to += 1;
-    if (around) {
-      if (to < text.length && (text[to] === " " || text[to] === "\t")) {
-        while (to < text.length && (text[to] === " " || text[to] === "\t")) to += 1;
-      } else {
-        while (from > 0 && (text[from - 1] === " " || text[from - 1] === "\t")) from -= 1;
-      }
-    }
-    return [from, to];
-  }
-  if (key === '"' || key === "'" || key === "`") {
-    const { start, end } = lineBounds(text, offset);
-    const line = text.slice(start, end);
-    const rel = offset - start;
-    const quotes: number[] = [];
-    for (let i = 0; i < line.length; i += 1) {
-      if (line[i] === "\\" && i + 1 < line.length) {
-        i += 1;
-        continue;
-      }
-      if (line[i] === key) quotes.push(i);
-    }
-    for (let q = 0; q + 1 < quotes.length; q += 2) {
-      const a = quotes[q];
-      const b = quotes[q + 1];
-      if (rel <= b) {
-        return around ? [start + a, start + b + 1] : [start + a + 1, start + b];
-      }
-    }
-    return null;
-  }
-  const pairs: Record<string, [string, string]> = {
-    "(": ["(", ")"],
-    ")": ["(", ")"],
-    b: ["(", ")"],
-    "[": ["[", "]"],
-    "]": ["[", "]"],
-    "{": ["{", "}"],
-    "}": ["{", "}"],
-    B: ["{", "}"],
-    "<": ["<", ">"],
-    ">": ["<", ">"],
-  };
-  const pair = pairs[key];
-  if (pair === undefined) return null;
-  const [open, close] = pair;
-  let depth = 0;
-  let left = -1;
-  for (let i = Math.min(offset, text.length - 1); i >= 0; i -= 1) {
-    if (text[i] === close && i !== offset) depth += 1;
-    else if (text[i] === open) {
-      if (depth === 0) {
-        left = i;
-        break;
-      }
-      depth -= 1;
-    }
-  }
-  if (left < 0) return null;
-  depth = 0;
-  let right = -1;
-  for (let i = left + 1; i < text.length; i += 1) {
-    if (text[i] === open) depth += 1;
-    else if (text[i] === close) {
-      if (depth === 0) {
-        right = i;
-        break;
-      }
-      depth -= 1;
-    }
-  }
-  if (right < 0) return null;
-  return around ? [left, right + 1] : [left + 1, right];
-}
-
-function indentLines(buf: VimBuffer, from: number, to: number, outdent: boolean): void {
-  const text = buf.text();
-  const start = lineBounds(text, from).start;
-  const end = lineBounds(text, Math.max(from, to - 1)).end;
-  const block = text.slice(start, end);
-  const next = block
-    .split("\n")
-    .map((line) => {
-      if (!outdent) return line.length > 0 ? `  ${line}` : line;
-      if (line.startsWith("  ")) return line.slice(2);
-      if (line.startsWith("\t") || line.startsWith(" ")) return line.slice(1);
-      return line;
-    })
-    .join("\n");
-  buf.replace(start, end, next, firstNonBlank(next, 0, next.length) + start);
-}
-
 export class VimController {
-  private enabled = false;
-  private state: State = normalState();
-  private register = "";
-  private registerLinewise = false;
-  private lastFind: { kind: "f" | "F" | "t" | "T"; ch: string } | null = null;
-  private lastSearch = "";
-  private lastSearchDir: 1 | -1 = 1;
-  private lastEdit: Repeatable | null = null;
-  private message = "";
-  private desiredCol: number | null = null;
+  /** The mappings this score follows. */
+  maps: VimMaps = shippedMaps;
   private readonly onChange: () => void;
+  private readonly register: VimRegister;
+  private readonly buf: VimBuffer;
+  private cached = new Doc("");
+  private enabled = false;
+  private state: "normal" | "insert" | Visual = "normal";
+  private pending = noPending();
+  private prompt: Prompt | null = null;
+  private message = "";
+  /** The column `j` and `k` aim for. */
+  private goal: number | null = null;
+  /** The last motion went nowhere, so a mapping ends there. */
+  private blocked = false;
+  /** The Visual a chord of the Studio left, while its selection stands. */
+  private lastVisual: (Visual & { text: string }) | null = null;
+  /** The indent `o`, `O` or `cc` copied, until the next edit. */
+  private autoindent: Range | null = null;
+  private lastFind: { key: string; char: string } | null = null;
+  private lastSearch: { pattern: string; forward: boolean } | null = null;
+  /** The caret the last match left, and that match. */
+  private lastMatch: { caret: number; range: Range } | null = null;
 
-  constructor(onChange: () => void) {
+  private lastChange: Change | null = null;
+  private recording: Change | null = null;
+  private replaying = false;
+  /** The caret after the last edit of the open undo step of Insert. */
+  private step: number | null = null;
+  /** An edit of Vim itself is under way. "join" adds it to the last step. */
+  private own: "" | "edit" | "join" = "";
+  /** The edit under way took an undo step, so a key or a paste made it. */
+  private typed = false;
+  private typedKey = "";
+  /** The last key was an accent that joins the next one. */
+  private accent = false;
+  private seen: { text: string; caret: number; start: number; end: number } | null = null;
+  private composing: { text: string; caret: number; start: number; end: number } | null = null;
+
+  /** Keys that can still become a mapping. */
+  private queue: string[] = [];
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private sending = false;
+  /** Steps that wait for the system clipboard. */
+  private waiting: (() => void)[] | null = null;
+
+  constructor(buf: VimBuffer, onChange: () => void, register: VimRegister = sharedRegister) {
+    this.buf = buf;
     this.onChange = onChange;
+    this.register = register;
   }
 
   isEnabled(): boolean {
@@ -333,896 +229,1844 @@ export class VimController {
   }
 
   mode(): VimMode {
-    return this.enabled ? this.state.mode : "insert";
+    if (!this.enabled) return "insert";
+    if (this.prompt) return "search";
+    if (this.pending.awaiting?.kind === "command") return "command";
+    if (typeof this.state === "string") return this.state;
+    return this.state.linewise ? "visual-line" : "visual";
   }
 
-  setEnabled(next: boolean, buf: VimBuffer): void {
+  setEnabled(next: boolean): void {
     this.enabled = next;
-    this.state = next ? normalState() : { mode: "insert" };
-    this.message = next ? "VIM NORMAL" : "";
-    this.desiredCol = null;
-    if (next) {
-      const pos = this.clampNormal(buf.text(), buf.caret());
-      buf.setSelection(pos, pos);
-    }
-    this.onChange();
+    this.restart(next ? "VIM NORMAL" : "");
   }
 
-  reset(buf: VimBuffer): void {
-    if (!this.enabled) return;
-    this.state = normalState();
-    this.message = "";
-    this.desiredCol = null;
-    const pos = this.clampNormal(buf.text(), buf.caret());
-    const [a, b] = buf.selection();
-    if (a !== pos || b !== pos) buf.setSelection(pos, pos);
+  /** A new text is in the editor. */
+  reset(): void {
+    if (this.enabled) this.restart("");
+  }
+
+  private restart(message: string): void {
+    this.state = "normal";
+    this.pending = noPending();
+    this.prompt = null;
+    this.message = message;
+    this.goal = null;
+    this.lastVisual = null;
+    this.autoindent = null;
+    this.lastMatch = null;
+    this.recording = null;
+    this.step = null;
+    this.waiting = null;
+    this.queue = [];
+    clearTimeout(this.timer);
+    if (this.enabled) this.normalize();
+    this.look();
     this.onChange();
   }
 
   status(): VimStatus {
-    let pending = "";
+    const { pending, prompt } = this;
+    const { operator, awaiting } = pending;
+    const parts: string[] = [];
     let commandLine = "";
-    if (this.state.mode === "normal") {
-      pending = `${this.state.count}${this.state.opCount}${this.state.objOp}${this.state.op}`;
-    } else if (this.state.mode === "command") {
-      commandLine = `:${this.state.buffer}`;
-    } else if (this.state.mode === "search") {
-      commandLine = `${this.state.direction === 1 ? "/" : "?"}${this.state.buffer}`;
+    let message = this.message;
+    const line = (text: string, note: string) => (note ? `${text} \u00b7 ${note}` : text);
+    if (prompt) {
+      commandLine = line(`${prompt.forward ? "/" : "?"}${prompt.text}`, prompt.message);
+    } else if (awaiting?.kind === "command") {
+      commandLine = line(`:${awaiting.text}`, message);
+      message = "";
+    } else {
+      if (operator) parts.push(`${operator.count > 1 ? operator.count : ""}${operator.op}`);
+      if (pending.count > 0) parts.push(String(pending.count));
+      if (awaiting?.kind === "g") parts.push("g");
+      else if (awaiting?.kind === "object") parts.push(awaiting.around ? "a" : "i");
+      else if (awaiting?.kind === "find") parts.push(awaiting.key);
+      else if (awaiting?.kind === "replace") {
+        parts.push(`${awaiting.count > 1 ? awaiting.count : ""}r`);
+      }
+      if (this.state !== "insert")
+        parts.push(...this.queue.map((key) => (key === " " ? "\u2423" : key)));
     }
     return {
       enabled: this.enabled,
       mode: this.mode(),
-      pending,
+      pending: parts.join(" "),
       commandLine,
-      message: this.message,
+      message,
     };
   }
 
+  /** Where the caret shows. Visual keeps it on a character it covers. */
+  shownCaret(): number {
+    const { buf, lastVisual, visual } = this;
+    if (visual) return visual.head;
+    const [start, end] = buf.selection();
+    if (lastVisual && lastVisual.text === buf.text()) {
+      const band = sorted(this.band(lastVisual));
+      if (band[0] === start && band[1] === end) return lastVisual.head;
+    }
+    return buf.caret();
+  }
+
+  /** Whether held keys wait for the rest of a mapping. */
+  get holding(): boolean {
+    return this.queue.length > 0;
+  }
+
+  /** The two texts of the bar: the mode or the command line, then the rest. */
+  bar(): [string, string] {
+    const { mode, commandLine, pending, message } = this.status();
+    return [
+      commandLine || `-- ${mode.toUpperCase()} --`,
+      [pending, message].filter(Boolean).join("  "),
+    ];
+  }
+
   /** Returns true when Vim consumed the key event. */
-  handleKeyDown(event: KeyboardEvent, buf: VimBuffer): boolean {
-    if (!this.enabled || event.isComposing || event.keyCode === 229) return false;
-    // Play/stop and OS/Meta/Alt shortcuts always pass through to the editor.
-    if (event.metaKey || event.altKey) return false;
-    if (event.ctrlKey && (event.key === "Enter" || event.key === ".")) return false;
-
-    if (event.key === "Escape" || (event.ctrlKey && event.key === "[")) {
-      event.preventDefault();
-      if (this.state.mode === "insert") {
-        const text = buf.text();
-        const caret = buf.caret();
-        const { start } = lineBounds(text, caret);
-        const pos = this.clampNormal(text, stepChar(text, caret, -1, start));
-        this.desiredCol = null;
-        buf.setSelection(pos, pos);
-      } else if (this.state.mode === "visual" || this.state.mode === "visual-line") {
-        const pos = this.clampNormal(buf.text(), this.state.head);
-        buf.setSelection(pos, pos);
+  handleKeyDown(event: KeyboardEvent): boolean {
+    if (!this.enabled || this.sending) return false;
+    if (event.isComposing || event.keyCode === 229) {
+      this.typedKey = "";
+      return false;
+    }
+    // The browser joins an accent key with the next one and types the result.
+    const joined = this.accent && this.state !== "insert";
+    this.accent = event.key === "Dead";
+    if (joined) return true;
+    const key = eventKey(event);
+    if (key === null) return false;
+    this.sync();
+    const { state, message } = this;
+    let handled = false;
+    if (event.metaKey) {
+      this.flush();
+      if (this.state !== "insert") this.interrupt();
+    } else if (this.waiting) {
+      if (key === "<Esc>" || key === "<C-[>" || key === "<C-c>") {
+        this.waiting = null;
+        handled = this.feed([key], true);
+      } else {
+        this.waiting.push(() => this.feed([key], false));
+        handled = true;
       }
-      this.message = "";
-      this.state = normalState();
-      this.onChange();
-      return true;
-    }
-
-    if (this.state.mode === "insert") return false;
-
-    if (this.state.mode === "command" || this.state.mode === "search") {
-      if (event.ctrlKey) return false;
-      event.preventDefault();
-      if (this.state.mode === "command") this.handleCommandKey(event, buf);
-      else this.handleSearchKey(event, buf);
-      this.onChange();
-      return true;
-    }
-
-    if (event.key === "Shift" || event.key === "Control" || event.key === "CapsLock") {
-      return false;
-    }
-    if (
-      event.ctrlKey &&
-      !(
-        this.state.mode === "normal" &&
-        (event.key === "r" || event.key === "d" || event.key === "u")
-      )
-    ) {
-      return false;
-    }
-
-    event.preventDefault();
-    this.message = "";
-    if (this.state.mode === "visual" || this.state.mode === "visual-line") {
-      this.handleVisualKey(event, buf);
     } else {
-      this.handleNormalKey(event, buf);
+      handled = this.feed([key], true);
     }
+    this.typedKey = handled ? "" : key;
+    if (handled) event.preventDefault();
+    this.look();
+    if (handled || state !== this.state || message !== this.message) this.onChange();
+    return handled;
+  }
+
+  /** Text that no key event named, such as a dead key gives. */
+  typeText(text: string): void {
+    if (!this.enabled) return;
+    this.sync();
+    this.feed([...text], false);
+    this.look();
+    this.onChange();
+  }
+
+  /** Runs held keys whose mapping did not come. */
+  flush(): void {
+    clearTimeout(this.timer);
+    if (!this.enabled) return;
+    this.sync();
+    if (this.queue.length === 0) return;
+    this.drain(true, false);
+    this.look();
+    this.onChange();
+  }
+
+  /** The pointer or another panel takes over. */
+  pause(): void {
+    this.waiting = null;
+    this.flush();
+    this.step = null;
+  }
+
+  /** Follows a released pointer: what it selected is Visual. */
+  pointer(): void {
+    if (!this.enabled) return;
+    this.sync();
+    this.step = null;
+    if (this.state === "normal") this.adopt();
+    this.look();
+    this.onChange();
+  }
+
+  /** A paste while `:` or `/` reads its line types into it. */
+  paste(text: string): boolean {
+    const { awaiting } = this.pending;
+    if (!this.enabled || !(this.prompt || awaiting?.kind === "command")) return false;
+    for (const char of text) if (!/\p{Cc}/u.test(char)) this.run(char);
     this.onChange();
     return true;
   }
 
-  private clampNormal(text: string, offset: number): number {
-    let pos = Math.max(0, Math.min(offset, text.length));
-    const { start, end } = lineBounds(text, pos);
-    if (end > start && pos === end) pos = stepChar(text, end, -1, start);
-    if (pos > start && hasPairAt(text, pos - 1)) pos -= 1;
-    return pos;
+  /** Leaves Visual and drops a waiting command, for a chord of the Studio. The
+   * selection stays for the chord to act on. */
+  interrupt(): void {
+    this.waiting = null;
+    this.prompt = null;
+    this.queue = [];
+    clearTimeout(this.timer);
+    this.cancel();
+    const { visual } = this;
+    if (visual) {
+      this.lastVisual = { ...visual, text: this.buf.text() };
+      this.state = "normal";
+    }
   }
 
-  private handleCommandKey(event: KeyboardEvent, buf: VimBuffer): void {
-    const st = this.state as CommandState;
-    if (event.key === "Backspace") {
-      if (st.buffer.length === 0) {
-        this.state = normalState();
+  /** Whether the edit to come belongs to the last undo step. An insert is one
+   * step until the caret moves. */
+  joins(start: number, end: number): boolean {
+    if (!this.enabled) return false;
+    this.typed = true;
+    return (
+      this.own === "join" ||
+      (this.state === "insert" && start === end && this.step !== null && start === this.step)
+    );
+  }
+
+  /** The editor replaced `from` to `to` with `length` units. */
+  edited(from: number, to: number, length: number): void {
+    if (!this.enabled || this.composing) return;
+    const { typed, seen, visual } = this;
+    this.typed = false;
+    this.autoindent = null;
+    if (this.state === "insert") {
+      if (typed && !this.own) this.noteEdit(from, to, length);
+      this.step = typed ? this.buf.caret() : null;
+    } else if (visual && seen && !this.own) {
+      this.followEdit(visual, seen.text, from, to, length);
+    }
+    this.look();
+  }
+
+  /** An input method composes text, or has it done. */
+  compose(open: boolean): void {
+    if (!this.enabled) return;
+    if (open) {
+      this.sync();
+      this.composing = this.seen;
+      return;
+    }
+    const before = this.composing;
+    this.accent = false;
+    this.composing = null;
+    this.autoindent = null;
+    if (!before || this.state !== "insert") return;
+    const text = this.buf.text();
+    let from = 0;
+    const least = Math.min(before.text.length, text.length);
+    while (from < least && text[from] === before.text[from]) from += 1;
+    let to = before.text.length;
+    let end = text.length;
+    while (to > from && end > from && text[end - 1] === before.text[to - 1]) {
+      to -= 1;
+      end -= 1;
+    }
+    this.seen = before;
+    this.typed = false;
+    if (to > from || end > from) {
+      this.noteEdit(from, to, end - from);
+      this.step = this.buf.caret();
+    }
+    this.look();
+  }
+
+  // The state of the score
+
+  private get doc(): Doc {
+    const text = this.buf.text();
+    if (this.cached.text !== text) this.cached = new Doc(text);
+    return this.cached;
+  }
+
+  private get visual(): Visual | null {
+    return typeof this.state === "object" ? this.state : null;
+  }
+
+  private get head(): number {
+    return this.visual?.head ?? this.buf.caret();
+  }
+
+  /** Whether a count, an operator, a prefix or a search waits for a key. */
+  private get waits(): boolean {
+    const { count, operator, awaiting } = this.pending;
+    return this.prompt !== null || count > 0 || operator !== null || awaiting !== null;
+  }
+
+  private look(): void {
+    const { buf } = this;
+    const [start, end] = buf.selection();
+    this.seen = { text: buf.text(), caret: buf.caret(), start, end };
+  }
+
+  /** Takes in what a click or a browser key did since the last look. */
+  private sync(): void {
+    const { seen, buf, visual, typedKey } = this;
+    this.typed = false;
+    const [start, end] = buf.selection();
+    const caret = buf.caret();
+    const moved = seen && (caret !== seen.caret || start !== seen.start || end !== seen.end);
+    if (visual) {
+      const band = sorted(this.band(visual));
+      if (moved && (band[0] !== start || band[1] !== end)) this.settle();
+    } else if (this.state !== "insert") {
+      if (start === end) this.normalize();
+    } else if (moved) {
+      const { text } = seen;
+      // The editor steps over a closing bracket instead of typing it twice.
+      const over =
+        isChar(typedKey) &&
+        start === end &&
+        seen.start === seen.end &&
+        text === buf.text() &&
+        caret === seen.caret + typedKey.length &&
+        text.startsWith(typedKey, seen.caret);
+      if (over) {
+        this.noteStep({ over: typedKey });
+        if (this.step !== null) this.step = caret;
       } else {
-        st.buffer = st.buffer.slice(0, -1);
+        this.breakRecording();
+        this.step = null;
       }
-      return;
+    } else if (typedKey === "<BS>" || typedKey === "<Del>") {
+      // At an end of the text these change nothing, but `.` types them again.
+      const back = typedKey === "<BS>" ? 1 : 0;
+      this.noteStep({ text: "", before: back, after: 1 - back, back: 0 });
     }
-    if (event.key === "Enter") {
-      const cmd = st.buffer.trim();
-      this.state = normalState();
-      this.runExCommand(cmd, buf);
-      return;
-    }
-    if (event.key.length === 1 && !event.ctrlKey) {
-      st.buffer += event.key;
-    }
+    this.typedKey = "";
+    this.look();
   }
 
-  private runExCommand(cmd: string, buf: VimBuffer): void {
-    if (cmd === "") return;
-    if (/^\d+$/.test(cmd)) {
-      const line = Math.max(0, Number(cmd) - 1);
-      const pos = offsetOfLineCol(buf.text(), line, 0);
-      buf.setSelection(pos, pos);
-      return;
-    }
-    if (cmd === "w" || cmd === "play" || cmd === "eval" || cmd === "run") {
-      buf.onPlay();
-      this.message = "evaluated";
-      return;
-    }
-    if (cmd === "stop" || cmd === "hush" || cmd === "q") {
-      buf.onStop();
-      this.message = "stopped";
-      return;
-    }
-    if (cmd === "clear") {
-      buf.replace(0, buf.text().length, "", 0);
-      this.message = "cleared";
-      return;
-    }
-    if (cmd === "vim" || cmd === "novim") {
-      this.setEnabled(false, buf);
-      return;
-    }
-    const reply = buf.onCommand(cmd);
-    this.message = reply ?? `unknown command :${cmd}`;
-  }
-
-  private handleSearchKey(event: KeyboardEvent, buf: VimBuffer): void {
-    const st = this.state as SearchState;
-    if (event.key === "Backspace") {
-      if (st.buffer.length === 0) {
-        this.state = normalState();
-      } else {
-        st.buffer = st.buffer.slice(0, -1);
-      }
-      return;
-    }
-    if (event.key === "Enter") {
-      if (st.buffer !== "") {
-        this.lastSearch = st.buffer;
-        this.lastSearchDir = st.direction;
-        this.jumpSearch(buf, st.direction);
-      }
-      this.state = normalState();
-      return;
-    }
-    if (event.key.length === 1 && !event.ctrlKey) {
-      st.buffer += event.key;
-    }
-  }
-
-  private jumpSearch(buf: VimBuffer, dir: 1 | -1): void {
-    if (this.lastSearch === "") return;
-    const text = buf.text();
-    const cur = buf.caret();
-    let idx = -1;
-    if (dir === 1) {
-      idx = text.indexOf(this.lastSearch, cur + 1);
-      if (idx < 0) idx = text.indexOf(this.lastSearch, 0);
+  private settle(): void {
+    const [start, end] = this.buf.selection();
+    if (this.state === "insert") return;
+    if (start === end) {
+      this.state = "normal";
+      this.normalize();
     } else {
-      idx = cur > 0 ? text.lastIndexOf(this.lastSearch, cur - 1) : -1;
-      if (idx < 0) idx = text.lastIndexOf(this.lastSearch);
-    }
-    if (idx >= 0) {
-      buf.setSelection(idx, idx);
-    } else {
-      this.message = `pattern not found: ${this.lastSearch}`;
+      // The pointer picked characters, not lines.
+      if (this.visual?.linewise) this.state = "normal";
+      this.adopt();
     }
   }
 
-  private computeMotion(
-    buf: VimBuffer,
-    text: string,
-    caret: number,
-    key: string,
-    count: number,
-    forOperator: boolean,
-    hasCount = false,
-  ): { to: number; inclusive: boolean; linewise: boolean } | null {
-    if (key === "h" || key === "ArrowLeft") {
-      this.desiredCol = null;
-      const { start } = lineBounds(text, caret);
-      return { to: stepChar(text, caret, -1, start, count), inclusive: false, linewise: false };
-    }
-    if (key === "l" || key === "ArrowRight") {
-      this.desiredCol = null;
-      const { start, end } = lineBounds(text, caret);
-      const limit = forOperator ? end : stepChar(text, end, -1, start);
-      return { to: stepChar(text, caret, 1, limit, count), inclusive: false, linewise: false };
-    }
-    if (key === "j" || key === "ArrowDown" || key === "k" || key === "ArrowUp") {
-      const { line, col } = lineCol(text, caret);
-      if (this.desiredCol === null) this.desiredCol = col;
-      const delta = key === "j" || key === "ArrowDown" ? count : -count;
-      const target = Math.max(0, line + delta);
-      const raw = offsetOfLineCol(text, target, this.desiredCol);
-      const pos = forOperator ? raw : this.clampNormal(text, raw);
-      return { to: pos, inclusive: false, linewise: true };
-    }
-    if (key === "0" || key === "Home") {
-      this.desiredCol = null;
-      return { to: lineBounds(text, caret).start, inclusive: false, linewise: false };
-    }
-    if (key === "^") {
-      this.desiredCol = null;
-      const { start, end } = lineBounds(text, caret);
-      return { to: firstNonBlank(text, start, end), inclusive: false, linewise: false };
-    }
-    if (key === "$" || key === "End") {
-      this.desiredCol = null;
-      const { start, end } = lineBounds(text, caret);
-      return {
-        to: forOperator ? end : stepChar(text, end, -1, start),
-        inclusive: !forOperator,
-        linewise: false,
-      };
-    }
-    if (key === "w" || key === "W") {
-      this.desiredCol = null;
-      let at = caret;
-      for (let i = 0; i < count; i += 1) {
-        const next = nextWord(text, at, key === "W", forOperator);
-        if (next === at) break;
-        at = next;
-      }
-      return { to: at, inclusive: false, linewise: false };
-    }
-    if (key === "b" || key === "B") {
-      this.desiredCol = null;
-      let at = caret;
-      for (let i = 0; i < count; i += 1) {
-        const next = prevWord(text, at, key === "B");
-        if (next === at) break;
-        at = next;
-      }
-      return { to: at, inclusive: false, linewise: false };
-    }
-    if (key === "e" || key === "E") {
-      this.desiredCol = null;
-      let at = caret;
-      for (let i = 0; i < count; i += 1) {
-        const next = endWord(text, at, key === "E");
-        if (next === at) break;
-        at = next;
-      }
-      return { to: at, inclusive: true, linewise: false };
-    }
-    if (key === "G") {
-      this.desiredCol = null;
-      if (hasCount) {
-        return { to: offsetOfLineCol(text, count - 1, 0), inclusive: false, linewise: true };
-      }
-      const lines = text.split("\n").length;
-      return { to: offsetOfLineCol(text, lines - 1, 0), inclusive: false, linewise: true };
-    }
-    if (key === "%") {
-      this.desiredCol = null;
-      const match = buf.matchBracket(caret);
-      if (match?.matched && (match.a === caret || match.b === caret)) {
-        const dest = match.a === caret ? match.b : match.a;
-        return { to: dest, inclusive: true, linewise: false };
-      }
-      return null;
-    }
-    if (key === "{" || key === "}") {
-      this.desiredCol = null;
-      const lines = text.split("\n");
-      const lastLine = Math.max(0, lines.length - 1);
-      let { line } = lineCol(text, caret);
-      const step = key === "}" ? 1 : -1;
-      for (let i = 0; i < count; i += 1) {
-        const prev = line;
-        line = Math.max(0, Math.min(lastLine, line + step));
-        while (line > 0 && line < lastLine && lines[line].trim() !== "") {
-          line += step;
-        }
-        if (line === prev) break;
-      }
-      return { to: offsetOfLineCol(text, line, 0), inclusive: false, linewise: true };
-    }
-    if (key === ";" || key === ",") {
-      if (this.lastFind === null) return null;
-      const flip: Record<"f" | "F" | "t" | "T", "f" | "F" | "t" | "T"> = {
-        f: "F",
-        F: "f",
-        t: "T",
-        T: "t",
-      };
-      const kind = key === ";" ? this.lastFind.kind : flip[this.lastFind.kind];
-      const pos = this.findCharOnLine(text, caret, kind, this.lastFind.ch, count);
-      return pos === null
-        ? null
-        : { to: pos, inclusive: kind === "f" || kind === "t", linewise: false };
-    }
-    return null;
-  }
-
-  private findCharOnLine(
-    text: string,
-    caret: number,
-    kind: "f" | "F" | "t" | "T",
-    ch: string,
-    count: number,
-  ): number | null {
-    const { start, end } = lineBounds(text, caret);
-    const forward = kind === "f" || kind === "t";
-    let pos = caret;
-    for (let k = 0; k < count; k += 1) {
-      let found = -1;
-      if (forward) {
-        for (let i = pos + 1; i < end; i += 1) {
-          if (text[i] === ch) {
-            found = i;
-            break;
-          }
-        }
-      } else {
-        for (let i = pos - 1; i >= start; i -= 1) {
-          if (text[i] === ch) {
-            found = i;
-            break;
-          }
-        }
-      }
-      if (found < 0) return null;
-      pos = found;
-    }
-    if (kind === "t") return Math.max(start, pos - 1);
-    if (kind === "T") return Math.min(end - 1, pos + 1);
-    return pos;
-  }
-
-  private applyOperator(
-    op: "d" | "c" | "y" | ">" | "<" | "gc",
-    buf: VimBuffer,
+  /** An edit from elsewhere, such as a slider, moves the ends of Visual. An edit
+   * that made its own selection ends Visual. */
+  private followEdit(
+    { anchor, head, linewise }: Visual,
+    before: string,
     from: number,
     to: number,
-    linewise: boolean,
+    length: number,
   ): void {
-    const text = buf.text();
-    let start = Math.min(from, to);
-    let end = Math.max(from, to);
-    let regStart = start;
-    if (linewise) {
-      start = lineBounds(text, start).start;
-      const last = lineBounds(text, Math.max(start, end)).end;
-      end = last < text.length ? last + 1 : last;
-      regStart = start;
-      if (end === text.length && start > 0 && text[start - 1] === "\n" && op === "d") {
-        start -= 1;
-      }
-    }
-    if (op === ">") {
-      indentLines(buf, start, end, false);
-      return;
-    }
-    if (op === "<") {
-      indentLines(buf, start, end, true);
-      return;
-    }
-    if (op === "gc") {
-      buf.setSelection(start, end);
-      buf.toggleComment();
-      const pos = this.clampNormal(buf.text(), start);
-      buf.setSelection(pos, pos);
-      return;
-    }
-    const rawReg = text.slice(regStart, end);
-    this.register = linewise && !rawReg.endsWith("\n") ? `${rawReg}\n` : rawReg;
-    this.registerLinewise = linewise;
-    if (op === "y") {
-      const pos = this.clampNormal(text, start);
-      buf.setSelection(pos, pos);
-      return;
-    }
-    if (op === "c" && linewise) {
-      end = lineBounds(text, Math.max(start, end - 1)).end;
-    }
-    buf.replace(
-      start,
-      end,
-      "",
-      op === "c" ? start : this.clampNormal(text.slice(0, start) + text.slice(end), start),
-    );
-    if (op === "c") {
-      this.state = { mode: "insert" };
+    const map = (at: number, after: boolean) => {
+      if (at < from) return at;
+      if (at > to) return at + length - (to - from);
+      return after ? from + length : from;
+    };
+    const old = new Doc(before);
+    const first = map(Math.min(anchor, head), false);
+    const end = map(old.next(Math.max(anchor, head)), true);
+    const last = Math.max(this.doc.prev(end), first);
+    const moved: Visual =
+      head >= anchor
+        ? { anchor: first, head: last, linewise }
+        : { anchor: last, head: first, linewise };
+    const band = sorted(this.band(moved));
+    const selection = this.buf.selection();
+    if (band[0] === selection[0] && band[1] === selection[1]) {
+      this.state = moved;
+    } else {
+      this.state = "normal";
+      this.pending = noPending();
     }
   }
 
-  private handleNormalKey(event: KeyboardEvent, buf: VimBuffer): void {
-    const st = this.state as NormalState;
-    const key = event.key;
-    const text = buf.text();
-    const caret = buf.caret();
+  private place(at: number): void {
+    this.goal = null;
+    this.step = null;
+    this.buf.setSelection(at, at);
+  }
 
-    if (event.ctrlKey) {
-      if (key === "r") {
-        buf.redo();
-        this.state = normalState();
+  /** Rests the caret on a character. */
+  private normalize(): void {
+    if (this.visual) return;
+    const { buf } = this;
+    const at = this.doc.clamp(buf.caret());
+    const [start, end] = buf.selection();
+    if (start !== at || end !== at) buf.setSelection(at, at);
+  }
+
+  /** The selection Visual draws, from its anchor to its head. */
+  private band({ anchor, head, linewise }: Visual): Range {
+    const { doc } = this;
+    if (linewise) {
+      const [first, last] = sorted([anchor, head]);
+      const [start, end] = doc.lines(doc.lineOf(first), doc.lineOf(last));
+      return head >= anchor ? [start, end] : [end, start];
+    }
+    return head >= anchor ? [anchor, doc.next(head)] : [doc.next(anchor), head];
+  }
+
+  private selectVisual(anchor: number, head: number, linewise: boolean): void {
+    this.state = { anchor, head, linewise };
+    this.lastVisual = null;
+    this.goal = null;
+    this.step = null;
+    const [from, to] = this.band(this.state);
+    this.buf.setSelection(Math.min(from, to), Math.max(from, to), to < from);
+  }
+
+  /** Takes the selection into Visual. True when Normal became Visual. */
+  private adopt(): boolean {
+    if (this.state === "insert" || this.visual?.linewise) return false;
+    const [start, end] = this.buf.selection();
+    if (start === end) return false;
+    const wasNormal = this.state === "normal";
+    const last = Math.max(this.doc.prev(end), start);
+    if (this.buf.caret() === start) this.selectVisual(last, start, false);
+    else this.selectVisual(start, last, false);
+    return wasNormal;
+  }
+
+  /** Takes back the Visual a chord left, while its selection stands. */
+  private resumeVisual(): boolean {
+    const last = this.lastVisual;
+    this.lastVisual = null;
+    if (!last || this.state !== "normal" || last.text !== this.buf.text()) return false;
+    const band = sorted(this.band(last));
+    const selection = this.buf.selection();
+    if (band[0] !== selection[0] || band[1] !== selection[1]) return false;
+    this.selectVisual(last.anchor, last.head, last.linewise);
+    return true;
+  }
+
+  private cancel(): void {
+    this.pending = noPending();
+    this.message = "";
+    this.step = null;
+  }
+
+  private escape(): void {
+    const { state, buf } = this;
+    this.dropIndent();
+    if (state === "insert" && this.recording) {
+      this.lastChange = this.recording;
+      this.recording = null;
+    }
+    const { doc, head } = this;
+    const at = state === "insert" ? Math.max(doc.prev(head), doc.start(doc.lineOf(head))) : head;
+    this.state = "normal";
+    this.lastVisual = null;
+    this.cancel();
+    const [start, end] = buf.selection();
+    if (start !== at || end !== at) this.place(at);
+    else if (state !== "normal") this.goal = null;
+    this.normalize();
+  }
+
+  private beginInsert(): void {
+    this.cancel();
+    this.state = "insert";
+  }
+
+  private edit(from: number, to: number, insert: string, caret: number, join = false): void {
+    this.goal = null;
+    if (from === to && insert === "") {
+      this.buf.setSelection(caret, caret);
+      return;
+    }
+    this.own = join ? "join" : "edit";
+    try {
+      this.buf.replace(from, to, insert, caret);
+    } finally {
+      this.own = "";
+    }
+  }
+
+  private noteIndent(length: number): void {
+    const to = this.buf.caret();
+    this.autoindent = length > 0 ? [to - length, to] : null;
+  }
+
+  /** Takes back a copied indent when nothing was typed after it. */
+  private dropIndent(): void {
+    const note = this.autoindent;
+    this.autoindent = null;
+    if (!note) return;
+    const [from, to] = note;
+    const caret = this.buf.caret();
+    this.edit(from, to, "", caret >= to ? caret - (to - from) : Math.min(caret, from), true);
+  }
+
+  private fill(text: string, linewise: boolean): void {
+    // An empty change or delete keeps the last yank.
+    if (text === "") return;
+    this.register.text = text;
+    this.register.linewise = linewise;
+    this.buf.writeClipboard?.(text);
+  }
+
+  // Mappings
+
+  private get mapMode(): MapMode | null {
+    if (this.prompt || this.pending.awaiting) return null;
+    if (this.pending.operator) return "operator";
+    return typeof this.state === "string" ? this.state : "visual";
+  }
+
+  private get mapsHere(): VimMap[] {
+    const mode = this.mapMode;
+    return mode ? this.maps[mode] : [];
+  }
+
+  /** Reads keys through the mappings. The last one is `live` when its event waits
+   * for the answer: false leaves it to the editor and the browser. */
+  private feed(keys: string[], live: boolean): boolean {
+    let handled = true;
+    for (const [at, key] of keys.entries()) {
+      const last = live && at === keys.length - 1;
+      if (this.waiting) {
+        this.waiting.push(() => this.feed([key], false));
+        handled = true;
+      } else if (this.queue.length > 0 || this.mapsHere.some((map) => map.keys[0] === key)) {
+        this.queue.push(key);
+        handled = this.drain(false, last);
+      } else if (last) {
+        handled = this.run(key);
+      } else {
+        this.press(key);
+      }
+    }
+    return handled;
+  }
+
+  private drain(force: boolean, live: boolean): boolean {
+    clearTimeout(this.timer);
+    let handled = true;
+    while (this.queue.length > 0) {
+      const { queue } = this;
+      const starts = (long: string[], short: string[]) => short.every((key, i) => long[i] === key);
+      const maps = this.mapsHere;
+      if (!force && maps.some((map) => map.keys.length > queue.length && starts(map.keys, queue))) {
+        this.timer = setTimeout(() => this.flush(), MAP_WAIT_MS);
+        return true;
+      }
+      const hit = maps
+        .filter((map) => starts(queue, map.keys))
+        .reduce<VimMap | null>((a, b) => (a && a.keys.length >= b.keys.length ? a : b), null);
+      const rest = queue.slice(hit?.keys.length ?? 1);
+      this.queue = [];
+      if (!hit && live && rest.length === 0) return this.run(queue[0]);
+      this.runSteps(hit?.steps ?? [{ key: queue[0] }]);
+      handled = rest.length > 0 ? this.feed(rest, live) : true;
+    }
+    return handled;
+  }
+
+  /** Runs a replacement. Its keys skip the mappings. */
+  private runSteps(steps: MapStep[]): void {
+    for (const [at, step] of steps.entries()) {
+      if (this.waiting) {
+        this.waiting.push(() => this.runSteps(steps.slice(at)));
         return;
       }
-      if (key === "d" || key === "u") {
-        const move = this.computeMotion(buf, text, caret, key === "d" ? "j" : "k", 10, false);
-        if (move !== null) buf.setSelection(move.to, move.to);
-        this.state = normalState();
-        return;
-      }
-      return;
-    }
-
-    // Waiting for single character (r, f, F, t, T)
-    if (st.op === "r") {
-      if (Array.from(key).length === 1 && caret < text.length && text[caret] !== "\n") {
-        const ch = key;
-        const exec = (b: VimBuffer, n: number) => {
-          const cur = b.caret();
-          const t = b.text();
-          const { end } = lineBounds(t, cur);
-          let p = cur;
-          let replaced = 0;
-          while (replaced < n && p < end) {
-            p = stepChar(t, p, 1, end);
-            replaced += 1;
-          }
-          if (replaced > 0) {
-            const ins = ch.repeat(replaced);
-            b.replace(cur, p, ins, cur + ins.length - ch.length);
-          }
-        };
-        const count = Math.min(MAX_COUNT, Number(st.count) || 1);
-        exec(buf, count);
-        this.lastEdit = { run: exec };
-      }
-      this.state = normalState();
-      return;
-    }
-
-    if (st.op === "f" || st.op === "F" || st.op === "t" || st.op === "T") {
-      if (key.length === 1) {
-        const kind = st.op;
-        const count = Math.min(MAX_COUNT, (Number(st.count) || 1) * (Number(st.opCount) || 1));
-        this.lastFind = { kind, ch: key };
-        const dest = this.findCharOnLine(text, caret, kind, key, count);
-        if (dest !== null) {
-          if (st.objOp !== "") {
-            const from = Math.min(caret, dest);
-            const to = Math.max(caret, dest) + (kind === "f" || kind === "t" ? 1 : 0);
-            this.applyOperator(st.objOp, buf, from, to, false);
-          } else {
-            buf.setSelection(dest, dest);
-          }
+      if ("action" in step) {
+        this.interrupt();
+        const [label, action] = VIM_ACTIONS[step.action];
+        if (action === "" || this.buf.runAction?.(action) === false) {
+          this.message = `Not in the web app: ${label}`;
         }
+      } else {
+        this.press(step.key);
+        if (this.blocked) return;
       }
-      this.state = normalState();
-      return;
     }
+  }
 
-    // Text object second char (iw, i", a(, etc.)
-    if (st.op === "i_obj" || st.op === "a_obj") {
-      const around = st.op === "a_obj";
-      const op = st.objOp;
-      this.state = normalState();
-      if (op !== "" && key.length === 1) {
-        const range = textObjectRange(text, caret, key, around);
-        if (range !== null) {
-          this.applyOperator(op, buf, range[0], range[1], false);
-          if (op !== "y" && op !== "c") {
-            this.lastEdit = {
-              run: (b) => {
-                const r = textObjectRange(b.text(), b.caret(), key, around);
-                if (r !== null) this.applyOperator(op, b, r[0], r[1], false);
-              },
-            };
-          }
+  /** A key without an event of its own. */
+  private press(key: string): void {
+    if (this.run(key)) return;
+    this.look();
+    this.typedKey = key;
+    this.sending = true;
+    try {
+      this.buf.pressKey?.(key);
+    } finally {
+      this.sending = false;
+    }
+    this.sync();
+  }
+
+  // Keys
+
+  /** Runs a key that no mapping took. */
+  private run(key: string): boolean {
+    const clipboard = this.puts(key) ? this.buf.readClipboard?.() : null;
+    if (clipboard) {
+      this.waitForPut(key, clipboard);
+      return true;
+    }
+    return this.runKey(key);
+  }
+
+  private runKey(key: string): boolean {
+    const { waits } = this;
+    const caret = this.buf.caret();
+    let handled = this.key(key);
+    if (!handled && waits) {
+      this.cancel();
+      handled = true;
+    } else if (!handled && this.state !== "insert" && keyParts(key).base !== "Tab") {
+      this.interrupt();
+    }
+    if (handled) this.leaveSlider(caret);
+    return handled;
+  }
+
+  /** Whether the key puts the register, after any count. */
+  private puts(key: string): boolean {
+    const { operator, awaiting } = this.pending;
+    if (this.state === "insert" || this.prompt || operator || awaiting) return false;
+    if (key === "p" || key === "P") return true;
+    return key === "." && this.state === "normal" && this.lastChange?.puts === true;
+  }
+
+  /** A newer copy from another app is what `p` puts. */
+  private waitForPut(key: string, clipboard: Promise<string>): void {
+    const waiting: (() => void)[] = [];
+    this.waiting = waiting;
+    clipboard
+      .catch(() => "")
+      .then((copied) => {
+        if (this.waiting !== waiting) return;
+        this.waiting = null;
+        const text = copied.replace(/\r\n?/g, "\n");
+        if (text !== "" && text !== this.register.text) {
+          this.register.text = text;
+          this.register.linewise = text.endsWith("\n");
         }
-      }
-      return;
+        this.sync();
+        this.runKey(key);
+        for (const step of waiting) step();
+        this.look();
+        this.onChange();
+      });
+  }
+
+  private key(key: string): boolean {
+    this.blocked = false;
+    const parts = keyParts(key);
+    const { ctrl, alt, shift } = parts;
+    let { base } = parts;
+    if (this.prompt) {
+      this.promptKey(this.prompt, key);
+      return true;
     }
-
-    // Prefix 'g'
-    if (st.op === "g") {
-      const objOp = st.objOp;
-      this.state = normalState();
-      // `gc` comments: `gcc` the line, `gc` with a motion the lines it covers.
-      if (key === "c" && objOp === "") {
-        this.state = { ...normalState(), count: st.count, op: "gc" };
-        return;
-      }
-      if (key === "g") {
-        const line = Math.max(0, (Number(st.opCount || st.count) || 1) - 1);
-        const dest = offsetOfLineCol(text, line, 0);
-        if (objOp !== "") {
-          this.applyOperator(objOp, buf, caret, dest, true);
-        } else {
-          buf.setSelection(dest, dest);
-        }
-      }
-      return;
+    if (alt) return false;
+    const { pending } = this;
+    if (base === "Esc" || (key === "<C-[>" && (this.state !== "normal" || this.waits))) {
+      this.escape();
+      return true;
     }
-
-    // Numeric count prefix (0 starts line motion if active count is empty).
-    const activeCount = st.op === "" ? st.count : st.opCount;
-    if ((key >= "1" && key <= "9") || (key === "0" && activeCount !== "")) {
-      if (activeCount.length < MAX_COUNT_DIGITS) {
-        if (st.op === "") st.count += key;
-        else st.opCount += key;
-      }
-      return;
+    if (pending.awaiting) {
+      const { awaiting } = pending;
+      pending.awaiting = null;
+      return this.complete(awaiting, key);
     }
-
-    const hasCount = st.count !== "" || st.opCount !== "";
-    const totalCount = Math.min(MAX_COUNT, (Number(st.count) || 1) * (Number(st.opCount) || 1));
-
-    // Operator-pending mode (d, c, y, >, <, gc)
+    if (this.state === "insert") {
+      if (/^<C-(?:S-)?c>$/i.test(key)) {
+        const [start, end] = this.buf.selection();
+        if (start !== end) this.buf.copy?.();
+        this.escape();
+        return true;
+      }
+      this.message = key === "<C-r>" ? NO_REGISTER_KEY : "";
+      if (CARET_KEY.test(base)) {
+        // A caret key starts another insert, even where the caret stays.
+        this.breakRecording();
+        this.step = null;
+      }
+      return key === "<C-r>";
+    }
+    if (key === "<C-r>") {
+      if (pending.operator) this.cancel();
+      else this.redo(this.takeCount() || 1);
+      return true;
+    }
+    // A selection of the pointer or of the browser is still a selection. The
+    // commands that act on one take it as Visual.
+    const visualKey = base === "v" || base === "V";
+    const acts = !ctrl && !shift && /^(?:[dcyxXDCYJpPvV<>~sS]|BS|Del)$/.test(base);
+    const adopted = !this.waits && acts && ((!visualKey && this.resumeVisual()) || this.adopt());
+    if (adopted && visualKey) return true;
     if (
-      st.op === "d" ||
-      st.op === "c" ||
-      st.op === "y" ||
-      st.op === ">" ||
-      st.op === "<" ||
-      st.op === "gc"
+      !adopted &&
+      !this.waits &&
+      this.state === "normal" &&
+      shift &&
+      !ctrl &&
+      CARET_KEY.test(base)
     ) {
-      const op = st.op;
-      if (key === op || (op === "gc" && key === "c")) {
-        // Linewise dd / cc / yy / >> / << / gcc
-        const exec = (b: VimBuffer, n: number) => {
-          const t = b.text();
-          const { line } = lineCol(t, b.caret());
-          this.applyOperator(
-            op,
-            b,
-            offsetOfLineCol(t, line, 0),
-            offsetOfLineCol(t, line + n - 1, 0),
-            true,
-          );
-        };
-        this.state = normalState();
-        exec(buf, totalCount);
-        if (op !== "y" && op !== "c") this.lastEdit = { run: exec };
-        return;
-      }
-      if ((key === "i" || key === "a") && (op === "d" || op === "c" || op === "y")) {
-        st.objOp = op;
-        st.op = key === "i" ? "i_obj" : "a_obj";
-        return;
-      }
-      if (
-        (key === "f" || key === "F" || key === "t" || key === "T" || key === "g") &&
-        (op === "d" || op === "c" || op === "y")
-      ) {
-        st.objOp = op;
-        st.op = key;
-        return;
-      }
-      const motion = this.computeMotion(buf, text, caret, key, totalCount, true, hasCount);
-      this.state = normalState();
-      if (motion !== null) {
-        const from = Math.min(caret, motion.to);
-        const hi = Math.max(caret, motion.to);
-        const to = motion.inclusive ? stepChar(text, hi, 1, text.length) : hi;
-        this.applyOperator(op, buf, from, Math.min(to, text.length), motion.linewise);
-      }
-      return;
+      this.caretKey(base, true);
+      this.adopt();
+      return true;
     }
-
-    // Motions in clean Normal mode
-    const motion = this.computeMotion(buf, text, caret, key, totalCount, false, hasCount);
-    if (motion !== null) {
-      buf.setSelection(motion.to, motion.to);
-      this.state = normalState();
-      return;
+    if (key === "<C-d>" || key === "<C-u>") {
+      const count = this.takeCount();
+      if (pending.operator) {
+        this.cancel();
+      } else {
+        this.message = "";
+        this.halfPage(base === "d", count);
+      }
+      return true;
     }
+    if (ctrl) return false;
+    this.message = "";
+    this.normalize();
+    if (base === "Tab") return this.waits;
+    if (base === "CR") {
+      if (pending.operator) {
+        this.finishMotion("j");
+      } else {
+        this.move("j", this.takeCount());
+        this.move("^", 1);
+      }
+      return true;
+    }
+    if (base === "BS") base = this.visual ? "x" : "h";
+    else base = NAMED_KEYS[base] ?? base;
+    if (!isChar(base)) {
+      this.interrupt();
+      return false;
+    }
+    if (/^\d$/.test(base) && (base !== "0" || pending.count > 0)) {
+      pending.count = Math.min(pending.count * 10 + Number(base), MAX_COUNT);
+      return true;
+    }
+    if (base === "g") {
+      pending.awaiting = { kind: "g" };
+      return true;
+    }
+    if ((base === "i" || base === "a") && (pending.operator || this.visual)) {
+      pending.awaiting = { kind: "object", around: base === "a" };
+      return true;
+    }
+    if (/^[fFtT]$/.test(base)) {
+      pending.awaiting = { kind: "find", key: base };
+      return true;
+    }
+    if (base === ";" || base === ",") {
+      this.repeatFind(base === ",");
+      return true;
+    }
+    if (/^[hl jk0^$wbeGWBE{}%]$/.test(base)) {
+      this.finishMotion(base === " " ? "l" : base);
+      return true;
+    }
+    if (/^[dcy<>]$/.test(base)) {
+      this.operatorKey(base as Operator);
+      return true;
+    }
+    if (pending.operator) {
+      this.cancel();
+      return true;
+    }
+    this.command(base, this.takeCount());
+    return true;
+  }
 
-    // Operators & mode transitions
+  private takeCount(): number {
+    const { count } = this.pending;
+    this.pending.count = 0;
+    return count;
+  }
+
+  private operatorKey(op: Operator): void {
+    const { pending, visual } = this;
+    const { operator } = pending;
+    if (visual) {
+      this.visualOperator(op, this.buf.selection(), visual.linewise);
+    } else if (!operator) {
+      pending.operator = { op, count: this.takeCount() };
+    } else if (operator.op === op || (operator.op === "gc" && op === "c")) {
+      // `gcc` doubles the last key of its operator, as `dd` does.
+      const count = times(operator.count, this.takeCount());
+      const run = (n: number) => this.operateLines(operator.op, n);
+      if (run(count)) this.record(run, count);
+    } else {
+      this.cancel();
+    }
+  }
+
+  private command(key: string, count: number): void {
+    const normal = this.state === "normal";
     switch (key) {
-      case "d":
-      case "c":
-      case "y":
-      case ">":
-      case "<":
-      case "g":
+      case ".":
+        if (normal) this.repeat(count);
+        return;
+      case "i":
+      case "a":
+      case "I":
+      case "A":
+        if (!normal) return;
+        this.enterInsert(key);
+        this.record(() => this.enterInsert(key), count, { insert: "type" });
+        return;
+      case "o":
+      case "O":
+        if (!normal) return;
+        this.openLine(key === "O");
+        this.record(() => this.openLine(key === "O"), count, { insert: "open" });
+        return;
+      case "v":
+      case "V":
+        this.toggleVisual(key === "V");
+        return;
+      case "x":
+      case "X":
+      case "D":
+      case "C":
+      case "Y":
+      case "s":
+      case "S":
+        this.editKey(key, count);
+        return;
+      case "p":
+      case "P":
+        this.putKey(key === "P", count);
+        return;
+      case "J":
+        this.join(true, count);
+        return;
       case "r":
+        this.pending.awaiting = { kind: "replace", count };
+        return;
+      case "u":
+        this.escape();
+        this.undo(count || 1);
+        return;
+      case "/":
+      case "?":
+        if (!normal) return;
+        this.escape();
+        this.prompt = { forward: key === "/", text: "", count, message: "" };
+        return;
+      case "n":
+      case "N":
+        if (normal) this.repeatSearch(key === "N", count);
+        return;
+      case "*":
+        if (normal) this.searchWord(count);
+        return;
+      case "~":
+        this.flipCase(count);
+        return;
+      case ":":
+        this.escape();
+        this.pending.awaiting = { kind: "command", text: "" };
+    }
+  }
+
+  /** The key after a prefix. False cancels the prefix and drops the key. */
+  private complete(awaiting: Awaiting, key: string): boolean {
+    const { pending } = this;
+    const { base, ctrl } = keyParts(key);
+    this.message = "";
+    if (awaiting.kind === "command") return this.commandKey(awaiting.text, key);
+    if (awaiting.kind === "replace") {
+      const { count } = awaiting;
+      const band = this.visual ? this.buf.selection() : null;
+      const linewise = this.visual?.linewise === true;
+      this.cancel();
+      if (ctrl || !isChar(base)) return true;
+      if (!band) {
+        const run = (n: number) => this.replaceChars(n, base);
+        if (run(count)) this.record(run, count);
+      } else if (band[0] !== band[1]) {
+        const shape = this.shapeOf(band, linewise);
+        this.state = "normal";
+        this.replaceBand(band, base);
+        this.record((n) => this.replaceBand(this.cover(shape, n), base), 0);
+      }
+      return true;
+    }
+    if (ctrl) return false;
+    if (awaiting.kind === "g") {
+      this.normalize();
+      if (key === "g") {
+        this.finishMotion("gg");
+      } else if (key === "J" && !pending.operator) {
+        this.join(false, this.takeCount());
+      } else if (key === "c" && this.state === "normal" && !pending.operator) {
+        pending.operator = { op: "gc", count: this.takeCount() };
+      } else {
+        this.cancel();
+      }
+    } else if (!isChar(base)) {
+      this.cancel();
+    } else if (awaiting.kind === "find") {
+      this.lastFind = { key: awaiting.key, char: base };
+      this.finishMotion(`${awaiting.key}:${base}`);
+    } else {
+      this.finishTextObject(awaiting.around, base);
+    }
+    return true;
+  }
+
+  // Motions
+
+  private repeatFind(reverse: boolean): void {
+    if (!this.lastFind) {
+      this.cancel();
+      return;
+    }
+    const { key, char } = this.lastFind;
+    const flipped = key === key.toLowerCase() ? key.toUpperCase() : key.toLowerCase();
+    this.finishMotion(`${reverse ? flipped : key};${char}`);
+  }
+
+  private finishMotion(motion: string): void {
+    const { pending } = this;
+    const { operator } = pending;
+    const count = times(operator?.count ?? 0, this.takeCount());
+    pending.operator = null;
+    if (!operator) {
+      this.move(motion, count);
+      return;
+    }
+    const run = (n: number) => this.operate(operator.op, motion, n);
+    if (run(count)) this.record(run, count);
+  }
+
+  private move(motion: string, count: number): void {
+    const { doc, head, visual } = this;
+    let goal: number | null = null;
+    if (motion === "j" || motion === "k") goal = this.goal ?? doc.column(head);
+    else if (motion === "$") goal = Number.POSITIVE_INFINITY;
+    const target = this.target(motion, count, false);
+    if (target === null) {
+      this.blocked = true;
+      return;
+    }
+    const at = doc.clamp(target);
+    if (visual) {
+      this.selectVisual(visual.anchor, at, visual.linewise);
+    } else {
+      this.place(at);
+      this.normalize();
+    }
+    if (/^[hljk]$/.test(motion) && this.head === head) this.blocked = true;
+    this.goal = goal;
+  }
+
+  /** Where a motion ends, or null when it cannot run. */
+  private target(motion: string, count: number, operator: boolean): number | null {
+    const { doc, head } = this;
+    const line = doc.lineOf(head);
+    const n = Math.max(1, count);
+    switch (motion[0]) {
+      case "h":
+      case "l": {
+        const left = motion === "h";
+        const stop = left ? doc.start(line) : doc.end(line);
+        let at = head;
+        for (let i = 0; i < n && at !== stop; i += 1) at = left ? doc.prev(at) : doc.next(at);
+        return at;
+      }
+      case "j":
+      case "k": {
+        const row = motion === "k" ? Math.max(0, line - n) : doc.lineBelow(line, n);
+        return doc.clamp(doc.atColumn(row, this.goal ?? doc.column(head)));
+      }
+      case "0":
+        return doc.start(line);
+      case "^":
+        return doc.clamp(doc.indentEnd(line));
+      case "$":
+        return doc.end(doc.lineBelow(line, n - 1));
+      case "g":
+      case "G":
+        return doc.indentEnd(
+          motion === "G" && count === 0 ? doc.lastLine : Math.min(n - 1, doc.lastLine),
+        );
+      case "{":
+      case "}":
+        return paragraphTarget(doc, head, n, motion === "}");
+      case "%":
+        return this.bracketTarget();
       case "f":
       case "F":
       case "t":
       case "T":
-        st.op = key;
-        return;
-      case "i":
-        this.state = { mode: "insert" };
-        return;
-      case "I": {
-        const { start, end } = lineBounds(text, caret);
-        const pos = firstNonBlank(text, start, end);
-        buf.setSelection(pos, pos);
-        this.state = { mode: "insert" };
-        return;
-      }
-      case "a": {
-        const pos = stepChar(text, caret, 1, lineBounds(text, caret).end);
-        buf.setSelection(pos, pos);
-        this.state = { mode: "insert" };
-        return;
-      }
-      case "A": {
-        const { end } = lineBounds(text, caret);
-        buf.setSelection(end, end);
-        this.state = { mode: "insert" };
-        return;
-      }
-      case "o":
-      case "O": {
-        const { start, end } = lineBounds(text, caret);
-        const up = key === "O";
-        const indent = up
-          ? text.slice(start, firstNonBlank(text, start, end))
-          : buf.indentAfter(text, start, end);
-        const at = up ? start : end;
-        buf.replace(
-          at,
-          at,
-          up ? `${indent}\n` : `\n${indent}`,
-          up ? start + indent.length : end + 1 + indent.length,
-        );
-        this.state = { mode: "insert" };
-        return;
-      }
-      case "x":
-      case "X": {
-        const exec = (b: VimBuffer, n: number) => {
-          const t = b.text();
-          const c = b.caret();
-          const { start, end } = lineBounds(t, c);
-          if (key === "x") {
-            const to = stepChar(t, c, 1, end, n);
-            if (to > c) {
-              this.register = t.slice(c, to);
-              this.registerLinewise = false;
-              b.replace(c, to, "", this.clampNormal(t.slice(0, c) + t.slice(to), c));
-            }
-          } else {
-            const from = stepChar(t, c, -1, start, n);
-            if (c > from) {
-              this.register = t.slice(from, c);
-              this.registerLinewise = false;
-              b.replace(from, c, "", from);
-            }
-          }
-        };
-        exec(buf, totalCount);
-        this.lastEdit = { run: exec };
-        this.state = normalState();
-        return;
-      }
-      case "s": {
-        const to = stepChar(text, caret, 1, lineBounds(text, caret).end, totalCount);
-        this.register = text.slice(caret, to);
-        this.registerLinewise = false;
-        buf.replace(caret, to, "", caret);
-        this.state = { mode: "insert" };
-        return;
-      }
-      case "S": {
-        const { start, end } = lineBounds(text, caret);
-        this.register = `${text.slice(start, end)}\n`;
-        this.registerLinewise = true;
-        buf.replace(start, end, "", start);
-        this.state = { mode: "insert" };
-        return;
-      }
-      case "D": {
-        const { end } = lineBounds(text, caret);
-        this.applyOperator("d", buf, caret, end, false);
-        this.state = normalState();
-        return;
-      }
-      case "C": {
-        const { end } = lineBounds(text, caret);
-        this.applyOperator("c", buf, caret, end, false);
-        return;
-      }
-      case "Y": {
-        const { start, end } = lineBounds(text, caret);
-        this.register = `${text.slice(start, end)}\n`;
-        this.registerLinewise = true;
-        this.state = normalState();
-        return;
-      }
-      case "p":
-      case "P": {
-        if (this.register === "") {
-          this.state = normalState();
-          return;
-        }
-        const rep = this.register;
-        const lw = this.registerLinewise;
-        const after = key === "p";
-        const exec = (b: VimBuffer, n: number) => {
-          const t = b.text();
-          const c = b.caret();
-          const copies = Math.min(n, Math.max(1, Math.floor(MAX_REPEAT_LEN / rep.length)));
-          const content = rep.repeat(copies);
-          if (lw) {
-            const { start, end } = lineBounds(t, c);
-            const clean = content.endsWith("\n") ? content.slice(0, -1) : content;
-            if (after) {
-              b.replace(end, end, `\n${clean}`, end + 1);
-            } else {
-              b.replace(start, start, `${clean}\n`, start);
-            }
-          } else {
-            const { end } = lineBounds(t, c);
-            const at = after ? stepChar(t, c, 1, end) : c;
-            const nextCaret = at + stepChar(content, content.length, -1, 0);
-            b.replace(at, at, content, nextCaret);
-          }
-        };
-        exec(buf, totalCount);
-        this.lastEdit = { run: exec };
-        this.state = normalState();
-        return;
-      }
-      case "J": {
-        const { end } = lineBounds(text, caret);
-        if (end < text.length) {
-          buf.replace(end, firstNonBlank(text, end + 1, text.length), " ", end);
-        }
-        this.state = normalState();
-        return;
-      }
-      case "~": {
-        if (caret < text.length && text[caret] !== "\n") {
-          const end = stepChar(text, caret, 1, text.length);
-          const ch = text.slice(caret, end);
-          const flipped = ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase();
-          const nextText = text.slice(0, caret) + flipped + text.slice(end);
-          buf.replace(caret, end, flipped, this.clampNormal(nextText, caret + flipped.length));
-        }
-        this.state = normalState();
-        return;
-      }
-      case "u":
-        for (let i = 0; i < totalCount; i += 1) {
-          const before = buf.text();
-          buf.undo();
-          if (buf.text() === before) break;
-        }
-        this.state = normalState();
-        return;
-      case ".":
-        this.state = normalState();
-        if (this.lastEdit !== null) this.lastEdit.run(buf, totalCount);
-        return;
-      case "v":
-        this.state = { mode: "visual", anchor: caret, head: caret, pendingObj: "" };
-        buf.setSelection(caret, stepChar(text, caret, 1, text.length));
-        return;
-      case "V": {
-        const { start, end } = lineBounds(text, caret);
-        this.state = { mode: "visual-line", anchor: start, head: caret, pendingObj: "" };
-        buf.setSelection(start, Math.min(text.length, end + 1));
-        return;
-      }
-      case ":":
-        this.state = { mode: "command", buffer: "" };
-        return;
-      case "/":
-      case "?":
-        this.state = { mode: "search", direction: key === "/" ? 1 : -1, buffer: "" };
-        return;
-      case "n":
-      case "N":
-        this.jumpSearch(buf, key === "n" ? this.lastSearchDir : this.lastSearchDir === 1 ? -1 : 1);
-        this.state = normalState();
-        return;
-      case "*": {
-        const word = textObjectRange(text, caret, "w", false);
-        if (word !== null) {
-          this.lastSearch = text.slice(word[0], word[1]);
-          this.lastSearchDir = 1;
-          this.jumpSearch(buf, 1);
-        }
-        this.state = normalState();
-        return;
-      }
+        return this.findTarget(motion[0], motion.slice(2), n, motion[1] === ";");
       default:
-        this.state = normalState();
+        return wordTarget(doc, head, motion, n, operator);
     }
   }
 
-  private handleVisualKey(event: KeyboardEvent, buf: VimBuffer): void {
-    const st = this.state as VisualState;
-    const key = event.key;
-    const text = buf.text();
-    const [selStart, selEnd] = buf.selection();
-    const head = st.head;
+  private findTarget(key: string, char: string, count: number, again: boolean): number | null {
+    const { doc, head } = this;
+    const line = doc.lineOf(head);
+    const start = doc.start(line);
+    const end = doc.end(line);
+    const right = key === "f" || key === "t";
+    const till = key === "t" || key === "T";
+    // A repeated `t` does not stop at the character it already rests before.
+    let at = again && till ? (right ? doc.next(head) : doc.prev(head)) : head;
+    if (at < start || at >= end) return null;
+    for (let i = 0; i < count; i += 1) {
+      let found = -1;
+      for (let pos = right ? doc.next(at) : doc.prev(at); ; ) {
+        if (right ? pos >= end : pos < start) break;
+        const next = doc.next(pos);
+        if (doc.text.slice(pos, next) === char) {
+          found = pos;
+          break;
+        }
+        if (right) {
+          if (next <= pos) break;
+          pos = next;
+        } else {
+          if (pos <= start) break;
+          pos = doc.prev(pos);
+        }
+      }
+      if (found < 0) return null;
+      at = found;
+    }
+    if (!till) return at;
+    return right ? doc.prev(at) : doc.next(at);
+  }
 
-    if ((key === "v" && st.mode === "visual") || (key === "V" && st.mode === "visual-line")) {
-      const pos = this.clampNormal(text, head);
-      buf.setSelection(pos, pos);
-      this.state = normalState();
+  /** The bracket that pairs with the next one on the line. */
+  private bracketTarget(): number | null {
+    const { doc, head } = this;
+    const end = doc.end(doc.lineOf(head));
+    for (let at = head; at < end; at += 1) {
+      if (!"()[]{}".includes(doc.text[at])) continue;
+      const pair = this.buf.matchBracket(at);
+      if (pair?.matched && pair.a === at) return pair.b;
+      if (pair?.matched && pair.b === at) return pair.a;
+    }
+    return null;
+  }
+
+  private halfPage(down: boolean, count: number): void {
+    const { buf, doc, head, visual } = this;
+    const rows = (count || Math.max(1, Math.floor((buf.pageRows?.() ?? 20) / 2))) * (down ? 1 : -1);
+    if (count > 0) {
+      this.move(down ? "j" : "k", count);
+      buf.scrollRows?.(rows);
+      const [start, end] = buf.selection();
+      buf.setSelection(start, end, buf.caret() < end);
+    } else {
+      const line = doc.lineOf(head);
+      const goal = this.goal ?? doc.column(head);
+      const row = buf.lineBeyond?.(line, rows) ?? line + rows;
+      const at = doc.clamp(doc.atColumn(Math.max(0, Math.min(row, doc.lineCount - 1)), goal));
+      buf.scrollRows?.(rows);
+      if (visual) {
+        this.selectVisual(visual.anchor, at, visual.linewise);
+      } else {
+        this.place(at);
+        this.normalize();
+      }
+      this.goal = goal;
+    }
+    if (this.head === head) this.blocked = true;
+  }
+
+  /** Moves the caret as an arrow does without Vim. `extend` keeps the anchor. */
+  caretKey(key: string, extend: boolean): void {
+    const { buf, doc } = this;
+    const [start, end] = buf.selection();
+    const head = buf.caret();
+    const anchor = head === start ? end : start;
+    const line = doc.lineOf(head);
+    let goal: number | null = null;
+    let at = head;
+    if (key === "Left") at = doc.prev(head);
+    else if (key === "Right") at = doc.next(head);
+    else if (key === "End") at = doc.end(line);
+    else if (key === "Home") {
+      const text = doc.isBlank(line) ? doc.start(line) : doc.indentEnd(line);
+      at = head === text ? doc.start(line) : text;
+    } else {
+      const page = key.startsWith("Page");
+      const size = page ? Math.max(1, buf.pageRows?.() ?? 20) : 1;
+      const rows = key.endsWith("Up") ? -size : size;
+      const row = (page ? buf.lineBeyond?.(line, rows) : null) ?? line + rows;
+      goal = this.goal ?? doc.column(head);
+      at = doc.atColumn(Math.max(0, Math.min(row, doc.lineCount - 1)), goal);
+      if (page) buf.scrollRows?.(rows);
+    }
+    this.goal = goal;
+    const from = extend ? anchor : at;
+    buf.setSelection(Math.min(from, at), Math.max(from, at), at < from);
+  }
+
+  // Operators
+
+  private operate(op: Operator, asked: string, count: number): boolean {
+    const { doc, head } = this;
+    let motion = asked;
+    // `cw` on a word stops at its end.
+    if (op === "c" && /^[wW]$/.test(motion) && !doc.isSpace(head)) motion = `c${motion}`;
+    const target = this.target(motion, count, true);
+    // A motion that fails takes its operator with it.
+    if (target === null || (/^[jk]$/.test(motion) && doc.lineOf(target) === doc.lineOf(head))) {
+      this.cancel();
+      this.blocked = true;
+      return false;
+    }
+    const [first, last] = sorted([head, target]);
+    if (/^(?:[jkG]|gg)$/.test(motion)) {
+      const lines = doc.lines(doc.lineOf(first), doc.lineOf(last));
+      return this.apply(op, lines, true, true, first);
+    }
+    // An inclusive end takes the character it rests on, never a line break.
+    const inclusive = /^(?:[eE%]|c[wW]|[ft][:;])/.test(motion);
+    const end = inclusive ? Math.min(doc.next(last), doc.end(doc.lineOf(last))) : last;
+    return this.apply(op, [first, end], false, motion !== "$", first);
+  }
+
+  private operateLines(op: Operator, count: number): boolean {
+    const { doc, head } = this;
+    const line = doc.lineOf(head);
+    return this.apply(op, doc.lines(line, line + Math.max(1, count) - 1), true, false, head);
+  }
+
+  /** Runs `op` over a range. The caret of a yank goes to `start`. An `exclusive`
+   * range that ends where a later line starts stops before that line. True when
+   * the text changed or Insert began. */
+  private apply(
+    op: Operator,
+    range: Range,
+    lines: boolean,
+    exclusive: boolean,
+    start: number,
+  ): boolean {
+    const { doc, buf } = this;
+    let [from, to] = range;
+    let linewise = lines;
+    this.cancel();
+    if (!linewise && exclusive && !this.visual) {
+      const first = doc.lineOf(from);
+      const last = doc.lineOf(to);
+      if (last > first && to === doc.start(last)) {
+        if (from <= doc.indentEnd(first)) {
+          linewise = true;
+          [from, to] = doc.lines(first, last - 1);
+        } else {
+          to = doc.end(last - 1);
+        }
+      }
+    }
+    let text = doc.text.slice(from, to);
+    const ended = from < to && to === doc.start(doc.lineOf(to));
+    if (linewise && !ended) text += "\n";
+    this.state = "normal";
+    const empty = from === to;
+    if (((empty && !linewise) || doc.text === "") && op !== "c") {
+      this.place(start);
+      this.normalize();
+      return false;
+    }
+    // The drawn line after a final line break is no Vim line.
+    if (linewise && empty) {
+      this.place(start);
+      if (op === "c") this.beginInsert();
+      else this.normalize();
+      return op === "c";
+    }
+    if (op === "gc" || op === ">" || op === "<") {
+      const changed = op === "gc" ? this.comment(from, to) : this.indent(from, to, op === "<");
+      this.normalize();
+      return changed;
+    }
+    if (op === "y") {
+      this.fill(text, linewise);
+      this.place(start);
+      this.normalize();
+      return false;
+    }
+    let insert = "";
+    let indent = 0;
+    if (linewise && op === "c") {
+      insert = doc.text.slice(from, doc.indentEnd(doc.lineOf(from)));
+      indent = insert.length;
+      if (to < doc.text.length || ended) insert += "\n";
+    } else if (linewise && to === doc.text.length && from > 0 && !ended) {
+      from = doc.end(doc.lineOf(from) - 1);
+    }
+    if (op === "c") this.beginInsert();
+    this.edit(from, to, insert, from + indent);
+    this.fill(text, linewise);
+    if (op === "c") {
+      this.noteIndent(indent);
+    } else {
+      if (linewise) {
+        const after = this.doc;
+        this.place(after.indentEnd(Math.min(after.lineOf(buf.caret()), after.lastLine)));
+      }
+      this.normalize();
+    }
+    return true;
+  }
+
+  private comment(start: number, end: number): boolean {
+    const { from, to, insert, map } = this.buf.commentEdit(start, end);
+    if (insert === this.doc.text.slice(from, to)) return false;
+    // The caret stays with its text.
+    this.edit(from, to, insert, map(this.buf.caret()));
+    return true;
+  }
+
+  private indent(from: number, to: number, outdent: boolean): boolean {
+    const { doc } = this;
+    const first = doc.lineOf(from);
+    const last = doc.lineOf(Math.max(from, to - 1));
+    const start = doc.start(first);
+    const old = doc.text.slice(start, doc.end(last));
+    const text = outdent ? old.replace(/^(?: {1,2}|\t)/gm, "") : old.replace(/^(?=.)/gm, "  ");
+    if (text !== old) this.edit(start, doc.end(last), text, start);
+    this.place(this.doc.indentEnd(first));
+    return text !== old;
+  }
+
+  private visualOperator(op: Operator, range: Range, linewise: boolean): void {
+    const shape = this.shapeOf(range, linewise);
+    if (!this.apply(op, range, linewise, false, range[0])) return;
+    this.record((count) => {
+      const again = this.cover(shape, count);
+      return this.apply(op, again, linewise, false, again[0]);
+    }, 0);
+  }
+
+  private shapeOf([from, to]: Range, linewise: boolean): Shape {
+    const { doc } = this;
+    const first = doc.lineOf(from);
+    if (linewise) {
+      const last = doc.lineOf(Math.max(from, to > from ? doc.prev(to) : from));
+      return { linewise, lines: last - first + 1, chars: 0 };
+    }
+    const last = doc.lineOf(to);
+    const chars = this.count(doc, last > first ? doc.start(last) : from, to);
+    return { linewise, lines: last - first, chars: last > first ? chars : Math.max(1, chars) };
+  }
+
+  /** The range a shape covers from the caret. A count replaces its size. */
+  private cover({ linewise, lines, chars }: Shape, count: number): Range {
+    const { doc, head } = this;
+    const line = doc.lineOf(head);
+    if (linewise) return doc.lines(line, line + (count || lines) - 1);
+    const last = lines > 0 ? doc.lineBelow(line, lines) : line;
+    let to = lines > 0 ? doc.start(last) : head;
+    const size = lines > 0 ? chars : count || chars;
+    for (let i = 0; i < size && to < doc.end(last); i += 1) to = doc.next(to);
+    return [head, Math.max(head, to)];
+  }
+
+  private count(doc: Doc, from: number, to: number): number {
+    let count = 0;
+    for (let at = from; at < to; at = doc.next(at)) count += 1;
+    return count;
+  }
+
+  private finishTextObject(around: boolean, key: string): void {
+    const { pending } = this;
+    const { operator } = pending;
+    const count = times(operator?.count ?? 0, this.takeCount());
+    this.cancel();
+    if (operator) {
+      const run = (n: number) => {
+        const hit = this.object(around, key, n);
+        if (!hit) return false;
+        const start = operator.op === "y" ? this.head : hit.range[0];
+        return this.apply(operator.op, hit.range, hit.linewise, !hit.linewise, start);
+      };
+      if (run(count)) this.record(run, count);
       return;
     }
+    const hit = this.object(around, key, count);
+    if (!hit) return;
+    const { doc } = this;
+    const [from, to] = hit.range;
+    const last = to > from ? Math.max(from, doc.prev(to)) : from;
+    if (hit.linewise) {
+      this.selectVisual(from, doc.start(doc.lineOf(last)), true);
+    } else if (from === to) {
+      this.state = { anchor: from, head: from, linewise: false };
+      this.buf.setSelection(from, from);
+    } else {
+      this.selectVisual(from, last, false);
+    }
+  }
 
-    if (st.pendingObj === "i" || st.pendingObj === "a") {
-      const around = st.pendingObj === "a";
-      st.pendingObj = "";
-      const range = textObjectRange(text, head, key, around);
-      if (range !== null) {
-        st.anchor = range[0];
-        st.head = range[1] > range[0] ? stepChar(text, range[1], -1, range[0]) : range[0];
-        buf.setSelection(range[0], range[1]);
+  private object(
+    around: boolean,
+    key: string,
+    count: number,
+  ): { range: Range; linewise: boolean } | null {
+    const { doc, head, visual, buf } = this;
+    const band = visual && { ...visual, range: buf.selection() };
+    const hit = textObject(doc, head, key, around, Math.max(1, count), band);
+    if (!hit) this.message = "Text object not found";
+    return hit;
+  }
+
+  // Edits
+
+  private enterInsert(key: string): void {
+    const { doc, head } = this;
+    const line = doc.lineOf(head);
+    let at = head;
+    if (key === "a") at = Math.min(doc.next(head), doc.end(line));
+    else if (key === "I") at = doc.indentEnd(line);
+    else if (key === "A") at = doc.end(line);
+    this.place(at);
+    this.beginInsert();
+  }
+
+  private openLine(above: boolean): void {
+    const { doc, buf } = this;
+    const line = doc.lineOf(this.head);
+    const start = doc.start(line);
+    const end = doc.end(line);
+    const indent = above
+      ? doc.text.slice(start, doc.indentEnd(line))
+      : buf.indentAfter(doc.text, start, end);
+    this.beginInsert();
+    if (above) this.edit(start, start, `${indent}\n`, start + indent.length);
+    else this.edit(end, end, `\n${indent}`, end + 1 + indent.length);
+    this.noteIndent(indent.length);
+  }
+
+  /** `x X D C Y s S`. */
+  private editKey(key: string, count: number): void {
+    const { doc, visual, buf } = this;
+    const op: Operator = /^[CsS]$/.test(key) ? "c" : key === "Y" ? "y" : "d";
+    if (visual) {
+      if (key === "x" || key === "s") {
+        this.visualOperator(op, buf.selection(), visual.linewise);
+      } else {
+        // The others take the lines whole.
+        const [first, last] = sorted([visual.anchor, visual.head]);
+        this.visualOperator(op, doc.lines(doc.lineOf(first), doc.lineOf(last)), true);
       }
       return;
     }
-    if (st.pendingObj === "g") {
-      st.pendingObj = "";
-      if (key === "g") this.updateVisualSelection(st, buf, 0);
+    const run = (n: number) =>
+      key === "Y" || key === "S" ? this.operateLines(op, n) : this.editHere(op, key, n);
+    if (run(count)) this.record(run, count);
+  }
+
+  private editHere(op: Operator, key: string, count: number): boolean {
+    const { doc, head, buf } = this;
+    const slider = key === "x" || key === "s" ? buf.slider?.(head) : null;
+    if (slider?.start === head) {
+      // A slider goes whole. A count takes more characters after it.
+      let to = slider.callEnd;
+      const end = doc.end(doc.lineOf(to));
+      for (let i = 1; i < count && to < end; i += 1) to = doc.next(to);
+      return this.apply(op, [head, to], false, false, head);
+    }
+    const motion = key === "X" ? "h" : key === "x" || key === "s" ? "l" : "$";
+    const range = sorted([head, this.target(motion, count, true) ?? head]);
+    return this.apply(op, range, false, false, range[0]);
+  }
+
+  private toggleVisual(linewise: boolean): void {
+    const { visual, head } = this;
+    if (visual?.linewise === linewise) this.escape();
+    else this.selectVisual(visual?.anchor ?? head, head, linewise);
+  }
+
+  private replaceChars(count: number, char: string): boolean {
+    const { doc, head } = this;
+    const end = doc.end(doc.lineOf(head));
+    const n = Math.max(1, count);
+    let to = head;
+    for (let i = 0; i < n; i += 1) {
+      if (to >= end) return false;
+      to = doc.next(to);
+    }
+    this.edit(head, to, char.repeat(n), head + (n - 1) * char.length);
+    this.normalize();
+    return true;
+  }
+
+  /** Each character becomes `char`. Line breaks stay. */
+  private replaceBand([from, to]: Range, char: string): void {
+    const { doc } = this;
+    let text = "";
+    for (let at = from; at < to; at = doc.next(at)) text += doc.text[at] === "\n" ? "\n" : char;
+    if (text !== "") this.edit(from, to, text, from);
+    this.normalize();
+  }
+
+  private flipCase(count: number): void {
+    const { doc, visual, head, buf } = this;
+    const flip = (text: string) =>
+      [...text].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+    const change = ([from, to]: Range, caret: "start" | "end") => {
+      const orig = this.doc.text.slice(from, to);
+      const text = flip(orig);
+      if (text !== orig) this.edit(from, to, text, caret === "start" ? from : from + text.length);
+      else if (caret === "end" && to > from) this.place(to);
+      this.normalize();
+      return orig !== "";
+    };
+    if (visual) {
+      const band = buf.selection();
+      const shape = this.shapeOf(band, visual.linewise);
+      this.state = "normal";
+      this.cancel();
+      if (change(band, "start")) this.record((n) => change(this.cover(shape, n), "start"), 0);
       return;
     }
+    const run = (n: number) => change([this.head, this.target("l", n, true) ?? this.head], "end");
+    if (doc.end(doc.lineOf(head)) > head && run(count)) this.record(run, count);
+  }
 
-    if (key === "i" || key === "a" || key === "g") {
-      st.pendingObj = key;
+  private putKey(before: boolean, count: number): void {
+    const { visual, buf } = this;
+    if (!visual) {
+      const run = (n: number) => this.put(before, n);
+      if (run(count)) this.record(run, count, { puts: true });
       return;
     }
+    const { linewise } = visual;
+    const shape = this.shapeOf(buf.selection(), linewise);
+    if (!this.put(before, count)) return;
+    const run = (n: number) => {
+      const [from, to] = this.cover(shape, n);
+      this.state = { anchor: from, head: to > from ? this.doc.prev(to) : from, linewise };
+      this.buf.setSelection(from, to);
+      return this.put(before, 1);
+    };
+    this.record(run, 0, { puts: true });
+  }
 
-    if (key === "d" || key === "x" || key === "c" || key === "y" || key === ">" || key === "<") {
-      const op = key === "x" ? "d" : key;
-      const lw = st.mode === "visual-line";
-      this.state = normalState();
-      this.applyOperator(op, buf, lw ? st.anchor : selStart, lw ? st.head : selEnd, lw);
-      return;
+  private put(before: boolean, count: number): boolean {
+    const { register, doc, visual, head, buf } = this;
+    if (register.text === "") return false;
+    const n = Math.max(1, count);
+    if (doc.text.length + register.text.length * n > MAX_TEXT) {
+      this.message = "The score would be too long";
+      return false;
     }
+    let text = register.text.repeat(n);
+    let from: number;
+    let to: number;
+    let target: number;
+    let cut: VimRegister | null = null;
+    if (visual) {
+      [from, to] = buf.selection();
+      const ended = from < to && to === doc.start(doc.lineOf(to));
+      const removed = doc.text.slice(from, to);
+      if (!before) {
+        cut = {
+          text: visual.linewise && !ended ? `${removed}\n` : removed,
+          linewise: visual.linewise,
+        };
+      }
+      target = from;
+      if (visual.linewise) {
+        if (!register.linewise && ended) text += "\n";
+        else if (register.linewise && !ended) text = chop(text);
+      } else if (register.linewise) {
+        text = `\n${text}`;
+        target = from + 1;
+      } else {
+        target = from + text.length;
+      }
+    } else if (register.linewise) {
+      const line = Math.min(doc.lineOf(head), doc.lastLine);
+      from = 0;
+      target = 0;
+      if (doc.text === "") {
+        text = chop(text);
+      } else if (before || line + 1 < doc.lineCount) {
+        from = doc.start(before ? line : line + 1);
+        target = from;
+      } else {
+        text = `\n${chop(text)}`;
+        from = doc.text.length;
+        target = from + 1;
+      }
+      to = from;
+    } else {
+      from = before ? head : Math.min(doc.next(head), doc.end(doc.lineOf(head)));
+      to = from;
+      target = from + text.length;
+    }
+    this.state = "normal";
+    this.step = null;
+    this.edit(from, to, text, target);
+    const after = this.doc;
+    if (register.linewise || visual?.linewise) this.place(after.indentEnd(after.lineOf(target)));
+    else if (target > 0) this.place(after.prev(target));
+    if (cut) this.fill(cut.text, cut.linewise);
+    this.normalize();
+    return true;
+  }
 
-    const motion = this.computeMotion(buf, text, head, key, 1, false);
-    if (motion !== null) {
-      this.updateVisualSelection(st, buf, motion.to);
+  private join(spaces: boolean, asked: number): void {
+    const { doc, visual, head } = this;
+    let line = doc.lineOf(head);
+    let count = asked || 2;
+    if (visual) {
+      const [first, last] = sorted([visual.anchor, head]);
+      line = doc.lineOf(first);
+      count = doc.lineOf(last) - line + 1;
+      this.escape();
+    }
+    const run = (n: number) => this.joinLines(this.doc.lineOf(this.head), n, spaces);
+    if (this.joinLines(line, count, spaces)) this.record(run, count);
+  }
+
+  private joinLines(first: number, count: number, spaces: boolean): boolean {
+    const { doc } = this;
+    if (first >= doc.lastLine) return false;
+    const last = Math.min(first + Math.max(count, 2) - 1, doc.lastLine);
+    let text = doc.line(first);
+    let caret = text.length;
+    for (let line = first + 1; line <= last; line += 1) {
+      const next = spaces ? doc.line(line).replace(/^[ \t]+/, "") : doc.line(line);
+      caret = text.length;
+      // No space goes after a blank, before `)`, or around an empty line.
+      if (spaces && next !== "" && !next.startsWith(")") && /[^ \t]$/.test(text)) text += " ";
+      text += next;
+    }
+    this.step = null;
+    this.edit(doc.start(first), doc.end(last), text, doc.start(first) + caret);
+    this.normalize();
+    return true;
+  }
+
+  private undo(count: number): void {
+    let done = false;
+    for (let i = 0; i < count; i += 1) {
+      if (this.buf.undo() === false) break;
+      done = true;
+    }
+    // Vim puts the caret where the change starts.
+    if (done) this.place(this.buf.selection()[0]);
+    this.normalize();
+  }
+
+  private redo(count: number): void {
+    this.escape();
+    for (let i = 0; i < count; i += 1) if (this.buf.redo() === false) break;
+    this.normalize();
+  }
+
+  /** A caret inside a slider goes on to its other side. */
+  private leaveSlider(before: number): void {
+    const [at, end] = this.buf.selection();
+    const slider = at === end && !this.visual ? this.buf.slider?.(at) : null;
+    if (!slider || at <= slider.start || at >= slider.end) return;
+    const back = before >= slider.end || at - slider.start <= slider.end - at;
+    const to = before > slider.start && back ? slider.start : slider.end;
+    this.buf.setSelection(to, to);
+  }
+
+  // Repeats
+
+  private record(
+    run: (count: number) => unknown,
+    count: number,
+    extra: Pick<Change, "insert" | "puts"> = {},
+  ): void {
+    if (this.replaying) return;
+    const change: Change = { run, count, steps: [], ...extra };
+    if (this.state === "insert") this.recording = change;
+    else this.lastChange = change;
+  }
+
+  /** A caret move in Insert starts another insert. */
+  private breakRecording(): void {
+    if (this.recording) this.record(() => this.enterInsert("i"), 0, { insert: "type" });
+  }
+
+  private noteStep(step: InsertStep): void {
+    const steps = this.recording?.steps;
+    const last = steps?.at(-1);
+    const plain = (s: InsertStep | undefined): s is Extract<InsertStep, { text: string }> =>
+      typeof s === "object" && "text" in s && s.before + s.after + s.back === 0;
+    if (plain(last) && plain(step)) last.text += step.text;
+    else steps?.push(step);
+  }
+
+  /** Records an edit the player typed. */
+  private noteEdit(from: number, to: number, length: number): void {
+    const { buf, seen, typedKey } = this;
+    if (!seen || from > seen.end || to < seen.start) return;
+    const { base, ctrl, alt, shift } = keyParts(typedKey);
+    const text = buf.text().slice(from, from + length);
+    this.typedKey = "";
+    if (base === "CR" && /^(?:\n[ \t]*)?$/.test(text)) {
+      this.noteStep("newline");
+    } else if (base === "Tab" && shift) {
+      this.noteStep("outdent");
+    } else if ((ctrl || alt) && (base === "BS" || base === "Del") && length === 0) {
+      this.noteStep(base === "BS" ? "word-back" : "word-forward");
+    } else {
+      const doc = new Doc(seen.text);
+      const range = seen.start !== seen.end;
+      this.noteStep({
+        text,
+        before: range ? 0 : this.count(doc, from, seen.caret),
+        after: range ? 0 : this.count(doc, seen.caret, to),
+        back: Math.max(0, from + length - buf.caret()),
+      });
     }
   }
 
-  private updateVisualSelection(st: VisualState, buf: VimBuffer, dest: number): void {
-    const text = buf.text();
-    st.head = dest;
-    const lo = Math.min(st.anchor, dest);
-    const hi = Math.max(st.anchor, dest);
-    if (st.mode === "visual-line") {
-      const start = lineBounds(text, lo).start;
-      const end = lineBounds(text, hi).end;
-      buf.setSelection(start, Math.min(text.length, end + 1));
-    } else {
-      buf.setSelection(lo, stepChar(text, hi, 1, text.length));
+  private repeat(asked: number): void {
+    const change = this.lastChange;
+    if (!change) return;
+    const count = asked || change.count;
+    const { insert, steps } = change;
+    this.replaying = true;
+    this.step = null;
+    try {
+      const n = Math.min(Math.max(1, count), insert === "open" ? MAX_REPLAYS : MAX_COUNT);
+      if (insert === "open") {
+        for (let i = 0; i < n && this.doc.text.length < MAX_TEXT; i += 1) {
+          change.run(count);
+          this.typeSteps(steps, 1);
+        }
+      } else {
+        change.run(count);
+        if (this.state === "insert") this.typeSteps(steps, insert ? n : 1);
+      }
+      if (this.state === "insert") this.escape();
+    } finally {
+      this.replaying = false;
+      this.step = null;
     }
+  }
+
+  private typeSteps(steps: InsertStep[], count: number): void {
+    const [first] = steps;
+    if (steps.length === 1 && typeof first === "object" && "text" in first) {
+      const { text, before, after, back } = first;
+      const room = Math.floor((MAX_TEXT - this.doc.text.length) / Math.max(1, text.length));
+      if (before + after + back === 0) {
+        if (room > 0) this.typeStep({ ...first, text: text.repeat(Math.min(count, room)) });
+        return;
+      }
+    }
+    for (let i = 0; i < Math.min(count, MAX_REPLAYS) && this.doc.text.length < MAX_TEXT; i += 1) {
+      for (const step of steps) {
+        if (this.doc.text.length >= MAX_TEXT) return;
+        this.typeStep(step);
+      }
+    }
+  }
+
+  private typeStep(step: InsertStep): void {
+    const { doc, buf } = this;
+    const caret = buf.caret();
+    if (step === "newline") {
+      buf.newline?.();
+    } else if (step === "outdent") {
+      buf.outdent?.();
+    } else if (step === "word-back") {
+      const from = wordTarget(doc, caret, "b", 1, false);
+      this.edit(from, caret, "", from);
+    } else if (step === "word-forward") {
+      this.edit(caret, wordTarget(doc, caret, "w", 1, false), "", caret);
+    } else if ("over" in step) {
+      const { over } = step;
+      const to = doc.text.startsWith(over, caret) ? caret + over.length : caret;
+      this.edit(caret, to, over, caret + over.length);
+    } else {
+      let from = caret;
+      let to = caret;
+      for (let i = 0; i < step.before; i += 1) from = doc.prev(from);
+      for (let i = 0; i < step.after; i += 1) to = doc.next(to);
+      if (doc.text.length + step.text.length - (to - from) > MAX_TEXT) return;
+      this.edit(from, to, step.text, from + step.text.length - step.back);
+    }
+  }
+
+  // Search
+
+  private promptKey(prompt: Prompt, key: string): void {
+    const { base, ctrl, alt } = keyParts(key);
+    if (base === "Esc" || /^<C-(?:\[|(?:S-)?c)>$/i.test(key)) {
+      this.prompt = null;
+    } else if (ctrl || alt) {
+      return;
+    } else if (base === "CR") {
+      this.commitSearch(prompt);
+    } else if (base === "BS") {
+      prompt.text = [...prompt.text].slice(0, -1).join("");
+      prompt.message = "";
+      if (prompt.text === "") this.prompt = null;
+    } else if (isChar(base) && bytes(prompt.text + base) <= MAX_PATTERN) {
+      prompt.text += base;
+    }
+  }
+
+  private commitSearch(prompt: Prompt): void {
+    this.prompt = null;
+    // An empty search repeats the last one.
+    const pattern = prompt.text || this.lastSearch?.pattern;
+    if (!pattern) return;
+    if (this.lastSearch?.pattern !== pattern) this.lastMatch = null;
+    prompt.text = pattern;
+    this.lastSearch = { pattern, forward: prompt.forward };
+    this.message = this.search(pattern, prompt.forward, prompt.count);
+    if (this.message === "Bad pattern") {
+      prompt.message = "bad pattern";
+      this.message = "";
+      this.prompt = prompt;
+    }
+  }
+
+  private repeatSearch(reverse: boolean, count: number): void {
+    const last = this.lastSearch;
+    this.message = last
+      ? this.search(last.pattern, last.forward !== reverse, count)
+      : "No previous search";
+  }
+
+  private searchWord(count: number): void {
+    const { doc, head } = this;
+    const hit = textObject(doc, head, "w", false, 1, null);
+    const word = hit ? doc.text.slice(...hit.range) : "";
+    if (word.trim() === "") return;
+    const chars = [...word];
+    const edge = (char: string) => (/[\p{Alphabetic}\p{Mark}\p{N}_]/u.test(char) ? "\\b" : "");
+    const quoted = word.replace(/[\\^$.*+?()[\]{}|#&~-]/g, "\\$&");
+    const pattern = `${edge(chars[0] ?? "")}${quoted}${edge(chars.at(-1) ?? "")}`;
+    this.lastMatch = null;
+    this.lastSearch = { pattern, forward: true };
+    this.message = this.search(pattern, true, count);
+  }
+
+  /** Goes `count` matches on, and wraps. Gives what to say when it cannot. */
+  private search(pattern: string, forward: boolean, count: number): string {
+    const { buf, lastMatch } = this;
+    const matches = findAll(pattern, buf.text());
+    if (matches === null) return "Bad pattern";
+    if (matches.length === 0) return "Pattern not found";
+    const caret = buf.caret();
+    // From the last match the search goes on past all of it.
+    const on = lastMatch?.caret === caret ? lastMatch.range : null;
+    const origin = on ? on[forward ? 1 : 0] : caret;
+    const strict = on === null;
+    let index = forward
+      ? matches.findIndex(([start]) => (strict ? start > origin : start >= origin))
+      : matches.findLastIndex(([start]) => start < origin);
+    if (index < 0) index = forward ? 0 : matches.length - 1;
+    const extra = (Math.max(1, count) - 1) % matches.length;
+    index = (index + (forward ? extra : matches.length - extra)) % matches.length;
+    const { doc } = this;
+    let [start, end] = matches[index];
+    if (!doc.isBoundary(start)) start = doc.prev(start);
+    if (!doc.isBoundary(end)) end = doc.next(end);
+    this.place(start);
+    this.normalize();
+    this.lastMatch = { caret: buf.caret(), range: [start, end] };
+    return "";
+  }
+
+  // The command line
+
+  private commandKey(text: string, key: string): boolean {
+    const { base, ctrl } = keyParts(key);
+    let line = text;
+    if (key === "<C-u>") line = "";
+    else if (key === "<C-r>") this.message = NO_REGISTER_KEY;
+    else if (ctrl && key !== "<C-d>") return false;
+    else if (base === "CR") {
+      this.runCommand(text.trim());
+      return true;
+    } else if (base === "BS") {
+      if (text === "") return true;
+      line = [...text].slice(0, -1).join("");
+    } else if (!ctrl && isChar(base) && bytes(text) < MAX_COMMAND) {
+      line = text + base;
+    }
+    this.pending.awaiting = { kind: "command", text: line };
+    return true;
+  }
+
+  private runCommand(cmd: string): void {
+    const { buf } = this;
+    if (/^\+?\d+$/.test(cmd)) {
+      this.move("gg", Math.min(Math.max(1, Number(cmd)), MAX_COUNT));
+      return;
+    }
+    switch (cmd) {
+      case "":
+        return;
+      case "u":
+      case "undo":
+        this.undo(1);
+        return;
+      case "red":
+      case "redo":
+        this.redo(1);
+        return;
+      case "$":
+        this.move("G", 0);
+        return;
+      case "play":
+      case "eval":
+      case "run":
+        buf.onPlay();
+        this.message = "evaluated";
+        return;
+      case "stop":
+      case "hush":
+      case "q":
+        buf.onStop();
+        this.message = "stopped";
+        return;
+      case "clear":
+        this.edit(0, buf.text().length, "", 0);
+        this.message = "cleared";
+        return;
+      case "vim":
+      case "novim":
+        this.setEnabled(false);
+        return;
+    }
+    // Saving, tempo, theme and the rest are the app's.
+    const reply = buf.onCommand(cmd);
+    if (reply !== null && reply !== undefined) {
+      this.message = reply;
+      return;
+    }
+    if (cmd === "w" || cmd === "write") {
+      if (buf.runAction?.("scene:save")) {
+        this.message = "saved";
+        return;
+      }
+    } else if (cmd === "wq" || cmd === "x" || cmd === "xit") {
+      if (buf.runAction?.("scene:save")) {
+        buf.runAction("scene:close");
+        this.message = "saved";
+        return;
+      }
+    }
+    this.message = "Use :<line>, :w, :wq, :undo or :redo";
   }
 }

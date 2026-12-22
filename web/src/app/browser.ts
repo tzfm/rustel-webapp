@@ -3,11 +3,19 @@
 // - Real Rustel WASM Auditioning (works both playing and stopped!)
 // - Sticky Live Audition Peak Volume Meter + Draggable Gain Fader + Auto toggle + Replay/Stop
 // - Interactive 2-Octave Clickable Piano (Scales/Chords) & 96-Bin Sample Waveform (Sounds)
-// - Full keyboard navigation (Up/Down/Left/Right/Space/Enter/Shift+Enter) + Exact-Caret Drag-and-Drop
+// - Every part works from the keyboard, with the keys of the terminal Studio and its Vim keys
+// - Exact-Caret Drag-and-Drop
 
 import type { SampleCatalogEntry } from "../protocol.ts";
 import { INSERT_MIME, type InsertPayload, soundToken } from "./insert.ts";
-
+import {
+  arrowNames,
+  COMMAND_NOTE,
+  controlToward,
+  listKey,
+  typeIn,
+  vimListsOn,
+} from "./panel-keys.ts";
 import { groups } from "./sound-library.ts";
 
 export type BrowserTab = "sounds" | "scales" | "chords" | "docs";
@@ -65,13 +73,31 @@ export interface BrowserHost {
   onUploadFiles(files: FileList): void;
   onRemoveSample(sound: string, variant: number): void;
   onOpenSampleSources(): void;
+  /** Closes the panel and gives the keyboard to the score. A pane stays open. */
+  onClose(): void;
+  onToast(text: string): void;
 }
+
+const TABS = [
+  ["sounds", "Sounds"],
+  ["scales", "Scales"],
+  ["chords", "Chords"],
+  ["docs", "Docs"],
+] as const;
 
 const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const;
 const ROOT_MIDI_BASE = 60; // C4
 const PIANO_START_MIDI = 48; // C3
 const PIANO_KEYS = 24; // C3..B4
 const DEFAULT_AUDITION_GAIN = 0.85;
+/** The span of the preview level, and how far one key moves it. */
+const MIN_DB = -36;
+const MAX_DB = 6;
+const GAIN_STEP_DB = 3;
+/** Rows of an opened category that scroll into view with it. */
+const OPENED_ROWS = 8;
+/** Rows that each step of the docs list draws. */
+const DOC_ROWS = 160;
 const BLACK_PCS = new Set([1, 3, 6, 8, 10]);
 
 const PREVIEW_SYNTHS: readonly [string, string][] = [
@@ -87,22 +113,37 @@ interface SoundRow extends SampleCatalogEntry {
   pitched: boolean;
 }
 
+interface BrowserRow {
+  key: string;
+  /** How deep the row is in the tree, from 1. */
+  level: number;
+  payload?: InsertPayload;
+  group?: string;
+  take?: number;
+  sound?: SoundRow;
+  variantCount?: number;
+  semis?: number[];
+  doc?: RefItem;
+}
+
+const toDb = (gain: number): number => 20 * Math.log10(gain);
+
 function gainToNorm(gain: number): number {
   if (gain <= 1e-4) return 0;
-  const db = Math.max(-36, Math.min(6, 20 * Math.log10(gain)));
-  return (db + 36) / 42;
+  const db = Math.max(MIN_DB, Math.min(MAX_DB, toDb(gain)));
+  return (db - MIN_DB) / (MAX_DB - MIN_DB);
 }
 
 function normToGain(norm: number): number {
   const n = Math.max(0, Math.min(1, norm));
   if (n <= 0.005) return 0;
-  const db = -36 + n * 42;
+  const db = MIN_DB + n * (MAX_DB - MIN_DB);
   return 10 ** (db / 20);
 }
 
 function fmtDb(gain: number): string {
   if (gain <= 1e-4) return "-inf";
-  const db = 20 * Math.log10(gain);
+  const db = toDb(gain);
   if (Math.abs(db) < 0.05) return "0.0dB";
   return `${db > 0 ? "+" : ""}${db.toFixed(1)}dB`;
 }
@@ -134,19 +175,22 @@ export class StudioBrowser {
   private docsLoaded = false;
   private catalogDataLoading = false;
   private focusedDoc: RefItem | null = null;
+  /** Docs that the list draws. It grows as the selection or the scroll nears its end. */
+  private docRows = DOC_ROWS;
 
   private selectedIdx = 0;
   private selectedVariant = 0;
-  private currentRows: {
-    key: string;
-    payload?: InsertPayload;
-    group?: string;
-    take?: number;
-    sound?: SoundRow;
-    variantCount?: number;
-    semis?: number[];
-    doc?: RefItem;
-  }[] = [];
+  private currentRows: BrowserRow[] = [];
+
+  // Where the keyboard is, and what the last keys did
+  private wrapEl: HTMLElement | null = null;
+  private searchEl: HTMLInputElement | null = null;
+  private docEl: HTMLElement | null = null;
+  private autoBtn: HTMLButtonElement | null = null;
+  /** Left and Right in the search box move the list since a list key. */
+  private walking = false;
+  private lastPlayed = "";
+  private audible = false;
 
   // Live visual refs
   private meterCanvas: HTMLCanvasElement | null = null;
@@ -195,7 +239,7 @@ export class StudioBrowser {
     insBtn: HTMLButtonElement;
     title: string;
     detail: string;
-    isDoc: boolean;
+    level: number;
   }[] = [];
   private attachedCount = 0;
   private visibleCount = 0;
@@ -264,6 +308,7 @@ export class StudioBrowser {
     this.tab = tab;
     this.savePrefs();
     this.query = "";
+    this.docRows = DOC_ROWS;
     this.focusedDoc = null;
     this.selectedIdx = 0;
     this.selectedVariant = 0;
@@ -278,14 +323,31 @@ export class StudioBrowser {
     return this.tab === "docs" ? (this.focusedDoc?.name ?? null) : null;
   }
 
+  /** Whether the keyboard is in the browser. */
+  hasKeyboard(): boolean {
+    return this.wrapEl?.contains(document.activeElement) ?? false;
+  }
+
+  /** Gives the keyboard to the list, or to the open doc. */
+  takeKeyboard(): void {
+    this.focusPart("list");
+  }
+
   openDoc(item: RefItem | null, fallbackQuery = ""): void {
     this.tab = "docs";
     this.savePrefs();
     this.focusedDoc = item;
     this.query = item ? "" : fallbackQuery;
+    this.docRows = DOC_ROWS;
     this.selectedIdx = 0;
     this.selectedVariant = 0;
     if (this.container) this.render();
+  }
+
+  /** Opens the full text of a doc of the list. The list and its search wait below it. */
+  private openRowDoc(doc: RefItem): void {
+    this.focusedDoc = doc;
+    this.render();
   }
 
   get previewMuted(): boolean {
@@ -299,9 +361,32 @@ export class StudioBrowser {
   private setAuditionGain(gain: number, save = true): void {
     this.auditionGain = gain;
     if (save) this.savePrefs();
-    if (this.gainLabel) this.gainLabel.textContent = fmtDb(gain);
+    this.showGain();
     this.host.onAuditionGain(gain);
     this.drawAuditionMeter();
+  }
+
+  private showGain(): void {
+    const text = fmtDb(this.auditionGain);
+    if (this.gainLabel) this.gainLabel.textContent = text;
+    const db = Math.round(MIN_DB + gainToNorm(this.auditionGain) * (MAX_DB - MIN_DB));
+    this.meterCanvas?.setAttribute("aria-valuenow", String(db));
+    this.meterCanvas?.setAttribute("aria-valuetext", text);
+  }
+
+  /** Moves the preview level by `db`, and stops at 0 dB on the way across it. */
+  private nudgeGain(db: number): void {
+    const muted = this.auditionGain <= 1e-4;
+    const from = muted ? MIN_DB - Math.abs(db) : toDb(this.auditionGain);
+    let to = Math.round((from + db) * 10) / 10;
+    if (from * to < 0 && Math.abs(from) >= 0.05) to = 0;
+    this.setAuditionGain(to < MIN_DB ? 0 : 10 ** (Math.min(MAX_DB, to) / 20));
+  }
+
+  private toggleAuto(): void {
+    this.autoPreview = !this.autoPreview;
+    this.savePrefs();
+    this.autoBtn?.setAttribute("aria-pressed", String(this.autoPreview));
   }
 
   setSounds(entries: SampleCatalogEntry[]): void {
@@ -351,6 +436,7 @@ export class StudioBrowser {
   onTelemetry(auditionPeak: number): void {
     const now = performance.now();
     const p = Math.max(0, Math.min(2, auditionPeak));
+    this.audible = p > 0.001;
     if (p > this.smoothedPeak) {
       this.smoothedPeak = p;
     } else if (this.smoothedPeak > 0) {
@@ -482,44 +568,56 @@ export class StudioBrowser {
     }
   }
 
-  private toggleGroup(key: string): void {
-    if (!this.openGroups.delete(key)) this.openGroups.add(key);
+  private canOpen(row: BrowserRow | undefined): boolean {
+    return row?.group !== undefined || (row?.take === undefined && (row?.sound?.count ?? 0) > 1);
+  }
+
+  private isOpen(row: BrowserRow): boolean {
+    if (row.group) return this.openGroups.has(row.group);
+    return this.canOpen(row) && row.key === this.expandedSound;
+  }
+
+  /** Opens or closes the category, the machine or the bank at `idx`, and selects it. */
+  private toggleRow(idx: number): void {
+    const row = this.currentRows[idx];
+    if (!row) return;
+    this.selectedVariant = row.take ?? 0;
+    if (!row.group) this.expandedSound = this.expandedSound === row.key ? "" : row.key;
+    else if (!this.openGroups.delete(row.group)) this.openGroups.add(row.group);
     this.renderList();
+    const rows = this.currentRows;
+    const at = rows.findIndex(({ key, group }) => key === row.key && group === row.group);
+    this.selectedIdx = Math.max(0, at);
+    let last = this.selectedIdx;
+    while (last < this.selectedIdx + OPENED_ROWS && rows[last + 1]?.level > row.level) last += 1;
+    if (last > this.selectedIdx) this.rowPool[last].row.scrollIntoView({ block: "nearest" });
+    this.highlightSelectedRow(true);
     this.syncPreviewVisual();
   }
 
   render(): void {
     const root = this.container;
     if (!root) return;
+    const part = this.focusedPart();
     root.replaceChildren();
 
     const wrap = document.createElement("div");
     wrap.className = "browser-wrap";
-    wrap.tabIndex = 0;
+    wrap.tabIndex = -1;
+    this.wrapEl = wrap;
+    this.docEl = null;
+    this.walking = false;
 
     // 1. 4-Tab Bar (Sounds | Scales | Chords | Docs)
     const tabBar = document.createElement("div");
     tabBar.className = "sub-tabs browser-tabs";
-    for (const [id, label] of [
-      ["sounds", "Sounds"],
-      ["scales", "Scales"],
-      ["chords", "Chords"],
-      ["docs", "Docs"],
-    ] as const) {
+    for (const [id, label] of TABS) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "sub-tab";
       b.textContent = label;
       b.setAttribute("aria-pressed", String(this.tab === id));
-      b.addEventListener("click", () => {
-        this.tab = id;
-        this.focusedDoc = null;
-        this.savePrefs();
-        this.query = "";
-        this.selectedIdx = 0;
-        this.selectedVariant = 0;
-        this.render();
-      });
+      b.addEventListener("click", () => this.setTab(id));
       tabBar.append(b);
     }
 
@@ -544,29 +642,32 @@ export class StudioBrowser {
     stopBtn.addEventListener("click", () => this.host.onAuditionStop());
 
     const autoBtn = document.createElement("button");
+    this.autoBtn = autoBtn;
     autoBtn.type = "button";
     autoBtn.className = "tui-btn";
     autoBtn.textContent = "auto";
-    autoBtn.title = "Auto-preview on select";
+    autoBtn.title = "Auto-preview on select (Alt+A)";
     autoBtn.setAttribute("aria-pressed", String(this.autoPreview));
-    autoBtn.addEventListener("click", () => {
-      this.autoPreview = !this.autoPreview;
-      this.savePrefs();
-      autoBtn.setAttribute("aria-pressed", String(this.autoPreview));
-    });
+    autoBtn.addEventListener("click", () => this.toggleAuto());
 
     const meterCv = document.createElement("canvas");
     meterCv.className = "aud-meter";
     meterCv.width = 110;
     meterCv.height = 14;
-    meterCv.title = "Audition volume meter & gain fader · drag or scroll · double-click for 0dB";
+    meterCv.title =
+      "Preview level and its fader · drag, scroll or Alt+Up/Down · double-click for 0dB";
+    meterCv.tabIndex = 0;
+    meterCv.setAttribute("role", "slider");
+    meterCv.setAttribute("aria-label", "Preview level");
+    meterCv.setAttribute("aria-valuemin", String(MIN_DB));
+    meterCv.setAttribute("aria-valuemax", String(MAX_DB));
     this.meterCanvas = meterCv;
     this.meterCtx = meterCv.getContext("2d");
 
     const dbEl = document.createElement("span");
     this.gainLabel = dbEl;
     dbEl.className = "aud-db";
-    dbEl.textContent = fmtDb(this.auditionGain);
+    this.showGain();
 
     let dragLeft = 0;
     let dragW = 110;
@@ -624,6 +725,18 @@ export class StudioBrowser {
     meterCv.addEventListener("pointerup", releaseMeterDrag);
     meterCv.addEventListener("pointercancel", releaseMeterDrag);
     meterCv.addEventListener("dblclick", resetGain);
+    meterCv.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const step = e.shiftKey ? 0.5 : 1;
+      const key = listKey(e);
+      if (key === "ArrowRight") this.nudgeGain(step);
+      else if (key === "ArrowLeft") this.nudgeGain(-step);
+      else if (key === "Home") this.setAuditionGain(0);
+      else if (key === "End") this.setAuditionGain(normToGain(1));
+      else if (key === "0" || key === "Backspace" || key === "Delete") resetGain();
+      else return;
+      e.preventDefault();
+    });
     meterCv.addEventListener(
       "wheel",
       (e) => {
@@ -657,9 +770,6 @@ export class StudioBrowser {
       const topRow = document.createElement("div");
       topRow.className = "panel-row browser-tools";
 
-      const fileLabel = document.createElement("label");
-      fileLabel.className = "file-btn";
-      fileLabel.textContent = "+ Audio";
       const fileInput = document.createElement("input");
       fileInput.type = "file";
       fileInput.accept = "audio/*";
@@ -671,22 +781,20 @@ export class StudioBrowser {
           fileInput.value = "";
         }
       });
-      fileLabel.append(fileInput);
+      const fileBtn = document.createElement("button");
+      fileBtn.type = "button";
+      fileBtn.className = "file-btn";
+      fileBtn.textContent = "+ Audio";
+      fileBtn.addEventListener("click", () => fileInput.click());
 
       const remove = document.createElement("button");
       this.removeButton = remove;
       remove.type = "button";
       remove.className = "tui-act";
       remove.textContent = "remove";
+      remove.title = "Remove this sample from the library (Delete)";
       remove.hidden = true;
-      remove.addEventListener("click", () => {
-        const item = this.currentRows[this.selectedIdx]?.sound;
-        if (
-          item?.kind === "local" &&
-          confirm(`Remove ${item.name}:${this.selectedVariant} from this library?`)
-        )
-          this.host.onRemoveSample(item.name, this.selectedVariant);
-      });
+      remove.addEventListener("click", () => this.removeSelected());
 
       const varWrap = document.createElement("div");
       varWrap.className = "var-stepper";
@@ -694,7 +802,7 @@ export class StudioBrowser {
       prevV.type = "button";
       prevV.className = "tui-act";
       prevV.textContent = "◀";
-      prevV.title = "Previous variant (Left Arrow)";
+      prevV.title = "Previous variant (Shift+Left)";
       prevV.setAttribute("aria-label", "Previous variant");
       prevV.addEventListener("click", () => this.stepVariant(-1));
       const vLbl = document.createElement("span");
@@ -704,7 +812,7 @@ export class StudioBrowser {
       nextV.type = "button";
       nextV.className = "tui-act";
       nextV.textContent = "▶";
-      nextV.title = "Next variant (Right Arrow)";
+      nextV.title = "Next variant (Shift+Right)";
       nextV.setAttribute("aria-label", "Next variant");
       nextV.addEventListener("click", () => this.stepVariant(1));
       varWrap.append(prevV, vLbl, nextV);
@@ -714,7 +822,7 @@ export class StudioBrowser {
       sources.className = "tui-act";
       sources.textContent = "sources";
       sources.addEventListener("click", () => this.host.onOpenSampleSources());
-      topRow.append(fileLabel, sources, remove, varWrap);
+      topRow.append(fileBtn, fileInput, sources, remove, varWrap);
 
       const waveCv = document.createElement("canvas");
       waveCv.className = "wave-canvas";
@@ -778,7 +886,12 @@ export class StudioBrowser {
 
       const piano = document.createElement("div");
       piano.className = "mini-piano";
-      piano.title = "Click or glide across keys to audition notes";
+      piano.title = "Click, glide or press Left and Right to audition notes";
+      piano.tabIndex = 0;
+      piano.setAttribute("role", "slider");
+      piano.setAttribute("aria-label", "Preview keys");
+      piano.setAttribute("aria-valuemin", String(PIANO_START_MIDI));
+      piano.setAttribute("aria-valuemax", String(PIANO_START_MIDI + PIANO_KEYS - 1));
       const keys: HTMLButtonElement[] = [];
       for (let i = 0; i < PIANO_KEYS; i += 1) {
         const midi = PIANO_START_MIDI + i;
@@ -789,6 +902,7 @@ export class StudioBrowser {
         key.dataset.midi = String(midi);
         key.dataset.pc = String(pc);
         key.title = `${ROOTS[pc]}${Math.floor(midi / 12) - 1}`;
+        key.tabIndex = -1;
         piano.append(key);
         keys.push(key);
       }
@@ -848,11 +962,29 @@ export class StudioBrowser {
       };
       piano.addEventListener("pointerup", releasePiano);
       piano.addEventListener("pointercancel", releasePiano);
+      // The arrows walk the keys and play them, from the root on.
+      let at = ROOT_MIDI_BASE - PIANO_START_MIDI + this.rootIdx;
+      const markKey = () => {
+        const marked = piano.querySelector(".is-at");
+        if (marked !== keys[at]) marked?.classList.remove("is-at");
+        keys[at].classList.add("is-at");
+        piano.setAttribute("aria-valuenow", String(PIANO_START_MIDI + at));
+        piano.setAttribute("aria-valuetext", keys[at].title);
+      };
+      markKey();
       piano.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".pk");
-        if (!btn) return;
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        const step = e.shiftKey ? 12 : 1;
+        const key = listKey(e);
+        if (key === "ArrowRight") at = Math.min(PIANO_KEYS - 1, at + step);
+        else if (key === "ArrowLeft") at = Math.max(0, at - step);
+        else if (key === "Home") at = 0;
+        else if (key === "End") at = PIANO_KEYS - 1;
+        else if (key !== "Enter" && key !== " ") return;
         e.preventDefault();
+        markKey();
+        const btn = keys[at];
+        playKey(null);
         playKey(btn);
         setTimeout(() => {
           if (activeKey === btn && activePtr < 0) playKey(null);
@@ -876,7 +1008,7 @@ export class StudioBrowser {
       openBtn.title = "Open full documentation view (Right Arrow)";
       openBtn.addEventListener("click", () => {
         const doc = this.currentRows[this.selectedIdx]?.doc;
-        if (doc) this.openDoc(doc);
+        if (doc) this.openRowDoc(doc);
       });
       const insBtn = document.createElement("button");
       insBtn.type = "button";
@@ -926,19 +1058,25 @@ export class StudioBrowser {
             ? "Filter chords (m7, M7, 9, sus, alt...)"
             : "Filter functions & controls...";
     search.value = this.query;
-    search.addEventListener("input", () => {
-      this.query = search.value;
-      this.selectedIdx = 0;
-      this.selectedVariant = 0;
-      this.renderList();
-      this.syncPreviewVisual();
+    search.setAttribute("aria-label", search.placeholder);
+    search.setAttribute("aria-controls", "browser-list");
+    // The arrows go between the list and the controls above it.
+    search.dataset.tabOnly = "";
+    this.searchEl = search;
+    search.addEventListener("input", () => this.setQuery(search.value));
+    search.addEventListener("pointerdown", () => {
+      this.walking = false;
     });
 
     // 5. Scrollable List with event delegation (click and drag)
     const list = document.createElement("div");
     list.className = "browser-list";
-    list.setAttribute("role", "listbox");
-    let firstClickKey: string | undefined;
+    list.id = "browser-list";
+    list.tabIndex = 0;
+    list.dataset.keys = "";
+    list.setAttribute("role", this.tab === "sounds" ? "tree" : "listbox");
+    list.setAttribute("aria-label", this.tab);
+    let clickedKey: string | undefined;
     list.addEventListener("click", (e) => {
       const target = e.target as HTMLElement | null;
       const rowEl = target?.closest<HTMLElement>(".b-row");
@@ -946,17 +1084,13 @@ export class StudioBrowser {
       const idx = Number(rowEl.dataset.idx);
       if (!Number.isInteger(idx) || idx < 0 || idx >= this.currentRows.length) return;
       const entry = this.currentRows[idx];
-      // Touch browsers can count taps on different rows as a double-click.
-      const insert = target?.closest(".b-ins");
-      const doubleClick = e.detail === 2 && firstClickKey === entry.key;
-      firstClickKey = e.detail === 1 && !insert ? entry.key : undefined;
+      // A double-click opens a row once and only plays it: `+` inserts. Touch
+      // browsers can count taps on different rows as a double-click.
+      const again = e.detail > 1 && clickedKey === entry.key;
+      clickedKey = entry.key;
       if (idx !== this.selectedIdx) this.selectedVariant = entry.take ?? 0;
       this.selectedIdx = idx;
-      if (entry.group) {
-        this.toggleGroup(entry.group);
-        return;
-      }
-      if (insert || doubleClick) {
+      if (target?.closest(".b-ins")) {
         e.stopPropagation();
         this.highlightSelectedRow();
         this.syncPreviewVisual();
@@ -964,11 +1098,7 @@ export class StudioBrowser {
         return;
       }
       this.selectedVariant = entry.take ?? 0;
-      if (entry.sound && entry.take === undefined && entry.sound.count > 1) {
-        this.expandedSound = this.expandedSound === entry.key ? "" : entry.key;
-        this.renderList();
-        this.selectedIdx = this.currentRows.findIndex((row) => row.key === entry.key);
-      }
+      if (this.canOpen(entry) && !again) this.toggleRow(idx);
       this.highlightSelectedRow();
       this.syncPreviewVisual();
       if (this.autoPreview) this.auditionSelected();
@@ -1003,6 +1133,7 @@ export class StudioBrowser {
       "scroll",
       () => {
         this.listScrolled = list.scrollTop > 0;
+        if (list.scrollTop + 3 * list.clientHeight > list.scrollHeight) this.growDocs(this.docRows);
       },
       { passive: true },
     );
@@ -1023,59 +1154,22 @@ export class StudioBrowser {
     // 6. Keyboard Navigation Hint Bar
     const hint = document.createElement("div");
     hint.className = "knob-hint";
-    hint.textContent =
-      this.tab === "docs"
-        ? "↑↓ select · Enter insert · Drag onto editor"
-        : "↑↓ audition · ←→ var/root · Space replay · Enter insert · Drag to code";
+    hint.textContent = this.hintText();
 
-    // Keyboard shortcuts on browser wrap (works even while search input is focused!)
     wrap.addEventListener("keydown", (e) => {
-      if (this.tab === "docs" && this.focusedDoc !== null) {
-        if (e.key === "Backspace" || e.key === "ArrowLeft") {
-          e.preventDefault();
-          this.focusedDoc = null;
-          this.render();
-        } else if (e.key === "Enter") {
-          e.preventDefault();
-          this.insertDocItem(this.focusedDoc, e.shiftKey);
-        }
-        return;
-      }
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        this.moveSelection(1);
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        this.moveSelection(-1);
-      } else if (e.key === "ArrowRight" && document.activeElement !== search) {
-        e.preventDefault();
-        if (this.tab === "sounds") this.stepVariant(1);
-        else if (this.tab === "scales" || this.tab === "chords") this.stepRoot(1);
-        else if (this.tab === "docs") {
-          const doc = this.currentRows[this.selectedIdx]?.doc;
-          if (doc) this.openDoc(doc);
-        }
-      } else if (e.key === "ArrowLeft" && document.activeElement !== search) {
-        e.preventDefault();
-        if (this.tab === "sounds") this.stepVariant(-1);
-        else if (this.tab === "scales" || this.tab === "chords") this.stepRoot(-1);
-      } else if (e.key === " " && document.activeElement !== search) {
-        e.preventDefault();
-        this.auditionSelected();
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        this.insertSelected(e.shiftKey);
-      }
+      if (!e.defaultPrevented && !e.isComposing && this.onKey(e)) e.preventDefault();
+    });
+    // The keys can change with the settings while the panel is open.
+    wrap.addEventListener("focusin", () => {
+      hint.textContent = this.hintText();
     });
 
     wrap.append(tabBar);
     if (this.tab === "docs" && this.focusedDoc !== null) {
-      wrap.append(this.buildDocDetail(this.focusedDoc));
-      const detailHint = document.createElement("div");
-      detailHint.className = "knob-hint";
-      detailHint.textContent = "Backspace all docs · Enter insert · Ctrl+D close";
-      wrap.append(detailHint);
+      this.searchEl = null;
+      wrap.append(this.buildDocDetail(this.focusedDoc), hint);
       root.append(wrap);
+      this.focusPart(part);
       return;
     }
     if (this.tab !== "docs") wrap.append(audBar);
@@ -1087,6 +1181,256 @@ export class StudioBrowser {
 
     this.renderList();
     this.syncPreviewVisual();
+    this.focusPart(part);
+  }
+
+  /** The part of the panel that has the keyboard. */
+  private focusedPart(): "tabs" | "search" | "list" | null {
+    const el = document.activeElement;
+    if (!el || !this.wrapEl?.contains(el)) return null;
+    if (el.closest(".browser-tabs")) return "tabs";
+    return el === this.searchEl ? "search" : "list";
+  }
+
+  /** Gives the keyboard back to a part of the panel after a new drawing of it. */
+  private focusPart(part: "tabs" | "search" | "list" | null): void {
+    if (part === null) return;
+    const tab = this.wrapEl?.querySelector<HTMLElement>('.browser-tabs [aria-pressed="true"]');
+    const to = part === "tabs" ? tab : (part === "search" && this.searchEl) || this.docEl;
+    (to ?? this.listEl)?.focus({ preventScroll: true });
+  }
+
+  private hintText(): string {
+    const vim = vimListsOn();
+    const [move, left, right] = arrowNames();
+    if (this.tab === "docs" && this.focusedDoc !== null)
+      return `${move} scroll · ${left} or Esc all docs · Enter insert`;
+    const row =
+      this.tab === "sounds"
+        ? `${right} open or play · ${left} fold · Space play or stop`
+        : this.tab === "docs"
+          ? `${right} open`
+          : `${left} ${right} root · Space play or stop`;
+    const type = vim ? "i search" : "letters search";
+    return `${move} move · ${row} · Enter, + or drag insert · ${type} · Tab next tab · Esc close`;
+  }
+
+  // ── Keys ───────────────────────────────────────────────────────────────────
+
+  private onKey(event: KeyboardEvent): boolean {
+    const target = event.target as HTMLElement;
+    if (this.panelKey(event, target)) return true;
+    if (this.tab === "docs" && this.focusedDoc !== null) return this.docKey(event, target);
+    if (target === this.searchEl) return this.listKeys(event, true);
+    const inList = target === this.wrapEl || this.listEl?.contains(target);
+    return inList ? this.listKeys(event, false) : false;
+  }
+
+  /** The keys that work anywhere in the panel. */
+  private panelKey(event: KeyboardEvent, target: HTMLElement): boolean {
+    const { key, code, altKey, ctrlKey, metaKey } = event;
+    if (metaKey) return false;
+    const inText = target === this.searchEl || target === this.listEl;
+    if ((altKey || ctrlKey) && key === "Backspace" && inText && this.searchEl) {
+      this.setQuery("");
+      return true;
+    }
+    if (ctrlKey) return false;
+    if (altKey) return this.tab !== "docs" && this.altKey(key, code);
+    if (key !== "Escape") return false;
+    if (this.tab === "docs" && this.focusedDoc !== null) this.closeDoc();
+    else if (target === this.searchEl && vimListsOn()) {
+      this.listEl?.focus();
+      this.host.onToast(COMMAND_NOTE);
+    } else {
+      if (this.audible) this.host.onAuditionStop();
+      this.host.onClose();
+    }
+    return true;
+  }
+
+  private altKey(key: string, code: string): boolean {
+    if (code === "KeyA") {
+      this.toggleAuto();
+      this.host.onToast(this.autoPreview ? "auto-play on: moving previews" : "auto-play off");
+    } else if (key === "ArrowUp" || code === "Equal" || code === "NumpadAdd") {
+      this.nudgeGain(GAIN_STEP_DB);
+      this.host.onToast(`preview level ${fmtDb(this.auditionGain)}`);
+    } else if (key === "ArrowDown" || code === "Minus" || code === "NumpadSubtract") {
+      this.nudgeGain(-GAIN_STEP_DB);
+      this.host.onToast(`preview level ${fmtDb(this.auditionGain)}`);
+    } else return code === "KeyD" && this.removeSelected();
+    return true;
+  }
+
+  private docKey(event: KeyboardEvent, target: HTMLElement): boolean {
+    const doc = this.focusedDoc;
+    if (!doc || event.ctrlKey || event.altKey) return false;
+    const key = listKey(event);
+    const inBody = target === this.docEl || target === this.wrapEl;
+    if (key === "Backspace" || (key === "ArrowLeft" && inBody)) this.closeDoc();
+    else if (key === "Enter" && inBody) this.insertDocItem(doc, event.shiftKey);
+    else return false;
+    return true;
+  }
+
+  private closeDoc(): void {
+    const doc = this.focusedDoc;
+    this.focusedDoc = null;
+    this.render();
+    if (doc && !this.currentRows.some((row) => row.doc === doc)) this.growDocs(this.docs.length);
+    this.selectedIdx = Math.max(
+      0,
+      this.currentRows.findIndex((row) => row.doc === doc),
+    );
+    this.highlightSelectedRow(true);
+    this.syncPreviewVisual();
+  }
+
+  /** Draws the docs up to the row `to` and some more. */
+  private growDocs(to: number): void {
+    if (this.tab !== "docs" || to < this.docRows || this.currentRows.length < this.docRows) return;
+    this.docRows = to + DOC_ROWS;
+    this.renderList();
+  }
+
+  /** The keys of the list. They work in the search box too, where a letter types
+   * and Left and Right act on the list at the ends of the text. */
+  private listKeys(event: KeyboardEvent, search: boolean): boolean {
+    const { shiftKey, ctrlKey, altKey } = event;
+    const key = search && !ctrlKey ? event.key : listKey(event);
+    if ((ctrlKey || altKey) && key === event.key) return false;
+    const vim = vimListsOn();
+    switch (key) {
+      case "ArrowDown":
+        this.selectRow(this.selectedIdx + 1, true);
+        return true;
+      case "ArrowUp":
+        if (this.selectedIdx > 0) this.selectRow(this.selectedIdx - 1, true);
+        else if (!event.repeat) this.focusAbove();
+        return true;
+      case "PageDown":
+      case "PageUp":
+        this.selectRow(this.selectedIdx + (key === "PageDown" ? 1 : -1) * this.pageRows(), false);
+        return true;
+      case "Home":
+      case "End":
+        if (search) this.walking = false;
+        else this.selectRow(key === "Home" ? 0 : Number.MAX_SAFE_INTEGER, false);
+        return !search;
+      case "ArrowRight":
+      case "ArrowLeft": {
+        const by = key === "ArrowRight" ? 1 : -1;
+        if (search && !this.walking && !this.atEdge(by)) return false;
+        this.moveSideways(by, shiftKey);
+        return true;
+      }
+      case "Enter":
+        this.insertSelected(shiftKey);
+        return true;
+      case "Tab": {
+        if (search) return false;
+        const at = TABS.findIndex(([id]) => id === this.tab);
+        this.setTab(TABS[(at + (shiftKey ? TABS.length - 1 : 1)) % TABS.length][0]);
+        return true;
+      }
+      case " ": {
+        // A search for a scale or a function can have a space in it.
+        const names = this.tab === "scales" || this.tab === "docs";
+        if (search && (vim || (names && !this.walking))) return false;
+        this.playOrStop();
+        return true;
+      }
+      case "Delete":
+        return !search && this.removeSelected();
+      case "Backspace":
+        if (search || vim) return false;
+        if (this.query === "") this.fold();
+        else if (this.searchEl) {
+          this.setQuery(this.query.slice(0, -1));
+          typeIn(this.searchEl);
+        }
+        return true;
+      default:
+        if (search && key.length === 1) this.walking = false;
+        return false;
+    }
+  }
+
+  /** Whether the caret of the search box is at the end that `by` points to. */
+  private atEdge(by: number): boolean {
+    const box = this.searchEl;
+    if (!box || box.selectionStart !== box.selectionEnd) return false;
+    return box.selectionStart === (by > 0 ? box.value.length : 0);
+  }
+
+  /** Goes from the first row to the controls above the search box. */
+  private focusAbove(): void {
+    const { wrapEl, searchEl } = this;
+    if (wrapEl && searchEl) controlToward(wrapEl, searchEl, "ArrowUp")?.focus();
+  }
+
+  private pageRows(): number {
+    const row = this.selectedRowEl?.getBoundingClientRect().height ?? 0;
+    return row > 0 ? Math.max(1, Math.floor((this.listEl?.clientHeight ?? 0) / row) - 1) : 10;
+  }
+
+  private setQuery(query: string): void {
+    this.query = query;
+    this.docRows = DOC_ROWS;
+    this.walking = false;
+    if (this.searchEl && this.searchEl.value !== query) this.searchEl.value = query;
+    this.selectedIdx = 0;
+    this.selectedVariant = 0;
+    this.renderList();
+    this.syncPreviewVisual();
+  }
+
+  /** Right opens what the row holds, and plays a row that holds nothing. Left
+   * folds. On scales and chords they step the root. */
+  private moveSideways(by: number, step: boolean): void {
+    const row = this.currentRows[this.selectedIdx];
+    this.walking = true;
+    if (this.tab === "scales" || this.tab === "chords") this.stepRoot(by);
+    else if (this.tab === "docs") {
+      if (by > 0 && row?.doc) this.openRowDoc(row.doc);
+    } else if (step) this.stepVariant(by);
+    else if (by < 0) this.fold();
+    else if (!this.canOpen(row)) this.auditionSelected();
+    else if (this.isOpen(row)) this.selectRow(this.selectedIdx + 1, true);
+    else this.toggleRow(this.selectedIdx);
+  }
+
+  /** Closes the innermost row that holds the selected one, and selects it. */
+  private fold(): void {
+    const rows = this.currentRows;
+    let at = this.selectedIdx;
+    const row = rows[at];
+    if (!row) return;
+    if (!this.isOpen(row)) while (at >= 0 && rows[at].level >= row.level) at -= 1;
+    if (at >= 0) this.toggleRow(at);
+  }
+
+  /** Plays the selected row, or stops it while it sounds. */
+  private playOrStop(): void {
+    const row = this.currentRows[this.selectedIdx];
+    if (row?.group) this.toggleRow(this.selectedIdx);
+    else if (row?.doc) this.openRowDoc(row.doc);
+    else if (this.audible && this.lastPlayed === this.playedKey()) this.host.onAuditionStop();
+    else this.auditionSelected();
+  }
+
+  private playedKey(): string {
+    return `${this.currentRows[this.selectedIdx]?.key}:${this.selectedVariant}`;
+  }
+
+  /** Asks, then removes the selected sample from the library of the player. */
+  private removeSelected(): boolean {
+    const item = this.currentRows[this.selectedIdx]?.sound;
+    if (this.tab !== "sounds" || item?.kind !== "local") return false;
+    if (confirm(`Remove ${item.name}:${this.selectedVariant} from this library?`))
+      this.host.onRemoveSample(item.name, this.selectedVariant);
+    return true;
   }
 
   private docSignature(doc: RefItem): string {
@@ -1113,10 +1457,7 @@ export class StudioBrowser {
     backBtn.className = "tui-act";
     backBtn.textContent = "← all";
     backBtn.title = "Back to all docs (Backspace)";
-    backBtn.addEventListener("click", () => {
-      this.focusedDoc = null;
-      this.render();
-    });
+    backBtn.addEventListener("click", () => this.closeDoc());
 
     const sigEl = document.createElement("code");
     sigEl.className = "doc-card-sig";
@@ -1133,6 +1474,11 @@ export class StudioBrowser {
 
     const body = document.createElement("div");
     body.className = "doc-detail-body";
+    body.tabIndex = 0;
+    body.dataset.keys = "";
+    body.setAttribute("role", "region");
+    body.setAttribute("aria-label", `Documentation of ${doc.name}`);
+    this.docEl = body;
 
     const meta = document.createElement("div");
     meta.className = "doc-card-meta";
@@ -1228,14 +1574,17 @@ export class StudioBrowser {
     return panel;
   }
 
-  private moveSelection(delta: number): void {
-    const len = this.currentRows.length;
-    if (len === 0) return;
-    this.selectedIdx = (this.selectedIdx + delta + len) % len;
-    this.selectedVariant = this.currentRows[this.selectedIdx]?.take ?? 0;
+  /** Selects a row, or the end of the list past it. */
+  private selectRow(idx: number, play: boolean): void {
+    this.walking = true;
+    this.growDocs(Math.min(this.docs.length, idx + 1));
+    const next = Math.max(0, Math.min(this.currentRows.length - 1, idx));
+    if (next === this.selectedIdx) return;
+    this.selectedIdx = next;
+    this.selectedVariant = this.currentRows[next]?.take ?? 0;
     this.highlightSelectedRow(true);
     this.syncPreviewVisual();
-    if (this.autoPreview) this.auditionSelected();
+    if (play && this.autoPreview) this.auditionSelected();
   }
 
   private stepVariant(delta: number): void {
@@ -1266,12 +1615,13 @@ export class StudioBrowser {
     if (this.autoPreview) this.auditionSelected();
   }
 
-  private auditionRow(idx: number): void {
-    const row = this.currentRows[idx];
+  private auditionSelected(): void {
+    const row = this.currentRows[this.selectedIdx];
     if (!row) return;
+    this.lastPlayed = this.playedKey();
     if (row.sound !== undefined) {
       const s = row.sound;
-      const v = idx === this.selectedIdx ? this.selectedVariant : 0;
+      const v = this.selectedVariant;
       this.waveSoundKey = `${s.name}:${v}`;
       this.wavePeaks = null;
       this.waveLoading = s.kind === "sample" || s.kind === "gm";
@@ -1319,10 +1669,6 @@ export class StudioBrowser {
     return this.previewSynth;
   }
 
-  private auditionSelected(): void {
-    this.auditionRow(this.selectedIdx);
-  }
-
   private selectedPayload(): InsertPayload | undefined {
     const payload = this.currentRows[this.selectedIdx]?.payload;
     // A bank has no explicit index. Its first child names take zero.
@@ -1332,9 +1678,8 @@ export class StudioBrowser {
   }
 
   private insertSelected(keepFocus: boolean): void {
-    const row = this.currentRows[this.selectedIdx];
-    if (row?.group) {
-      this.toggleGroup(row.group);
+    if (this.currentRows[this.selectedIdx]?.group) {
+      this.toggleRow(this.selectedIdx);
       return;
     }
     const payload = this.selectedPayload();
@@ -1353,6 +1698,10 @@ export class StudioBrowser {
       prev.setAttribute("aria-selected", "false");
     }
     this.selectedRowEl = next;
+    for (const el of [this.listEl, this.searchEl]) {
+      if (next) el?.setAttribute("aria-activedescendant", next.id);
+      else el?.removeAttribute("aria-activedescendant");
+    }
     if (next !== null) {
       next.classList.add("is-selected");
       next.setAttribute("aria-selected", "true");
@@ -1445,12 +1794,12 @@ export class StudioBrowser {
     this.currentRows = [];
     const q = this.query.trim().toLowerCase();
     const rootName = ROOTS[this.rootIdx];
-    const isDoc = this.tab === "docs";
+    const tree = this.tab === "sounds";
     let appendFrag: DocumentFragment | null = null;
     const putRow = (idx: number, title: string, detail: string) => {
       let slot = this.rowPool[idx];
       if (slot === undefined) {
-        slot = this.createRowSlot(idx, title, detail, isDoc);
+        slot = this.createRowSlot(idx, title, detail);
         this.rowPool.push(slot);
       } else {
         if (slot.title !== title) {
@@ -1461,19 +1810,20 @@ export class StudioBrowser {
           slot.detail = detail;
           slot.detEl.textContent = detail;
         }
-        if (slot.isDoc !== isDoc) {
-          slot.isDoc = isDoc;
-        }
       }
       const entry = this.currentRows[idx];
+      const level = tree ? entry.level : 0;
+      if (slot.level !== level) {
+        slot.level = level;
+        slot.row.setAttribute("role", tree ? "treeitem" : "option");
+        if (tree) slot.row.setAttribute("aria-level", String(level));
+        else slot.row.removeAttribute("aria-level");
+      }
       slot.insBtn.hidden = !!entry.group;
       if (!entry.group) slot.insBtn.setAttribute("aria-label", `Insert ${entry.key}`);
       slot.row.draggable = !entry.group;
       slot.row.classList.toggle("b-group", !!entry.group);
-      if (entry.group)
-        slot.row.setAttribute("aria-expanded", String(this.openGroups.has(entry.group)));
-      else if (entry.take === undefined && entry.sound && entry.sound.count > 1)
-        slot.row.setAttribute("aria-expanded", String(entry.key === this.expandedSound));
+      if (this.canOpen(entry)) slot.row.setAttribute("aria-expanded", String(this.isOpen(entry)));
       else slot.row.removeAttribute("aria-expanded");
       if (idx >= this.visibleCount) slot.row.hidden = false;
       if (idx >= this.attachedCount) {
@@ -1483,9 +1833,9 @@ export class StudioBrowser {
     };
 
     if (this.tab === "sounds") {
-      const heading = (key: string, title: string, count: number) => {
+      const heading = (key: string, title: string, count: number, level: number) => {
         const expanded = this.openGroups.has(key);
-        this.currentRows.push({ key, group: key });
+        this.currentRows.push({ key, level, group: key });
         putRow(this.currentRows.length - 1, (expanded ? "▾ " : "▸ ") + title, String(count));
         return expanded;
       };
@@ -1496,6 +1846,7 @@ export class StudioBrowser {
         const opened = expand && name === this.expandedSound;
         this.currentRows.push({
           key,
+          level: (q ? 1 : family ? 3 : 2) + (take === undefined ? 0 : 1),
           sound,
           take,
           variantCount: count,
@@ -1519,10 +1870,10 @@ export class StudioBrowser {
           if (sound.name.toLowerCase().includes(q) || sound.category.includes(q)) add(sound);
       } else {
         for (const [category, items] of groups(this.soundRows, (item) => item.category)) {
-          if (!heading(`@${category}`, category, items.length)) continue;
+          if (!heading(`@${category}`, category, items.length, 1)) continue;
           for (const [prefix, group] of groups(items, (item) => item.name.split("_", 1)[0])) {
-            if (group.length > 1 && !heading(`@${category}/${prefix}`, ` ${prefix}`, group.length))
-              continue;
+            const machine = `@${category}/${prefix}`;
+            if (group.length > 1 && !heading(machine, ` ${prefix}`, group.length, 2)) continue;
             for (const item of group) add(item, group.length > 1 ? prefix : undefined);
           }
         }
@@ -1540,6 +1891,7 @@ export class StudioBrowser {
         const key = `${rootName}:${normName}`;
         this.currentRows.push({
           key,
+          level: 1,
           payload: { kind: "scale", name: normName, root: rootName },
           semis: s.semis,
         });
@@ -1562,6 +1914,7 @@ export class StudioBrowser {
         const display = c.symbol === "M" ? rootName : `${rootName}${c.symbol}`;
         this.currentRows.push({
           key: display,
+          level: 1,
           payload: { kind: "chord", name: c.symbol, root: rootName },
           semis: c.semis,
         });
@@ -1577,11 +1930,12 @@ export class StudioBrowser {
       const search = this.docSearch;
       const sigs = this.docSigs;
       let idx = 0;
-      for (let i = 0; i < docs.length && idx < 160; i += 1) {
+      for (let i = 0; i < docs.length && idx < this.docRows; i += 1) {
         if (q && !search[i].includes(q)) continue;
         const r = docs[i];
         this.currentRows.push({
           key: r.name,
+          level: 1,
           payload: { kind: "doc", name: r.name, snippet: sigs[i] },
           doc: r,
         });
@@ -1619,11 +1973,11 @@ export class StudioBrowser {
     this.highlightSelectedRow(false);
   }
 
-  private createRowSlot(idx: number, title: string, detail: string, isDoc: boolean) {
+  private createRowSlot(idx: number, title: string, detail: string) {
     const row = document.createElement("div");
     row.className = "b-row";
+    row.id = `browser-row-${idx}`;
     row.dataset.idx = String(idx);
-    row.setAttribute("role", "option");
     row.setAttribute("aria-selected", "false");
     row.draggable = true;
 
@@ -1639,9 +1993,10 @@ export class StudioBrowser {
     insBtn.type = "button";
     insBtn.className = "b-ins";
     insBtn.textContent = "+";
+    insBtn.tabIndex = -1;
 
     row.append(nameEl, detEl, insBtn);
-    return { row, nameEl, detEl, insBtn, title, detail, isDoc };
+    return { row, nameEl, detEl, insBtn, title, detail, level: -1 };
   }
 
   private readPalette() {

@@ -32,6 +32,13 @@ export type ScoreLanguage = "strudel" | "mondo" | "tidal";
 export interface UserPrefs {
   theme: ThemeId;
   vim: boolean;
+  /** Vim key mappings, as lines of a vimrc. */
+  vimrc: string;
+  /** Vim yanks and puts use the system clipboard. */
+  vimClipboard: boolean;
+  /** Vim keys move through lists and panels while Vim is on. */
+  vimLists: boolean;
+  inlineViz: boolean;
   vizMode: string;
   vizBackdrop: boolean;
   lineNumbers: boolean;
@@ -87,6 +94,10 @@ export interface StoredSet {
 const DEFAULT_PREFS: UserPrefs = {
   theme: "dark",
   vim: false,
+  vimrc: "",
+  vimClipboard: false,
+  vimLists: true,
+  inlineViz: true,
   vizMode: "pianoroll",
   vizBackdrop: false,
   lineNumbers: true,
@@ -307,9 +318,16 @@ export function loadPrefs(): UserPrefs {
       "syncNameFromTitle",
       "showMetrics",
       "laneControls",
+      "vim",
+      "vimClipboard",
+      "vimLists",
+      "inlineViz",
     ] as const) {
       if (typeof prefs[k] !== "boolean")
         prefs[k] = mob && k === "laneControls" ? true : DEFAULT_PREFS[k];
+    }
+    if (typeof prefs.vimrc !== "string" || prefs.vimrc.length > 65536) {
+      prefs.vimrc = DEFAULT_PREFS.vimrc;
     }
     if (![250, 500, 1000, 2000].includes(prefs.typingPauseMs)) {
       prefs.typingPauseMs = DEFAULT_PREFS.typingPauseMs;

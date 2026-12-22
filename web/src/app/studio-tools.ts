@@ -73,6 +73,14 @@ import {
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
+import {
+  arrowNames,
+  focusBack,
+  keepFocus,
+  listKey,
+  useVimLists,
+  wirePanelKeys,
+} from "./panel-keys.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import {
   cleanBankName,
@@ -446,6 +454,7 @@ export interface ToolsHost {
   onExportWav(seconds: number, filename: string, limiter: boolean): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
+  onAction(action: string): void;
   onCloseSide(): void;
   onCloseBottom(): void;
   onFocusEditor(): void;
@@ -1656,6 +1665,23 @@ const METRIC_TIPS = {
   lufs: "Loudness (LUFS): momentary integrated loudness (ITU-R BS.1770).",
 } as const;
 
+/** The keys inside the panels, for the keyboard reference. */
+const KEY_HELP: [string, string][] = [
+  ["Escape", "In a panel: back to the score. In the score, then Tab: out of it"],
+  ["Up / Down / Left / Right", "In a panel, a menu or a dialog: move, and change a value"],
+  ["Browser: Right / Left", "Open a category or a doc, or play / fold"],
+  ["Browser: Space / Enter / Shift+Enter", "Play or stop / insert / insert and stay"],
+  ["Browser: Tab / Shift+Tab", "Next / previous tab"],
+  ["Browser: Alt+A / Alt+Up / Alt+Down", "Auto-play on or off / preview level"],
+  ["Knobs: Enter / r / f / Home / End", "Type a value / put it back / fine steps / the ends"],
+  ["Mixer: 0 / m / c / b", "Unity / mute / limiter character / limiter on or off"],
+  ["Outline: Enter / m / s", "Go to the code / mute / solo"],
+  ["Pane tab: Shift+Left / Alt+arrow", "Reorder / move to the pane on that side"],
+  ["Vim: j k h l, Ctrl+D / U", "The arrows and the page keys in every panel and menu"],
+  ["Vim: i, a or / · p", "Type in a search box / put the last yank there"],
+  ["Vim: Space w", "The Ctrl+W pane keys, which most browsers keep for closing the tab"],
+];
+
 export class MetricsHud {
   private readonly hudStats: HTMLElement | null;
   private readonly statusEl: HTMLElement | null;
@@ -2265,6 +2291,20 @@ export class StudioTools {
         this.settingsTab = "samples";
         this.openSheet("settings");
       },
+      onClose: () => {
+        if (!this.detachedHosts.has("reference")) host.onCloseSide();
+        host.onFocusEditor();
+      },
+      onToast: (text) => host.onToast(text),
+    });
+    useVimLists(() => {
+      const { vim, vimLists } = host.getPrefs();
+      return vim && vimLists && !isMobileTools();
+    });
+    wirePanelKeys({
+      toScore: () => host.onFocusEditor(),
+      say: (text) => host.onToast(text),
+      register: () => this.vimPut(),
     });
     this.loadToolPrefs();
     this.ioPrefs = loadIoPrefs();
@@ -2898,28 +2938,74 @@ export class StudioTools {
     return list.split(" ").includes(arg);
   }
 
-  runExCommand(
-    cmd: string,
-    ctx: {
-      text: () => string;
-      replaceSlice: (from: number, to: number, insert: string) => void;
-      setCps: (cps: number) => void;
-      play: () => void;
-      commitTheme: (t: ThemeId) => void;
-      setViz: (v: VisualMode) => void;
-      toggleZen: () => void;
-      saveScene: () => string;
-      share: (md: boolean) => void;
-      exportWav: (secs: number) => void;
-    },
-  ): string | null {
+  /** The field with the Vim mappings of the player, and the names a mapping can use. */
+  private vimrcRow(): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "settings-row is-select-row";
+    const label = document.createElement("label");
+    label.className = "settings-lbl";
+    label.htmlFor = "vimrc";
+    label.textContent = "Vim mappings";
+    const hint = document.createElement("div");
+    hint.className = "settings-hint";
+    const help = "Lines of a vimrc, such as nnoremap <Space>m <Action:mixer>";
+    hint.textContent = help;
+    const area = document.createElement("textarea");
+    area.id = "vimrc";
+    area.className = "sheet-input vimrc";
+    area.rows = 4;
+    area.spellcheck = false;
+    area.value = this.host.getPrefs().vimrc;
+    const names = document.createElement("details");
+    names.className = "settings-hint";
+    const summary = document.createElement("summary");
+    summary.textContent = "Action names";
+    names.append(summary);
+    void import("./vim-host.ts").then(({ parseVimrc, VIM_ACTIONS }) => {
+      const check = (save: boolean) => {
+        const { error } = parseVimrc(area.value);
+        hint.textContent = error ? `Not used - ${error}` : help;
+        area.setAttribute("aria-invalid", String(error !== ""));
+        if (save && error === "" && area.value !== this.host.getPrefs().vimrc) {
+          this.host.onUpdatePrefs({ vimrc: area.value });
+        }
+      };
+      area.addEventListener("input", () => check(true));
+      area.addEventListener("change", () => check(true));
+      check(area.value !== this.host.getPrefs().vimrc);
+      const list = document.createElement("dl");
+      list.className = "vim-actions";
+      for (const [name, [text, action]] of Object.entries(VIM_ACTIONS)) {
+        if (action === "") continue;
+        const term = document.createElement("dt");
+        term.textContent = name;
+        const what = document.createElement("dd");
+        what.textContent = text;
+        list.append(term, what);
+      }
+      names.append(list);
+    });
+    row.append(label, hint, area, names);
+    return row;
+  }
+
+  /** What Vim's `p` puts: the clipboard when yanks go there, or else the register. */
+  private async vimPut(): Promise<{ text: string; clipboard: boolean }> {
+    const { sharedRegister } = await import("./vim-host.ts");
+    const clipboard = this.host.getPrefs().vimClipboard;
+    const copied = clipboard ? await navigator.clipboard?.readText?.().catch(() => "") : "";
+    return { text: copied || sharedRegister.text, clipboard };
+  }
+
+  /** Runs a command line the editor does not know itself, and gives what to say. */
+  runExCommand(cmd: string): string | null {
+    const { host } = this;
     const [verb, arg] = cmd.split(/\s+/);
     if ((verb === "bpm" || verb === "cps") && arg && Number(arg) > 0) {
       const cps = verb === "bpm" ? Number(arg) / 240 : Number(arg);
       const lit = verb === "bpm" ? cps.toFixed(4) : String(cps);
-      ctx.setCps(cps);
-      const cur = ctx.text();
-      const masked = maskCommentsAndStrings(cur);
+      host.onMidiClockCps(cps);
+      const masked = maskCommentsAndStrings(host.getText());
       const m = /\bsetcp[sm]\s*\(/.exec(masked);
       if (m) {
         let depth = 1;
@@ -2929,21 +3015,20 @@ export class StudioTools {
           else if (masked[end] === ")") depth -= 1;
           end += 1;
         }
-        ctx.replaceSlice(m.index, end, `setcps(${lit})`);
+        host.onReplaceSlice(m.index, end, `setcps(${lit})`, false);
       } else {
-        ctx.replaceSlice(0, 0, `setcps(${lit})\n`);
+        host.onReplaceSlice(0, 0, `setcps(${lit})\n`, false);
       }
-      ctx.play();
+      host.onAction("transport:play");
       return `${verb} ${arg}`;
     }
     if ((verb === "theme" || verb === "viz") && arg && this.resolveCommandArg(verb, arg)) {
-      if (verb === "theme") ctx.commitTheme(arg as ThemeId);
-      else ctx.setViz(arg as VisualMode);
+      host.onAction(`${verb}:${arg}`);
       return `${verb} ${arg}`;
     }
     if (verb === "zen") {
       if (isMobileTools()) return null;
-      ctx.toggleZen();
+      host.onAction("view:zen");
       return "zen";
     }
     if (verb === "offline" && arg === "reset") {
@@ -2954,13 +3039,19 @@ export class StudioTools {
       void this.setAudioCacheLimit(AUDIO_CACHE_LIMITS[arg]);
       return `offline samples ${arg}`;
     }
-    if (verb === "w" || verb === "write") return `saved "${ctx.saveScene()}"`;
+    if (/^(?:w|write|wq|x|xit)$/.test(cmd)) {
+      host.onAction("scene:save");
+      const note = `saved "${host.getActiveSceneName()}"`;
+      if (verb !== "w" && verb !== "write") host.onAction("scene:close");
+      return note;
+    }
     if (verb === "share") {
-      ctx.share(arg === "md" || arg === "discord");
+      host.onAction(arg === "md" || arg === "discord" ? "file:share-md" : "file:share");
       return "sharing...";
     }
     if (verb === "export" || verb === "wav") {
-      ctx.exportWav(arg ? Math.max(1, Math.min(120, Number(arg) || 8)) : 8);
+      const seconds = arg ? Math.max(1, Math.min(120, Number(arg) || 8)) : 8;
+      host.onExportWav(seconds, "rustel-export.wav", true);
       return "exporting wav...";
     }
     return null;
@@ -3167,16 +3258,15 @@ export class StudioTools {
     const detached = this.detachedHosts.has("reference");
     const isDocsOpen =
       (this.sidePanel === "reference" || detached) && this.browser.getTab() === "docs";
-    const focusedName = this.browser.getFocusedDocName();
-
-    if (isDocsOpen && !detached) {
-      if (
-        (target !== null && focusedName === target.name) ||
-        (target === null && focusedName === null)
-      ) {
-        this.setSidePanel("closed");
-        return false;
-      }
+    // A finger taps the same button to close them. A key closes them from the inside,
+    // and from the score it looks the next word up.
+    const again = isMobileTools()
+      ? this.browser.getFocusedDocName() === (target?.name ?? null)
+      : this.browser.hasKeyboard();
+    if (isDocsOpen && again) {
+      if (!detached) this.setSidePanel("closed");
+      if (!isMobileTools()) this.host.onFocusEditor();
+      return false;
     }
 
     this.browser.openDoc(target);
@@ -3193,6 +3283,7 @@ export class StudioTools {
       if (!this.detachedHosts.has("outline")) this.outlineItems = [];
       this.renderSide();
     }
+    if (!isMobileTools()) this.browser.takeKeyboard();
     return true;
   }
 
@@ -3250,6 +3341,19 @@ export class StudioTools {
     container: HTMLElement,
     onVisualModeChanged?: () => void,
     tabId = `panel:${panelId}`,
+  ): () => void {
+    let unmount = (): void => {};
+    keepFocus(container, () => {
+      unmount = this.fillPane(panelId, container, tabId, onVisualModeChanged);
+    });
+    return unmount;
+  }
+
+  private fillPane(
+    panelId: string,
+    container: HTMLElement,
+    tabId: string,
+    onVisualModeChanged?: () => void,
   ): () => void {
     if (panelId === "visuals") {
       const wrap = document.createElement("div");
@@ -3905,6 +4009,10 @@ export class StudioTools {
   }
 
   private renderKnobs(force: boolean): void {
+    keepFocus(this.hostForSide("knobs"), () => this.drawKnobs(force));
+  }
+
+  private drawKnobs(force: boolean): void {
     if (force) this.knobEditing = false;
     else if (this.knobEditing || this.knobSelfMutating) return;
     const body = this.hostForSide("knobs");
@@ -4066,6 +4174,7 @@ export class StudioTools {
       const nameBtn = document.createElement("button");
       nameBtn.type = "button";
       nameBtn.className = "knob-name";
+      nameBtn.dataset.tabOnly = "";
       nameBtn.title = `Jump to line ${st.line}`;
       nameBtn.textContent = showLine ? `${displayBase} L${st.line}` : displayBase;
       nameBtn.addEventListener("click", () => {
@@ -4082,6 +4191,7 @@ export class StudioTools {
       const valEl = document.createElement("button");
       valEl.type = "button";
       valEl.className = "knob-val";
+      valEl.dataset.tabOnly = "";
       valEl.title = "Click to type exact value";
       valEl.textContent = st.formatted;
       head.append(nameWrap, valEl);
@@ -4118,6 +4228,7 @@ export class StudioTools {
       range.step = "1";
       range.value = String(Math.round(toRatio(st.value) * RANGE_STEPS));
       range.setAttribute("aria-label", displayBase);
+      if (idx === 0) range.dataset.keys = "";
       range.setAttribute("aria-valuemin", String(st.min));
       range.setAttribute("aria-valuemax", String(st.max));
       range.setAttribute("aria-valuenow", st.formatted);
@@ -4203,16 +4314,17 @@ export class StudioTools {
         }
       };
 
-      valEl.addEventListener("click", () => {
+      const typeValue = (text?: string) => {
         this.knobEditing = true;
         const input = document.createElement("input");
         input.type = "text";
         input.inputMode = "decimal";
         input.className = "knob-val-input";
-        input.value = valEl.textContent ?? "";
+        input.setAttribute("aria-label", `Value of ${displayBase}`);
+        input.value = text ?? valEl.textContent ?? "";
         valEl.replaceWith(input);
         input.focus();
-        input.select();
+        if (text === undefined) input.select();
         let finished = false;
         const commit = (apply: boolean) => {
           if (finished) return;
@@ -4225,16 +4337,14 @@ export class StudioTools {
           if (input.isConnected) input.replaceWith(valEl);
         };
         input.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter") {
-            ev.preventDefault();
-            commit(true);
-          } else if (ev.key === "Escape") {
-            ev.preventDefault();
-            commit(false);
-          }
+          if (ev.key !== "Enter" && ev.key !== "Escape") return;
+          ev.preventDefault();
+          commit(ev.key === "Enter");
+          (this.knobPool?.rows[idx]?.range ?? range).focus();
         });
         input.addEventListener("blur", () => commit(true), { once: true });
-      });
+      };
+      valEl.addEventListener("click", () => typeValue());
 
       let dragShift = false;
       let dragStartPos = 0;
@@ -4312,30 +4422,36 @@ export class StudioTools {
         applyVal(st.initial, false, true);
       });
 
+      /** Moves by a notch, and by a whole step where a notch is less than one. */
+      const nudge = (dir: number, fine: boolean) => {
+        const step = fine ? st.step * 0.1 : st.step;
+        const next = fromRatio(toRatio(st.value) + dir * (fine ? 0.005 : 0.04), fine);
+        applyVal((next - st.value) * dir < step / 2 ? st.value + dir * step : next, fine, false);
+      };
+
+      // Up and Down go to the next knob, as in the terminal Studio.
       range.addEventListener("keydown", (e) => {
-        if (e.key === "f" || e.key === "F") {
-          e.preventDefault();
-          fineBtn.click();
-          return;
-        }
-        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-          e.preventDefault();
-          const fine = this.knobsFineLock || e.shiftKey || e.altKey;
-          applyVal(fromRatio(toRatio(st.value) + (fine ? 0.005 : 0.04), fine), fine, false);
-        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-          e.preventDefault();
-          const fine = this.knobsFineLock || e.shiftKey || e.altKey;
-          applyVal(fromRatio(toRatio(st.value) - (fine ? 0.005 : 0.04), fine), fine, false);
-        }
+        if (e.ctrlKey || e.metaKey) return;
+        const fine = this.knobsFineLock || e.shiftKey || e.altKey;
+        const key = listKey(e);
+        if (key === "ArrowRight") nudge(1, fine);
+        else if (key === "ArrowLeft") nudge(-1, fine);
+        else if (key === "Home") applyVal(st.min);
+        else if (key === "End") applyVal(st.max);
+        else if (key === "r" || key === "Backspace" || key === "Delete")
+          applyVal(st.initial, false, true);
+        else if (key === "f" || key === "F") fineBtn.click();
+        else if (key === "Enter") typeValue();
+        else if (/^[\d.-]$/.test(key)) typeValue(key);
+        else return;
+        e.preventDefault();
       });
 
       range.addEventListener(
         "wheel",
         (e) => {
           e.preventDefault();
-          const fine = this.knobsFineLock || e.shiftKey || e.altKey;
-          const dir = e.deltaY < 0 ? 1 : -1;
-          applyVal(fromRatio(toRatio(st.value) + dir * (fine ? 0.005 : 0.04), fine), fine, false);
+          nudge(e.deltaY < 0 ? 1 : -1, this.knobsFineLock || e.shiftKey || e.altKey);
         },
         { passive: false },
       );
@@ -4347,7 +4463,10 @@ export class StudioTools {
 
     const hint = document.createElement("div");
     hint.className = "knob-hint";
-    hint.textContent = "drag · Shift/f fine · wheel · dbl-click reset · click value";
+    const [move, left, right] = arrowNames();
+    hint.textContent = isMobileTools()
+      ? "drag · Shift/f fine · wheel · dbl-click reset · click value"
+      : `drag, wheel or ${left} ${right} · ${move} next · Shift/f fine · Enter or click value · r or dbl-click reset · Esc score`;
     frag.append(hint);
     body.append(frag);
     this.knobPool = { body, layoutSig, states, rows: poolRows };
@@ -4398,6 +4517,13 @@ export class StudioTools {
       this.outlineItems = [];
       list = document.createElement("div");
       list.className = "outline-list";
+      list.addEventListener("keydown", (e) => {
+        const item = this.outlineItems.find(({ el }) => el.contains(e.target as Node));
+        const lane = e.key === "m" ? item?.mBtn : e.key === "s" ? item?.sBtn : undefined;
+        if (!lane || lane.closest("[hidden]") || e.ctrlKey || e.altKey || e.metaKey) return;
+        e.preventDefault();
+        lane.click();
+      });
       this.outlineListEl = list;
       this.outlineHostEl = body;
       body.append(list);
@@ -4429,6 +4555,7 @@ export class StudioTools {
       item.offset = row.offset;
       item.endOffset = row.endOffset;
       item.laneIdx = laneIdx;
+      item.jumpBtn.toggleAttribute("data-keys", lit);
       if (item.depth !== row.depth || item.lit !== lit) {
         item.depth = row.depth;
         item.lit = lit;
@@ -4468,6 +4595,7 @@ export class StudioTools {
         const jumpBtn = document.createElement("button");
         jumpBtn.type = "button";
         jumpBtn.className = "outline-jump";
+        jumpBtn.toggleAttribute("data-keys", lit);
 
         const ln = document.createElement("span");
         ln.className = "outline-ln";
@@ -4488,11 +4616,11 @@ export class StudioTools {
         const mBtn = document.createElement("button");
         mBtn.type = "button";
         mBtn.textContent = "M";
-        mBtn.title = "Mute lane";
+        mBtn.title = "Mute lane (m)";
         const sBtn = document.createElement("button");
         sBtn.type = "button";
         sBtn.textContent = "S";
-        sBtn.title = "Solo lane";
+        sBtn.title = "Solo lane (s)";
         msWrap.append(mBtn, sBtn);
         syncMs(msWrap, mBtn, sBtn, laneIdx);
 
@@ -4745,6 +4873,10 @@ export class StudioTools {
   }
 
   private renderMixer(): void {
+    keepFocus(this.hostForBottom("mixer"), () => this.drawMixer());
+  }
+
+  private drawMixer(): void {
     const body = this.hostForBottom("mixer");
     body.replaceChildren();
     this.clearMixerRefs();
@@ -4804,7 +4936,8 @@ export class StudioTools {
         "aria-valuenow",
         prefs.masterMuted ? "MUTE" : formatGainDb(master).replace("dB", ""),
       );
-      cv.title = "Drag vertically for master volume · double-click for 0.0 dB";
+      cv.title = "Drag or Up/Down for master volume · double-click or 0 for 0.0 dB · m mutes";
+      cv.dataset.keys = "";
       const dbEl = document.createElement("span");
       dbEl.className = "mixer-db";
       dbEl.textContent = prefs.masterMuted ? "MUTE" : formatGainDb(master).replace("dB", "");
@@ -4828,16 +4961,16 @@ export class StudioTools {
         }
         emitMaster();
       };
-      const setFromY = (clientY: number) => {
-        if (dragH <= 0) return;
-        const frac = 1 - (clientY - dragTop) / dragH;
-        const db = travelDb(frac);
-        master = db <= -59.9 ? 0 : 10 ** (db / 20);
+      const setDb = (db: number) => {
+        master = db <= -59.95 ? 0 : 10 ** (Math.min(6, db) / 20);
         if (master > 0 && this.host.getPrefs().masterMuted) {
           this.host.onUpdatePrefs({ masterMuted: false });
           syncMuteBtn(false);
         }
         emitMaster();
+      };
+      const setFromY = (clientY: number) => {
+        if (dragH > 0) setDb(travelDb(1 - (clientY - dragTop) / dragH));
       };
       const endDrag = (e: PointerEvent) => {
         if (!dragging) return;
@@ -4886,22 +5019,18 @@ export class StudioTools {
       cv.addEventListener("pointercancel", endDrag);
       cv.addEventListener("lostpointercapture", endDrag);
       cv.addEventListener("dblclick", resetMaster);
+      // Left and Right go to the next strip, as in the terminal Studio.
       cv.addEventListener("keydown", (e) => {
-        const curDb = master > 1e-4 ? 20 * Math.log10(master) : -60;
-        let nextDb: number | null = null;
-        if (e.key === "ArrowUp" || e.key === "ArrowRight") nextDb = curDb + (e.shiftKey ? 0.5 : 1);
-        else if (e.key === "ArrowDown" || e.key === "ArrowLeft")
-          nextDb = curDb - (e.shiftKey ? 0.5 : 1);
-        else if (e.key === "Home") nextDb = 0;
-        if (nextDb === null) return;
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        const key = listKey(e);
+        const step = e.shiftKey ? 0.1 : 1;
+        const db = master > 1e-3 ? 20 * Math.log10(master) : -60;
+        if (key === "ArrowUp") setDb(db + step);
+        else if (key === "ArrowDown") setDb(db - step);
+        else if (/^(?:0|Home|Backspace|Delete)$/.test(key)) resetMaster();
+        else if (key === "m") mBtn.click();
+        else return;
         e.preventDefault();
-        const clamped = Math.max(-60, Math.min(6, nextDb));
-        master = clamped <= -59.9 ? 0 : 10 ** (clamped / 20);
-        if (master > 0 && this.host.getPrefs().masterMuted) {
-          this.host.onUpdatePrefs({ masterMuted: false });
-          syncMuteBtn(false);
-        }
-        emitMaster();
       });
 
       const ms = document.createElement("div");
@@ -4963,7 +5092,8 @@ export class StudioTools {
       cv.setAttribute("aria-valuemin", "-24");
       cv.setAttribute("aria-valuemax", "0");
       cv.setAttribute("aria-valuenow", limActive ? prefs.limiterCeilingDb.toFixed(1) : "off");
-      cv.title = "Drag vertically for limiter ceiling (-24..0 dB) · double-click for -1.0 dB";
+      cv.title =
+        "Drag or Up/Down for limiter ceiling (-24..0 dB) · double-click or 0 for -1.0 dB · c character · b on or off";
       const dbEl = document.createElement("span");
       dbEl.className = "mixer-db";
       dbEl.textContent = limActive ? prefs.limiterCeilingDb.toFixed(1) : "off";
@@ -5035,15 +5165,20 @@ export class StudioTools {
       cv.addEventListener("lostpointercapture", endLimDrag);
       cv.addEventListener("dblclick", resetLim);
       cv.addEventListener("keydown", (e) => {
-        const cur = this.host.getPrefs().limiterCeilingDb;
-        let next: number | null = null;
-        if (e.key === "ArrowUp" || e.key === "ArrowRight") next = cur + 0.5;
-        else if (e.key === "ArrowDown" || e.key === "ArrowLeft") next = cur - 0.5;
-        else if (e.key === "Home") next = -1.0;
-        if (next === null) return;
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        const key = listKey(e);
+        if (key === "ArrowUp" || key === "ArrowDown") {
+          const step = (e.shiftKey ? 0.1 : 0.5) * (key === "ArrowUp" ? 1 : -1);
+          const next = Math.round((this.host.getPrefs().limiterCeilingDb + step) * 10) / 10;
+          this.host.onUpdatePrefs({ limiterCeilingDb: Math.max(-24, Math.min(0, next)) });
+          this.drawAllMixerStrips();
+        } else if (/^(?:0|Home|Backspace|Delete)$/.test(key)) resetLim();
+        else if (key === "c") {
+          cSel.selectedIndex = (cSel.selectedIndex + 1) % chars.length;
+          cSel.dispatchEvent(new Event("change"));
+        } else if (key === "b" || key === "Enter") bBtn.click();
+        else return;
         e.preventDefault();
-        this.host.onUpdatePrefs({ limiterCeilingDb: Math.max(-24, Math.min(0, next)) });
-        this.drawAllMixerStrips();
       });
 
       const chars: readonly LimiterCharacter[] = ["clean", "punch", "warm", "hard"];
@@ -5586,6 +5721,10 @@ export class StudioTools {
   }
 
   private renderExamplesList(): void {
+    if (this.exListEl !== null) keepFocus(this.exListEl, () => this.drawExamplesList());
+  }
+
+  private drawExamplesList(): void {
     const list = this.exListEl;
     if (list === null || this.examples === null) return;
     list.replaceChildren();
@@ -5630,9 +5769,18 @@ export class StudioTools {
       const bodyHit = document.createElement("button");
       bodyHit.type = "button";
       bodyHit.className = "ex-hit";
-      bodyHit.title = "Preview over playing score (does not replace your code)";
+      bodyHit.title =
+        "Preview over playing score (does not replace your code) · Space previews, Enter inserts";
+      bodyHit.dataset.focus = ex.id;
+      if (ex === matched[0]) bodyHit.dataset.keys = "";
       bodyHit.append(head, desc);
       bodyHit.addEventListener("click", () => this.toggleExamplePreview(ex));
+      bodyHit.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" || e.ctrlKey || e.altKey || e.metaKey) return;
+        e.preventDefault();
+        this.insertExample(ex);
+        if (!e.shiftKey) this.host.onFocusEditor();
+      });
 
       const shaped =
         ex.kind === "music"
@@ -5692,6 +5840,8 @@ export class StudioTools {
         );
       });
       acts.append(copyBtn);
+      // The arrows go from card to card, and Tab goes through the buttons of one.
+      for (const btn of acts.querySelectorAll("button")) btn.dataset.tabOnly = "";
 
       card.append(bodyHit, pre, acts);
       if (isActive) {
@@ -5712,12 +5862,11 @@ export class StudioTools {
 
   private async renderExamples(): Promise<void> {
     const body = this.hostForBottom("examples");
-    body.replaceChildren();
     if (this.examples === null) {
       const loading = document.createElement("p");
       loading.className = "panel-muted";
       loading.textContent = "Loading examples...";
-      body.append(loading);
+      body.replaceChildren(loading);
       try {
         this.examplesPromise ??= fetch("examples.json")
           .then(async (res) => {
@@ -5747,9 +5896,12 @@ export class StudioTools {
         return;
       }
       if (!this.isPanelActive("examples") || this.hostForBottom("examples") !== body) return;
-      body.replaceChildren();
     }
+    keepFocus(body, () => this.drawExamples(body, this.examples ?? []));
+  }
 
+  private drawExamples(body: HTMLElement, examples: readonly ExampleEntry[]): void {
+    body.replaceChildren();
     const wrap = document.createElement("div");
     wrap.className = "ex-panel";
 
@@ -5759,7 +5911,7 @@ export class StudioTools {
     const search = document.createElement("input");
     search.type = "search";
     search.className = "panel-search ex-search";
-    search.placeholder = `Search ${this.examples.length} examples (house, bass, chords, hydra)...`;
+    search.placeholder = `Search ${examples.length} examples (house, bass, chords, hydra)...`;
     search.value = this.exQuery;
     search.addEventListener("input", () => {
       this.exQuery = search.value;
@@ -5789,7 +5941,7 @@ export class StudioTools {
 
     bar.append(search, stackBtn);
 
-    const sections = ["all", ...new Set(this.examples.map((e) => e.section))];
+    const sections = ["all", ...new Set(examples.map((e) => e.section))];
     const secRow = document.createElement("div");
     secRow.className = "ex-sections";
     for (const sec of sections) {
@@ -5824,6 +5976,10 @@ export class StudioTools {
   }
 
   private renderMidi(): void {
+    keepFocus(this.hostForBottom("midi"), () => this.drawMidi());
+  }
+
+  private drawMidi(): void {
     const body = this.hostForBottom("midi");
     body.replaceChildren();
     const info = this.getMidiInfo();
@@ -5977,6 +6133,10 @@ export class StudioTools {
   }
 
   private renderProblems(): void {
+    keepFocus(this.hostForBottom("problems"), () => this.drawProblems());
+  }
+
+  private drawProblems(): void {
     const body = this.hostForBottom("problems");
     let sig = String(this.diagnostics.length);
     for (let i = 0; i < this.diagnostics.length; i += 1) {
@@ -6024,6 +6184,10 @@ export class StudioTools {
   }
 
   private renderLog(): void {
+    keepFocus(this.hostForBottom("log"), () => this.drawLog());
+  }
+
+  private drawLog(): void {
     const body = this.hostForBottom("log");
     body.replaceChildren();
     const row = document.createElement("div");
@@ -6046,6 +6210,10 @@ export class StudioTools {
 
     const list = document.createElement("div");
     list.className = "console-logs";
+    list.tabIndex = 0;
+    list.dataset.keys = "";
+    list.setAttribute("role", "log");
+    list.setAttribute("aria-label", "Log");
     this.logListEl = list;
 
     const draw = () => {
@@ -6140,12 +6308,15 @@ export class StudioTools {
 
       inp.addEventListener("input", () => this.runFind(true));
       inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === "F3") {
+          e.preventDefault();
+          this.stepFind(e.shiftKey ? -1 : 1);
+        }
+      });
+      this.findBar.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
           this.closeFind();
-        } else if (e.key === "Enter" || e.key === "F3") {
-          e.preventDefault();
-          this.stepFind(e.shiftKey ? -1 : 1);
         }
       });
 
@@ -6226,8 +6397,7 @@ export class StudioTools {
     this.previousSheetFocus = null;
     this.modalHost.hidden = true;
     this.modalHost.replaceChildren();
-    if (prev?.isConnected) prev.focus();
-    else this.host.onFocusEditor();
+    focusBack(prev);
   }
 
   openSheet(sheet: SheetId, focusField?: "theme" | "samples"): void {
@@ -6325,14 +6495,18 @@ export class StudioTools {
         ["Alt+Up / Alt+Down (Shift: copy)", "Move / duplicate line or step slider"],
         ["Double / Triple click", "Select word / line (drag extends)"],
         ["Ctrl+D / Alt+D", "Look up function documentation under caret"],
-        ["Ctrl+B / Alt+R", "Toggle Browser / Reference"],
-        ["Ctrl+Shift+K / Alt+K", "Toggle Knobs panel"],
-        ["Alt+O", "Toggle Score Outline"],
-        ["F4 / Alt+M", "Toggle Mixer Desk"],
-        ["F9 / Alt+L", "Toggle Log"],
-        ["Ctrl+P", "Toggle Web MIDI / Devices"],
+        ["Alt+R", "Browser: open it, go to it, or close it"],
+        ["Ctrl+Shift+K / Alt+K", "Knobs panel, the same way"],
+        ["Alt+O", "Score Outline, the same way"],
+        ["F4 / Alt+M", "Mixer Desk, the same way"],
+        ["F9 / Alt+L", "Log, the same way"],
+        ["Alt+E", "Problems, the same way"],
+        ["Ctrl+P", "Web MIDI, the same way"],
+        ["Ctrl+B", "Toggle side dock"],
         ["Ctrl+E / Ctrl+\\", "Split pane right"],
-        ["F10", "Hop between split panes"],
+        ["F10", "Go to the next pane"],
+        ["Shift+F10 / Shift+F4", "Go to the next panel, the rail, then the score"],
+        ...(isMobileTools() ? [] : KEY_HELP),
         ["Shift+F1 / Shift+F2", "Toggle top visuals / Visuals tab"],
         ["Ctrl+J", "Toggle bottom dock"],
         ...(isMobileTools()
@@ -6348,10 +6522,13 @@ export class StudioTools {
         ["Ctrl+Shift+X / Shift+F12", "Export WAV"],
         ["Alt+P", "Toggle Piano Mode (A..L notes · Z/X octave · C tone)"],
         ["Shift+F3 / F8", "Jump to first error"],
+        ["Alt+/", "Open the menus. A letter goes to an entry"],
         ["F1", "Open this keyboard reference"],
       ];
       const tbl = document.createElement("div");
       tbl.className = "help-grid";
+      body.tabIndex = 0;
+      body.dataset.keys = "";
       for (const [k, desc] of bindings) {
         const kEl = document.createElement("code");
         kEl.className = "help-key";
@@ -6448,6 +6625,12 @@ export class StudioTools {
         this.host.onExportWav(seconds, fname, includeLimiter);
       });
 
+      goBtn.dataset.keys = "";
+      form.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
+        e.preventDefault();
+        goBtn.click();
+      });
       form.append(modeRow, presets, nameInput, limRow, goBtn);
       body.append(form);
     } else if (sheet === "rename") {
@@ -6775,6 +6958,23 @@ export class StudioTools {
             (v) => this.host.onUpdatePrefs({ vim: v }),
           ),
         );
+        addRow(
+          "Vim list keys",
+          "With Vim mode on, j k h l and Ctrl+D/U move through lists and panels",
+          makeToggle(
+            () => this.host.getPrefs().vimLists,
+            (v) => this.host.onUpdatePrefs({ vimLists: v }),
+          ),
+        );
+        addRow(
+          "Vim system clipboard",
+          "Yanks go to the system clipboard, and p puts what is on it",
+          makeToggle(
+            () => this.host.getPrefs().vimClipboard,
+            (v) => this.host.onUpdatePrefs({ vimClipboard: v }),
+          ),
+        );
+        curPanel.append(this.vimrcRow());
       }
       addRow(
         "Auto-save scenes",
@@ -7219,6 +7419,7 @@ export class StudioTools {
       refreshBtn.textContent = "[reset offline data & reload]";
       refreshBtn.addEventListener("click", () => void this.resetOffline());
       acts.append(copyDiagBtn, refreshBtn);
+      copyDiagBtn.dataset.keys = "";
       body.append(p1, p2, acts);
     }
 
@@ -7226,7 +7427,10 @@ export class StudioTools {
     else box.append(head, body);
     backdrop.append(box);
     this.modalHost.append(backdrop);
-    if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme")) closeBtn.focus();
+    if (sheet !== "rename" && !(sheet === "settings" && focusField === "theme"))
+      (
+        box.querySelector<HTMLElement>('[role="tab"][aria-selected="true"],[data-keys]') ?? closeBtn
+      ).focus();
   }
 
   /** Sets the most audio to keep, and asks the browser not to evict the offline files. */
@@ -7386,6 +7590,26 @@ export class StudioTools {
         });
     });
 
+    const fileButton = (label: string, folder: boolean): HTMLElement[] => {
+      const input = document.createElement("input");
+      input.type = "file";
+      if (folder) input.setAttribute("webkitdirectory", "");
+      else input.accept = "audio/*";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        if (!input.files?.length) return;
+        this.host.onUploadFiles(input.files);
+        input.value = "";
+      });
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "file-btn";
+      button.textContent = label;
+      button.addEventListener("click", () => input.click());
+      return [button, input];
+    };
+
     let seq = 0;
     const renderData = (sources: readonly SampleSourceReport[], stats: SampleCacheStats) => {
       limitSel.value = String(stats.audioLimit);
@@ -7457,38 +7681,7 @@ export class StudioTools {
       localSec.replaceChildren(makeSecTitle("local audio banks"));
       const localBar = document.createElement("div");
       localBar.className = "samples-bar";
-      const audioLbl = document.createElement("label");
-      audioLbl.className = "file-btn";
-      audioLbl.textContent = "+ audio";
-      const audioIn = document.createElement("input");
-      audioIn.type = "file";
-      audioIn.accept = "audio/*";
-      audioIn.multiple = true;
-      audioIn.hidden = true;
-      audioIn.addEventListener("change", () => {
-        if (audioIn.files?.length) {
-          this.host.onUploadFiles(audioIn.files);
-          audioIn.value = "";
-        }
-      });
-      audioLbl.append(audioIn);
-
-      const folderLbl = document.createElement("label");
-      folderLbl.className = "file-btn";
-      folderLbl.textContent = "+ folder";
-      const folderIn = document.createElement("input");
-      folderIn.type = "file";
-      folderIn.multiple = true;
-      folderIn.hidden = true;
-      folderIn.setAttribute("webkitdirectory", "");
-      folderIn.addEventListener("change", () => {
-        if (folderIn.files?.length) {
-          this.host.onUploadFiles(folderIn.files);
-          folderIn.value = "";
-        }
-      });
-      folderLbl.append(folderIn);
-      localBar.append(audioLbl, folderLbl);
+      localBar.append(...fileButton("+ audio", false), ...fileButton("+ folder", true));
       localSec.append(localBar);
 
       if (stats.localBanks.length === 0) {
@@ -7551,7 +7744,8 @@ export class StudioTools {
       try {
         const reply = await this.host.askFrame((id) => ({ type: "getSampleSources", id }));
         if (my !== seq || !panel.isConnected) return;
-        if (reply.type === "sampleSources") renderData(reply.sources, reply.stats);
+        if (reply.type === "sampleSources")
+          keepFocus(panel, () => renderData(reply.sources, reply.stats));
       } catch {}
     };
 
