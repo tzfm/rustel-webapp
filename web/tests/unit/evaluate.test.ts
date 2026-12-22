@@ -305,6 +305,17 @@ describe("a score which plays", () => {
     assert.deepEqual(log, ["take 2", "[warn] dry"]);
   });
 
+  test("logs what a call of the score asks for", async () => {
+    for (const [call, line] of [
+      ["log()", "[hap] 0/1 → 1/1: s:bd"],
+      ["logValues((value) => value.s)", "bd"],
+      ["print({ round: 1 })", "[print(line:1)] 0    : s:bd"],
+      ["_print({ round: 1 })", "[print(line:1)] 0    : s:bd"],
+    ]) {
+      assert.equal((await played(`s("bd").${call}`)).log[0], line, call);
+    }
+  });
+
   test("logs a chord which nothing can voice", async () => {
     const { log } = await played("chord('CmM7').voicing()");
     assert.deepEqual(log, ['[query error] unknown chord "CmM7" in the ireal voicings']);

@@ -3,19 +3,20 @@
 //! A name which only changes host state (tempo, samples, lanes) lives in the
 //! host, since such a name holds no pattern rule.
 
+use crate::binding::host::{Item, call_body};
 use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY, WAITS};
 use crate::binding::modulators::{modulate, modulator};
 use crate::binding::reify::{
     pure_of, reify_bridged, reify_direct, reify_list_element, sequence_args, value_of,
 };
-use crate::binding::state::{log, log_once};
+use crate::binding::state::{PRINTS, log, log_once};
 use crate::binding::tape::Arg;
-use rustel_core::combinators::StackMode;
+use rustel_core::combinators::{StackMode, is_group_update};
 use rustel_core::controls::ControlSpec;
 use rustel_core::value::FunctionRef;
 use rustel_core::{
-    OrderedMap, Pattern, ScheduleHook, ScheduleHookKind, Value, fastcat, pure, silence, slowcat,
-    stack,
+    OrderedMap, Pattern, PrintFormat, ScheduleHook, ScheduleHookKind, Value, fastcat, pure,
+    query_error_pattern, signal_query_error, silence, slowcat, stack,
 };
 use rustel_fraction::Fraction;
 use std::sync::LazyLock;
@@ -206,7 +207,8 @@ const BASE: &[Native] = &[
     native!("_pitchwheel", METHOD, 0, Late, visual),
     native!("_spectrum", METHOD, 0, Late, visual),
     native!("_fscope", METHOD, 0, Late, visual),
-    native!("_print", METHOD, 0, Late, visual),
+    // The page has no widget for `_print`, so the log gets its text.
+    native!("_print", METHOD, 0, Late, print),
     native!("_video", METHOD, 0, Late, visual),
     native!("scope", BOTH | WAITS, 0, Late, visual),
     native!("tscope", BOTH | WAITS, 0, Late, visual),
@@ -229,7 +231,7 @@ const BASE: &[Native] = &[
     native!("wave", METHOD, 0, Late, same),
     native!("soundfont", METHOD, 0, Late, same),
     native!("dough", METHOD, 0, Late, same),
-    native!("print", METHOD, 0, Late, same),
+    native!("print", METHOD, 0, Late, print),
     native!("setSteps", METHOD, 1, Late, set_steps),
     native!("theme", BOTH, 1, Late, styled),
     native!("fontFamily", BOTH, 1, Late, styled),
@@ -262,8 +264,8 @@ const BASE: &[Native] = &[
     native!("withQuerySpan", METHOD, 1, Late, with_query_span),
     native!("arpWith", METHOD, 1, Late, arp_with_method),
     native!("arpWith", GLOBAL | PLAIN_CURRY, 2, Late, arp_with_free),
-    native!("log", METHOD, 0, Late, log_haps),
-    native!("logValues", METHOD, 0, Late, log_values),
+    native!("log", METHOD, 0, Late, |call| logged(call, false)),
+    native!("logValues", METHOD, 0, Late, |call| logged(call, true)),
     native!("soft", BOTH, 1, Late, |call| distort(call, "soft")),
     native!("hard", BOTH, 1, Late, |call| distort(call, "hard")),
     native!("cubic", BOTH, 1, Late, |call| distort(call, "cubic")),
@@ -779,16 +781,71 @@ fn slider_anon(call: &Call) -> Result<Pattern, String> {
     reify_direct(call.arg(0))
 }
 
-fn log_haps(call: &Call) -> Result<Pattern, String> {
-    Ok(call
-        .receiver()?
-        .map_haps_native(|hap| Some(hap.clone().with_log_line_context(hap.show()))))
+/// `log` and `logValues`: each event carries the line which the log gets when
+/// the event plays. A function of the score can write the line from the event,
+/// or from its values.
+fn logged(call: &Call, values: bool) -> Result<Pattern, String> {
+    let function = match call.arg(0) {
+        Arg::Undefined => None,
+        Arg::Func(function) => Some(function.id),
+        _ => return Ok(query_error_pattern("func is not a function")),
+    };
+    Ok(call.receiver()?.map_haps_native(move |hap| {
+        // An update of `groupmod` is no note.
+        if is_group_update(&hap.value) {
+            return Some(hap.clone());
+        }
+        let line = match function {
+            Some(id) => {
+                let item = if values {
+                    Item::Value(&hap.value)
+                } else {
+                    Item::Hap(hap)
+                };
+                match call_body(id, &[item]) {
+                    Ok(answer) => value_of(&answer).show(),
+                    Err(message) => {
+                        signal_query_error(|| message);
+                        return None;
+                    }
+                }
+            }
+            None if values => format!("[hap] {}", hap.value.show()),
+            None => format!("[hap] {}", hap.show_whole(true)),
+        };
+        // A second call in a chain adds its line after the first.
+        let line = match hap.log_line() {
+            Some(earlier) => format!("{earlier}\n{line}"),
+            None => line,
+        };
+        Some(hap.clone().with_log_line_context(line))
+    }))
 }
 
-fn log_values(call: &Call) -> Result<Pattern, String> {
-    Ok(call
-        .receiver()?
-        .map_haps_native(|hap| Some(hap.clone().with_log_line_context(hap.value.show()))))
+/// `print({ round, padding })`: the line has the time and the values. Its label
+/// counts the `print` calls of the score.
+fn print(call: &Call) -> Result<Pattern, String> {
+    // The transpiler writes the name and the slot of a widget before the options.
+    let options = call.args.iter().find_map(|arg| match arg {
+        Arg::Object(options) => Some(options),
+        _ => None,
+    });
+    let digits = |name: &str, usual: u32| {
+        let mut options = options.into_iter().flatten();
+        options
+            .find_map(|(key, value)| match value {
+                Arg::Num(digits) if key == name && digits.is_finite() => Some(*digits as u32),
+                _ => None,
+            })
+            .unwrap_or(usual)
+    };
+    let number = PRINTS.get() + 1;
+    PRINTS.set(number);
+    Ok(call.receiver()?.print(PrintFormat::new(
+        number,
+        digits("round", PrintFormat::DEFAULT_ROUND),
+        digits("padding", PrintFormat::DEFAULT_PADDING),
+    )))
 }
 
 /// The pattern a free call acts on, and the arguments before it: the last

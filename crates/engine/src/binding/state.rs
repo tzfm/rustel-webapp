@@ -30,6 +30,8 @@ thread_local! {
     pub static DEPTH: Slot<u32> = const { Slot::new(0) };
     /// The cycle that plays, for `getTime()`. 0 while nothing plays.
     pub static CYCLE: Slot<f64> = const { Slot::new(0.0) };
+    /// How many `print` calls the score has made.
+    pub static PRINTS: Slot<u32> = const { Slot::new(0) };
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
@@ -66,6 +68,7 @@ pub fn take_log() -> Vec<String> {
 /// Start a score: its lines count anew.
 pub fn begin_score() {
     LOGGED.with_borrow_mut(HashSet::clear);
+    PRINTS.set(0);
 }
 
 /// A clone of a pattern of the table.
