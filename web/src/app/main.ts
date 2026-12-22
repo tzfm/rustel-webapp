@@ -1686,8 +1686,9 @@ function sendScore(rewind = false): void {
 
 const stopScore = (): Promise<void> => show(stop());
 
+/** The score with the focus, and the code that plays it anywhere. */
 const activeText = (): string => activeEditor()?.text() ?? activeScene().text;
-const wrappedText = (text = activeText()): string => wrapScoreLanguage(text, activeScene().lang);
+const wrappedText = (): string => wrapScoreLanguage(activeText(), activeScene().lang);
 const saveFile = (name: string, data: BlobPart, mime: string, note = `Exported ${name}`) => {
   void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
   showToast(note);

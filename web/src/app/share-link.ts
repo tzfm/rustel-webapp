@@ -1,7 +1,8 @@
 // Share links: the score in the address bar, the link a player copies, and the
-// score of a link that is opened.
+// score of a link that is opened. A link holds Mondo and Tidal scores in a mondo`...`
+// or tidal`...` call, which every player of Strudel scores can read.
 
-import type { StoredSet } from "./share.ts";
+import type { ScoreLanguage, StoredSet } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 
 let shareHashSeq = 0;
@@ -99,32 +100,46 @@ export async function copyTextReliable(payload: string): Promise<boolean> {
   }
 }
 
+/** The score inside the language call of a link. The call has to be the whole text, written as
+ * the app writes it. A score that uses such a call itself stays as it is. */
+export function unwrapScoreLanguage(code: string): { text: string; lang?: ScoreLanguage } {
+  const [, lang, body] = /^(mondo|tidal)`\n(.*)\n`$/s.exec(code) ?? [];
+  const escapes = /\\([\\`]|\$(?=\{))/g;
+  // What is left without the escapes must not end the call or start an expression.
+  if (lang === undefined || /[\\`]|\$\{/.test(body.replace(escapes, "_"))) return { text: code };
+  return { text: body.replace(escapes, "$1"), lang: lang as ScoreLanguage };
+}
+
+/** Opens the score of a link in the set: in the scene that holds it already, or in a new one. */
 export async function applyScoreHash(
   hash: string,
   set: StoredSet,
   fallbackText: string,
-  titleName: (text: string) => string | null,
+  titleName: (text: string, lang?: ScoreLanguage) => string | null,
   onInvalid: () => void,
 ): Promise<boolean> {
-  const hashScore = await decodeScoreHash(hash).catch(() => null);
-  if (hashScore === null) {
+  const code = await decodeScoreHash(hash).catch(() => null);
+  if (code === null) {
     if (/^#[rz]=/.test(hash)) onInvalid();
     return false;
   }
+  const { text, lang } = unwrapScoreLanguage(code);
   const cur = set.scenes.find((s) => s.id === set.activeId) ?? set.scenes[0];
-  const existing = cur.text === hashScore ? cur : set.scenes.find((s) => s.text === hashScore);
+  const existing = [cur, ...set.scenes].find(
+    (s) => s.text === text && (s.lang ?? "strudel") === (lang ?? "strudel"),
+  );
   if (existing !== undefined) {
     set.activeId = existing.id;
   } else if (set.scenes.length === 1 && cur.text === fallbackText) {
-    cur.text = cur.savedText = hashScore;
-    cur.name = titleName(hashScore) ?? cur.name;
+    Object.assign(cur, { text, savedText: text, lang, name: titleName(text, lang) ?? cur.name });
   } else {
     const id = set.nextId++;
     set.scenes.push({
       id,
-      name: titleName(hashScore) ?? "shared",
-      text: hashScore,
-      savedText: hashScore,
+      name: titleName(text, lang) ?? "shared",
+      text,
+      savedText: text,
+      ...(lang ? { lang } : {}),
     });
     set.activeId = id;
   }
