@@ -7565,33 +7565,47 @@ let shareHashTimer: ReturnType<typeof setTimeout> | undefined;
 let lastHashText = "";
 let lastHashVal = "";
 
+function writeScoreHash(hash: string): void {
+  try {
+    history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+    localStorage.setItem("rustel.selfHash", hash);
+  } catch {}
+}
+
 export function cancelScoreUrlSync(): void {
   clearTimeout(shareHashTimer);
   shareHashTimer = undefined;
   shareHashSeq += 1;
 }
 
-export function syncScoreUrl(text: string, getCurrentText: () => string): void {
+export function syncScoreUrl(text: string, getCurrentText: () => string, delayMs = 1500): void {
   cancelScoreUrlSync();
   if (text.length > 24_000) return;
+  if (text === lastHashText && lastHashVal !== "" && location.hash === lastHashVal) return;
   const seq = shareHashSeq;
-  shareHashTimer = setTimeout(() => {
-    shareHashTimer = undefined;
+  const apply = () => {
     if (seq !== shareHashSeq || getCurrentText() !== text) return;
-    void encodeScoreHash(text)
+    const encoded =
+      text === lastHashText && lastHashVal !== ""
+        ? Promise.resolve(lastHashVal)
+        : encodeScoreHash(text);
+    void encoded
       .then((hash) => {
         if (seq !== shareHashSeq || getCurrentText() !== text) return;
         lastHashText = text;
         lastHashVal = hash;
-        if (hash.length <= 16_000 && location.hash !== hash) {
-          try {
-            history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
-            localStorage.setItem("rustel.selfHash", hash);
-          } catch {}
-        }
+        if (hash.length <= 16_000 && location.hash !== hash) writeScoreHash(hash);
       })
       .catch(() => {});
-  }, 1500);
+  };
+  if (delayMs <= 0) {
+    apply();
+    return;
+  }
+  shareHashTimer = setTimeout(() => {
+    shareHashTimer = undefined;
+    apply();
+  }, delayMs);
 }
 
 export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
@@ -7605,9 +7619,7 @@ export async function shareScore(text: string, label: string, asMarkdown = false
     const payload = asMarkdown
       ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
       : url;
-    try {
-      history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
-    } catch {}
+    writeScoreHash(hash);
     const copied = await copyTextReliable(payload);
     return copied
       ? asMarkdown

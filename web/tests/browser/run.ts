@@ -1161,6 +1161,7 @@ async function scores(result: Result): Promise<void> {
   });
   await bench.play(saveProbe);
   await sleep(220);
+  const hashBeforeAuto = location.hash;
   const genBeforeAuto = snapshot().generation;
   const autoScore = 'setcps(0.75)\nnote("c3 e3 g3").s("sawtooth")';
   setEd(autoScore);
@@ -1173,7 +1174,10 @@ async function scores(result: Result): Promise<void> {
     tempoText().includes("0.75 cps") &&
     errText() === "" &&
     inputP4.value === `${autoScore}\n\n` &&
-    inputP4.selectionStart === inputP4.value.length;
+    inputP4.selectionStart === inputP4.value.length &&
+    hashBeforeAuto.startsWith("#r=") &&
+    location.hash.startsWith("#r=") &&
+    location.hash !== hashBeforeAuto;
 
   // 3. Refused edit keeps last-good playing and savedText untouched (when autoSave is off), then fixes cleanly.
   await openSettingsAndApply(() => clickSettingsToggle("Auto-save scenes"));
@@ -1241,7 +1245,7 @@ async function scores(result: Result): Promise<void> {
     new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true, cancelable: true }),
   );
   await sleep(360);
-  const scene2Played = tempoText().includes("0.95 cps");
+  const scene2Played = tempoText().includes("0.95 cps") && location.hash.startsWith("#r=");
   for (const t of document.querySelectorAll<HTMLElement>(".pane-tab")) {
     if (t.textContent?.includes("scene")) {
       (t.querySelector(".pane-tab-close") as HTMLButtonElement | null)?.click();
