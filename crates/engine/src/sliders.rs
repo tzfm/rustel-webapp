@@ -51,10 +51,16 @@ pub fn register(id: &str, value: f64) -> Pattern {
     let slot = SLIDERS.with_borrow_mut(|store| {
         let seq = store.score_seq;
         if let Some(&index) = store.by_id.get(id) {
-            store.entries[index].value = value;
-            store.entries[index].active = true;
-            store.entries[index].last_score = seq;
-            return Some((SLIDER_REF_BASE + index, store.entries[index].binding));
+            let entry = &mut store.entries[index];
+            // The voices keep the last move of a binding, over what a score says. A new binding
+            // for each score lets the number in the text play again.
+            if entry.last_score != seq {
+                entry.binding = NEXT_BINDING.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.value = value;
+            entry.active = true;
+            entry.last_score = seq;
+            return Some((SLIDER_REF_BASE + index, entry.binding));
         }
         if store.entries.len() >= MAX_SLIDERS {
             // Recycle the stalest inactive slider slot when normal edits shift byte-offset IDs.
@@ -188,5 +194,20 @@ mod tests {
         assert_ne!(binding, 0);
         assert!(changed);
         assert!(!set_value("s\n\t299", 0.75).1);
+    }
+
+    #[test]
+    fn a_new_score_leaves_the_moves_of_the_last_one_behind() {
+        begin_score();
+        let _ = register("gain", 0.45);
+        let (moved, _) = set_value("gain", 0.0);
+        begin_score();
+        let _ = register("gain", 0.45);
+        let (next, changed) = set_value("gain", 0.45);
+        assert_ne!(next, moved, "the last score's moves would hold the voices");
+        assert!(!changed);
+        // The same slider twice in one score is one control.
+        let _ = register("gain", 0.45);
+        assert_eq!(set_value("gain", 0.45).0, next);
     }
 }
