@@ -223,6 +223,8 @@ export interface Result {
   /** A `timeStretch` score in an exported WAV: the stretched body sounds. */
   timeStretch?: boolean;
   timeStretchShort?: boolean;
+  /** An exported WAV has the lane that was solo last. */
+  lastSoloExported?: boolean;
   /** A live `timeStretch` score sounds: the worker rendered and installed it. */
   timeStretchLive?: boolean;
   /** The peak of the same local sample played live without a stretch. */
@@ -776,7 +778,7 @@ function engineOrigin(): string {
 let sampleRequestId = 0;
 
 function requestSample(
-  message: Extract<ToFrame, { type: "exportWav" | "uploadSample" }>,
+  message: Extract<ToFrame, { type: "exportWav" | "uploadSample" | "lane" }>,
 ): Promise<FromFrame> {
   const target = (document.getElementById("engine") as HTMLIFrameElement).contentWindow;
   const origin = engineOrigin();
@@ -1440,6 +1442,7 @@ async function scores(result: Result): Promise<void> {
   // in the second second; the stretched take still sounds there, at 1 kHz.
   let timeStretch = false;
   let timeStretchShort = false;
+  let lastSoloExported = false;
   let timeStretchLive = false;
   let timeStretchPlainPeak = 0;
   try {
@@ -1466,6 +1469,12 @@ async function scores(result: Result): Promise<void> {
       wavRms(short, onset + 0.025, onset + 0.045) > 0.05 &&
       wavRms(short, onset + 0.06, onset + 0.1) < 0.01 &&
       Math.abs(wavHz(short, onset + 0.01, onset + 0.04) - 1000) < 80;
+    for (const lane of [1, 0, 1]) {
+      await requestSample({ type: "lane", id: --sampleRequestId, action: "solo", lane });
+    }
+    const solo = await exportTestWav('$: s("stretchtest").gain(0)\n$: s("stretchtest")', 1);
+    lastSoloExported = wavRms(solo, 0, 1) > 0.05;
+    await requestSample({ type: "lane", id: --sampleRequestId, action: "clear" });
     // The same score on the live engine: a silent voice would mean the worker
     // never rendered the derived body.
     await bench.play('setcps(1)\ns("stretchtest")');
@@ -1582,6 +1591,7 @@ async function scores(result: Result): Promise<void> {
   };
   result.timeStretch = timeStretch;
   result.timeStretchShort = timeStretchShort;
+  result.lastSoloExported = lastSoloExported;
   result.timeStretchLive = timeStretchLive;
   result.timeStretchPlainPeak = timeStretchPlainPeak;
   result.largeLocalSample = largeLocalSample;

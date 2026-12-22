@@ -1002,7 +1002,9 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         break;
       case "lane":
         if (message.action === "clear") lReplays.clear();
-        else lReplays.set(`${message.action}:${message.lane ?? ""}`, message);
+        // Only one lane is solo, so a solo takes the place of the one before it.
+        else if (message.action === "solo") lReplays.set("solo", message);
+        else lReplays.set(`${message.action}:${message.lane}`, message);
         sPair.bc(message);
         break;
       case "midiCc":

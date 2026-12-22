@@ -189,6 +189,7 @@ function scoreChecks(result: Result): Check[] {
     ["the sound goes on after the hostile score", num(result.peakAfterProbe) > 0],
     ["timeStretch keeps a 1 kHz tone sounding in an exported WAV", result.timeStretch === true],
     ["a 250 ms region plays for 50 ms at its original pitch", result.timeStretchShort === true],
+    ["an exported WAV has the lane that was solo last", result.lastSoloExported === true],
     [
       "an export of one cycle has the length of the cycle in the open score",
       Math.abs(num(result.shortCycle?.seconds) - 1 / 3) < 1e-4,
