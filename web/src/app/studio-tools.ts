@@ -2076,6 +2076,7 @@ export class StudioTools {
   onPerfEval(score: PlayedScore, rewind: boolean): void {
     this.clearExamplePreview();
     this.perfRecorder.recordEval(score, rewind);
+    this.syncKnobs();
   }
 
   onPerfSlider(sliderId: string, value: number): void {
@@ -2098,6 +2099,7 @@ export class StudioTools {
   onPerfStop(): void {
     this.clearExamplePreview();
     this.perfRecorder.recordStop();
+    this.syncKnobs();
   }
 
   toggleRecTake(): void {

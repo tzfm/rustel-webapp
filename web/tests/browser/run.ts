@@ -554,7 +554,12 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("r puts it back", input.value === value);
   const score = (lpf: number, cycles: string) =>
     `s("sawtooth").lpf(slider(${lpf}, 120, 2400, 20))._pianoroll({ ${cycles}})`;
-  await bench.play(score(420, "cycles: 4 "));
+  input.value = score(420, "cycles: 4 ");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(200);
+  await bench.play();
+  const live = () => document.querySelector(".knob-range.is-live") !== null;
+  check("a slider is live as soon as the score plays", await until(live));
   await key("l");
   check("l moves a slider by its step", input.value === score(440, "cycles: 4 "));
   await keys("j", "Delete");
@@ -566,6 +571,7 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await key("Enter");
   check("a typed number can go past the range", input.value === score(440, "cycles: 12 "));
   await bench.stop();
+  check("a slider is not live after a stop", await until(() => !live()));
   await key("Escape");
   await key("F10", { shiftKey: true });
   check("Shift+F10 goes to the panel", on(".knob-range"));
