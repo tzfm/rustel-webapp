@@ -159,7 +159,7 @@ export type FromWorker =
   | { type: "sq"; items: SampleRequest[] }
   | { type: "on"; ss: SampleSpec[]; ba?: unknown[]; items: SampleRequest[] }
   | { type: "si"; count: number }
-  | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
 
 interface EngineExports {
@@ -449,12 +449,15 @@ function turn(notifyGen = true): void {
   if (!playing && count === 0) return;
 
   // Drain bounded visual/MIDI/log trace events for this turn.
-  const events = parseJsonBytes<TraceEvent[]>(engine.engine_trace_len(), engine.engine_trace_ptr());
-  if (events !== null && events.length > 0) send({ type: "traces", events });
+  const events = turnTraces();
+  if (events?.length) send({ type: "traces", events });
 
   // The answer to an evaluation names its packs, and it goes before the sounds they hold.
   if (notifyGen) drainSampleRequests();
 }
+
+const turnTraces = () =>
+  parseJsonBytes<TraceEvent[]>(engine.engine_trace_len(), engine.engine_trace_ptr());
 
 const takeSampleReqs = () => parseJsonBytes<SampleRequest[]>(engine.engine_take_sample_requests());
 
@@ -752,6 +755,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   engine.engine_play(0);
   const lead = first * 2;
   const totalSamples = frames * 2;
+  const refused: string[] = [];
   const dataBytes = totalSamples * 2;
   const wav = new ArrayBuffer(44 + dataBytes);
   new Uint32Array(wav, 0, 11).set([
@@ -795,6 +799,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     if ((q & 3) === 0 || more) {
       count = engine.engine_turn(frame, 64);
       more = count === 64;
+      for (const { log } of turnTraces() ?? []) refused.push(log as string);
       ensureEngineViews();
       ctrlDst.set(engCtrlView, 0);
       ctrlDst[CONTROL_WORDS] = 0;
@@ -815,7 +820,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     }
   }
 
-  send({ type: "wavReady", id: message.id, bytes: wav }, [wav]);
+  send({ type: "wavReady", id: message.id, bytes: wav, refused }, [wav]);
 }
 
 function retryAudition(sound: string): void {

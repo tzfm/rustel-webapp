@@ -40,8 +40,8 @@ function exported(text: string, seconds: number): Promise<FromWorker> {
   }).finally(() => worker.terminate());
 }
 
-test("an exported file holds the cycles from the first frame to the last", async () => {
-  const reply = await exported('note("c4").s("triangle").slow(4)', 1);
+test("an exported file holds the cycles from the first frame to the last, and tells what is silent", async () => {
+  const reply = await exported('stack(note("c4").s("triangle").slow(4), s("nosuchsound"))', 1);
   assert.equal(reply.type, "wavReady");
   if (reply.type !== "wavReady") return;
   const pcm = new Int16Array(reply.bytes, 44);
@@ -49,4 +49,6 @@ test("an exported file holds the cycles from the first frame to the last", async
   const sounds = (sample: number) => sample !== 0;
   assert.ok(pcm.findIndex(sounds) < 8, "the first onset is at the start of the file");
   assert.ok(pcm.findLastIndex(sounds) > pcm.length - 8, "the sound goes on to the end");
+  assert.equal(reply.refused.length, 1);
+  assert.match(reply.refused[0], /^\[voice refused\] nosuchsound /);
 });

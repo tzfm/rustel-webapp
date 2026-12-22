@@ -299,7 +299,8 @@ export type FromFrame =
       durationSecs: number;
     }
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
-  | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  /** The WAV file, and the log lines which say what it does not hold. */
+  | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | { type: "linted"; id: number; diags: RawLintDiag[] }
   | ({ type: "midiScore"; id: number } & MidiScore)
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }

@@ -160,6 +160,9 @@ let workletSeq = 0;
 let lastQuanta = 0;
 let resumeWatch: ReturnType<typeof setTimeout> | undefined;
 
+/** Writes a line to the log of the page. */
+const say = (log: string) => send({ type: "traces", events: [{ f: 0, d: 0, g: 0, log }] });
+
 const loadSamplesMod = () => (samplesMod ??= import("./samples.ts"));
 
 async function getCatalog(): Promise<SampleCatalog> {
@@ -169,8 +172,7 @@ async function getCatalog(): Promise<SampleCatalog> {
     sharedCatalog = createSampleCatalog(
       (entries) => activeNotify(entries),
       () => send({ type: "catalogChanged" }),
-      (fault) =>
-        send({ type: "traces", events: [{ f: 0, d: 0, g: 0, log: `[samples] ${fault}` }] }),
+      (fault) => say(`[samples] ${fault}`),
     );
     if (pendingSources) void sharedCatalog.setGlobalSources(pendingSources);
   }
@@ -784,7 +786,9 @@ async function runOfflineExport({
       } satisfies ToWorker);
     });
     if (result.type === "wavReady") {
-      send({ type: "wavReady", id, bytes: result.bytes }, [result.bytes]);
+      const { bytes, refused } = result;
+      refused.forEach(say);
+      send({ type: "wavReady", id, bytes, refused }, [bytes]);
     } else if (result.type === "failed") {
       send(result);
     } else if (result.type === "fatal") {
