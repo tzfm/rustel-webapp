@@ -767,7 +767,8 @@ async function runOfflineExport({
       };
       worker.onerror = (event) => finish(new Error(event.message || "Offline worker failed."));
       const variants = sharedCatalog?.variants();
-      const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
+      // The text has the number of each slider.
+      const replays: ToWorker[] = [...lReplays.values()];
       if (variants?.length) replays.push({ type: "vb", e: variants });
       const mx = new Int32Array(MX_LIMIT_CEILING + 1);
       writeMix(mx, mix);
