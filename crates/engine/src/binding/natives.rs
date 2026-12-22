@@ -83,6 +83,7 @@ pub static TABLE: LazyLock<Vec<Native>> = LazyLock::new(|| {
         crate::binding::stepwise::TABLE,
         crate::binding::generators::TABLE,
         crate::binding::haps::TABLE,
+        crate::binding::languages::TABLE,
         crate::binding::native_only::TABLE,
     ]
     .concat()
@@ -246,7 +247,6 @@ const BASE: &[Native] = &[
         call,
         ScheduleHookKind::TriggerTime
     )),
-    native!("__cpsLane", GLOBAL, 1, Late, cps_lane),
     native!("mini", GLOBAL, 0, Early, mini),
     native!("sortHapsByPart", METHOD, 0, Late, |call| Ok(call
         .receiver()?
@@ -291,10 +291,18 @@ fn mini_at(call: &Call) -> Result<Pattern, String> {
     let pattern = rustel_mini::mini_at(text, usize::try_from(offset).unwrap_or(0))
         .map_err(|error| error.to_string())?;
     Ok(if offset < 0 {
-        pattern.map_haps_native(|hap| Some(hap.clone().with_context(Vec::new())))
+        unlocated(&pattern)
     } else {
         pattern
     })
+}
+
+/// A parsed text which is not in the score: no source locations, the same
+/// steps.
+fn unlocated(pattern: &Pattern) -> Pattern {
+    pattern
+        .map_haps_native(|hap| Some(hap.clone().with_context(Vec::new())))
+        .with_steps(pattern.steps())
 }
 
 #[derive(Clone, Copy)]
@@ -654,15 +662,6 @@ fn arrange(call: &Call) -> Result<Pattern, String> {
     Ok(rustel_core::combinators::stepcat(&items).slow(total))
 }
 
-fn cps_lane(call: &Call) -> Result<Pattern, String> {
-    let pattern = reify_bridged(call.arg(0))?;
-    Ok(pattern.fmap(|value| {
-        let cps =
-            rustel_core::util::parse_numeral(value).map_or_else(|_| value.clone(), Value::F64);
-        Value::object([("cps".into(), cps)])
-    }))
-}
-
 /// `seq_p_loop` (`install/native_surface/composition.rs`): sections of
 /// `[start, stop, pattern]` or `[stop, pattern]`, looped over the total.
 fn seq_p_loop(call: &Call) -> Result<Pattern, String> {
@@ -929,6 +928,7 @@ pub static VALUES: LazyLock<Vec<ValueNative>> = LazyLock::new(|| {
     [
         crate::binding::values::VALUES,
         crate::binding::stepwise::VALUES,
+        crate::binding::languages::VALUES,
     ]
     .concat()
 });
@@ -1094,12 +1094,13 @@ fn mini(call: &Call) -> Result<Pattern, String> {
     for arg in call.args {
         patterns.push(match arg {
             Arg::Pattern(pattern) => pattern.clone(),
-            Arg::Str(text) => rustel_mini::mini(text)
-                .map_err(|error| error.to_string())?
-                .map_haps_native(|hap| Some(hap.clone().with_context(Vec::new()))),
-            Arg::Num(number) => rustel_mini::mini(&Value::F64(*number).show())
-                .map_err(|error| error.to_string())?
-                .map_haps_native(|hap| Some(hap.clone().with_context(Vec::new()))),
+            Arg::Str(text) => {
+                unlocated(&rustel_mini::mini(text).map_err(|error| error.to_string())?)
+            }
+            Arg::Num(number) => unlocated(
+                &rustel_mini::mini(&Value::F64(*number).show())
+                    .map_err(|error| error.to_string())?,
+            ),
             _ => return Err("mini() needs a string".into()),
         });
     }

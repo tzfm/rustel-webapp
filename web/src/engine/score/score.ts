@@ -86,7 +86,7 @@ export async function openScoreHost(
     warn: print("warn"),
     error: print("error"),
   });
-  const known = { ...surface.scope, console };
+  const known = { ...surface.scope, ...surface.script, console };
   const valid = filterParams(
     Object.keys(known).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name)),
   ) as (keyof typeof known)[];

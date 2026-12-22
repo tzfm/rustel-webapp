@@ -1,5 +1,5 @@
 // Unit tests for Studio I/O parity features:
-// - parseScoreLanes + Wasm bind_with_lane + engine_set_lane_mute / engine_set_lane_solo
+// - parseScoreLanes + the lane of a hap + engine_set_lane_mute / engine_set_lane_solo
 // - StudioRecorder, trimSilence, encodeWav16, formatRecDuration
 // - MidiBridge per-port In/Out gating & 24 PPQN MIDI Clock Sync In/Out
 // - Hydra initCam() detection
@@ -57,7 +57,7 @@ describe("lane solo / mute parser and Wasm engine lane tagging", () => {
     );
   });
 
-  test("transpiled multi-lane score tags haps via bind_with_lane so engine_set_lane_mute/solo filter events", async () => {
+  test("transpiled multi-lane score tags haps with their lane so engine_set_lane_mute/solo filter events", async () => {
     const transpiler = createTranspiler(transpilerMod);
     const { host } = await open(() => transpiler);
     const exports = host.binding.exports as unknown as {

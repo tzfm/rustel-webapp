@@ -1,6 +1,7 @@
 // Host-state score names: `.p`/`.q`/`all` lanes, tempo setters and
 // `getCps`, gain curve, `samples`, `preload`, `midin`, `sliderValues`, and
-// `setGainCurve`.
+// `setGainCurve`. The rules of a tempo, a lane, a MIDI control and a slider are
+// functions of the module, with a space in their name.
 
 import type { SampleRequest } from "../samples.ts";
 import type { Binding, PatternObject } from "./binding.ts";
@@ -37,11 +38,7 @@ export interface ScoreNames {
   finish: (returned: unknown) => unknown;
 }
 
-const TEMPO_VALUE_POLICY = "setCps and setCpm need a finite tempo above zero";
-
 interface HostExports {
-  bind_midi_cc?: (cc: number, channel: number) => number;
-  bind_with_lane?: (handle: number, lane: number) => number;
   engine_cps?: () => number;
 }
 
@@ -50,9 +47,8 @@ interface HostExports {
  * must already be there.
  */
 export function installNames(surface: Surface, binding?: Binding): ScoreNames {
-  const { scope, proto } = surface;
+  const { scope, script, proto } = surface;
   const silence = scope.silence as PatternObject;
-  const stack = scope.stack as (...patterns: unknown[]) => PatternObject;
   const library = scope as Record<string, (...args: unknown[]) => unknown>;
   const effects: Effects = {
     cps: undefined,
@@ -86,30 +82,14 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     effects.preload = [];
   }
 
-  const FAILED = 0xffffffff;
-  define(proto, "p", function (this: PatternObject, ...args: unknown[]) {
-    let id = args[0];
+  define(proto, "p", function (this: PatternObject, id: unknown, lane: unknown) {
     if (typeof id === "string") {
       if (id.startsWith("_") || id.endsWith("_")) return silence;
       if (id.includes("$")) id = `${id}${anonymous++}`;
     }
-    const ln = args[1];
-    const ex = binding?.exports as unknown as HostExports | undefined;
-    if (
-      binding &&
-      typeof ln === "number" &&
-      ln >= 0 &&
-      Number.isInteger(ln) &&
-      ex?.bind_with_lane
-    ) {
-      if (!(this instanceof binding.Pattern)) throw new TypeError("expected a live pattern");
-      if (binding.tape.isWriting()) throw new RangeError("re-entrant");
-      const tagged = ex.bind_with_lane(binding.handleOf(this), ln) >>> 0;
-      if (tagged === FAILED) throw new TypeError(binding.lastError());
-      lanes[id as string] = new binding.Pattern(tagged);
-    } else {
-      lanes[id as string] = this;
-    }
+    lanes[id as string] = (
+      typeof lane === "number" ? library["host lane"](this, lane) : this
+    ) as PatternObject;
     return this;
   });
 
@@ -126,20 +106,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     return silence;
   };
 
-  const tempo = (perMinute: boolean, allowLane: boolean) => (value?: unknown) => {
-    if (value == null) {
-      throw new TypeError(`Cannot read properties of ${value} (reading '_Pattern')`);
-    }
-    const isPattern = value instanceof surface.Pattern;
-    if (allowLane && (isPattern || typeof value !== "number")) {
-      const makeLane = scope.__cpsLane as ((arg: unknown) => PatternObject) | undefined;
-      if (makeLane !== undefined) return makeLane(value);
-    }
-    const raw = isPattern ? undefined : value;
-    const cps = perMinute ? Number(raw) / 60 : raw === undefined ? 0.5 : raw;
-    if (typeof cps !== "number" || !Number.isFinite(cps) || cps <= 0) {
-      throw new RangeError(TEMPO_VALUE_POLICY);
-    }
+  const tempo = (perMinute: boolean, lane: boolean) => (value?: unknown) => {
+    const cps = library["host tempo"](value, perMinute, lane);
+    // Anything but a number is a lane of the `cps` control.
+    if (typeof cps !== "number") return cps;
     effects.cps = cps;
     return silence;
   };
@@ -215,28 +185,16 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   };
 
   // `midin`: resolves to a CC accessor function returning a native Rust pattern.
-  scope.midin = (_selector?: unknown) => {
-    const exports = binding?.exports as unknown as HostExports | undefined;
-    const ccAccessor = (cc: unknown, chan = 0) => {
-      const c = Math.trunc(Number(cc) || 0);
-      const ch = Math.trunc(Number(chan) || 0);
-      if (binding !== undefined && typeof exports?.bind_midi_cc === "function") {
-        if (binding.tape.isWriting()) throw new RangeError("re-entrant");
-        const handle = exports.bind_midi_cc(c, ch) >>> 0;
-        if (handle === FAILED) throw new TypeError(binding.lastError());
-        return new binding.Pattern(handle);
-      }
-      return silence;
-    };
-    return Promise.resolve(ccAccessor);
-  };
+  scope.midin = () =>
+    Promise.resolve((cc: unknown, channel: unknown) => library["host cc"](cc, channel));
 
   // The value of each slider and `sliderWithID` by its id, as it stands when read.
-  scope.sliderValues = new Proxy(Object.freeze({}), {
+  script.sliderValues = new Proxy(Object.freeze({}), {
     get: (_, id) => (typeof id === "string" ? library["host slider"](id) : undefined),
   });
 
   // Safe Hydra visual chain stubs (app-side WebGL2 HydraEngine parses and renders the chain).
+  // Only a script sees them: a bare `a` or `s0` in Mondo is a text.
   const hydraChain: Record<string, unknown> = new Proxy(Object.freeze(Object.create(null)), {
     get: (_, k) => (typeof k === "symbol" || k === "then" ? undefined : hydraSelf),
   });
@@ -257,18 +215,16 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     hydraActive = false;
   };
   for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
-    const orig = scope[fn];
-    if (typeof orig === "function") {
-      scope[fn] = function (this: unknown, ...args: unknown[]) {
-        if (hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)) {
-          return hydraSelf();
-        }
-        return (orig as (...a: unknown[]) => unknown).apply(this, args);
-      };
-    } else if (orig === undefined) scope[fn] = hydraSelf;
+    const orig = library[fn];
+    script[fn] = orig
+      ? (...args: unknown[]) =>
+          hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)
+            ? hydraSelf()
+            : orig(...args)
+      : hydraSelf;
   }
-  for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) scope[buf] ??= hydraChain;
-  scope.a ??= hydraAudio;
+  for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) script[buf] = hydraChain;
+  script.a = hydraAudio;
 
   function applyList(list: unknown[], label: string, pat: unknown): unknown {
     let cur = pat;
@@ -297,7 +253,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     let result =
       selected.length === 0
         ? applyList(eachTransforms, "each", base)
-        : stack(...selected.map((p) => applyList(eachTransforms, "each", p)));
+        : library.stack(...selected.map((p) => applyList(eachTransforms, "each", p)));
     result = applyList(allTransforms, "all", result);
     if (typeof gainCurve === "function")
       result = shapeGain(result, gainCurve as (gain: unknown) => unknown);

@@ -77,7 +77,8 @@ fn js_to_int32(value: f64) -> i32 {
     }
 }
 
-fn js_to_number(value: &Value) -> f64 {
+/// `Number(x)` of the host, for a value of a pattern.
+pub fn js_to_number(value: &Value) -> f64 {
     match value {
         Value::Null => 0.0,
         Value::Bool(flag) => f64::from(*flag),

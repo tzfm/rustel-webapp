@@ -139,6 +139,8 @@ describe("the tempo of a score", () => {
       ["cps(3)", 3],
       ["setCpm(90)", 1.5],
       ["setcpm(30)", 0.5],
+      ["tidal`setcps 0.75`", 0.75],
+      ["mondo`(setcpm 27)`", 0.45],
     ] as const) {
       calls.length = 0;
       await evaluate(`${call}\nnote('c3')`);
@@ -237,9 +239,25 @@ describe("a name of the reference", () => {
     ["fastcat(x => x + 1, x => x * 2).appLeft(pure(7))", "0/1 → 1/2 | 8", "1/2 → 1/1 | 14"],
     ["fold(2, n(0))", "0/1 → 1/1 | n:0 distort:2 distortvol:1 distorttype:fold"],
     ["const { knob } = createParams('knob')\nn(0).knob(3)", "0/1 → 1/1 | n:0 knob:3"],
+    // Tidal: a call and a template, a section, an operator.
+    [`tidal('d1 $ take 1 $ n "0 1"')`, "0/1 → 1/1 | n:0"],
+    ['tidal`d1 $ n (stackLeft ["0", "1"])`', "0/1 → 1/1 | n:0", "0/1 → 1/1 | n:1"],
+    ['tidal`d1 $ superimpose rev $ n "0"`', "0/1 → 1/1 | n:0", "0/1 → 1/1 | n:0"],
+    ['tidal`d1 $ plyWith 2 (|+ n 2) $ n "0"`', "0/1 → 1/2 | n:0", "1/2 → 1/1 | n:2"],
+    ['tidal`d1 $ n (withValue (+ 60) "0")`', "0/1 → 1/1 | n:60"],
+    ['tidal`d1 $ 1.5 ~> n "<0 1>"`', "-1/2 ⇜ (0/1 → 1/2) | n:0", "(1/2 → 1/1) ⇝ 3/2 | n:1"],
+    ['tidal`d1 $ n "5" ||+ n "1 2"`', "0/1 → 1/2 | n:6", "1/2 → 1/1 | n:7"],
+    ['tidal`d1 $ n "7" |% n "3"`', "0/1 → 1/1 | n:1"],
+    ["tidal`d1 $ n (cat (4 : [1..2]))`", "0/1 → 1/1 | n:4"],
+    // Mondo: a word which is no function is a text.
+    ["mondo`note [d4 e4] # vowel a`", "0/1 → 1/2 | note:d4 vowel:a", "1/2 → 1/1 | note:e4 vowel:a"],
+    ["mondo`n 0 # layer (# rev) (# gain 2)`", "0/1 → 1/1 | n:0", "0/1 → 1/1 | n:0 gain:2"],
+    ["mondo`n 0 # asym 2`", "0/1 → 1/1 | n:0 distort:2 distortvol:1 distorttype:asym"],
+    ["mondo`n 0 # FX (lpf 900)`", "0/1 → 1/1 | n:0 FX:[{cutoff:900}]"],
+    ["register('mine', (x, p) => p.pan(x))\nmondo`n 0 # mine .3`", "0/1 → 1/1 | n:0 pan:0.3"],
   ];
 
-  test("plays as in native rustel", async () => {
+  test("plays as in native rustel, in a script, in Tidal and in Mondo", async () => {
     const { evaluate, queryLast } = await setup();
     for (const [score, ...haps] of SCORES) {
       assert.deepEqual({ score, ok: (await evaluate(score)).ok }, { score, ok: true });

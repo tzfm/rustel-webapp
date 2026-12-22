@@ -315,7 +315,7 @@ fn choose_random(call: &Call, cycles: bool) -> Result<Pattern, String> {
     choose_from(selector, call.args, mode)
 }
 
-fn choose_in(call: &Call) -> Result<Pattern, String> {
+pub fn choose_in(call: &Call) -> Result<Pattern, String> {
     choose_from(rustel_core::signal::rand(), call.args, JoinMode::Inner)
 }
 

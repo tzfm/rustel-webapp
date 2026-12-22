@@ -29,6 +29,9 @@ export interface Surface {
   proto: Record<string, unknown>;
   /** The global names. */
   scope: Record<string, unknown>;
+  /** More global names for the script of a score. The languages inside a score
+   * read such a name as text or not at all. */
+  script: Record<string, unknown>;
   rows: InstallRow[];
 }
 
@@ -227,5 +230,5 @@ export function installSurface(binding: Binding): Surface {
       Object.defineProperty(proto, `_${name}`, found);
     }
   }
-  return { Pattern: binding.Pattern, proto, scope, rows };
+  return { Pattern: binding.Pattern, proto, scope, script: {}, rows };
 }

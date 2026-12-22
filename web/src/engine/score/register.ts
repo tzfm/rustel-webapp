@@ -87,9 +87,12 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
       arity,
       undefined,
     );
-    method(text, function (this: PatternObject, ...args: unknown[]) {
+    function call(this: PatternObject, ...args: unknown[]) {
       return binding.callRegistered(registered, this, args);
-    });
+    }
+    // Mondo reads the free form here, so the two come and go together.
+    call.free = free;
+    method(text, call);
     if (arity > 1) {
       method(`_${text}`, function (this: PatternObject, ...args: unknown[]) {
         return options.fn(...args, this);

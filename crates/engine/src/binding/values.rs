@@ -3,13 +3,15 @@
 //!
 //! Source: `install/native_surface/values.rs`, `install/core_utils.rs`.
 
+use crate::binding::generators::js_to_number;
 use crate::binding::install::GLOBAL;
 use crate::binding::natives::{ValueNative, js_number};
-use crate::binding::reify::value_of;
+use crate::binding::reify::{pure_of, reify_bridged, value_of};
 use crate::binding::state::CYCLE;
 use crate::binding::tape::Arg;
 use rustel_core::Value;
 use rustel_core::util::{freq_to_midi, is_note, midi_to_freq, note_to_midi, value_to_midi};
+use rustel_fraction::Fraction;
 
 /// The most numbers one call answers.
 const MAX_ITEMS: f64 = 4096.0;
@@ -148,6 +150,48 @@ fn bjorklund(args: &[Arg]) -> Result<Value, String> {
         .map(|bits| floats(bits.into_iter().map(|bit| f64::from(u8::from(bit != 0)))))
 }
 
+/// The tempo of a setter in cycles per second: `(value, per minute, lane)`.
+/// Inside a language the number is a pattern of one value, and the setter
+/// reads that value. With `lane`, anything but a number is a lane of the
+/// `cps` control.
+///
+/// Source: `install/repl/tempo.rs`.
+fn tempo(args: &[Arg]) -> Result<Value, String> {
+    let (value, per_minute, lane) = (at(args, 0), at(args, 1).truthy(), at(args, 2).truthy());
+    let settled = match value {
+        Arg::Undefined | Arg::Null => {
+            let kind = if value.is_undefined() {
+                "undefined"
+            } else {
+                "null"
+            };
+            return Err(format!(
+                "Cannot read properties of {kind} (reading '_Pattern')"
+            ));
+        }
+        Arg::Pattern(pattern) => pattern.as_pure().unwrap_or(Value::Undefined),
+        other => value_of(other),
+    };
+    if lane && settled.as_f64().is_none() {
+        let lane = reify_bridged(value)?.fmap(|value| {
+            let cps =
+                rustel_core::util::parse_numeral(value).map_or_else(|_| value.clone(), Value::F64);
+            Value::object([("cps".into(), cps)])
+        });
+        return Ok(value_of(&Arg::Pattern(lane)));
+    }
+    let cps = match settled {
+        settled if per_minute => js_to_number(&settled) / 60.0,
+        Value::Undefined => 0.5,
+        settled => settled.as_f64().unwrap_or(f64::NAN),
+    };
+    if cps.is_finite() && cps > 0.0 {
+        Ok(Value::F64(cps))
+    } else {
+        Err("setCps and setCpm need a finite tempo above zero".into())
+    }
+}
+
 macro_rules! value {
     ($name:literal, $length:literal, $run:expr) => {
         ValueNative {
@@ -199,8 +243,22 @@ pub const VALUES: &[ValueNative] = &[
     value!("_mod", 2, |args| Ok(Value::F64(
         number(args, 0).rem_euclid(number(args, 1))
     ))),
+    value!("host tempo", 3, tempo),
     value!("host slider", 1, |args| Ok(crate::sliders::value_of(text(
         at(args, 0)
     ))
     .map_or(Value::Undefined, Value::F64))),
 ];
+
+/// The first value of cycle 0 of a pattern.
+pub fn first_value(arg: &Arg) -> Option<Value> {
+    let pattern = match arg {
+        Arg::Pattern(pattern) => pattern.clone(),
+        other => pure_of(other),
+    };
+    pattern
+        .query_arc(Fraction::ZERO, Fraction::ONE)
+        .into_iter()
+        .next()
+        .map(|hap| rustel_core::materialize_js_value(&hap.value))
+}
