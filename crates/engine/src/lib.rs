@@ -24,7 +24,7 @@ use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
 
 use frames::{before_the_start, onset_frame_at, onset_frame_edge};
 use outlet::Outlet;
-use samples::{FontZone, SampleCatalog, SampleMeta, SlotState};
+use samples::{Expected, FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
 pub const ERROR_CAPACITY: usize = 512;
@@ -879,6 +879,27 @@ pub extern "C" fn engine_set_score(handle: u32, frame: f64) -> i32 {
         Some(pattern) => engine.adopt(pattern, frame),
         None => engine.fail("the handle names no live pattern"),
     }
+}
+
+/// Fails with the reason when the score may not replace the one that plays.
+/// Ask before the tempo and the score change, so a refused score changes
+/// nothing. A `cps` which is no tempo means the tempo that plays.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_check_score(handle: u32, cps: f64) -> i32 {
+    let Some(engine) = engine() else {
+        return FAILED;
+    };
+    let Some(pattern) = binding::state::pattern(handle) else {
+        return engine.fail("the handle names no live pattern");
+    };
+    let refusal = outlet::first_refusal(
+        &pattern,
+        engine.state.is_playing(),
+        engine.sample_rate,
+        if cps > 0.0 { cps } else { engine.cps },
+        &Expected(&engine.catalog),
+    );
+    refusal.map_or(0, |reason| engine.fail(&reason))
 }
 
 #[unsafe(no_mangle)]

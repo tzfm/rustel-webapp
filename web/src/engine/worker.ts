@@ -167,6 +167,7 @@ interface EngineExports {
   engine_init(sampleRate: number): number;
   engine_scratch(bytes: number): number;
   engine_scratch_ptr(): number;
+  engine_check_score(handle: number, cps: number): number;
   engine_set_score(handle: number, frame: number): number;
   engine_set_cps(cps: number, frame: number): void;
   engine_cycle_frame(cycle: number): number;
@@ -364,9 +365,11 @@ function engineError(): string {
   return decoder.decode(bytesAt(errPtr, length));
 }
 
-const makePlayer = (eng: EngineExports, onErr: () => string): Player => ({
+const errorOf = (code: number): string | null => (code >= 0 ? null : engineError());
+
+const makePlayer = (eng: EngineExports): Player => ({
   setCps: (cps, frame) => eng.engine_set_cps(cps, frame),
-  setScore: (handle, frame) => (eng.engine_set_score(handle, frame) >= 0 ? null : onErr()),
+  setScore: (handle, frame) => errorOf(eng.engine_set_score(handle, frame)),
 });
 
 const ensureTranspiler = (): Transpiler =>
@@ -393,7 +396,10 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
   evaluator = createEvaluator({
     transpiler: ensureTranspiler,
     host: scoreHost,
-    player: makePlayer(engine, engineError),
+    player: {
+      ...makePlayer(engine),
+      check: (handle, cps = 0) => errorOf(engine.engine_check_score(handle, cps)),
+    },
     frame: () => audioFrame(bridge),
   });
   // Active Worker instantiates transpiler immediately; standby instantiates lazily on promotion.
@@ -600,6 +606,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   engine.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
   if (message.sj) engine.engine_install_scales(writeScratchStr(message.sj));
   const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
+  errPtr = ef[2];
+  errLenPtr = engAddr + 12;
   const engRecords = ef[4];
   const recordBytes = ef[5];
   ctrlPtr = ef[7];
@@ -609,7 +617,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   const evalFn = createEvaluator({
     transpiler: tp,
     host,
-    player: makePlayer(engine, () => "score rejected"),
+    player: makePlayer(engine),
     frame: () => 0,
   });
   const outcome = await evalFn(message.text);

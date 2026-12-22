@@ -572,3 +572,52 @@ describe("a sample source", () => {
     assert.equal((await evaluate('samples("github:user/kit")\n$: s("bd")')).ok, true);
   });
 });
+
+describe("a score which no voice can play", () => {
+  test("is refused before the tempo and the sound change", async () => {
+    const transpiler = createTranspiler(module);
+    const { host } = await open(() => transpiler);
+    const engine = host.binding.exports as unknown as {
+      memory: WebAssembly.Memory;
+      engine_init(sampleRate: number): number;
+      engine_check_score(handle: number, cps: number): number;
+      engine_set_cps(cps: number, frame: number): void;
+      engine_set_score(handle: number, frame: number): number;
+      engine_cps(): number;
+      engine_play(frame: number): void;
+    };
+    const layout = engine.engine_init(48_000);
+    const errorOf = (code: number) => {
+      if (code >= 0) return null;
+      const [text, length] = new Uint32Array(engine.memory.buffer, layout + 8, 2);
+      return new TextDecoder().decode(new Uint8Array(engine.memory.buffer, text, length));
+    };
+    let installed = 0;
+    const player: Player = {
+      check: (handle, cps = 0) => errorOf(engine.engine_check_score(handle, cps)),
+      setCps: (cps, frame) => engine.engine_set_cps(cps, frame),
+      setScore: (handle, frame) => {
+        installed += 1;
+        return errorOf(engine.engine_set_score(handle, frame));
+      },
+    };
+    const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
+    // A sound which no pack has refuses nothing: the rest of the score plays.
+    const good = await evaluate('setcps(0.75)\nstack(s("bd*4").bus("x"), s("nosuchsound"))');
+    assert.equal(good.ok, true);
+    engine.engine_play(FRAME);
+    for (const [score, reason] of [
+      ['s("bd").begin(1.5)', "this plays the sound from 1.5 to 1, which ends before it starts"],
+      ['s("sd").bank("tr808").begin(0.75).end(0.25)', "from 0.75 to 0.25, which ends"],
+      ['s("sawtooth").cutoff(NaN)', "cutoff must be a finite number"],
+      ['s("in:16")', "in:16 is outside the input channels 0 to 15"],
+      ['s("bd").withValue(() => { throw new Error("boom"); })', "boom"],
+    ]) {
+      const { error } = refusal(await evaluate(`setcps(3)\n${score}`));
+      assert.match(error, /^replacement .*last-good score kept/);
+      assert.ok(error.includes(reason), error);
+    }
+    assert.equal(installed, 1);
+    assert.equal(engine.engine_cps(), 0.75);
+  });
+});

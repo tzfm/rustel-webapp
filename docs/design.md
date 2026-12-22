@@ -67,6 +67,10 @@ frame, and installs the pattern with the current audio frame. Both Firefox
 error properties and Chrome V8 stack frames map runtime exceptions back to
 exact score line and column positions.
 
+Before the tempo and the sound change, the engine checks the first cycle of the
+new score. A throw, or a control which no voice takes, refuses the score, and
+the last good score keeps playing.
+
 In play, an event for an output which the browser does not reach makes no
 sound (`crates/engine/src/outlet.rs`). The log gives each reason one time:
 `[voice refused]` for an event with no voice, and `[voice notice]` for a voice
