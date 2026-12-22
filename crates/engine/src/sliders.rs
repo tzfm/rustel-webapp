@@ -2,8 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::BuildHasherDefault;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustel_core::host_value::Pointer;
 use rustel_core::{Pattern, Value, pure};
 
 use crate::binding::tape::Fnv;
@@ -13,6 +15,9 @@ const SLIDER_REF_BASE: usize = 1 << 29;
 const MIDI_CC_REF_BASE: usize = SLIDER_REF_BASE + (1 << 20);
 const MAX_SLIDERS: usize = 256;
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
+
+/// Where the pointer is on the page, for `mousex` and `mousey`.
+pub static POINTER: LazyLock<Pointer> = LazyLock::new(Pointer::default);
 
 struct Entry {
     id: String,
@@ -118,8 +123,15 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
     })
 }
 
-/// Updates the slider value and returns `(live DSP binding token, value changed)`.
+/// Updates the value of a slider or of an axis of the pointer. Returns
+/// `(live DSP binding token, value changed)`.
 pub fn set_value(id: &str, value: f64) -> (u64, bool) {
+    if let Some(axis) = id.strip_prefix("pointer ") {
+        let axis = if axis == "x" { &POINTER.x } else { &POINTER.y };
+        let changes = axis.changes();
+        axis.set(value);
+        return (0, axis.changes() != changes);
+    }
     SLIDERS.with_borrow_mut(|store| {
         let Some(&index) = store.by_id.get(id) else {
             return (0, false);

@@ -145,7 +145,9 @@ pub static READS: LazyLock<Vec<(&'static str, Pattern)>> = LazyLock::new(|| {
         ("silence", silence()),
     ];
     reads.extend(rustel_core::signal::signals());
-    reads.extend(rustel_core::signal::pointer_signals(None));
+    reads.extend(rustel_core::signal::pointer_signals(Some(
+        &crate::sliders::POINTER,
+    )));
     // `span_signal` (`install/native_surface/controls.rs`).
     for name in ["cyclesPer", "per", "perCycle", "perx"] {
         reads.push((name, span_signal(name)));

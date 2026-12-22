@@ -82,6 +82,7 @@ import {
   useVimLists,
   wirePanelKeys,
 } from "./panel-keys.ts";
+import { PointerFeed } from "./pointer.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import {
   deleteLocalSampleBank,
@@ -1875,6 +1876,7 @@ export class StudioTools {
   private readonly browser: StudioBrowser;
   private readonly completionMenu = new CompletionMenu();
   private readonly metrics: MetricsHud;
+  private readonly pointer = new PointerFeed();
   private ioPrefs: IoPrefs;
   private readonly midi: MidiBridge;
   private midiState: MidiState = "idle";
@@ -3443,6 +3445,9 @@ export class StudioTools {
   }
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
+    if (isPlaying) {
+      this.pointer.sync(t.generation, () => this.host.playingText(), this.host.sendFrame);
+    }
     this.completionMenu.onPeak(t.auditionPeak ?? 0);
     this.metrics.update(t, isPlaying);
     this.syncAudioChip(t);

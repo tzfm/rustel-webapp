@@ -197,6 +197,31 @@ describe("a setup call of native rustel", () => {
   });
 });
 
+describe("the pointer of the page", () => {
+  test("moves a score which reads it", async () => {
+    const { evaluate, queryLast, binding } = await setup();
+    const engine = binding.exports as unknown as {
+      memory: WebAssembly.Memory;
+      engine_init(rate: number): number;
+      engine_scratch(bytes: number): number;
+      engine_set_slider(idLength: number, value: number, frame: number): bigint;
+    };
+    engine.engine_init(48_000);
+    await evaluate("n(0).pan(mousex).lpf(mousey.range(100, 500))");
+    const haps = () => new TextDecoder().decode(queryLast(0, 1).bytes);
+    assert.match(haps(), /pan:0 cutoff:100/);
+    for (const [id, value] of [
+      ["pointer x", 0.25],
+      ["pointer y", 0.5],
+    ] as const) {
+      const at = engine.engine_scratch(id.length);
+      new TextEncoder().encodeInto(id, new Uint8Array(engine.memory.buffer, at, id.length));
+      engine.engine_set_slider(id.length, value, 0);
+    }
+    assert.match(haps(), /pan:0.25 cutoff:300/);
+  });
+});
+
 describe("the transpiler instance", () => {
   test("is dropped after a trap, and the next score runs on a new instance", async () => {
     let made = 0;
