@@ -111,6 +111,9 @@ stays strictly allocation-free inside `audio_scope`. The worklet invokes
 `dsp_service_reverb` outside `audio_scope` immediately after rendering. Each
 call builds one partitioned impulse response, so the rooms of several orbits
 are ready before the first notes. A cache holds up to 4 responses and 8 MiB.
+The reverb of an orbit which the current score does not use goes when its tail
+has ended, or at once when a new response needs its place in the budget. A stop
+frees the reverbs of all orbits.
 
 The 3,304 Tune.js microtonal scales live in `dist/engine/scales.json.gz`
 rather than inside `engine.wasm`. When a score calls `tune` or `xen`, the frame
@@ -222,8 +225,10 @@ suite in headless Chrome.
 - A promoted standby holds the last good score only. Names registered by an
   earlier score that are not in the current score are not preserved.
 - Sample memory in the renderer is capped at 64 MiB via LRU eviction, with a
-  64 MiB local-sample limit and a 16 MiB download limit, and
-  reverb responses are capped at 20 MiB and 8 entries.
+  64 MiB local-sample limit and a 16 MiB download limit.
+- The renderer builds no new reverb response while the current score uses 18 MiB
+  of reverbs, and the orbit stays dry. The reverbs of `.FX(room())` stay in
+  memory until the page reloads.
 - Offline WAV export runs in a short-lived sandboxed Worker. The file starts at
   the first cycle and holds up to 120 s. A longer one is refused. The log names
   each sound and note which the file does not hold.
