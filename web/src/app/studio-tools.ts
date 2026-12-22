@@ -54,12 +54,14 @@ import {
   stackedExample,
   tokenizeExampleCode,
 } from "./example-helpers.ts";
+import { downloadBlob, exportForm } from "./export-wav.ts";
 import {
   findPlainStringsFromBytes,
   HighlightTracker,
   refreshHighlightTheme,
 } from "./highlights.ts";
 import type { HydraEngine, HydraPresetId } from "./hydra.ts";
+import { type AskFrameFn, uploadAndPersistSample } from "./ingest.ts";
 import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
@@ -83,13 +85,9 @@ import {
 } from "./panel-keys.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import {
-  cleanBankName,
   deleteLocalSampleBank,
   formatBytes,
-  loadAllLocalSamples,
   loadSampleSources,
-  planLocalAudioUploads,
-  saveLocalSample,
   saveSampleSources,
 } from "./sample-store.ts";
 import { selectField } from "./select-field.ts";
@@ -113,6 +111,8 @@ import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 
+export { runExportWav } from "./export-wav.ts";
+export { hydrateSamples, ingestFilesIntoStudio } from "./ingest.ts";
 export type {
   AuditionReq,
   BrowserTab,
@@ -133,6 +133,7 @@ export {
   computeSmartInsertion,
   createEditorMinimap,
   decodeScoreHash,
+  downloadBlob,
   encodeScoreHash,
   findPlainStringsFromBytes,
   HighlightTracker,
@@ -6541,98 +6542,7 @@ export class StudioTools {
       body.append(tbl);
     } else if (sheet === "export") {
       title.textContent = "export wav (offline render)";
-      const cps = this.host.getCps();
-      const form = document.createElement("div");
-      form.className = "sheet-form";
-
-      const modeRow = document.createElement("div");
-      modeRow.className = "panel-row";
-      const durInput = document.createElement("input");
-      durInput.type = "number";
-      durInput.className = "sheet-input";
-      durInput.min = "1";
-      durInput.max = "120";
-      durInput.value = "8";
-      const unitSel = document.createElement("select");
-      for (const [val, lbl] of [
-        ["sec", "seconds"],
-        ["cyc", `cycles (${(1 / Math.max(0.01, cps)).toFixed(2)}s each)`],
-      ]) {
-        const opt = document.createElement("option");
-        opt.value = val;
-        opt.textContent = lbl;
-        unitSel.append(opt);
-      }
-      modeRow.append(durInput, selectField(unitSel));
-
-      const presets = document.createElement("div");
-      presets.className = "chip-list";
-      for (const s of [4, 8, 16, 32]) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "chip";
-        b.textContent = `${s}s`;
-        b.addEventListener("click", () => {
-          unitSel.value = "sec";
-          durInput.value = String(s);
-        });
-        presets.append(b);
-      }
-
-      const nameInput = document.createElement("input");
-      nameInput.type = "text";
-      nameInput.className = "sheet-input";
-      nameInput.value = `${this.host.getActiveSceneName()}.wav`;
-
-      let includeLimiter = true;
-      const limRow = document.createElement("div");
-      limRow.className = "settings-row";
-      const limInfo = document.createElement("div");
-      limInfo.className = "settings-info";
-      const limLbl = document.createElement("div");
-      limLbl.className = "settings-lbl";
-      limLbl.textContent = "Include master limiter";
-      const limHint = document.createElement("div");
-      limHint.className = "settings-hint";
-      limHint.textContent =
-        "Apply brickwall safety limiter to exported WAV (turn off for raw headroom)";
-      limInfo.append(limLbl, limHint);
-      const limBtn = document.createElement("button");
-      limBtn.type = "button";
-      limBtn.className = "settings-toggle";
-      limBtn.dataset.exportLimiter = "1";
-      limBtn.setAttribute("aria-pressed", "true");
-      limBtn.textContent = "on";
-      limBtn.addEventListener("click", () => {
-        includeLimiter = !includeLimiter;
-        limBtn.setAttribute("aria-pressed", String(includeLimiter));
-        limBtn.textContent = includeLimiter ? "on" : "off";
-      });
-      limRow.append(limInfo, limBtn);
-
-      const goBtn = document.createElement("button");
-      goBtn.type = "button";
-      goBtn.className = "tui-act is-accent";
-      goBtn.textContent = "[render & download wav]";
-      goBtn.addEventListener("click", () => {
-        const raw = Math.max(1, Number(durInput.value) || 8);
-        const seconds =
-          unitSel.value === "cyc"
-            ? Math.min(120, Math.max(1, Math.round(raw / Math.max(0.01, cps))))
-            : Math.min(120, Math.max(1, Math.round(raw)));
-        const fname = `${(nameInput.value.trim() || "rustel-export.wav").replace(/\.wav$/i, "")}.wav`;
-        this.closeSheet();
-        this.host.onExportWav(seconds, fname, includeLimiter);
-      });
-
-      goBtn.dataset.keys = "";
-      form.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
-        e.preventDefault();
-        goBtn.click();
-      });
-      form.append(modeRow, presets, nameInput, limRow, goBtn);
-      body.append(form);
+      body.append(exportForm(this.host, () => this.closeSheet()));
     } else if (sheet === "rename") {
       title.textContent = "rename scene";
       const form = document.createElement("div");
@@ -7849,205 +7759,9 @@ export async function copyTextReliable(payload: string): Promise<boolean> {
   }
 }
 
-export type AskFrameFn = (
-  build: (id: number) => ToFrame,
-  transfer?: Transferable[],
-  timeoutMs?: number,
-) => Promise<FromFrame>;
-
-export interface FileIngestHost {
-  askFrame: AskFrameFn;
-  sanitizeSet(raw: unknown): StoredSet | null;
-  onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
-  onLoadSet(set: StoredSet): void;
-  onSoundsUpdated(): void;
-  onLog(line: string): void;
-  onToast(text: string): void;
-  onError(text: string): void;
-}
-
-export async function ingestFilesIntoStudio(
-  files: Iterable<File>,
-  host: FileIngestHost,
-): Promise<void> {
-  const audioFiles: File[] = [];
-  for (const file of files) {
-    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
-      try {
-        const text = (await file.text()).replace(/\r\n?/g, "\n");
-        const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
-        const lang: ScoreLanguage = ext === "mondo" || ext === "tidal" ? ext : "strudel";
-        host.onCreateScene(baseName, text, lang);
-        host.onToast(`Imported ${file.name}`);
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : String(err));
-      }
-      continue;
-    }
-    if (ext === "mid" || ext === "midi") {
-      try {
-        const bytes = await file.arrayBuffer();
-        const score = importMidiBytes(bytes, file.name);
-        const baseName = file.name.replace(/\.[^.]+$/, "") || "midi";
-        host.onCreateScene(baseName, score);
-        host.onLog(`Imported MIDI file "${file.name}" into scene "${baseName}".`);
-        host.onToast(`Imported MIDI: ${file.name}`);
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : String(err));
-      }
-      continue;
-    }
-    if (ext === "json") {
-      try {
-        const raw = JSON.parse(await file.text()) as unknown;
-        const clean = host.sanitizeSet(raw);
-        if (clean) {
-          for (const s of clean.scenes) {
-            s.text = s.text.replace(/\r\n?/g, "\n");
-            s.savedText = s.savedText.replace(/\r\n?/g, "\n");
-          }
-          host.onLoadSet(clean);
-        } else {
-          host.onError(`Set file "${file.name}" has no valid scenes.`);
-        }
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : `Invalid JSON in "${file.name}".`);
-      }
-      continue;
-    }
-    audioFiles.push(file);
-  }
-
-  const planned = planLocalAudioUploads(audioFiles);
-  const loadedBanks = new Set<string>();
-  for (const item of planned) {
-    try {
-      const bytes = await item.file.arrayBuffer();
-      await uploadAndPersistSample(host.askFrame, item.sound, item.variant, item.file.name, bytes);
-      host.onSoundsUpdated();
-      loadedBanks.add(item.sound);
-      if (planned.length <= 4) {
-        host.onLog(
-          `Loaded local sample "${item.sound}" from ${item.file.name}. Use s("${item.sound}").`,
-        );
-      }
-    } catch (error) {
-      host.onError(error instanceof Error ? error.message : String(error));
-    }
-  }
-  if (loadedBanks.size === 1 && planned.length === 1) {
-    const only = [...loadedBanks][0];
-    host.onToast(`Sample loaded: s("${only}")`);
-  } else if (loadedBanks.size > 0) {
-    const msg = `Loaded ${planned.length} audio files into ${loadedBanks.size} ${loadedBanks.size === 1 ? "bank" : "banks"}`;
-    host.onLog(msg);
-    host.onToast(msg);
-  }
-}
-
-export async function uploadAndPersistSample(
-  askFrame: AskFrameFn,
-  sound: string,
-  variant: number,
-  name: string,
-  bytes: ArrayBuffer,
-): Promise<string> {
-  const copy = bytes.slice(0);
-  const timeoutMs = Math.max(20_000, 20_000 + Math.ceil(bytes.byteLength / 1_048_576) * 2_000);
-  const reply = await askFrame(
-    (id) => ({ type: "uploadSample", id, sound, variant, name, bytes }),
-    [bytes],
-    timeoutMs,
-  );
-  if (reply.type !== "done") {
-    const detail =
-      reply.type === "failed" || reply.type === "fatal"
-        ? reply.error
-        : "The engine frame sent an unexpected answer.";
-    throw new Error(`Sample upload failed: ${detail}`);
-  }
-  const clean = cleanBankName(sound);
-  await persistLocalSample(clean, variant, name, copy);
-  return clean;
-}
-
-export async function hydrateSamples(
-  askFrame: AskFrameFn,
-  sendFrame: (build: (id: number) => ToFrame) => void,
-  onUpdated: () => void,
-): Promise<void> {
-  const sources = loadSampleSources();
-  if (sources.length > 0) {
-    sendFrame((id) => ({ type: "setSampleSources", id, sources }));
-  }
-  if (localStorage.getItem("rustel.hasLocalSamples") === "1") {
-    await restorePersistedSamples(askFrame, onUpdated);
-  }
-}
-
-export async function persistLocalSample(
-  sound: string,
-  variant: number,
-  name: string,
-  bytes: ArrayBuffer,
-): Promise<void> {
-  await saveLocalSample(sound, variant, name, bytes);
-  try {
-    localStorage.setItem("rustel.hasLocalSamples", "1");
-  } catch {}
-}
-
-export async function restorePersistedSamples(
-  askFrame: (build: (id: number) => ToFrame, transfer?: Transferable[]) => Promise<FromFrame>,
-  onRestored: (names: string[]) => void,
-): Promise<void> {
-  const rows = await loadAllLocalSamples();
-  if (rows.length === 0) return;
-  const items = rows.map((r) => ({ sound: r.sound, variant: r.variant, bytes: r.bytes.slice(0) }));
-  const transfer = items.map((i) => i.bytes);
-  await askFrame((id) => ({ type: "restoreLocalSamples", id, items }), transfer);
-  onRestored([...new Set(rows.map((r) => r.sound))]);
-}
-
 export function hasHydraCalls(text: string): boolean {
   const masked = maskCommentsAndStrings(text);
   return /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(/.test(masked);
-}
-
-export function downloadBlob(filename: string, data: BlobPart, mime: string): void {
-  const blob = new Blob([data], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export async function runExportWav(
-  seconds: number,
-  filename: string,
-  text: string,
-  limiter: boolean,
-  askFrame: AskFrameFn,
-  onFail: (reply: FromFrame) => never,
-  onToast: (msg: string) => void,
-): Promise<void> {
-  onToast(`Rendering ${seconds}s WAV...`);
-  const reply = await askFrame(
-    (id) => ({ type: "exportWav", id, text, seconds, limiter }),
-    undefined,
-    55_000,
-  );
-  if (reply.type === "wavReady" && reply.bytes !== undefined) {
-    downloadBlob(filename, reply.bytes, "audio/wav");
-    onToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);
-  } else {
-    onFail(reply);
-  }
 }
 
 const TIP_CSS =
