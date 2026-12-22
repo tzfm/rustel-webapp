@@ -5,7 +5,7 @@ use std::hash::BuildHasherDefault;
 
 use rustel_audio::time_stretch::{Region, settled_ratio, settled_region};
 use rustel_audio::{BUNDLED_BD_SAMPLE_ID, SampleId};
-use rustel_voice::{SampleLookup, SampleResolution};
+use rustel_voice::{BusNames, SampleLookup, SampleResolution};
 
 use crate::binding::tape::Fnv;
 
@@ -174,6 +174,7 @@ pub struct SampleCatalog {
     seen_requests: RefCell<Vec<(String, u32)>>,
     stretched: RefCell<FnvMap<StretchKey, CachedStretch>>,
     stretch_requests: RefCell<Vec<StretchKey>>,
+    bus_names: BusNames,
 }
 
 impl SampleCatalog {
@@ -686,6 +687,10 @@ impl SampleLookup for SampleCatalog {
             return self.ask_stretch(key);
         }
         SampleResolution::Unknown
+    }
+
+    fn bus_names(&self) -> Option<&BusNames> {
+        Some(&self.bus_names)
     }
 
     fn note_range(&self, sound: &str, index: f64) -> Option<(f64, f64)> {
