@@ -177,8 +177,11 @@ export function playerFacingError(message: string): string {
   while (s.startsWith("evaluation: ") || s.startsWith("javascript: ")) {
     s = s.slice(12);
   }
-  const rep = "replacement query failed; last-good score kept (";
-  if (s.startsWith(rep) && s.endsWith(")")) s = s.slice(rep.length, -1);
+  // What the engine says around a reason: which score it refused, and what plays now.
+  s = s.replace(
+    /^(?:replacement|score) (?:query failed; [^(]*|contains an invalid audio control )\((.*)\)(?:; [^)]*)?$/s,
+    "$1",
+  );
   s = s.replace(/^pattern callback \d+ failed: /, "");
   s = s.replace(/^(?:Type|Reference|Syntax|Range|Eval)?Error: /, "");
   return s;

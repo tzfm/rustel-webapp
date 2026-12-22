@@ -300,6 +300,13 @@ test("playerFacingError extracts concise cause from nested engine wrappers", () 
     playerFacingError("pattern callback 7 failed: ReferenceError: foo is not defined"),
     "foo is not defined",
   );
+  for (const refusal of [
+    "replacement query failed; last-good score kept (no lamp (at 2))",
+    "score query failed; score was not installed (no lamp (at 2))",
+    "replacement contains an invalid audio control (no lamp (at 2)); last-good score kept",
+  ]) {
+    assert.equal(playerFacingError(refusal), "no lamp (at 2)");
+  }
 });
 
 test("compact #r= share hash round-trips Strudel scores and Unicode, and stays shorter than plain #z=", async () => {

@@ -56,9 +56,9 @@ async function exportWav(
     downloadBlob(filename, bytes, "audio/wav");
     // A frame of the file is 4 bytes, after a header of 44 with the rate at 24.
     const secs = (bytes.byteLength - 44) / 4 / new DataView(bytes).getUint32(24, true);
-    host.onToast(
-      `Exported ${filename} (${secs.toFixed(2)} s, ${Math.round(bytes.byteLength / 1024)} KB)`,
-    );
+    const size = `${secs.toFixed(2)} s, ${Math.round(bytes.byteLength / 1024)} KB`;
+    const missing = reply.refused.length > 0 ? ". The log names what it does not hold" : "";
+    host.onToast(`Exported ${filename} (${size})${missing}`);
   } finally {
     running = false;
   }

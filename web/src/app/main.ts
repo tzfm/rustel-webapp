@@ -1342,7 +1342,10 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       if (t !== null) toolsInstance?.scheduleMidiTraces(data.events, t.frame, t.sampleRate);
       for (const ev of data.events) {
         if (ev.log !== undefined)
-          appendLog(ev.log, /^\[(query error|voice refused)\]/.test(ev.log));
+          appendLog(
+            ev.log,
+            /^\[(query error|voice (refused|notice)|samples|midi|warn)\]/.test(ev.log),
+          );
         if (ev.ln !== undefined && prefs.laneControls && !document.hidden) {
           workstationInstance?.pulseLane(ev.ln);
         }
