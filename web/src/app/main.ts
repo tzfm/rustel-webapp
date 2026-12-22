@@ -174,6 +174,7 @@ let stopSeq = 0;
 let statusSeq = 0;
 let lastEvalText = "";
 let cancelHashSyncFn: (() => void) | null = null;
+let hashSyncSeq = 0;
 const recChunkSink: { fn: ((pcm: Float32Array, sr: number) => void) | null } = { fn: null };
 const secondaryEditors = new Map<number, Editor>();
 let pianoChordSnippet: string | null = null;
@@ -841,7 +842,7 @@ function ensureTools(): Promise<StudioTools> {
           },
           onRenameScene(name) {
             activeScene().name = name;
-            setDirty = !saveStoredSet(set);
+            saveSet();
             renderSceneTabs();
             showToast(`Renamed to "${name}"`);
           },
@@ -1060,6 +1061,10 @@ const setSceneText = (s: SceneItem, text: string): boolean => {
   return was !== (s.text !== s.savedText);
 };
 
+const saveSet = (): void => {
+  setDirty = !saveStoredSet(set);
+};
+
 function renderSceneTabs(structural = false): void {
   const cur = activeScene();
   const dirty = cur.text !== cur.savedText;
@@ -1147,7 +1152,7 @@ function createScene(name?: string, text = "", lang?: ScoreLanguage): void {
   set.scenes.push(scene);
   set.activeId = id;
   if (workstationInstance === null) loadSceneIntoEditor(scene);
-  setDirty = !saveStoredSet(set);
+  saveSet();
   renderSceneTabs(true);
   toolsInstance?.onEditorChanged();
   activeEditor()?.focus();
@@ -1155,7 +1160,7 @@ function createScene(name?: string, text = "", lang?: ScoreLanguage): void {
 
 function duplicateScene(): void {
   const cur = activeScene();
-  createScene(`${cur.name}-copy`, activeEditor()?.text() ?? cur.text, cur.lang);
+  createScene(`${cur.name}-copy`, activeText(), cur.lang);
 }
 
 function closeScene(id: number): void {
@@ -1175,7 +1180,7 @@ function closeScene(id: number): void {
       loadSceneIntoEditor(next, next.id === playingSceneId);
     }
   }
-  setDirty = !saveStoredSet(set);
+  saveSet();
   if (wasPlaying) {
     playingSceneId = null;
     void stopScore();
@@ -1480,6 +1485,7 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = set.act
 }
 
 function clearStaleHash(): void {
+  hashSyncSeq += 1;
   cancelHashSyncFn?.();
   if (location.hash.length > 1) {
     try {
@@ -1488,10 +1494,13 @@ function clearStaleHash(): void {
   }
 }
 
-function syncShareHash(text: string): void {
+function syncShareHash(delayMs?: number): void {
+  const seq = ++hashSyncSeq;
+  const text = wrappedText();
   void loadToolsMod().then((m) => {
+    if (seq !== hashSyncSeq) return;
     cancelHashSyncFn = m.cancelScoreUrlSync;
-    m.syncScoreUrl(text, () => activeEditor()?.text() ?? "");
+    m.syncScoreUrl(text, wrappedText, delayMs);
   });
 }
 
@@ -1571,7 +1580,7 @@ async function runScore(
     cur.text = cur.savedText = text;
   }
   syncSceneNameFromTitle(cur);
-  setDirty = !saveStoredSet(set);
+  saveSet();
   workstationInstance?.syncPrimary();
   if (type === "play") {
     void ensureTools();
@@ -1580,7 +1589,7 @@ async function runScore(
   toolsInstance?.onPerfEval(cur.name, text, type === "play");
   renderSceneTabs();
   if (flash && prefs.evalAnim !== "off") ed?.flashEval(prefs.evalAnim);
-  syncShareHash(cur.text);
+  if (cur.id === set.activeId && !editedDuringEval) syncShareHash(0);
   scheduleLint();
   syncVisualConfig();
   if (editedDuringEval && prefs.autoEvaluate && phase.get() === "playing") {
@@ -1639,12 +1648,6 @@ async function allocations(): Promise<number> {
   return reply.count;
 }
 
-function mustEditor(): Editor {
-  const ed = activeEditor();
-  if (ed === undefined) throw new Error("The editor has not arrived.");
-  return ed;
-}
-
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function show<T>(
@@ -1692,7 +1695,8 @@ function sendScore(rewind = false): void {
     syncEngineFramePlacement();
   }
   const targetId = set.activeId;
-  const text = mustEditor().text();
+  const text = activeEditor()?.text();
+  if (text === undefined) return;
   const shouldRewind = rewind || Boolean(sceneById(targetId)?.rewind);
   const task: Promise<unknown> =
     phase.get() === "playing" && !shouldRewind && latest.get()?.playing
@@ -1703,8 +1707,8 @@ function sendScore(rewind = false): void {
 
 const stopScore = (): Promise<void> => show(stop());
 
-const focusedText = (): string => mustEditor().text();
-const wrappedText = (text = focusedText()): string => wrapScoreLanguage(text, activeScene().lang);
+const activeText = (): string => activeEditor()?.text() ?? activeScene().text;
+const wrappedText = (text = activeText()): string => wrapScoreLanguage(text, activeScene().lang);
 const saveFile = (name: string, data: BlobPart, mime: string, note = `Exported ${name}`) => {
   void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
   showToast(note);
@@ -1737,7 +1741,7 @@ async function exportWav(
 }
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
-  const text = focusedText();
+  const text = activeText();
   showToast(
     await loadToolsMod()
       .then((m) =>
@@ -1762,7 +1766,7 @@ async function ingestFiles(files: FileList): Promise<void> {
       set = clean;
       sceneMiniLocations.clear();
       loadSceneIntoEditor(activeScene());
-      saveStoredSet(set);
+      saveSet();
       renderSceneTabs(true);
       showToast(`Loaded set "${set.setName}"`);
     },
@@ -1897,11 +1901,7 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-set": () => pickSet.click(),
   "file:export-scene": () => {
     const cur = activeScene();
-    saveFile(
-      `${cur.name}.${cur.lang ?? "strudel"}`,
-      activeEditor()?.text() ?? cur.text,
-      "text/plain",
-    );
+    saveFile(`${cur.name}.${cur.lang ?? "strudel"}`, activeText(), "text/plain");
   },
   "file:export-set": () => {
     syncAllEditors();
@@ -1934,7 +1934,7 @@ const ACTIONS: Record<string, () => void> = {
   "scene:rewind": () => {
     const cur = activeScene();
     cur.rewind = !cur.rewind;
-    setDirty = !saveStoredSet(set);
+    saveSet();
     renderSceneTabs();
     showToast(`Rewind on play ${cur.rewind ? "on" : "off"}`);
   },
@@ -1987,8 +1987,9 @@ function handleAction(action: string): void {
     const lang = action.slice(5) as ScoreLanguage;
     cur.lang = lang === "strudel" ? undefined : lang;
     clearErr();
-    saveStoredSet(set);
+    saveSet();
     renderSceneTabs();
+    syncShareHash(0);
     scheduleLint(0);
     showToast(`Language: ${lang}`);
   }
@@ -2162,8 +2163,9 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
           const cur = activeScene();
           cur.text = cur.savedText = created.text();
           syncSceneNameFromTitle(cur);
-          saveStoredSet(set);
+          saveSet();
           renderSceneTabs();
+          syncShareHash(0);
           return cur.name;
         },
         share: (md) => void copyShareLink(md),
@@ -2219,9 +2221,9 @@ const flushSet = (refreshUi = false, force = false): void => {
       if (syncSceneNameFromTitle(s)) clearedDirty = true;
     }
   }
-  if (saveStoredSet(set)) setDirty = false;
+  saveSet();
   if (refreshUi || clearedDirty) renderSceneTabs();
-  if (refreshUi) syncShareHash(activeEditor()?.text() ?? activeScene().text);
+  if (refreshUi) syncShareHash(force ? 0 : undefined);
 };
 const scheduleAutoSave = (): void => {
   const now = performance.now();
