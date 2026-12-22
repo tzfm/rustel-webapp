@@ -248,6 +248,26 @@ describe("the output methods", () => {
       message: ".superdirt() accepts at most oscPort and busPort",
     });
   });
+
+  test("a named distortion takes its volume as the second argument", async () => {
+    const { scope, lines } = await open();
+    const base = () => scope.n(scope.m("0 1", 0)) as unknown as Pattern;
+    const volume = scope.m("0.001 0.5", 0);
+    for (const name of "soft hard cubic diode asym fold sinefold chebyshev".split(" ")) {
+      assert.equal(lines(base()[name](5, volume)), lines(base()[name](5).distortvol(volume)));
+    }
+  });
+
+  test("a MIDI channel which does not exist is refused", async () => {
+    const { scope } = await open();
+    const cc = (await scope.midin(0)) as unknown as (cc: number, channel?: number) => Pattern;
+    for (const channel of [17, 0, -1, 1.5]) {
+      assert.throws(() => cc(74, channel), {
+        message: `cc() reads MIDI channels 1 to 16, got ${channel}; leave the channel out to read any channel`,
+      });
+    }
+    for (const channel of [undefined, 1, 16]) assert.ok(cc(74, channel));
+  });
 });
 
 describe("a score start", () => {
