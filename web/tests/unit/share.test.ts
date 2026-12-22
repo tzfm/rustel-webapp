@@ -11,7 +11,7 @@ import {
   saveStoredSet,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
-import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/studio-tools.ts";
+import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/share-link.ts";
 
 test("extractScoreTitle parses leading line, block, and starred comments identically to rustel-studio", () => {
   assert.equal(
