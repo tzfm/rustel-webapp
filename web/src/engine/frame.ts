@@ -59,7 +59,7 @@ import {
   SLOT_TAP_FRAMES,
   SLOT_TAP_IDS,
   SLOT_TAP_MAX,
-  setStop,
+  STOP,
   slotTapReadLatest,
   T_ACCEPTED,
   T_FLUSHED,
@@ -977,7 +977,6 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         await sPair.post(message);
         return;
       case "stop":
-        setStop(sBridge, true);
         await sPair.post(message);
         break;
       case "allocations":
@@ -1140,7 +1139,8 @@ function startPump(context: AudioContext): void {
       p.limitGr = f(OP_LIMIT_GR);
     }
     const peak = bitsFloat(words[T_PEAK]);
-    const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
+    p.stopping = Atomics.load(w, STOP) === 2;
+    const isIdle = playing === 0 && !p.stopping && peak === 0 && (p.auditionPeak ?? 0) === 0;
     idleFrames = isIdle ? idleFrames + 1 : 0;
     // Sleep rAF when idle/silent (timer-only ~8.3 Hz) to eliminate 60-120 Hz idle wakeups.
     const wasIdle = pumpIdle;

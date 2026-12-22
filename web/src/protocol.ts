@@ -152,7 +152,8 @@ export interface MidiScore {
 export type ToFrame =
   | { type: "play"; id: number; text: string }
   | { type: "set"; id: number; text: string }
-  | { type: "stop"; id: number }
+  /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
+  | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }
   | { type: "slider"; id: number; sliderId: string; value: number }
   | ({ type: "mixer"; id: number } & Mix)
@@ -216,6 +217,8 @@ export interface Telemetry {
   sampleRate: number;
   frame: number;
   playing?: boolean;
+  /** A stop with a tail has not ended yet. */
+  stopping?: boolean;
   cycle?: number | null;
   generation: number;
   accepted: number;

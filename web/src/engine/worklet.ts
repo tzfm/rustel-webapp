@@ -391,7 +391,7 @@ function createRenderer(
     const stopped = Atomics.load(words, STOP);
     vControl[CONTROL_WORDS] = stopped;
     // Keep auditions in the ring until the stop ramp finishes.
-    if (stopped !== 0 && prevStopped === 0) stopping = true;
+    if (stopped === 1 && prevStopped !== 1) stopping = true;
     prevStopped = stopped;
     if (stopping) stopping = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
     const inboxWordBase = inboxBase >>> 2;
@@ -461,6 +461,7 @@ function createRenderer(
       dsp.dsp_is_idle_stopped() !== 0;
     if (idleStopped) {
       dspLoad = 0;
+      Atomics.compareExchange(words, STOP, 2, 1);
     } else {
       const t0 = hasPerfClock ? performance.now() : Date.now();
       dsp.dsp_render(quanta * QUANTUM, records);

@@ -144,8 +144,13 @@ export function initMixerDefaults(bridge: Bridge): Int32Array {
   return defaults;
 }
 
-export function setStop(bridge: Bridge, stopped: boolean): void {
-  Atom.store(bridge.words, STOP, stopped ? 1 : 0);
+/**
+ * The stop word is 0 in play and 1 at a stop. A stop with a tail sets 2: the renderer starts no
+ * more notes, lets the sound ring out, and then sets 1.
+ */
+export function setStop(bridge: Bridge, stopped: boolean, tail = false): void {
+  if (tail) Atom.compareExchange(bridge.words, STOP, 0, 2);
+  else Atom.store(bridge.words, STOP, stopped ? 1 : 0);
 }
 
 export function controlGeneration(bridge: Bridge): number {

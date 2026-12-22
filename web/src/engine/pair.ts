@@ -421,13 +421,13 @@ export async function openPair(parts: Parts): Promise<Opened> {
     async post(message) {
       if (message.type === "stop") {
         stopSeq += 1;
-        setStop(bridge, true);
+        setStop(bridge, true, message.tail);
       }
       const myStop = stopSeq;
       while (recovering !== undefined) await recovering;
       if (fatalDead) throw new Error("The engine Worker failed.");
       if (message.type === "stop") {
-        setStop(bridge, true);
+        setStop(bridge, true, message.tail);
       } else if (message.type === "play") {
         if (stopSeq !== myStop) throw new Error("The sound was stopped while the score ran.");
         setStop(bridge, false);

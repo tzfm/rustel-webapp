@@ -76,6 +76,12 @@ sound (`crates/engine/src/outlet.rs`). The log gives each reason one time:
 `[voice refused]` for an event with no voice, and `[voice notice]` for a voice
 which plays with a part missing.
 
+A `stop` message cuts the sound. With `tail` it sets the stop word to 2. The
+renderer then starts no more notes, and the voices and the effects ring out.
+The renderer sets the word to 1, which is the stop, when nothing has sounded
+for 0.25 s, or for 1.25 s when the score has echoes. The telemetry has
+`stopping` until then. A second `stop` without `tail` cuts what still sounds.
+
 ## Recovery
 
 The frame starts two Workers with the same policy proof, lockdown, and modules.

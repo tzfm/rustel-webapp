@@ -54,6 +54,8 @@ const DEFAULT_REVERB_PARAMS: ReverbParams = ReverbParams {
     lp_end_hz: 1_000.0,
     ir: None,
 };
+/// A peak which nobody hears.
+const SILENCE: f32 = 0.000_001;
 const MIN_SAMPLE_RATE: u32 = 8_000;
 const MAX_SAMPLE_RATE: u32 = 384_000;
 const AUDITION_VISUAL_SLOT: usize = 63;
@@ -344,6 +346,10 @@ struct Dsp {
     always_stopped: AtomicBool,
     audition_not_stopped: AtomicBool,
     was_stopped: bool,
+    /// Frames of silence in a row, while a stop lets the sound ring out.
+    quiet_frames: u32,
+    /// Whether an event since the last stop has an echo.
+    echoes: bool,
     audition_active: bool,
     audition_until_frame: u64,
     audition_gain: Option<f32>,
@@ -487,7 +493,15 @@ impl Dsp {
             .store(self.control_value(6), Ordering::Release);
         self.generation
             .store(self.control_value(0), Ordering::Release);
-        self.stopped.store(self.control[8] != 0, Ordering::Release);
+    }
+
+    /// Whether the transport is at a stop. The stop word is 0 in play and 1 at
+    /// a stop. At 2 the voices and the effects ring out, and the stop comes
+    /// when nothing has sounded for longer than an echo can take.
+    fn is_stopped(&self) -> bool {
+        let rate = self.live.sample_rate();
+        let wait = rate / 4 + if self.echoes { rate } else { 0 };
+        self.control[8] == 1 || (self.control[8] == 2 && self.quiet_frames > wait)
     }
 
     fn note_reverb_need(&mut self, event: &WireEvent) {
@@ -1026,6 +1040,8 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         always_stopped: AtomicBool::new(true),
         audition_not_stopped: AtomicBool::new(false),
         was_stopped: false,
+        quiet_frames: 0,
+        echoes: false,
         audition_active: false,
         audition_until_frame: 0,
         audition_gain: None,
@@ -1113,7 +1129,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
     if !frame.is_finite() || frame < 0.0 {
         return 0;
     }
-    let is_stopped = dsp.control[8] != 0;
+    let is_stopped = dsp.is_stopped();
     let stop_edge = is_stopped && !dsp.was_stopped;
     // Transport Stop rising edge silences both score and any active browser audition.
     if stop_edge {
@@ -1121,6 +1137,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
         dsp.audition_until_frame = 0;
     }
     dsp.was_stopped = is_stopped;
+    dsp.stopped.store(is_stopped, Ordering::Release);
     // Ultra-fast idle path once stopped ramp has drained and no new records or audition voices are active.
     if dsp.silent_stopped && is_stopped && records == 0 && !dsp.audition_active {
         return 0;
@@ -1197,10 +1214,12 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             }
             continue;
         }
-        if is_stopped {
+        if dsp.control[8] != 0 {
             continue;
         }
         dsp.note_reverb_need(&event);
+        let mut stages = event.controls.fx_stages.iter().flatten();
+        dsp.echoes |= event.controls.delay.is_some() || stages.any(|stage| stage.delay.is_some());
         if !dsp.ring.push(unpack(event)) {
             count(&mut dsp.telemetry[RING_REFUSED], 1);
         }
@@ -1256,6 +1275,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             dsp.smooth_limiter_makeup = 1.0;
             dsp.meters = [0.0, 0.0, -120.0, 0.0, 0.0];
             dsp.silent_stopped = true;
+            dsp.echoes = false;
             let telemetry = &mut dsp.telemetry;
             count(&mut telemetry[ACCEPTED], report.accepted);
             count(&mut telemetry[STALE], report.stale);
@@ -1345,6 +1365,12 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             0.0
         };
         let peak = peak_l.max(peak_r);
+        let quiet = dsp.control[8] == 2 && peak <= SILENCE;
+        dsp.quiet_frames = if quiet {
+            dsp.quiet_frames.saturating_add(QUANTUM as u32)
+        } else {
+            0
+        };
         let lufs = dsp.kweight.process_block(&dsp.out, peak);
         dsp.meters = [peak_l, peak_r, lufs, audition_peak, limit_gr];
         let raw_orbits = dsp.live.take_orbit_peaks();
@@ -2073,6 +2099,24 @@ mod tests {
         unsafe { *control.add(8) = 1 };
         render_with_rooms(layout, 770, 5, &[]);
         assert_eq!(dsp_reverb_bytes(), 0, "a stop leaves no room");
+    }
+
+    #[test]
+    fn a_stop_can_let_the_sound_ring_out() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { dsp_init(8_000, 8).as_ref() }.expect("the renderer starts");
+        unsafe { *layout.control = 1 };
+        render_with_rooms(layout, 0, 20, &[room_note(1, 3, 1.5, 0)]);
+        unsafe { *layout.control.add(8) = 2 };
+        // A note which arrives now is after the stop.
+        let tail = render_with_rooms(layout, 20, 30, &[room_note(1, 3, 1.5, 20)]);
+        assert!(
+            tail > 0.0 && dsp_is_idle_stopped() == 0,
+            "the room rings on"
+        );
+        assert_eq!(unsafe { *layout.telemetry.add(ACCEPTED) }, 1);
+        render_with_rooms(layout, 50, 150, &[]);
+        assert_eq!(dsp_is_idle_stopped(), 1, "the room is quiet");
     }
 
     #[test]
