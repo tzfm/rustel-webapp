@@ -50,9 +50,6 @@ function filterParams(names: string[]): string[] {
 /** Lines the wrapper puts before the body: the function line and the directive. */
 export const WRAPPER_LINES = 2;
 
-/** A console which keeps the output of a score out of the host. */
-const quietConsole = Object.freeze({ log() {}, warn() {}, error() {}, info() {}, debug() {} });
-
 const IDENT_RE = /[A-Za-z_$][\w$]*/g;
 
 export async function openScoreHost(
@@ -75,11 +72,25 @@ export async function openScoreHost(
   };
 
   const paramMap = new Map<string, unknown>();
+  const logger = surface.scope.logger as (line: string, kind?: string) => void;
+  const print =
+    (kind?: string) =>
+    (...args: unknown[]) =>
+      logger(args.map(String).join(" "), kind);
+  const log = print();
+  // The console of a score writes to the log of the page, not to the host.
+  const console = Object.freeze({
+    log,
+    info: log,
+    debug: log,
+    warn: print("warn"),
+    error: print("error"),
+  });
+  const known = { ...surface.scope, console };
   const valid = filterParams(
-    Object.keys(surface.scope).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name)),
-  );
-  for (const name of valid) paramMap.set(name, surface.scope[name]);
-  paramMap.set("console", quietConsole);
+    Object.keys(known).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name)),
+  ) as (keyof typeof known)[];
+  for (const name of valid) paramMap.set(name, known[name]);
 
   let allNames: string[] | undefined;
 

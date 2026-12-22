@@ -12,6 +12,9 @@ use std::cell::{Cell as Slot, RefCell};
 /// Tape size in cells: 256 KiB. A larger value fails its call.
 pub const TAPE_CELLS: usize = 16_384;
 
+/// The most lines which wait for the log.
+const MAX_LINES: usize = 64;
+
 thread_local! {
     pub static TAPE: RefCell<Vec<Cell>> = RefCell::new(vec![Cell::default(); TAPE_CELLS]);
     pub static ATOMS: RefCell<Atoms> = RefCell::new(Atoms::default());
@@ -22,6 +25,21 @@ thread_local! {
     pub static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
     /// How many callbacks are live on the stack of the host.
     pub static DEPTH: Slot<u32> = const { Slot::new(0) };
+    static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A line for the log of the page. The next turn which plays takes the line.
+pub fn log(line: String) {
+    LOG.with_borrow_mut(|lines| {
+        if lines.len() < MAX_LINES {
+            lines.push(line);
+        }
+    });
+}
+
+/// The lines since the last call.
+pub fn take_log() -> Vec<String> {
+    LOG.take()
 }
 
 /// A clone of a pattern of the table.

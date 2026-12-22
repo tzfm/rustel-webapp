@@ -6,8 +6,9 @@
 use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY};
 use crate::binding::modulators::{modulate, modulator};
 use crate::binding::reify::{
-    pure_of, reify_bridged, reify_direct, reify_list_element, sequence_args,
+    pure_of, reify_bridged, reify_direct, reify_list_element, sequence_args, value_of,
 };
+use crate::binding::state::log;
 use crate::binding::tape::Arg;
 use rustel_core::value::FunctionRef;
 use rustel_core::{OrderedMap, Pattern, Value, fastcat, pure, silence, slowcat, stack};
@@ -830,6 +831,22 @@ const BASE_EFFECTS: &[Effect] = &[
         name: "setDefaultVoicings",
         length: 1,
         run: set_default_voicings,
+    },
+    Effect {
+        name: "logger",
+        length: 2,
+        run: |args| {
+            let text = |arg: &Arg| {
+                arg.as_str()
+                    .map_or_else(|| value_of(arg).show(), str::to_owned)
+            };
+            let message = args.first().map(text).unwrap_or_default();
+            log(match args.get(1).filter(|kind| kind.truthy()) {
+                Some(kind) => format!("[{}] {message}", text(kind)),
+                None => message,
+            });
+            Ok(())
+        },
     },
 ];
 

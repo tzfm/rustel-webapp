@@ -41,7 +41,7 @@ async function setup(make?: (module: WebAssembly.Module) => Exports) {
   const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
   const queryLast = (start: number, end: number) =>
     binding.query(new binding.Pattern(lastHandle), start, end);
-  return { evaluate, calls, transpiler, queryLast, binding };
+  return { evaluate, calls, transpiler, queryLast, binding, handle: () => lastHandle };
 }
 
 function refusal(outcome: Outcome) {
@@ -219,6 +219,45 @@ describe("the pointer of the page", () => {
       engine.engine_set_slider(id.length, value, 0);
     }
     assert.match(haps(), /pan:0.25 cutoff:300/);
+  });
+});
+
+describe("a score which plays", () => {
+  /** The events for the renderer and the lines of the log, over most of cycle 0. */
+  async function played(score: string) {
+    const { evaluate, binding, handle } = await setup();
+    const engine = binding.exports as unknown as {
+      memory: WebAssembly.Memory;
+      engine_init(rate: number): number;
+      engine_set_traces(enabled: number): void;
+      engine_set_score(handle: number, frame: number): number;
+      engine_play(frame: number): void;
+      engine_turn(frame: number, freeRecords: number): number;
+      engine_trace_ptr(): number;
+      engine_trace_len(): number;
+    };
+    engine.engine_init(48_000);
+    engine.engine_set_traces(1);
+    assert.equal((await evaluate(score)).ok, true, score);
+    engine.engine_set_score(handle(), 0);
+    engine.engine_play(0);
+    const log: string[] = [];
+    let events = 0;
+    for (let frame = 0; frame < 86_400; frame += 480) {
+      events += engine.engine_turn(frame, 64);
+      const length = engine.engine_trace_len();
+      if (length === 0) continue;
+      const bytes = new Uint8Array(engine.memory.buffer, engine.engine_trace_ptr(), length);
+      for (const { log: line } of JSON.parse(new TextDecoder().decode(bytes))) {
+        if (line !== undefined) log.push(line);
+      }
+    }
+    return { events, log };
+  }
+
+  test("logs what the score prints", async () => {
+    const { log } = await played("console.log('take', 2)\nconsole.warn('dry')\nn(0)");
+    assert.deepEqual(log, ["take 2", "[warn] dry"]);
   });
 });
 

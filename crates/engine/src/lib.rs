@@ -635,6 +635,16 @@ impl Engine {
         self.events_scratch = events;
     }
 
+    /// Takes the lines of the score for the log.
+    fn serve_score(&mut self, frame: u64) {
+        let generation = self.engine_generation();
+        for line in binding::state::take_log() {
+            if self.traces_enabled {
+                trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
+            }
+        }
+    }
+
     /// Logs why a voice plays no sound, as `unsupported fmwave4: bogus`. The
     /// same reason logs one time until the score changes or stops.
     fn note_voice_refusal(&mut self, frame: u64, message: String) {
@@ -909,6 +919,7 @@ pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
     let mut written = engine.drain_queued(max_out);
     if engine.state.is_playing() {
         engine.fill_into(frame_u64, &mut written, max_out);
+        engine.serve_score(frame_u64);
     }
     engine.publish();
     engine.refresh_position();
