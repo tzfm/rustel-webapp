@@ -521,6 +521,14 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         hydra.syncScore(`osc(${list}).out()`);
         assert.equal(paint(at).osc[0], value, list);
       }
+
+      paint(10);
+      hydra.syncScore("speed = 2; bpm = 60\nosc([4, 8]).rotate(() => time).out()");
+      const { rotate } = paint(10);
+      assert.deepEqual(paint(10.5), { osc: [8, 0.12, 0.8], rotate: rotate + 1 });
+      hydra.syncScore("fps = 2 // slow\ntime = 7\nosc(4).rotate(() => time).out()");
+      const times = [10.5, 10.9, 11, 11.4, 11.6, 11.9, 12].map((at) => paint(at).rotate);
+      assert.deepEqual(times, [7, 7, 7.5, 7.5, 8.1, 8.1, 8.5]);
       hydra.destroy();
     } finally {
       g.window = origWin;

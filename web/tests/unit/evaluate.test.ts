@@ -683,6 +683,10 @@ describe("a Hydra sketch", () => {
       "const x = mouse.x / width; const y = mouse.y / height",
       "const w = width; const h = height",
       "speed = 0.5; bpm = 120; fps = 12; time = 0",
+      "speed = 0.5\n$: speed(2).s('bd')",
+      "time = 0\n$: note('c3').lpf(time.mul(200).add(400)).s('sawtooth')",
+      "bpm = 120\n$: s('bd').gain(bpm / 240)",
+      "bpm = (beats) => setcpm(beats / 4)\nbpm(60)",
       "setFunction({ name: 'mine', type: 'src', glsl: '' }); mine().out()",
       "setFunction({ name: 'tint', type: 'color', glsl: '' }); osc(10).tint().out()",
     ]) {
@@ -700,6 +704,11 @@ describe("a Hydra sketch", () => {
       ["osc(9).rotate([0, Infinity]).out()", /must be finite/],
       ["osc([1, 'bad']).out()", /array entry must be a finite number/],
       ["osc([1, 2].ease((x) => x)).out()", /cannot run at render time/],
+      ["speed = NaN", /^Hydra's speed takes a finite number$/],
+      ["bpm = undefined", /^Hydra's bpm takes a finite number$/],
+      ["fps = 'fast'", /^Hydra's fps takes a finite number$/],
+      ["time = Infinity", /^Hydra's time takes a finite number$/],
+      ["fps = 0", /^Hydra's fps takes a number from 1 to 240$/],
     ] as const) {
       assert.match(refusal(await evaluate(sketch(code))).error, error, code);
     }
