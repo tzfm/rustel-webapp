@@ -264,6 +264,10 @@ function editorChecks(result: Result): Check[] {
       editor?.keyboardFailures.length === 0,
     ],
     [
+      "an update and a stop take back the MIDI notes that did not sound yet",
+      editor?.midiFailures.length === 0,
+    ],
+    [
       "live slider + convolution reverb renders slider and sounds",
       num(editor?.sliderCount) >= 1 && num(editor?.sliderReverbPeak) > 0,
     ],
