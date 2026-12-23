@@ -72,6 +72,36 @@ $: note("c2*16").s("sine").clip(0.1).pan(1)`,
   assert.ok(peak(0.8, 0.85) > 1000, "the first note is on time");
 });
 
+test("setMaxPolyphony sets how many voices sound", async () => {
+  /** The energy on the left between two times. */
+  const energy = async (score: string, seconds: number, ...times: [number, number][]) => {
+    const reply = await exported(`setcps(1)\n${score}`, seconds);
+    if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
+    const left = new Int16Array(reply.bytes, 44).filter((_, at) => at % 2 === 0);
+    return times.map(([from, to]) =>
+      left.subarray(from * RATE, to * RATE).reduce((sum, sample) => sum + sample ** 2, 0),
+    );
+  };
+  // The second note takes the voice of the first one.
+  const [first, taken] = await energy(
+    'setMaxPolyphony(1)\n$: note("c3").s("sine").pan(0)\n$: note("~ c4").s("sine").pan(1)',
+    1,
+    [0.3, 0.4],
+    [0.8, 0.9],
+  );
+  assert.ok(first > 0);
+  assert.equal(taken, 0);
+  // Each chord starts while the voices of the last one end.
+  const chord = 'n(stack(...Array.from({ length: 240 }, (_, i) => pure(i / 5)))).s("sine")';
+  const [start, next] = await energy(
+    `setMaxPolyphony(256)\n${chord}.gain(0.05)`,
+    2,
+    [0, 1],
+    [1, 2],
+  );
+  assert.ok(Math.abs(next / start - 1) < 0.02, `${next / start}`);
+});
+
 test("an exported file tells nothing of a voice after its end", async () => {
   const reply = await exported('setcps(1)\nnote("c4").s("<sine nosuchsound>")', 1);
   if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
