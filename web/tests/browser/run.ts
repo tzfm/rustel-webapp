@@ -625,6 +625,19 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("a scene keeps its undo steps", input.value === whole);
   await key("2", { altKey: true });
   check("Alt+2 shows the second scene", input.value === "");
+  const label = () => document.querySelector(".pane-tab.is-active .pane-tab-label")?.textContent;
+  const before = label();
+  for (const title of ["Ha", "Half"]) {
+    input.value = `// @title ${title}\nnote("c3")`;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(500);
+    check(`a scene keeps its name while its title is "${title}"`, label() === before);
+  }
+  await key("Enter", { altKey: true });
+  check("an update names a scene after its title", await until(() => label() === "▶ 2 Half"));
+  await bench.stop();
+  input.value = "";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
   await key("1", { altKey: true });
   check("Alt+1 shows the first scene with its text", input.value === whole);
   await key("]", { ctrlKey: true });

@@ -1217,33 +1217,36 @@ export class Workstation {
     return declared ?? scene.lang ?? "strudel";
   }
 
-  /** Gives a scene what its score says about itself: the language it was read in, and the name
-   * in its `@title`. True when the tab of the scene changed. */
-  syncMetadata(scene: SceneItem, language?: ScoreLanguage): boolean {
+  /** Keeps when the text of a scene was saved. */
+  noteSave(scene: SceneItem): void {
+    if (this.savedTexts.get(scene) === scene.savedText) return;
+    this.savedTexts.set(scene, scene.savedText);
+    scene.savedAt = Date.now();
+  }
+
+  /** After an update or a save, gives a scene what its score says about itself: the language it
+   * was read in, and the name in its `@title`. */
+  syncMetadata(scene: SceneItem, language: ScoreLanguage = scene.lang ?? "strudel"): void {
     const { prefs, getSet, onToast } = this.host;
-    if (scene !== this.tape && this.savedTexts.get(scene) !== scene.savedText) {
-      this.savedTexts.set(scene, scene.savedText);
-      scene.savedAt = Date.now();
-    }
-    if (!prefs.syncNameFromTitle || scene === this.tape) return false;
-    const moved = language !== undefined && language !== (scene.lang ?? "strudel");
-    if (moved) {
+    if (scene === this.tape) return;
+    this.noteSave(scene);
+    if (!prefs.syncNameFromTitle) return;
+    if (language !== (scene.lang ?? "strudel")) {
       scene.lang = language;
       onToast?.(`"${scene.name}" is written in ${languageLabel(language)} - its @lang`);
     }
     const name = sceneTitle(scene.text, scene.lang);
-    if (name === null || name === scene.name) return moved;
+    if (name === null || name === scene.name) return;
     if (getSet().scenes.some((other) => other !== scene && other.name === name)) {
-      // The score keeps its title, so each save would say it again.
+      // The score keeps its title, so each update would say it again.
       if (this.refusedName !== name) {
         onToast?.(`"${scene.name}" keeps its name - another scene has its @title "${name}"`);
       }
       this.refusedName = name;
-      return moved;
+      return;
     }
     this.refusedName = "";
     scene.name = name;
-    return true;
   }
 
   /** What to call a score: its `@title`, else the name of its scene. */
