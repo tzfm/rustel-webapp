@@ -306,20 +306,19 @@ export function lintAndSyncChip(
     (d) => err === d.message || err === `${d.line}:${d.column} · ${d.message}`,
   );
   if (err !== "" && !isListed) {
-    const line = pos?.line ?? 1;
-    const col = pos?.column ?? 1;
+    const { line, column } = pos ?? { line: 0, column: 0 };
     let at = 0;
     let curLine = 1;
     while (curLine < line && at < text.length) {
       if (text.charCodeAt(at) === 10) curLine += 1;
       at += 1;
     }
-    const from = Math.min(text.length, at + Math.max(0, col - 1));
+    const from = Math.min(text.length, at + Math.max(0, column - 1));
     diags.unshift({
       severity: "error",
       message: err,
       line,
-      column: col,
+      column,
       from,
       to: Math.min(text.length, from + 1),
       source: "engine",
@@ -5012,7 +5011,8 @@ export class StudioTools {
       icon.textContent = d.severity === "error" ? "✕" : "⚠";
       const loc = document.createElement("span");
       loc.className = "prob-loc";
-      loc.textContent = `${d.line}:${d.column}`;
+      const placed = d.line > 0;
+      if (placed) loc.textContent = `${d.line}:${d.column}`;
       const msg = document.createElement("span");
       msg.className = "prob-msg";
       msg.textContent = d.message;
@@ -5021,7 +5021,7 @@ export class StudioTools {
       src.textContent = d.source;
       row.append(icon, loc, msg, src);
       row.addEventListener("click", () => {
-        this.host.onJumpOffset(d.from, d.to > d.from ? d.to : undefined);
+        if (placed) this.host.onJumpOffset(d.from, d.to > d.from ? d.to : undefined);
         this.host.onFocusEditor();
       });
       frag.append(row);
