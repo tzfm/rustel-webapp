@@ -156,8 +156,8 @@ export interface MidiScore {
 
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
-  | { type: "play"; id: number; text: string }
-  | { type: "set"; id: number; text: string }
+  /** With `line`, the score that plays goes on until that cycle. */
+  | { type: "play" | "set"; id: number; text: string; line?: number }
   /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
   | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An update can wait for the next beat, the next cycle, or a line of two, four or eight cycles: Settings > Editor > Launch. The header counts the cycles to it. Before, each update played at once.
 - MIDI output has an offset from -500 to 500 ms, one for all ports and one for each port, in the Devices panel, which Ctrl+P now opens. An outside MIDI clock now sets only the tempo. Before, its Start and Stop also started and stopped the score.
 - Ctrl+B opens the Set panel, as in the terminal Studio. It lists every score and recorded session, with a filter for names and `@` fields. A closed tab now keeps its score in the set, and only Delete removes it, after a question. Before, closing a tab deleted the score.
 - Play a score with the keys of a MIDI device through `midikeys()`, and read the buttons and sticks of a gamepad with `gamepad()`. The Devices panel lists the gamepads. Before, both calls stopped the score.

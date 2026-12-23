@@ -172,6 +172,7 @@ interface EngineExports {
   engine_set_cps(cps: number, frame: number): void;
   engine_cycle_frame(cycle: number): number;
   engine_play(frame: number): number;
+  engine_launch_at(cycle: number): void;
   engine_stop(): void;
   engine_turn(frame: number, freeRecords: number): number;
   engine_canonical_event(): number;
@@ -407,6 +408,11 @@ function generation(): number {
   return engCtrlView[0];
 }
 
+/** Tells the page from which frame on the newest score plays. */
+function tellGeneration(): void {
+  send({ type: "generation", generation: generation(), frame: wordsValue(engCtrlView, 2) });
+}
+
 function readSliderBindings(): SliderBindings {
   return parseJsonBytes<SliderBindings>(engine.engine_slider_bindings()) ?? {};
 }
@@ -419,11 +425,9 @@ function turn(notifyGen = true): void {
   }
   let playing = false;
   let nextGen = lastGen;
-  let nextTakeover = 0;
   try {
     ensureEngineViews();
     nextGen = engCtrlView[0];
-    nextTakeover = wordsValue(engCtrlView, 2);
     lockWrite(bridge.words, CONTROL_SEQ, CONTROL, engCtrlView);
     writePosition(bridge, engPosView);
     playing = engPosView[P_PLAYING] !== 0;
@@ -437,7 +441,7 @@ function turn(notifyGen = true): void {
 
   if (nextGen !== lastGen) {
     lastGen = nextGen;
-    if (notifyGen) send({ type: "generation", generation: nextGen, frame: nextTakeover });
+    if (notifyGen) tellGeneration();
   }
 
   if (!playing && count === 0) return;
@@ -515,6 +519,7 @@ async function evaluate(
     fail(message.id, "The sound was stopped while the score ran.");
     return;
   }
+  if (message.line) engine.engine_launch_at(message.line);
   const outcome = await evaluator(message.text);
   if (!outcome.ok) {
     fail(message.id, outcome.error, outcome.position);
@@ -540,6 +545,7 @@ async function evaluate(
     sb: readSliderBindings(),
     tp: outcome.transpiled,
   });
+  tellGeneration();
   if (outcome.preload.length) send({ type: "sq", items: outcome.preload });
 }
 
