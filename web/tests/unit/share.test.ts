@@ -234,13 +234,19 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
       fn1?.();
       await new Promise((r) => origSetTimeout(r, 30));
       assert.equal(pushes.length, 0, "stale text must not overwrite URL hash");
+      // The hash takes as long as the machine needs to pack the score.
+      const pushed = async (count: number) => {
+        for (let i = 0; i < 200 && pushes.length < count; i += 1) {
+          await new Promise((r) => origSetTimeout(r, 10));
+        }
+        assert.equal(pushes.length, count);
+      };
 
       // Matching current text pushes exactly one compact #r= hash.
       syncScoreUrl(cur, () => cur);
       const fn2 = scheduledFn as (() => void) | null;
       fn2?.();
-      await new Promise((r) => origSetTimeout(r, 50));
-      assert.equal(pushes.length, 1);
+      await pushed(1);
       assert.ok(fakeLoc.hash.startsWith("#r="));
       assert.equal(await decodeScoreHash(fakeLoc.hash), cur);
 
@@ -249,8 +255,7 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
       cur = 'note("c3 e3 g3 b3")';
       syncScoreUrl(cur, () => cur, 0);
       assert.equal(scheduledFn, null);
-      await new Promise((r) => origSetTimeout(r, 50));
-      assert.equal(pushes.length, 2);
+      await pushed(2);
       assert.equal(await decodeScoreHash(fakeLoc.hash), cur);
       syncScoreUrl(cur, () => cur, 0);
       await new Promise((r) => origSetTimeout(r, 20));
