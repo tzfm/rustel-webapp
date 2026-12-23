@@ -361,6 +361,7 @@ export class Workstation {
     this.wireDockDragHandles();
     this.wireActivityRail();
     this.wirePresetBar();
+    this.wireTransport();
     this.wireMasterKeys();
     this.mountMobileBar();
     this.mountLaneBar();
@@ -594,7 +595,7 @@ export class Workstation {
     close?.before(open);
     // The panel that closes had the keyboard. A finger would open the keyboard of the screen.
     close?.addEventListener("click", () => {
-      if (!isTouch()) this.host.getEditor?.()?.focus();
+      this.focusScore();
     });
   }
 
@@ -650,14 +651,17 @@ export class Workstation {
         this.host.onOpenSettings();
         return;
       }
-      // A key on the rail goes on to the panel that it opens.
+      // The panel that opens gets the keyboard. A click that closes one gives it to the score.
+      const key = e.detail === 0;
       const enter = (): void => {
-        const opened = e.detail === 0 && this.panelEl(target);
-        if (opened) focusPanel(opened);
+        const opened = this.panelEl(target);
+        if (opened && (key || !isTouch())) focusPanel(opened);
+        else if (!key) this.focusScore();
       };
       if (target === "visuals") {
         this.toggleVisualsPane(e.shiftKey);
-        enter();
+        if (key) enter();
+        else this.focusScore();
         return;
       }
       const closeVizOnPhone = () => {
@@ -672,6 +676,7 @@ export class Workstation {
         // If panel is already open as a split-tree tab, toggle it closed; else toggle in side dock.
         if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
           this.dock.removePanelTab(target);
+          enter();
         } else {
           if (this.host.getSidePanel() !== target) closeVizOnPhone();
           void Promise.resolve(this.host.onToggleSide(target as PersistedSidePanel)).then(enter);
@@ -681,6 +686,7 @@ export class Workstation {
       if (BOTTOM_PANELS.has(target)) {
         if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
           this.dock.removePanelTab(target);
+          enter();
         } else {
           if (this.host.getBottomPanel() !== target) closeVizOnPhone();
           void Promise.resolve(
@@ -699,7 +705,35 @@ export class Workstation {
       if (!btn) return;
       const preset = btn.dataset.preset as LayoutPresetId | undefined;
       if (preset) this.applyPreset(preset);
+      if (e.detail > 0) this.focusScore();
     });
+  }
+
+  /** As in the terminal, a click on the transport gives the keyboard to the score. */
+  private wireTransport(): void {
+    for (const id of ["play", "stop", "rewind", "rec-btn", "vim-toggle"]) {
+      document.getElementById(id)?.addEventListener("mousedown", (e) => {
+        if (isTouch()) return;
+        e.preventDefault();
+        this.focusScore();
+      });
+    }
+  }
+
+  /** Tab skips the engine frame, unless the frame shows its button. A parked frame lets go of the
+   * keyboard, which the first click on Play gave it. */
+  placeFrame(frame: HTMLIFrameElement, place: string): void {
+    frame.tabIndex = place === "wake" ? 0 : -1;
+    if (place !== "parked") this.syncEngineOverlay();
+    else if (document.activeElement === frame) {
+      frame.blur();
+      this.focusScore();
+    }
+  }
+
+  /** A finger would open the keyboard of the screen. */
+  private focusScore(): void {
+    if (!isTouch()) this.host.getEditor?.()?.focus();
   }
 
   resetLayout(): void {

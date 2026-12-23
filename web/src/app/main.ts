@@ -340,26 +340,18 @@ document.body.append(frame);
 
 function syncEngineFramePlacement(): void {
   const st = audioState.get();
-  const isPlaying = phase.get() === "playing";
   // Never reparent the iframe (HTML spec reloads cross-origin iframes on DOM move);
   // switch CSS positioning class only. Keep parked until frame.js has loaded its click handler.
-  // Tab skips the frame, unless the frame shows its button. A parked frame lets go of the
-  // keyboard, which a click on its button gave it.
-  frame.tabIndex = -1;
+  let place = "parked";
   if (!frameLoaded || st === "running") {
     showUnlockBanner = false;
     clearTimeout(bannerTimer);
-    frame.className = "engine-parked";
-    frame.blur();
-    return;
+  } else {
+    const blocked = phase.get() === "playing" && st === "interrupted";
+    place = showUnlockBanner || blocked ? "wake" : "cover";
   }
-  workstationInstance?.syncEngineOverlay();
-  if (showUnlockBanner || (isPlaying && st === "interrupted")) {
-    frame.className = "engine-wake";
-    frame.tabIndex = 0;
-    return;
-  }
-  frame.className = "engine-cover";
+  frame.className = `engine-${place}`;
+  workstationInstance?.placeFrame(frame, place);
 }
 
 let nextId = 1;
@@ -788,7 +780,7 @@ function ensureTools(): Promise<StudioTools> {
           onUploadFiles(files) {
             void ingestFiles(files, true);
           },
-          onClearSamples: clearSampleCache,
+          onClearSamples: () => sendFireAndForget((id) => ({ type: "clearSampleCache", id })),
           onClearLogs() {
             logs.length = 0;
             warnCount.set(0);
@@ -857,13 +849,6 @@ function ensureTools(): Promise<StudioTools> {
 }
 
 if (prefs.showMetrics) void ensureTools();
-
-function clearSampleCache(): void {
-  sendFireAndForget((id) => ({ type: "clearSampleCache", id }));
-  toolsInstance?.onSoundsUpdated();
-  appendLog("Sample cache cleared");
-  showToast("Sample cache cleared");
-}
 
 function applyDropInsert(target: Editor | undefined, offset: number, rawPayload: string): void {
   if (target !== undefined && toolsMod !== null && rawPayload) {
@@ -1890,7 +1875,7 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-midi": () => pickMidi.click(),
   "file:import-samples": () => pickSamples.click(),
   "file:import-set": () => pickSet.click(),
-  "file:clear-samples": clearSampleCache,
+  "file:clear-samples": withTools((t) => t.clearSamples()),
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),

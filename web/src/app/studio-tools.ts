@@ -3409,6 +3409,13 @@ export class StudioTools {
     };
   }
 
+  clearSamples(): void {
+    this.host.onClearSamples();
+    void this.onSoundsUpdated();
+    this.host.onLog("Sample cache cleared");
+    this.host.onToast("Sample cache cleared");
+  }
+
   async onSoundsUpdated(): Promise<void> {
     this.samplesTabRefresh?.();
     const request = ++this.catalogRequest;
@@ -4424,7 +4431,7 @@ export class StudioTools {
     clearBtn.type = "button";
     clearBtn.className = "tui-act";
     clearBtn.textContent = "[clear sample cache]";
-    clearBtn.addEventListener("click", () => this.host.onClearSamples());
+    clearBtn.addEventListener("click", () => this.clearSamples());
     actions.append(clearBtn);
 
     body.append(grid, actions);
@@ -6392,7 +6399,7 @@ export class StudioTools {
         return;
       }
       resetClear();
-      this.host.onClearSamples();
+      this.clearSamples();
       void loadReport();
     });
 
