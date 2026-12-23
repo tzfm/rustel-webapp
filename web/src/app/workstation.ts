@@ -267,10 +267,13 @@ export class Workstation {
   private beforeTape = { tab: "", scene: 0 };
   /** Where the hidden editor of the stage is scrolled to. */
   private hiddenScroll: [number, number] = [0, 0];
+  /** The scene in the editor of the set, and in the one of the replays. */
+  private readonly staged: (SceneItem | undefined)[];
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
     this.host = host;
+    this.staged = [host.getScenes().find((s) => s.id === host.getActiveSceneId())];
     this.sheet = new LayoutStyleSheet();
     const sceneIds = host.getScenes().map((s) => s.id);
     this.layout = loadLayout(sceneIds, host.getActiveSceneId());
@@ -750,10 +753,11 @@ export class Workstation {
     }
   }
 
-  /** Puts an editor on the stage: the one of the set, or the one of the replays. The other one
-   * waits with its text and its undo history. */
-  stageEditor(replay: boolean): Editor | undefined {
+  /** Shows a scene on the stage: in the editor of the set, or in the one of the replays. The other
+   * one waits with its text and its undo history. */
+  stageEditor(scene: SceneItem): Editor | undefined {
     const { stageWrap, stageEditors, mountStageEditor } = this.host;
+    const replay = scene.id < 0;
     const wraps = [...stageWrap.querySelectorAll<HTMLElement>(".editor")];
     if (replay && wraps.length === 1) {
       const wrap = document.createElement("div");
@@ -774,7 +778,14 @@ export class Workstation {
       this.hiddenScroll = [scrollLeft, scrollTop];
       if (held) stageEditors[next].focus();
     }
-    return stageEditors[next];
+    const editor = stageEditors[next];
+    const shown = this.staged[next];
+    if (editor && shown !== scene) {
+      if (shown) leaveScene(editor, shown);
+      openScene(editor, scene);
+      this.staged[next] = scene;
+    }
+    return editor;
   }
 
   /** Gives each scene a tab, and shows the active one. */
@@ -1827,6 +1838,35 @@ export function mountLazyPanelTab(
 /** What the app gives to each score editor besides its scene. */
 export type EditorHooks = Pick<EditorOptions, "onStop" | "onCommand" | "onAction" | "onVimStatus">;
 
+/** The undo steps, the caret and the scroll of a scene, from the last editor that showed it. */
+interface Kept {
+  steps: unknown[][];
+  caret: [number, number];
+  scroll: [number, number];
+}
+
+const kept = new WeakMap<SceneItem, Kept>();
+
+function leaveScene(editor: Editor, scene: SceneItem): void {
+  const { scrollLeft, scrollTop } = editor.page;
+  kept.set(scene, {
+    steps: editor.steps.map((list) => [...list]),
+    caret: editor.selection?.() ?? [0, 0],
+    scroll: [scrollLeft, scrollTop],
+  });
+}
+
+function openScene(editor: Editor, scene: SceneItem): void {
+  const { steps, caret, scroll } = kept.get(scene) ?? { steps: [], caret: [0, 0], scroll: [0, 0] };
+  editor.setText(scene.text);
+  editor.steps.forEach((list, i) => void list.splice(0, list.length, ...(steps[i] ?? [])));
+  editor.selectRange(...caret);
+  const place = () => editor.page.scrollTo(...scroll);
+  place();
+  // A new pane is not in the page yet.
+  queueMicrotask(place);
+}
+
 /** The editors of panes that the layout took down. It builds each pane again in the same turn, and
  * a pane that still shows its scene takes its editor back, with its undo history. */
 const parked = new Map<
@@ -1873,6 +1913,7 @@ export function mountScenePane(
   } else {
     applyPrefs(secondary);
     secondary.setCompletionProvider(completions);
+    openScene(secondary, scene);
   }
   return () => {
     if (editors.get(sceneId) === secondary) {
@@ -1882,6 +1923,7 @@ export function mountScenePane(
     }
     const { scrollLeft, scrollTop } = secondary.page;
     parked.set(scene, { wrap, editor: secondary, scroll: [scrollLeft, scrollTop] });
+    leaveScene(secondary, scene);
     wrap.remove();
     queueMicrotask(() => {
       if (parked.delete(scene)) secondary.destroy?.();

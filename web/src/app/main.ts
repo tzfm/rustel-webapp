@@ -1079,7 +1079,7 @@ const clearErr = (): void => {
 function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
   primarySceneId = scene.id;
   clearErr();
-  editor = workstationInstance?.stageEditor(scene.id < 0) ?? editor;
+  editor = workstationInstance?.stageEditor(scene) ?? editor;
   editor?.clearMark();
   editor?.setText(scene.text);
   editor?.setMiniLocations(sceneMiniLocations.get(scene.id) ?? null);

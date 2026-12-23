@@ -141,6 +141,8 @@ export interface OverlayMetrics {
 export interface Editor {
   /** The part of the editor that scrolls. */
   readonly page: HTMLElement;
+  /** The steps of the undo and of the redo. A new text empties both lists. */
+  readonly steps: readonly unknown[][];
   text(): string;
   setText(text: string): void;
   caret(): number;
@@ -2815,6 +2817,7 @@ export function createEditor(options: EditorOptions): Editor {
 
   return {
     page: scroller,
+    steps: [undoStack, redoStack],
     text: () => docText,
     setText(rawText) {
       const text = normNl(rawText);
