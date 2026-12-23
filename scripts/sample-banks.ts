@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 
 interface Pin {
   base: string | null;
@@ -11,6 +12,22 @@ interface Pin {
 
 type Manifest = Record<string, string | string[] | Record<string, string | string[]>>;
 
+const TRIES = 5;
+
+// The server refuses a request when it is busy, so the wait gets longer with each try.
+async function download(url: string): Promise<Buffer> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+      if (response.ok) return Buffer.from(await response.arrayBuffer());
+      throw Error(`Sample manifest HTTP ${response.status}: ${url}`);
+    } catch (error) {
+      if (tries === TRIES) throw error;
+      await wait(1000 * 2 ** tries);
+    }
+  }
+}
+
 // Cache by content so a new pin never reuses a previous response.
 async function manifest(pin: Pin, cache: string): Promise<Manifest> {
   const path = join(cache, pin.sha256);
@@ -19,9 +36,7 @@ async function manifest(pin: Pin, cache: string): Promise<Manifest> {
     const data = readFileSync(path);
     if (matches(data)) return JSON.parse(data.toString());
   }
-  const response = await fetch(pin.url, { signal: AbortSignal.timeout(30000) });
-  if (!response.ok) throw Error(`Sample manifest HTTP ${response.status}: ${pin.url}`);
-  const data = Buffer.from(await response.arrayBuffer());
+  const data = await download(pin.url);
   if (!matches(data)) throw Error(`Sample manifest hash mismatch: ${pin.url}`);
   writeFileSync(path, data);
   return JSON.parse(data.toString());
