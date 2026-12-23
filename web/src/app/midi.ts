@@ -428,21 +428,12 @@ export class MidiBridge {
       if (midi === undefined) continue;
       const out = this.resolveOutput(midi.p);
       if (out === null) continue;
-      const ch = Math.max(0, Math.min(15, (midi.ch - 1) | 0));
+      const ch = midi.ch - 1;
       const deltaMs = (ev.f - nowFrame) * invSrMs;
       const onTime = nowMs + (deltaMs > 0 ? deltaMs : 0);
-      if (
-        midi.ccn !== undefined &&
-        midi.ccv !== undefined &&
-        Number.isFinite(midi.ccn) &&
-        Number.isFinite(midi.ccv)
-      ) {
-        const ccn = Math.max(0, Math.min(127, Math.round(midi.ccn)));
-        const rawCv = midi.ccv <= 1 ? midi.ccv * 127 : midi.ccv;
-        const ccv = Math.max(0, Math.min(127, Math.round(rawCv)));
+      if (midi.cc !== undefined) {
         msg[0] = 0xb0 | ch;
-        msg[1] = ccn;
-        msg[2] = ccv;
+        msg.set(midi.cc, 1);
         try {
           out.send(msg, onTime);
           this.lastOutActivity = nowMs;
@@ -450,15 +441,13 @@ export class MidiBridge {
           // Ignore disconnected or invalid-timestamp device errors.
         }
       }
-      if (midi.n !== undefined && Number.isFinite(midi.n) && Number.isFinite(midi.v)) {
-        const note = Math.max(0, Math.min(127, Math.round(midi.n)));
-        const vel = Math.max(1, Math.min(127, Math.round(midi.v * 127)));
-        const rawDur = ev.d * invSrMs;
-        const durMs = rawDur > 20 ? rawDur : 20;
+      if (midi.n !== undefined) {
+        // The end leaves room for the next start of the same note.
+        const gateMs = ev.d * invSrMs;
+        const durMs = gateMs - Math.min(1, gateMs / 2);
         try {
           msg[0] = 0x90 | ch;
-          msg[1] = note;
-          msg[2] = vel;
+          msg.set(midi.n, 1);
           out.send(msg, onTime);
           msg[0] = 0x80 | ch;
           msg[2] = 0;

@@ -30,6 +30,7 @@ import {
 import { parseScoreLanes, pictureStrength } from "../../src/app/workstation.ts";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
 import { createTranspiler } from "../../src/engine/transpiler.ts";
+import type { TraceEvent } from "../../src/protocol.ts";
 import { open } from "./score-fixture.ts";
 
 const TRANSPILER = new URL(
@@ -231,7 +232,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         onInput() {},
         onSilent: (reason) => unsent.push(reason),
       });
-      const note = [{ f: 0, d: 4800, g: 1, m: { ch: 1, n: 60, v: 0.8 } }];
+      const note: TraceEvent[] = [{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102] } }];
       const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
       bridge.scheduleTraces([{ f: 0, d: 4800, g: 1 }], 0, 48_000);
       assert.equal(asked, 0, "a score with no MIDI must not ask for the ports");
@@ -399,7 +400,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       // Output port gating blocks scheduled traces
       sentOut.length = 0;
       assert.equal(bridge.toggleOutput("KeyStep"), false);
-      bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: 60, v: 0.8 } }], 0, 48_000);
+      bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102] } }], 0, 48_000);
       assert.equal(sentOut.length, 0, "disabled MIDI output port must suppress notes");
       bridge.dispose();
     } finally {
