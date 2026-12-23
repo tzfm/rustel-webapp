@@ -331,7 +331,6 @@ export class SampleManager {
     this.catalog = catalog;
     const { resolveSource } = catalog;
     const maxResident = residentLimit();
-    this.close = () => cb.close?.();
     this.registerSpecs = catalog.registerSpecs;
     this.setScoreSpecs = catalog.setScoreSpecs;
     this.setGlobalSources = catalog.setGlobalSources;
@@ -348,6 +347,8 @@ export class SampleManager {
     let rendering = false;
     const uploads = new Map<string, symbol>();
     const loads = new Map<string, Promise<void>>();
+    /** The file of each sound that was asked for. A sound that no source names has none. */
+    const origins = new Map<string, string | undefined>();
     /** How long each sound that failed rests before it can load again. */
     const rests = new Map<string, number>();
     const waveforms = new Map<string, [number[], number]>();
@@ -448,22 +449,17 @@ export class SampleManager {
       if (detail !== undefined) cb.onStatus(sound, variant, "failed", detail);
     };
 
-    const beginLoad = (sound: string, variant: number, url: string): string | null => {
+    const beginLoad = (sound: string, variant: number, url: string): boolean => {
       const key = `${sound}:${variant}`;
-      const current = states.get(key);
-      if (current === "loading" || current === "ready") {
-        const existing = resident.get(key);
-        if (existing) existing.t = ++tick;
-        return null;
-      }
+      if (states.get(key) === "loading") return false;
       if (!isAllowedSampleUrl(url)) {
         markFailed(sound, variant, key, BLOCKED_URL);
-        return null;
+        return false;
       }
       states.set(key, "loading");
       cb.notifyWorkersState(sound, variant, "loading");
       cb.onStatus(sound, variant, "loading");
-      return key;
+      return true;
     };
 
     const notifyStretch = (s: OfflineStretch, state: "absent" | "failed") =>
@@ -483,6 +479,39 @@ export class SampleManager {
         if (entry) dropResident(key, entry);
         notifyStretch(meta, "absent");
       }
+    };
+
+    /** Drops each sound that has another file now. The next note asks for the new file. */
+    const followSources = (): void => {
+      for (const [key, url] of origins) {
+        const at = key.lastIndexOf(":");
+        const sound = key.slice(0, at);
+        const variant = Number(key.slice(at + 1));
+        const src = catalog.lookup(sound, variant);
+        if (src === null || src[1] !== variant || src[2] === url || localRaw.has(key)) continue;
+        discardStretches(sound, variant);
+        const loaded = resident.get(key);
+        if (loaded) dropResident(key, loaded);
+        for (const m of [origins, loads, rests, waveforms]) m.delete(key);
+        states.set(key, "absent");
+        cb.notifyWorkersState(sound, variant, "absent");
+      }
+    };
+    catalog.followers.add(followSources);
+    this.close = () => {
+      catalog.followers.delete(followSources);
+      cb.close?.();
+    };
+
+    /** The engine forgets a sound while no source names it, and then asks for it again. */
+    const tellReady = (key: string): boolean => {
+      const loaded = resident.get(key);
+      const meta = readyMeta.get(key);
+      const font = readyFonts.get(key);
+      if (loaded) loaded.t = ++tick;
+      if (meta) cb.notifyWorkersReady(meta);
+      if (font) cb.notifyWorkersFontReady(font);
+      return loaded !== undefined;
     };
 
     const decodeOne = async (raw: ArrayBuffer, sound = "") => {
@@ -624,13 +653,9 @@ export class SampleManager {
     const loadSource = async (sound: string, rawVariant: number): Promise<void> => {
       const myEpoch = epoch;
       const localKey = `${sound}:${rawVariant}`;
-      const loaded = resident.get(localKey);
-      if (loaded) {
-        loaded.t = ++tick;
-        return;
-      }
       const local = localRaw.get(localKey);
       if (local !== undefined) {
+        if (tellReady(localKey)) return;
         try {
           if (local === null) throw new Error("the local source is no longer cached");
           await installDecoded(
@@ -649,15 +674,17 @@ export class SampleManager {
       const src = await resolveSource(sound, rawVariant);
       if (myEpoch !== epoch || localRaw.has(localKey)) return;
       if (src === null) {
+        origins.set(localKey, undefined);
         markFailed(sound, rawVariant, localKey, catalog.unknownReason());
         return;
       }
       const [isFont, variant, url] = src;
+      const key = `${sound}:${variant}`;
       if (variant !== rawVariant) cb.notifyWorkersState(sound, rawVariant, "absent");
-      const current = () => !localRaw.has(`${sound}:${variant}`);
-      if (!current()) return;
-      const key = beginLoad(sound, variant, url);
-      if (key === null) return;
+      if (localRaw.has(key)) return;
+      origins.set(key, url);
+      const current = () => !localRaw.has(key) && origins.get(key) === url;
+      if (tellReady(key) || !beginLoad(sound, variant, url)) return;
       try {
         if (isFont) {
           const staged = await decodeFontUrl(url);
@@ -734,6 +761,7 @@ export class SampleManager {
             data = raw.slice(0);
           } else {
             const src = await resolveSource(sound, variant);
+            if (current()) origins.set(`${sound}:${variant}`, src?.[2]);
             if (!src || src[0]) throw new Error("the source is not available");
             data = (await fetchAudio(src[2], MAX_SOUND_BYTES)).buffer as ArrayBuffer;
           }
@@ -1082,6 +1110,7 @@ export class SampleManager {
         stretchQueue,
         uploads,
         loads,
+        origins,
         rests,
         waveforms,
         localRaw,
