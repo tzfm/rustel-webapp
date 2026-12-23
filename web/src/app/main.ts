@@ -1863,7 +1863,7 @@ const ACTIONS: Record<string, () => void> = {
   "transport:rec-perf": withTools((t) => t.toggleRecPerf()),
   "transport:rec-take": withTools((t) => t.toggleRecTake()),
   "transport:rec-sample": withTools((t) => t.toggleRecSample()),
-  "opt:devices": withTools((t) => t.openDeviceDock("audio-out")),
+  "opt:devices": withTools((t) => t.toggleDeviceDock()),
   "master:up": () => masterDock.nudgeDb(1),
   "master:down": () => masterDock.nudgeDb(-1),
   "master:reset": () => masterDock.setGain(1.0, true),
