@@ -76,6 +76,8 @@ export interface EditorReport {
   vimWorked: boolean;
   /** The steps of the check without a mouse that failed. */
   keyboardFailures: string[];
+  /** What went wrong with the MIDI notes around an update and a stop. */
+  midiFailures: string[];
   /** Slider + reverb score rendered sliders and sounded with peak > 0. */
   sliderReverbPeak: number;
   sliderCount: number;
@@ -476,6 +478,36 @@ function press(root: ShadowRoot, key: string, modifier: "ctrlKey" | "metaKey" | 
   content.dispatchEvent(
     new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }),
   );
+}
+
+/** Plays MIDI to a port of its own, and gives the notes that sound when they must not. */
+async function midiKeepsTime(): Promise<string[]> {
+  const failures: string[] = [];
+  const notes: { key: number; at: number }[] = [];
+  const send = ([status, key]: Uint8Array, at = 0) => {
+    if (status === 0x90) notes.push({ key, at });
+  };
+  const outputs = new Map([["port", { id: "port", name: "port", send }]]);
+  Object.defineProperty(navigator, "requestMIDIAccess", {
+    configurable: true,
+    value: async () => ({ inputs: new Map(), outputs }),
+  });
+  /** A note goes to the port 150 ms before it sounds. */
+  const soundsLater = (key: number, now: number) =>
+    notes.some((note) => note.key === key && note.at > now + 250);
+  const score = (key: number) => `$: note(${key}).fast(8).midi()`;
+  await bench.play(score(48));
+  for (let waited = 0; waited < 3000 && notes.length < 4; waited += 50) await sleep(50);
+  await bench.evaluate(score(60));
+  const updated = performance.now();
+  await sleep(600);
+  if (!soundsLater(60, updated)) failures.push("no note after an update");
+  if (soundsLater(48, updated)) failures.push("an old note sounds after an update");
+  await bench.stop();
+  const stopped = performance.now();
+  await sleep(200);
+  if (soundsLater(60, stopped)) failures.push("a note sounds after a stop");
+  return failures;
 }
 
 /** The element that has the focus, also inside a shadow root. */
@@ -1328,6 +1360,8 @@ async function scores(result: Result): Promise<void> {
       afterX === before.slice(1) && afterUndo === before && listOpen && mode === "VIM NORMAL";
   }
 
+  const midiFailures = await midiKeepsTime();
+
   // The keys of the editor. The score is UPDATE, and the session stays silent.
   await bench.evaluate(UPDATE);
   const ctrl = await keys(root, "ctrlKey");
@@ -1662,6 +1696,7 @@ async function scores(result: Result): Promise<void> {
     meta,
     vimWorked,
     keyboardFailures,
+    midiFailures,
     sliderReverbPeak,
     sliderCount,
     playingCycle,

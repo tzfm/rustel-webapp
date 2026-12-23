@@ -42,6 +42,7 @@ import {
   saveIoPrefs,
   WebcamManager,
 } from "./device-dock.ts";
+import { DueEvents, MIDI_LEAD } from "./due-events.ts";
 import type { EditorHoverTip, OverlayMetrics } from "./editor.ts";
 import {
   composeExamplePreview,
@@ -396,6 +397,9 @@ export type BottomPanelId =
   | "problems"
   | "log";
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
+
+/** The log lines of the engine that raise the warning badge. */
+const WARNING = /^\[(query error|voice (refused|notice)|samples|midi|warn)\]/;
 
 export interface ToolsHost extends ExportHost, FindHost {
   /** The panes, the lanes and the tabs. Null until they are there. */
@@ -1378,6 +1382,8 @@ export class MetricsHud {
 
 export class StudioTools {
   private readonly host: ToolsHost;
+  readonly due: DueEvents;
+  private lastPanic: ReturnType<typeof setTimeout> | undefined;
   private readonly sideEl: HTMLElement;
   private readonly sideBody: HTMLElement;
   private readonly sideTitle: HTMLElement;
@@ -1638,6 +1644,20 @@ export class StudioTools {
     // Never auto-open camera on cold page boot without explicit toggle in this session.
     this.ioPrefs.hydraWebcam = false;
 
+    this.due = new DueEvents({
+      hidden: () => document.hidden,
+      onMidi: (events, frame, sampleRate) => {
+        clearTimeout(this.lastPanic);
+        this.midi.scheduleTraces(events, frame, sampleRate);
+      },
+      onStart: ({ log, ln }) => {
+        if (log !== undefined) host.onLog(log, WARNING.test(log));
+        if (ln !== undefined && host.getPrefs().laneControls && !document.hidden) {
+          host.workstation()?.pulseLane(ln);
+        }
+      },
+    });
+    document.addEventListener("visibilitychange", () => this.due.flush());
     this.midi = new MidiBridge({
       onStateChange: (state, outputs, inputs) => {
         this.midiState = state;
@@ -2881,7 +2901,8 @@ export class StudioTools {
     return this.detachedVisuals.some((v) => v.mode === "vectorscope");
   }
 
-  pushDetachedTraces(events: readonly TraceEvent[]): void {
+  onTraces(events: readonly TraceEvent[]): void {
+    this.due.push(events);
     for (let i = 0; i < this.detachedVisuals.length; i += 1) {
       this.detachedVisuals[i].engine.pushTraces(events);
     }
@@ -2961,7 +2982,8 @@ export class StudioTools {
     }
   }
 
-  pruneDetachedVisuals(generation: number, takeoverFrame: number): void {
+  onGeneration(generation: number, takeoverFrame: number): void {
+    this.due.replace(generation, takeoverFrame);
     for (let i = 0; i < this.detachedVisuals.length; i += 1) {
       this.detachedVisuals[i].engine.pruneFuture(generation, takeoverFrame);
     }
@@ -3243,12 +3265,12 @@ export class StudioTools {
   }
 
   midiPanic(log = false): void {
+    this.due.clear();
     this.midi.panic();
+    // A note that went to the port early starts after this.
+    clearTimeout(this.lastPanic);
+    this.lastPanic = setTimeout(() => this.midi.panic(), MIDI_LEAD * 1000);
     if (log) this.host.onLog("Sent MIDI All Notes Off.");
-  }
-
-  scheduleMidiTraces(events: readonly TraceEvent[], frame: number, sampleRate: number): void {
-    this.midi.scheduleTraces(events, frame, sampleRate);
   }
 
   onMidiUpdated(): void {
