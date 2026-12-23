@@ -54,7 +54,7 @@ export interface LaunchHost {
   onEvaluate(read: () => undefined): Promise<void>;
   /** Shows how an evaluation of a scene ends. */
   show(task: Promise<void>, sent: string, sceneId: number): unknown;
-  /** Puts the marks, the sliders and the visuals of the last evaluation where `text` has them. */
+  /** Puts what the last evaluation gave where `text` has it. */
   rebind(text: string): void;
   workstation(): Pick<Workstation, "languageOf" | "prebakes" | "refreshLabels"> | null;
   askFrame: AskFrameFn;
