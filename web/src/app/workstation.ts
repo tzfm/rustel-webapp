@@ -51,6 +51,7 @@ import {
   type ClosedScore,
   closedScores,
   dropClosed,
+  freeName,
   keepClosed,
   keepForSet,
   nameRefusal,
@@ -59,8 +60,8 @@ import {
 } from "./set-scores.ts";
 import type { SceneItem, ScoreLanguage, StoredSet, UserPrefs } from "./share.ts";
 
+export { linkName } from "./set-scores.ts";
 export type { LayoutPresetId, PanelTabId };
-export { sceneTitle };
 
 export const PANEL_TITLES: Record<PanelTabId, string> = {
   set: "set",
@@ -279,6 +280,8 @@ export class Workstation {
   private readonly laneDots = new Map<number, HTMLSpanElement>();
   private readonly laneTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private refusedName = "";
+  /** The name of the closed score that opens now. */
+  private opening = "";
   /** The scene of a replay. The set does not know it, and its negative id is never used again. */
   private tape: SceneItem | null = null;
   private tapeId = -1;
@@ -725,6 +728,12 @@ export class Workstation {
     return [...open, ...closedScores()];
   }
 
+  /** The name of a new scene. A closed score that opens again keeps its name. */
+  newName(name: string): string {
+    if (name === this.opening) return name;
+    return freeName(name, [...this.scenes(), ...closedScores()]);
+  }
+
   /** Why the scene with the focus cannot have a name, or "". */
   renameRefusal(name: string): string {
     const activeId = this.host.getActiveSceneId();
@@ -815,7 +824,9 @@ export class Workstation {
     const { host } = this;
     const { sceneId, name, text, lang, savedAt } = score;
     if (sceneId === undefined) {
+      this.opening = name;
       host.onNewScene(name, text, lang);
+      this.opening = "";
       const scene = host.getSet().scenes.at(-1);
       if (scene) scene.savedAt = savedAt;
       // The set is stored by now, so the score is never without a place.

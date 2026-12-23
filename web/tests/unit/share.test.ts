@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
-import { sceneTitle } from "../../src/app/metadata.ts";
+import { linkName } from "../../src/app/set-scores.ts";
 import {
   defaultSet,
   loadPrefs,
@@ -294,7 +294,7 @@ test("a link to a Tidal score opens as a Tidal scene, and once", async () => {
   const text = '-- @title night\nd1 $ s "bd" # n "`$${x}\\"';
   const hash = await encodeScoreHash(wrapScoreLanguage(text, "tidal"));
   for (let i = 0; i < 2; i += 1) {
-    assert.equal(await applyScoreHash(hash, set, "", sceneTitle, assert.fail), true);
+    assert.equal(await applyScoreHash(hash, set, "", linkName, assert.fail), true);
     assert.deepEqual(set.scenes.slice(1), [
       { id: 2, name: "night", text, savedText: text, lang: "tidal" },
     ]);
@@ -302,13 +302,17 @@ test("a link to a Tidal score opens as a Tidal scene, and once", async () => {
     set.activeId = 1;
   }
   // The same text in Strudel is another score.
-  await applyScoreHash(await encodeScoreHash(text), set, "", sceneTitle, assert.fail);
+  await applyScoreHash(await encodeScoreHash(text), set, "", linkName, assert.fail);
   assert.equal(set.scenes[2].lang, undefined);
+  // Another score with the same title gets the next name.
+  const other = wrapScoreLanguage('-- @title night\nd1 $ s "hh"', "tidal");
+  await applyScoreHash(await encodeScoreHash(other), set, "", linkName, assert.fail);
+  assert.equal(set.scenes[3].name, "night 2");
 });
 
 test("a link to an empty score opens nothing", async () => {
   const set = defaultSet('s("bd")');
-  assert.equal(await applyScoreHash("#r=AwA", set, "", sceneTitle, assert.fail), false);
+  assert.equal(await applyScoreHash("#r=AwA", set, "", linkName, assert.fail), false);
   assert.equal(set.scenes.length, 1);
 });
 
