@@ -23,7 +23,7 @@ import { createEditorMinimap } from "../../src/app/minimap.ts";
 import { sanitizeStoredSet } from "../../src/app/share.ts";
 import { extractOutline, scanTextOrbitMask } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
-import { importMidi } from "../../src/engine/midi.ts";
+import { answer } from "../../src/engine/on-demand.ts";
 import type { ToFrame, TraceEvent, WidgetInfo } from "../../src/protocol.ts";
 
 const MIDI = new WebAssembly.Module(
@@ -222,7 +222,7 @@ function importHost() {
       const message = build(1);
       if (message.type === "importMidi") {
         try {
-          return { type: "midiScore", id: 1, ...importMidi(MIDI, message.bytes) };
+          return await answer(message, async () => MIDI);
         } catch (error) {
           return { type: "failed", id: 1, error: (error as Error).message };
         }

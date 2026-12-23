@@ -336,3 +336,52 @@ $: chord("<Cm9 Fm9 AbM7 G7alt>").voicing().s("supersaw").unison(7).detune(0.28).
   );
   assert.equal(await decodeScoreHash(`#z=${b64u(deflateRawSync(Uint8Array.from([0xff])))}`), null);
 });
+
+test("defaults wordWrap and laneControls on, minimap and vizBackdrop off on mobile, and respects saved choices", () => {
+  const store = new Map<string, string>();
+  const origLs = (globalThis as unknown as { localStorage?: unknown }).localStorage;
+  const origMm = (globalThis as unknown as { matchMedia?: unknown }).matchMedia;
+  (globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+  };
+  (globalThis as unknown as { matchMedia: unknown }).matchMedia = () => ({ matches: true });
+  try {
+    // Fresh mobile user
+    const fresh = loadPrefs();
+    assert.equal(fresh.wordWrap, true);
+    assert.equal(fresh.laneControls, true);
+    assert.equal(fresh.autoEvaluate, true);
+    assert.equal(fresh.minimap, false);
+    assert.equal(fresh.vizBackdrop, false);
+    assert.equal(fresh.vizMode, "pianoroll");
+
+    // Legacy saved prefs from before mobV3 mobile defaults migration (vim forced off on mobile)
+    store.set(
+      "rustel.prefs.v2",
+      JSON.stringify({
+        wordWrap: false,
+        minimap: true,
+        vizBackdrop: true,
+        laneControls: false,
+        vim: true,
+      }),
+    );
+    const migrated = loadPrefs();
+    assert.equal(migrated.wordWrap, true);
+    assert.equal(migrated.laneControls, true);
+    assert.equal(migrated.minimap, false);
+    assert.equal(migrated.vizBackdrop, false);
+    assert.equal(migrated.vim, false);
+
+    // Explicit user toggle saved on mobile persists across reloads (vim remains disabled on mobile)
+    savePrefs({ ...migrated, wordWrap: false, laneControls: false, vim: true });
+    const reloaded = loadPrefs();
+    assert.equal(reloaded.wordWrap, false);
+    assert.equal(reloaded.laneControls, false);
+    assert.equal(reloaded.vim, false);
+  } finally {
+    (globalThis as unknown as { localStorage?: unknown }).localStorage = origLs;
+    (globalThis as unknown as { matchMedia?: unknown }).matchMedia = origMm;
+  }
+});

@@ -37,8 +37,9 @@ hands `engine.wasm` and `transpiler.wasm` to the Workers. The engine module also
 holds the score binding behind one import, `host_call`. The frame loads a
 fourth module, `stretch.wasm`, on the first sample stretch. Live playback
 runs it in a separate Worker. WAV export runs it in the export Worker.
-A fifth module, `midi.wasm`, is the MIDI file importer of native rustel. The
-frame loads it on the first import.
+Two more modules hold a tool of native rustel each: `midi.wasm` the MIDI file
+importer, and `format.wasm` the score formatter. The frame loads each on its
+first use. Both read their input with `input`, `run` and `reply`.
 
 The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
 is strictly `Copy` and verified at compile time to carry no owned heap pointers
@@ -216,7 +217,7 @@ fetches and keeps `style-src 'self'` strict.
 scripts/gate
 ```
 
-The gate runs `rustfmt`, host and wasm32 `clippy`, workspace tests, all four
+The gate runs `rustfmt`, host and wasm32 `clippy`, workspace tests, all six
 wasm builds, wasm import and local path checks, wasm
 smoke, transpiler equivalence over 1,500 scores, `npm ci`, Biome, TypeScript,
 unit tests, score conformance, production build, brotli-11 size budget,

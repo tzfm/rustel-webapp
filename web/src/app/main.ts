@@ -1656,7 +1656,14 @@ function show<T>(task: Promise<T>, sent?: string, targetId = activeId, auto = fa
   return task;
 }
 
-function sendScore(rewind = false, targetId = activeId): Promise<unknown> | undefined {
+/** Goes on with a score, in its new layout when the settings ask for a format. */
+const afterFormat = <T>(id: number, next: () => T): T | Promise<T> =>
+  workstationInstance?.formatOnSave(id)?.then(next) ?? next();
+
+const sendScore = (rewind = false, targetId = activeId): Promise<unknown> | undefined =>
+  afterFormat(targetId, () => sendText(rewind, targetId));
+
+function sendText(rewind: boolean, targetId: number): Promise<unknown> | undefined {
   if (toolsInstance?.replayer.playerPlays(targetId < 0)) return;
   if (phase.get() === "broken") {
     broken.set(null);
@@ -1869,11 +1876,13 @@ const ACTIONS: Record<string, () => void> = {
   "scene:next": () => stepScene(1),
   "scene:save": () => {
     const cur = activeScene();
-    cur.text = cur.savedText = activeText();
-    workstationInstance?.syncMetadata(cur, workstationInstance.languageOf(cur, cur.text));
-    saveSet();
-    renderSceneTabs();
-    syncShareHash(0);
+    afterFormat(cur.id, () => {
+      cur.text = cur.savedText = editorForScene(cur.id)?.text() ?? cur.text;
+      workstationInstance?.syncMetadata(cur, workstationInstance.languageOf(cur, cur.text));
+      saveSet();
+      renderSceneTabs();
+      syncShareHash(0);
+    });
   },
   "scene:rewind": () => {
     const cur = activeScene();

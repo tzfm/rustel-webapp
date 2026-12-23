@@ -823,6 +823,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustel-web-format"
+version = "0.0.0"
+dependencies = [
+ "rustel-transpiler",
+]
+
+[[package]]
 name = "rustel-web-midi"
 version = "0.0.0"
 dependencies = [

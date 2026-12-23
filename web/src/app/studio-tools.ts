@@ -8,6 +8,7 @@
 
 import { dropOffline } from "../offline-reset.ts";
 import type {
+  FormatOptions,
   RawLintDiag,
   SampleCacheStats,
   SampleCatalogEntry,
@@ -172,6 +173,15 @@ interface Theory {
   chords?: TheoryChord[];
   spellings?: string[];
 }
+
+/** What the formatter of native rustel does without a setting. */
+export const FORMAT_DEFAULTS: Required<UserPrefs["format"]> = {
+  indent: 2,
+  width: 80,
+  chains: "auto",
+  lanes: "one",
+  onSave: false,
+};
 
 const isMobileTools = (): boolean =>
   typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
@@ -2408,10 +2418,18 @@ export class StudioTools {
     if (/^(?:w|write|wq|x|xit)$/.test(cmd)) {
       const refusal = host.workstation()?.saveRefusal();
       if (refusal) return refusal;
-      host.onAction("scene:save");
-      const note = `saved "${host.activeScene().name}"`;
-      if (verb !== "w" && verb !== "write") host.onAction("scene:close");
-      return note;
+      const scene = host.activeScene();
+      const closes = verb !== "w" && verb !== "write";
+      const save = () => {
+        if (host.activeScene() !== scene) return;
+        host.onAction("scene:save");
+        if (closes) host.onAction("scene:close");
+      };
+      // The tab closes after a format, so the score keeps the new layout.
+      const formatted = closes && host.workstation()?.formatOnSave();
+      if (formatted) void formatted.then(save);
+      else save();
+      return `saved "${scene.name}"`;
     }
     if (verb === "share") {
       host.onAction(arg === "md" || arg === "discord" ? "file:share-md" : "file:share");
@@ -5403,6 +5421,13 @@ export class StudioTools {
         return row;
       };
 
+      const addTitle = (text: string): void => {
+        const title = document.createElement("div");
+        title.className = "settings-sec";
+        title.textContent = text;
+        curPanel.append(title);
+      };
+
       const makeToggle = (
         getVal: () => boolean,
         onSet: (v: boolean) => void,
@@ -5654,6 +5679,71 @@ export class StudioTools {
           LAUNCH_UNITS,
           () => this.host.getPrefs().launch,
           (v) => this.host.onUpdatePrefs({ launch: v }),
+        ),
+      );
+      const format = () => ({ ...FORMAT_DEFAULTS, ...this.host.getPrefs().format });
+      const setFormat = (patch: UserPrefs["format"]) =>
+        this.host.onUpdatePrefs({ format: { ...this.host.getPrefs().format, ...patch } });
+      addTitle("Score formatting");
+      addRow(
+        "Indent",
+        "What Edit > Format puts in front of a line for each level",
+        makeSeg<FormatOptions["indent"]>(
+          [
+            [2, "2 spaces"],
+            [4, "4 spaces"],
+            ["tabs", "tabs"],
+          ],
+          () => format().indent,
+          (indent) => setFormat({ indent }),
+        ),
+      );
+      addRow(
+        "Line width",
+        "The columns that fit on a line before chains and calls wrap",
+        makeSeg<FormatOptions["width"]>(
+          [
+            [60, "60"],
+            [80, "80"],
+            [100, "100"],
+            [120, "120"],
+          ],
+          () => format().width,
+          (width) => setFormat({ width }),
+        ),
+      );
+      addRow(
+        "Method chains",
+        "auto wraps long chains, multiline puts each call on a line, compact fills the lines",
+        makeSeg<FormatOptions["chains"]>(
+          [
+            ["auto", "auto"],
+            ["multiline", "multiline"],
+            ["compact", "compact"],
+          ],
+          () => format().chains,
+          (chains) => setFormat({ chains }),
+        ),
+      );
+      addRow(
+        "Lane spacing",
+        "The blank lines that a format leaves between lanes",
+        makeSeg<FormatOptions["lanes"]>(
+          [
+            ["one", "one"],
+            ["none", "none"],
+            ["keep", "keep"],
+          ],
+          () => format().lanes,
+          (lanes) => setFormat({ lanes }),
+        ),
+      );
+      addRow(
+        "Format on save",
+        "Play, an update, Ctrl+S and :w format the score first. A score with an error stays as it is",
+        makeToggle(
+          () => format().onSave,
+          (onSave) => setFormat({ onSave }),
         ),
       );
 

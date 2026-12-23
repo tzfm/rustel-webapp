@@ -1,6 +1,8 @@
 // localStorage persistence for multi-scene sets and studio preferences, and concise
 // error formatting.
 
+import type { FormatOptions } from "../protocol.ts";
+
 const STORAGE_SCORE = "rustel.score.v1";
 const STORAGE_SCENES = "rustel.scenes.v1";
 const STORAGE_PREFS = "rustel.prefs.v2";
@@ -68,6 +70,9 @@ export interface UserPrefs {
   typingPauseMs: 250 | 500 | 1000 | 2000;
   /** Cycles between the lines that an update waits for. 0 is no wait. */
   launch: 0 | 0.25 | 1 | 2 | 4 | 8;
+  /** What native rustel does by default is not set. With `onSave`, an update and a save format the
+   * score first. */
+  format: Partial<FormatOptions & { onSave: boolean }>;
   syncNameFromTitle: boolean;
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
@@ -132,6 +137,7 @@ const DEFAULT_PREFS: UserPrefs = {
   autoEvaluate: true,
   typingPauseMs: 500,
   launch: 0,
+  format: {},
   syncNameFromTitle: true,
   highlights: true,
   highlightFadeMs: 90,

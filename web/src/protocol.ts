@@ -154,6 +154,24 @@ export interface MidiScore {
   warnings: string[];
 }
 
+/** How the formatter of native rustel lays out a score, in its own words. */
+export interface FormatOptions {
+  /** The spaces of an indent. */
+  indent: 2 | 4 | "tabs";
+  /** The columns of a line. */
+  width: 60 | 80 | 100 | 120;
+  chains: "auto" | "multiline" | "compact";
+  /** The blank lines between two lanes. */
+  lanes: "one" | "none" | "keep";
+}
+
+/** The new text for `from..to` of a score. */
+export interface FormatEdit {
+  from: number;
+  to: number;
+  text: string;
+}
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
   /** With `line`, the score that plays goes on until that cycle. */
@@ -215,7 +233,16 @@ export type ToFrame =
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number }
-  | { type: "lint"; id: number; text: string; lang: number };
+  | { type: "lint"; id: number; text: string; lang: number }
+  /** Formats the statements that the range touches, or the whole score for its whole range. */
+  | {
+      type: "format";
+      id: number;
+      text: string;
+      from: number;
+      to: number;
+      options: Partial<FormatOptions>;
+    };
 
 /** One snapshot of the engine, sent once per animation frame. */
 export interface Telemetry {
@@ -314,6 +341,8 @@ export type FromFrame =
   | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | { type: "linted"; id: number; diags: RawLintDiag[] }
   | ({ type: "midiScore"; id: number } & MidiScore)
+  /** Without an edit, the range holds no code. */
+  | { type: "formatted"; id: number; edit?: FormatEdit }
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean; preview?: boolean }
   | { type: "frameReady" }
