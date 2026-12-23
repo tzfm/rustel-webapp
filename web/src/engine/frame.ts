@@ -81,7 +81,7 @@ import {
 } from "./bridge.ts";
 import type { EngineNews } from "./engine-host.ts";
 import type { BankGraph } from "./live-bank.ts";
-import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
+import { BOOT_NONCE, engineUrl, type Opened, openPair, prebakes, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
 import type { SampleSpec } from "./score/names.ts";
@@ -645,7 +645,7 @@ async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Prom
   const variants = sharedCatalog?.variants();
   if (variants?.length) rp.push({ type: "vb", e: variants });
   const reply = await renderWav(
-    { type: "ow", id, e, d, t, text, length, sr, sj, mx, rp },
+    { type: "ow", id, e, d, t, text, prebakes, length, sr, sj, mx, rp },
     () => getSampleMgr(sr),
     () => getMod("stretch.wasm"),
   );
@@ -835,6 +835,10 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         if (scoreNeedsNamedScales(message.text)) await ensureScalesInstalled();
         if (myOp !== scoreOp) throw new Error("superseded");
         sReplays.clear();
+        await sPair.post(message);
+        return;
+      case "prebake":
+        if (scoreNeedsNamedScales(message.prebakes.join("\n"))) await ensureScalesInstalled();
         await sPair.post(message);
         return;
       case "stop":

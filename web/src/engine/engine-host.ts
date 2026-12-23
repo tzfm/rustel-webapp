@@ -244,8 +244,8 @@ export const turnTraces = () =>
 export const takeSampleReqs = () =>
   parseJsonBytes<SampleRequest[]>(engine.engine_take_sample_requests());
 
-export function fail(id: number, error: string, position?: Position): void {
-  post({ type: "failed", id, error, position });
+export function fail(id: number, error: string, position?: Position, prebake?: number): void {
+  post({ type: "failed", id, error, position, prebake });
 }
 
 /** Tells the engine of sounds and lanes. */

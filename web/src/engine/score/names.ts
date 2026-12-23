@@ -35,6 +35,11 @@ export interface ScoreNames {
   effects: Effects;
   /** Forget the lanes and the effects of the last score. */
   reset: () => void;
+  /** Keep the effects of the prebakes for each later score, or forget them. */
+  keep: (prebakes: boolean) => void;
+  /** A prebake runs before there is anything to play, so native rustel refuses some calls in it.
+   * `refused` is the first one, which a prebake cannot catch. */
+  prebake: { runs: boolean; refused?: Error };
   /** Put the lanes together after the score returned. */
   finish: (returned: unknown) => unknown;
   /** The score plays from now on, and with it the hooks of its sketch. */
@@ -115,8 +120,14 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const failedHooks = new Set<string>();
   /** The sources that `setFunction` named. Each is a global until the next score. */
   const hydraSources: string[] = [];
+  const prebake: ScoreNames["prebake"] = { runs: false };
 
   let gainCurve: unknown;
+  // What each score starts from: the prebakes can set it.
+  let keptCurve: unknown;
+  let keptClock: Record<string, unknown> = library;
+  const none = JSON.stringify(effects);
+  let kept = none;
 
   function clearLanes(): void {
     lanes = Object.create(null);
@@ -130,8 +141,8 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
    */
   function openClock(): void {
     for (const [name, [low, high]] of Object.entries(HYDRA_CLOCK)) {
-      const own = library[name];
-      let value: unknown = own;
+      const own = keptClock[name];
+      let value = own;
       Object.defineProperty(globalThis, name, {
         configurable: true,
         get: () => value,
@@ -194,12 +205,18 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     openClock();
     openHooks();
     for (const name of hydraSources.splice(0)) Reflect.deleteProperty(globalThis, name);
-    gainCurve = undefined;
-    effects.cps = undefined;
-    effects.samples = 0;
-    effects.sampleSpecs = [];
-    effects.bankAliases = [];
-    effects.preload = [];
+    gainCurve = keptCurve;
+    Object.assign(effects, JSON.parse(kept), { cps: undefined });
+  }
+
+  function keep(prebakes: boolean): void {
+    kept = prebakes ? JSON.stringify(effects) : none;
+    keptCurve = prebakes ? gainCurve : undefined;
+    keptClock = library;
+    if (prebakes) {
+      keptClock = {};
+      for (const name in HYDRA_CLOCK) keptClock[name] = globalThis[name as never];
+    }
   }
 
   define(proto, "p", function (this: PatternObject, id: unknown, lane: unknown) {
@@ -428,5 +445,14 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     });
   }
 
-  return { effects, reset, finish, commit, runHooks };
+  for (const name of "setcps setCps setcpm setCpm midin midikeys initHydra H".split(" ")) {
+    const call = library[name];
+    scope[name] = (...args: unknown[]) => {
+      if (!prebake.runs) return call(...args);
+      prebake.refused ??= new TypeError(`${name}() cannot run in a prebake. Call it in a score.`);
+      throw prebake.refused;
+    };
+  }
+
+  return { effects, reset, keep, prebake, finish, commit, runHooks };
 }

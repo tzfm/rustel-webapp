@@ -36,6 +36,13 @@ export interface ScoreHost {
   evaluate: (body: string, awaits: boolean, hints?: Hints) => Promise<PatternObject>;
   /** True for a name of the surface and for a global that a score made. */
   defines: (name: string) => boolean;
+  /** Takes back all that the prebakes changed, so others can run. */
+  openPrebakes: () => void;
+  /** Runs the body of one prebake. Its names on `globalThis` and its registrations are for each
+   * later score. */
+  prebake: (body: string) => Promise<void>;
+  /** Ends the prebakes. What they changed stays, or goes back when one of them failed. */
+  closePrebakes: (keep: boolean) => void;
 }
 
 /** Keeps valid strict async parameter names via O(k log N) syntax checks. */
@@ -53,6 +60,13 @@ function filterParams(names: string[]): string[] {
 
 /** Lines the wrapper puts before the body: the function line and the directive. */
 export const WRAPPER_LINES = 2;
+/** The empty lines before a prebake. So its lines are no lines of a score, which calls it. */
+export const PREBAKE_LINES = 1e4;
+
+type Names = Record<PropertyKey, PropertyDescriptor | undefined>;
+
+const namesOf = (object: object): Names =>
+  Object.assign(Object.create(null), Object.getOwnPropertyDescriptors(object));
 
 const IDENT_RE = /[A-Za-z_$][\w$]*/g;
 
@@ -93,10 +107,19 @@ export async function openScoreHost(
     warn: print("warn"),
     error: print("error"),
   });
-  // The global object with the names of the surface.
-  const window = new Proxy(globalThis, {
+  // The global object with the names of the surface. A prebake can replace those.
+  const window: object = new Proxy(globalThis, {
     get: (own, name: string) => (name in own ? own[name as never] : paramMap.get(name)),
     has: (own, name: string) => name in own || paramMap.has(name),
+    defineProperty(own, name: string, descriptor) {
+      if (names.prebake.runs && paramMap.has(name)) {
+        paramMap.set(name, descriptor.value);
+        return true;
+      }
+      // A new name can go away again.
+      const made = name in own ? descriptor : { configurable: true, ...descriptor };
+      return Reflect.defineProperty(own, name, made);
+    },
   });
   const known: Record<string, unknown> = {
     ...surface.scope,
@@ -109,15 +132,22 @@ export async function openScoreHost(
   const valid = filterParams(
     Object.keys(known).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name) && !(name in HYDRA_CLOCK)),
   );
-  for (const name of valid) paramMap.set(name, known[name]);
+  const nameEngine = () => {
+    for (const name of valid) paramMap.set(name, known[name]);
+  };
+  nameEngine();
 
   let allNames: string[] | undefined;
 
-  async function evaluate(body: string, awaits: boolean, hints?: Hints): Promise<PatternObject> {
+  function begin(): void {
     registrations.rollback();
     registrations.restore();
     names.reset();
     binding.beginScore();
+  }
+
+  async function evaluate(body: string, awaits: boolean, hints?: Hints): Promise<PatternObject> {
+    begin();
     // The score text runs inside a function of its own, so a declaration of
     // the score shadows a name of the surface. The directive makes the text
     // strict, as the engine runs the text.
@@ -145,5 +175,67 @@ export async function openScoreHost(
 
   const defines = (name: string) => name in window;
 
-  return { binding, surface, names, evaluate, defines };
+  /** The objects that a prebake can give a name, and what they held before the prebakes. */
+  const open = [surface.proto, globalThis];
+  let before: Names[] = [];
+  /** Each name that the prebakes changed, with what it was. */
+  let changes: [object, PropertyKey, PropertyDescriptor | undefined][] = [];
+  let voiced = false;
+
+  function undo(): void {
+    for (const [object, name, was] of changes) {
+      if (was) Object.defineProperty(object, name, was);
+      else Reflect.deleteProperty(object, name);
+    }
+    changes = [];
+    nameEngine();
+    // The module keeps the voicings, and only a reset takes them back.
+    if (voiced) (surface.scope.resetVoicings as () => void)();
+    voiced = false;
+  }
+
+  return {
+    binding,
+    surface,
+    names,
+    evaluate,
+    defines,
+    openPrebakes() {
+      names.keep(false);
+      begin();
+      undo();
+      names.prebake.refused = undefined;
+      names.prebake.runs = true;
+      before = open.map(namesOf);
+    },
+    async prebake(body) {
+      voiced ||= /oicings?\(/.test(body);
+      // The names are read as they are at each call: one prebake can replace what the other uses.
+      const own: Record<string, unknown> = Object.assign(Object.create(null), {
+        globalThis: window,
+      });
+      const scope = new Proxy(own, {
+        get: (_, name: string) => (name in own ? own[name] : paramMap.get(name)),
+        has: (_, name: string) => name in own || paramMap.has(name),
+      });
+      const wrapped = `with (scope) return (async function () {\n"use strict";\n${body}\n}).call(window);`;
+      await new Function("scope", "\n".repeat(PREBAKE_LINES) + wrapped)(scope);
+      if (names.prebake.refused) throw names.prebake.refused;
+    },
+    closePrebakes(keep) {
+      names.prebake.runs = false;
+      open.forEach((object, at) => {
+        const now = namesOf(object);
+        for (const name of Reflect.ownKeys({ ...before[at], ...now })) {
+          const was = before[at][name];
+          const is = now[name];
+          if (was?.value !== is?.value || was?.get !== is?.get) changes.push([object, name, was]);
+        }
+      });
+      if (!keep) undo();
+      registrations.keep(changes.map(([, name]) => name));
+      names.keep(keep);
+      finishScore(keep, true);
+    },
+  };
 }

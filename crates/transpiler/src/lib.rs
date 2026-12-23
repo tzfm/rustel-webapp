@@ -58,10 +58,10 @@ pub extern "C" fn tp_scratch(bytes: u32) -> *mut u8 {
     })
 }
 
-/// Transpiles the first `bytes` bytes of the scratch buffer as a score and
-/// stores the result for `tp_result`. Returns the byte length of the result
-/// text. A source which the engine refuses is no failure: the result holds the
-/// diagnostics.
+/// Transpiles the first `bytes` bytes of the scratch buffer as a score, or as a
+/// prebake when `prebake` is not 0, and stores the result for `tp_result`.
+/// Returns the byte length of the result text. A source which the engine refuses
+/// is no failure: the result holds the diagnostics.
 ///
 /// Returns `FAILED` when the bytes are not UTF-8, or when `bytes` is more than
 /// the scratch buffer holds. The result is then empty and the line map has no
@@ -82,7 +82,7 @@ pub extern "C" fn tp_scratch(bytes: u32) -> *mut u8 {
 /// registrations   { names, has_dynamic_names, final_expression_is_registration }
 /// ```
 #[unsafe(no_mangle)]
-pub extern "C" fn tp_transpile(bytes: u32) -> u32 {
+pub extern "C" fn tp_transpile(bytes: u32, prebake: u32) -> u32 {
     SCRATCH.with_borrow(|scratch| {
         let Some(slice) = scratch.get(..bytes as usize) else {
             RESULT.with_borrow_mut(String::clear);
@@ -94,7 +94,7 @@ pub extern "C" fn tp_transpile(bytes: u32) -> u32 {
             LINE_MAP.with_borrow_mut(|map| *map = None);
             return FAILED;
         };
-        let run = rustel_transpiler::on_caller_stack(|| wire::run(text));
+        let run = rustel_transpiler::on_caller_stack(|| wire::run(text, prebake != 0));
         let len = RESULT.with_borrow_mut(|result| {
             wire::encode_into(&run, result);
             result.len() as u32
@@ -207,7 +207,7 @@ mod tests {
         let scratch = tp_scratch(bytes.len() as u32);
         // SAFETY: the scratch buffer holds `bytes.len()` bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch, bytes.len()) };
-        tp_transpile(bytes.len() as u32)
+        tp_transpile(bytes.len() as u32, 0)
     }
 
     #[test]
@@ -220,6 +220,6 @@ mod tests {
         assert_eq!(tp_original_position(0, 0), NO_POSITION);
 
         let held = SCRATCH.with_borrow(Vec::len) as u32;
-        assert_eq!(tp_transpile(held + 1), FAILED);
+        assert_eq!(tp_transpile(held + 1, 0), FAILED);
     }
 }

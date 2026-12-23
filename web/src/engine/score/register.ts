@@ -36,6 +36,8 @@ export interface Registrations {
   rollback: () => void;
   /** Give back the names the last committed score took from the engine. */
   restore: () => void;
+  /** The names of the prebakes are names of the engine for each later score. */
+  keep: (names: PropertyKey[]) => void;
 }
 
 /**
@@ -45,8 +47,9 @@ export interface Registrations {
  */
 export function installRegister(binding: Binding, surface: Surface): Registrations {
   const { proto, scope } = surface;
-  const builtin = new Set(Object.getOwnPropertyNames(proto));
-  const unnoticed = new Set(builtin);
+  const engine = Object.getOwnPropertyNames(proto);
+  let builtin = new Set<PropertyKey>(engine);
+  const unnoticed = new Set(engine);
   for (const { name, flags } of surface.rows) if (flags & STAND_IN) unnoticed.delete(name);
   // Engine descriptors replaced by the last committed score, restored before the next score.
   const displaced = new Map<string, PropertyDescriptor | undefined>();
@@ -154,5 +157,9 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     },
     rollback: () => applyMap(staged, true),
     restore: () => applyMap(displaced, false),
+    keep(names) {
+      staged.clear();
+      builtin = new Set([...engine, ...names]);
+    },
   };
 }
