@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustel_core::host_value::Pointer;
-use rustel_core::{Pattern, Value, pure};
+use rustel_core::{OrderedMap, Pattern, Value, pure};
 
 use crate::binding::inputs;
 use crate::binding::tape::Fnv;
@@ -115,11 +115,17 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
     })
 }
 
-/// The value of a slider of this score.
-pub fn value_of(id: &str) -> Option<f64> {
+/// The value of each slider of this score by its id, in the order of the score.
+pub fn values() -> OrderedMap {
     SLIDERS.with_borrow(|store| {
-        let entry = &store.entries[*store.by_id.get(id)?];
-        entry.active.then_some(entry.value)
+        let mut active: Vec<&Entry> = store.entries.iter().filter(|e| e.active).collect();
+        // A slot outlives its score, but each score gives new bindings.
+        active.sort_by_key(|entry| entry.binding);
+        OrderedMap::from_entries(
+            active
+                .into_iter()
+                .map(|entry| (entry.id.clone(), Value::F64(entry.value))),
+        )
     })
 }
 

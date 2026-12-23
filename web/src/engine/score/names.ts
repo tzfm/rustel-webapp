@@ -242,8 +242,14 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   };
 
   // The value of each slider and `sliderWithID` by its id, as it stands when read.
-  script.sliderValues = new Proxy(Object.freeze({}), {
-    get: (_, id) => (typeof id === "string" ? library["host slider"](id) : undefined),
+  const sliders = () => library["host sliders"]() as object;
+  const slider = (_: object, id: PropertyKey) => Reflect.getOwnPropertyDescriptor(sliders(), id);
+  script.sliderValues = new Proxy(Object.create(null), {
+    get: (target, id) => slider(target, id)?.value,
+    has: (target, id) => slider(target, id) !== undefined,
+    ownKeys: () => Reflect.ownKeys(sliders()),
+    getOwnPropertyDescriptor: slider,
+    defineProperty: () => false,
   });
 
   // Safe Hydra visual chain stubs (app-side WebGL2 HydraEngine parses and renders the chain).

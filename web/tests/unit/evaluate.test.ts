@@ -305,6 +305,10 @@ describe("a name of the reference", () => {
     ["all(pianoroll)\nn(0).video('clip.mp4')", "0/1 → 1/1 | n:0"],
     ["n(0).gain(getTime() + 0.25)", "0/1 → 1/1 | n:0 gain:0.25"],
     ["sliderWithID('cut', 900)\nn(0).lpf(sliderValues['cut'])", "0/1 → 1/1 | n:0 cutoff:900"],
+    [
+      "slider(0.4, 0, 1)\nsliderWithID('cut', 9)\nn(0).label(['cut' in sliderValues, ...Object.entries(sliderValues)].join(' '))",
+      "0/1 → 1/1 | n:0 label:true 7:10 0.4 cut 9",
+    ],
     ['n("0 2").bind(v => pure(v.n + 1))', "0/1 → 1/2 | 1", "1/2 → 1/1 | 3"],
     ["fastcat(x => x + 1, x => x * 2).appLeft(pure(7))", "0/1 → 1/2 | 8", "1/2 → 1/1 | 14"],
     ["fold(2, n(0))", "0/1 → 1/1 | n:0 distort:2 distortvol:1 distorttype:fold"],
