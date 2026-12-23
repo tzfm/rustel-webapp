@@ -39,6 +39,8 @@ import {
   ensureTranspiler,
   errorOf,
   fail,
+  type LengthAnswer,
+  type LengthQuestion,
   makePlayer,
   openEngine,
   parseJsonBytes,
@@ -50,6 +52,7 @@ import {
   secured,
   takeSampleReqs,
   tell,
+  tellLength,
   turnTraces,
   writeScratchStr,
 } from "./engine-host.ts";
@@ -88,6 +91,7 @@ export type ToWorker =
   | { type: "auditionStop" }
   /** The lists of the packs are in, and with them those of the score of a `waits`. */
   | { type: "listed"; id: number }
+  | LengthAnswer
   | EngineNews
   | (Extract<ToFrame, { type: "play" | "set" }> & { prebakes: string[] })
   | Extract<ToFrame, { type: "prebake" | "stop" | "midi" }>;
@@ -114,6 +118,7 @@ export type FromWorker =
   | { type: "sq"; items: SampleRequest[] }
   | { type: "si"; count: number }
   | { type: "waits"; id: number; ss: SampleSpec[]; ba?: unknown[] }
+  | LengthQuestion
   | Extract<FromFrame, { type: "soundsReady" | "failed" | "fatal" }>;
 
 // Captured at module load before lockdown removes globals.
@@ -467,6 +472,10 @@ let line: Promise<void> = Promise.resolve();
 
 addEventListener("message", (event: MessageEvent<ToWorker>) => {
   const message = event.data;
+  if (message.type === "len") {
+    tellLength(message);
+    return;
+  }
   if (message.type === "stop") {
     stops += 1;
     engine?.engine_stop();

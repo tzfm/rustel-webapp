@@ -7,7 +7,7 @@ use crate::binding::generators::js_to_number;
 use crate::binding::install::{GLOBAL, METHOD};
 use crate::binding::natives::{ValueNative, js_number};
 use crate::binding::reify::{pure_of, reify_bridged, value_of};
-use crate::binding::state::CYCLE;
+use crate::binding::state::{CYCLE, DEPTH};
 use crate::binding::tape::Arg;
 use rustel_core::controls::default_control_registry;
 use rustel_core::settings::is_key_chord_down;
@@ -17,6 +17,7 @@ use rustel_core::util::{
 };
 use rustel_core::{Hap, Value};
 use rustel_fraction::Fraction;
+use rustel_voice::{BundledOnly, SampleLookup, SampleResolution};
 
 /// The most numbers one call answers.
 const MAX_ITEMS: f64 = 4096.0;
@@ -391,10 +392,40 @@ pub const VALUES: &[ValueNative] = &[
     }),
     value!("host steps", 1, steps),
     value!("host tempo", 3, tempo),
+    value!("host sound", 2, sound_asked),
     value!("host sliders", 0, |_| Ok(Value::Object(
         crate::sliders::values()
     ))),
 ];
+
+/// The sound that `getDuration(sound, n)` asks for: its name, its number, and
+/// its length when the module holds the sound itself. The page knows the
+/// length of each other sound.
+///
+/// Source: `call_get_duration` (`install/generators/effects.rs`).
+fn sound_asked(args: &[Arg]) -> Result<Value, String> {
+    if DEPTH.get() > 0 {
+        return Err("getDuration() works in the score, not in a function that plays".into());
+    }
+    let sound = text(at(args, 0)).trim();
+    if sound.is_empty() {
+        return Err("getDuration() requires a sample name".into());
+    }
+    let (sound, index) = match at(args, 1) {
+        Arg::Undefined | Arg::Null => sound
+            .rsplit_once(':')
+            .and_then(|(name, index)| Some((name, f64::from(index.parse::<u32>().ok()?))))
+            .unwrap_or((sound, 0.0)),
+        Arg::Num(index) if index.is_finite() && *index >= 0.0 => (sound, index.trunc()),
+        _ => return Err("getDuration() sample index must be a non-negative number".into()),
+    };
+    let own = match BundledOnly.resolve(sound, index, 36.0) {
+        SampleResolution::Found { duration_secs, .. } => duration_secs,
+        _ => 0.0,
+    };
+    let asked = [Value::Str(sound.into()), Value::F64(index), Value::F64(own)];
+    Ok(Value::List(asked.into()))
+}
 
 /// The first value of cycle 0 of a pattern.
 pub fn first_value(arg: &Arg) -> Option<Value> {

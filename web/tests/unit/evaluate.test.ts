@@ -851,6 +851,42 @@ describe("a sample source", () => {
   });
 });
 
+describe("the length of a sound", () => {
+  test("comes from the page, with the packs that the score named", async () => {
+    const asked: unknown[] = [];
+    const transpiler = createTranspiler(module);
+    const { host } = await open(
+      () => transpiler,
+      async (sound, n, ...packs) => {
+        asked.push([sound, n, ...packs]);
+        return sound === "loop" ? n + 0.5 : `unknown sample "${sound}"`;
+      },
+    );
+    const player: Player = { setCps: () => {}, setScore: () => null };
+    const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
+    const got = async (call: string) =>
+      refusal(await evaluate(`const got = await ${call}\nthrow new Error('got ' + got)`)).error;
+
+    assert.equal(await got("getDuration('loop')"), "got 0.5");
+    assert.equal(await got("getDur('loop:2')"), "got 2.5");
+    assert.equal(await got('getDuration(" loop ", 1.7)'), "got 1.5");
+    assert.equal(
+      await got("Promise.all([getDur('loop', 3), getDur('loop:x')])"),
+      'getDuration(): unknown sample "loop:x"',
+    );
+    assert.match(await got("getDuration('bd')"), /^got 0\.\d+$/, "the module holds this one");
+    assert.equal(await got("getDuration()"), "getDuration() requires a sample name");
+    for (const n of [-1, "'1'"]) {
+      const error = "getDuration() sample index must be a non-negative number";
+      assert.equal(await got(`getDuration('loop', ${n})`), error);
+    }
+    asked.length = 0;
+    await got("samples({ loop: ['a.wav'] }, 'https://a.b/').then(() => getDur('loop'))");
+    const kit = { source: { loop: ["a.wav"] }, baseUrl: "https://a.b/" };
+    assert.deepEqual(asked, [["loop", 0, [kit], []]]);
+  });
+});
+
 describe("an update which is refused, or waits for its sounds", () => {
   // A score, and an update which writes something that the score still reads.
   const UPDATES: [writes: string, score: string, update: string][] = [

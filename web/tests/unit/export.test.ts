@@ -38,7 +38,9 @@ function exported(text: string, seconds: number): Promise<FromExport> {
   return new Promise<FromExport>((resolve, reject) => {
     worker.on("error", reject);
     worker.on("message", (message: FromExport) => {
-      if (message.type !== "on") resolve(message);
+      if (message.type === "len") {
+        setTimeout(() => post({ type: "len", length: message.n + 0.5 }), 5);
+      } else if (message.type !== "on") resolve(message);
       else post({ type: "or", samples: [], fonts: [], stretches: [], variants: [] });
     });
   }).finally(() => worker.terminate());
@@ -55,6 +57,15 @@ test("an exported file holds the cycles from the first frame to the last, and te
   assert.ok(pcm.findLastIndex(sounds) > pcm.length - 8, "the sound goes on to the end");
   assert.equal(reply.refused.length, 1);
   assert.match(reply.refused[0], /^\[voice refused\] nosuchsound /);
+});
+
+test("each question of a score for the length of a sound gets its own answer", async () => {
+  const reply = await exported(
+    `const lengths = await Promise.all([0, 1, 2].map((n) => getDuration('loop', n)))
+throw new Error(lengths.join(' '))`,
+    1,
+  );
+  assert.equal(reply.type === "failed" && reply.error, "0.5 1.5 2.5");
 });
 
 test("a strummed chord starts before its cycle in an exported file, next to a denser lane", async () => {

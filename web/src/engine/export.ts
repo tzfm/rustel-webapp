@@ -2,6 +2,7 @@
 
 import type { ExportJob, FromExport, ToExport } from "./export-worker.ts";
 import type { SampleManager } from "./samples.ts";
+import type { LengthOf } from "./score/names.ts";
 
 const RENDER_MS = 45_000;
 
@@ -13,6 +14,7 @@ export async function renderWav(
   job: ExportJob,
   bank: () => Promise<SampleManager>,
   stretcher: () => Promise<WebAssembly.Module>,
+  lengthOf: LengthOf,
 ): Promise<FromExport> {
   // Each Worker needs an address of its own: WebKit blocks a second one with the same.
   const url = new URL(`export-worker.js?${crypto.randomUUID()}`, import.meta.url);
@@ -35,7 +37,12 @@ export async function renderWav(
       worker.onerror = ({ message }) => reject(new Error(message || "Offline worker failed."));
       worker.onmessage = ({ data }: MessageEvent<FromExport>) => {
         if (data.type === "on") answer(data).catch(reject);
-        else resolve(data);
+        else if (data.type === "len") {
+          lengthOf(data.sound, data.n, data.ss, data.ba).then(
+            (length) => worker.postMessage({ type: "len", length } satisfies ToExport),
+            reject,
+          );
+        } else resolve(data);
       };
       worker.postMessage(job);
     });

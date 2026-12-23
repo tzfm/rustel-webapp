@@ -84,7 +84,7 @@ import type { BankGraph } from "./live-bank.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
-import type { SampleSpec } from "./score/names.ts";
+import type { LengthOf, SampleSpec } from "./score/names.ts";
 import type { SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
 
@@ -312,6 +312,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
           .load()
           .then((bank) => bank.requestBatch(items))
           .catch(sampleError),
+      onLen: lengthOf,
       onSb(bindings) {
         sSliders = bindings;
       },
@@ -621,6 +622,14 @@ async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<Samp
   return catalogMgr;
 }
 
+const lengthOf: LengthOf = async (...sound) => {
+  try {
+    return await (await getSampleMgr()).lengthOf(...sound);
+  } catch (error) {
+    return errText(error);
+  }
+};
+
 function writeMix(mx: Int32Array, mix: Mix): void {
   mx[MX_MASTER] = floatBits(fin(mix.master));
   for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(mix.orbits[i]));
@@ -650,6 +659,7 @@ async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Prom
     { type: "ow", id, e, d, t, text, prebakes, length, sr, sj, mx, rp },
     () => getSampleMgr(sr),
     () => getMod("stretch.wasm"),
+    lengthOf,
   );
   if (reply.type === "wavReady") {
     reply.refused.forEach(say);
