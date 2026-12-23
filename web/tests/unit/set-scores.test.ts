@@ -6,6 +6,7 @@ import {
   dropClosed,
   keepClosed,
   keepForSet,
+  nameRefusal,
   setScores,
 } from "../../src/app/set-scores.ts";
 import type { SceneItem } from "../../src/app/share.ts";
@@ -42,6 +43,19 @@ test("a closed score stays until it is deleted, each one once", () => {
   ]);
   dropClosed(night);
   assert.deepEqual(closedScores(), [{ name: "night", text: "s('bd')" }]);
+});
+
+test("a scene has a name of its own, which a file can have too", () => {
+  const others = [scene(1, "Night Drive", "")];
+  for (const name of ["night", "Night-Drive_2", "ナイト 2", "हिंदी", "a".repeat(40)]) {
+    assert.equal(nameRefusal(name, others), "", name);
+  }
+  for (const name of ["Night Drive", "night drive"]) {
+    assert.equal(nameRefusal(name, others), `"${name}" is already in use`);
+  }
+  for (const name of ["", "../../bad/name:test*", "a.b", "tab\tname", "a".repeat(41)]) {
+    assert.match(nameRefusal(name, others), /is not a scene name - use up to 40 letters/, name);
+  }
 });
 
 test("without room the closed scores stay as they are", () => {
