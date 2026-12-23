@@ -603,6 +603,10 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("a scene keeps its caret", caret > 0 && input.selectionStart === caret);
   await key("u");
   check("a scene keeps its undo steps", input.value === whole);
+  await key("2", { altKey: true });
+  check("Alt+2 shows the second scene", input.value === "");
+  await key("1", { altKey: true });
+  check("Alt+1 shows the first scene with its text", input.value === whole);
   await key("]", { ctrlKey: true });
   await key("w", { altKey: true });
   check("Alt+W closes a scene", input.value === whole);
