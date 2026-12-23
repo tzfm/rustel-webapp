@@ -55,6 +55,14 @@ fn pitch(map: &OrderedMap) -> Option<f64> {
     number(map, "note")
 }
 
+/// The items of a list, or a value on its own as the only one.
+fn items(value: &Value) -> &[Value] {
+    match value {
+        Value::List(items) => items,
+        single => std::slice::from_ref(single),
+    }
+}
+
 /// The NRPN of an event with both `nrpnn` and `nrpv`, or what the wrong one of
 /// the two needs. A data byte drops its fraction.
 fn nrpn(map: &OrderedMap) -> Result<Option<Nrpn>, &'static str> {
@@ -64,17 +72,13 @@ fn nrpn(map: &OrderedMap) -> Result<Option<Nrpn>, &'static str> {
     let in_range = |value| numeric(value).filter(|value| (0.0..=127.0).contains(value));
     let byte = |value| in_range(value).map(|value| value as u8);
     let whole = |value| in_range(value).filter(|value| value.fract() == 0.0);
-    let list = |value| match value {
-        &Value::List(ref items) => &**items,
-        single => std::slice::from_ref(single),
-    };
-    let [msb, lsb] = list(number) else {
+    let [msb, lsb] = items(number) else {
         return Err("nrpnn needs two whole numbers");
     };
     let (Some(msb), Some(lsb)) = (whole(msb), whole(lsb)) else {
         return Err("nrpnn needs two whole numbers");
     };
-    let data = match list(value) {
+    let data = match items(value) {
         [data] => byte(data).map(|data| (data, None)),
         [data, fine] => byte(data).zip(byte(fine).map(Some)),
         _ => None,
