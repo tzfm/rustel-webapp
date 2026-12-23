@@ -1587,6 +1587,7 @@ mod tests {
             )))
         };
         let text = |text: &str| Value::Str(text.into());
+        let speech = Value::Object(OrderedMap::from_entries([("text".into(), text("hi"))]));
         let score = rustel_core::fastcat(vec![
             event(&[("note", Value::F64(60.0)), ("midiport", text("out"))]),
             event(&[("s", text("bd")), ("midiport", text("out"))]),
@@ -1600,6 +1601,7 @@ mod tests {
                 ("ccn", Value::F64(200.0)),
                 ("ccv", Value::F64(1.0)),
             ]),
+            event(&[("note", Value::F64(60.0)), ("talkit", speech)]),
         ]);
         assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
         engine_play(0.0);
@@ -1610,8 +1612,9 @@ mod tests {
             logs.push_str(&engine().unwrap().trace_json);
         }
         assert_eq!(voices, 4, "the synth and the input of two cycles");
-        assert_eq!(logs.matches("[voice refused]").count(), 3, "{logs}");
+        assert_eq!(logs.matches("[voice refused]").count(), 4, "{logs}");
         for reason in [
+            "talkit() runs only in native rustel",
             "midi() has no message to send",
             "superdirt() runs only in native rustel",
             "gain must be a finite number",
