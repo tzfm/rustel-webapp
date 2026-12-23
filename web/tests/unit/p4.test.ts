@@ -1034,7 +1034,8 @@ describe("SampleManager waveform preview", () => {
     );
   });
 
-  test("fast-path manifest ingestion resolves relative URLs safely and rejects unsafe schemes/hosts", async () => {
+  test("fast-path manifest ingestion resolves relative URLs safely and rejects unsafe schemes/hosts", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const batches: [string, number][][] = [];
     let largePeaks: number[] = [];
     const sm = new SampleManager({
@@ -1314,7 +1315,47 @@ describe("SampleManager waveform preview", () => {
     assert.ok(meta.bytes < 64 * 1024 * 1024, `${meta.bytes} bytes`);
   });
 
-  test("a download can be as long as a local file, up to 64 MiB", async () => {
+  test("a failed download gets another try", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      calls += 1;
+      return new Response(new Uint8Array(4), { status: calls < 3 ? 503 : 200 });
+    });
+    const recording = {
+      length: 4,
+      numberOfChannels: 1,
+      sampleRate: 48_000,
+      duration: 4 / 48_000,
+      getChannelData: () => new Float32Array(4),
+    } as unknown as AudioBuffer;
+    const states: string[] = [];
+    const mgr = new SampleManager({
+      ...quietBank(
+        async () => recording,
+        () => {},
+      ),
+      notifyWorkersState: (_sound, _variant, state) => states.push(state),
+      notifyWorkersReady: () => states.push("ready"),
+    });
+    await mgr.registerSpecs([{ source: { _base: "https://example.com/kit/", pad: ["pad.wav"] } }]);
+    // The engine asks for a sound at each note, and not while it is marked as failed.
+    const ask = async (end: string) => {
+      mgr.requestBatch([["pad", 0]]);
+      while (states.at(-1) !== end) await new Promise((resolve) => setImmediate(resolve));
+    };
+    await ask("failed");
+    t.mock.timers.tick(5000);
+    assert.equal(states.at(-1), "absent");
+    await ask("failed");
+    t.mock.timers.tick(5000);
+    assert.equal(states.at(-1), "failed", "the second rest is longer");
+    t.mock.timers.tick(5000);
+    await ask("ready");
+  });
+
+  test("a download can be as long as a local file, up to 64 MiB", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const originalFetch = globalThis.fetch;
     // The file of a low piano note has 10 MiB.
     globalThis.fetch = (async () =>

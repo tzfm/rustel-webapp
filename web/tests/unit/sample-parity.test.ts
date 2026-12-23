@@ -298,7 +298,8 @@ describe("Studio sample parity", () => {
     assert.ok(statusEvents.some((e) => e.state === "failed" && e.stretch === true));
   });
 
-  test("a sound with no source is told, and so is a source which brings none", async () => {
+  test("a sound with no source is told, and so is a source which brings none", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const origFetch = globalThis.fetch;
     const mem = installMemoryStorage();
     let sendPack = (): void => undefined;
@@ -343,11 +344,11 @@ describe("Studio sample parity", () => {
         ["fresh", 0],
         ["nowhere", 0],
       ]);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setImmediate(resolve));
       assert.deepEqual(failed, [], "a sound of a pack on its way is not unknown");
       sendPack();
       await loading;
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setImmediate(resolve));
       assert.deepEqual(failed.sort(), ["fresh: HTTP 404", "nowhere: unknown sound"]);
       assert.deepEqual(faults, [
         "http://localhost:5432: only public https addresses are allowed",
