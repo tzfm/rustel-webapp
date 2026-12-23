@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustel_core::host_value::Pointer;
+use rustel_core::host_value::{HeldKeys, Pointer};
+use rustel_core::settings::set_held_keys;
 use rustel_core::{OrderedMap, Pattern, Value, pure};
 
 use crate::binding::inputs;
@@ -15,6 +16,12 @@ static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
 
 /// Where the pointer is on the page, for `mousex` and `mousey`.
 pub static POINTER: LazyLock<Pointer> = LazyLock::new(Pointer::default);
+/// The keys that the player holds, for `whenKey` and `keyDown`.
+static KEYS: LazyLock<HeldKeys> = LazyLock::new(|| {
+    let keys = HeldKeys::default();
+    set_held_keys(Some(keys.clone()));
+    keys
+});
 
 #[derive(Clone)]
 struct Entry {
@@ -147,14 +154,23 @@ pub fn values() -> OrderedMap {
     })
 }
 
-/// Updates the value of a slider, of an axis of the pointer or of a part of a
-/// gamepad. Returns `(live DSP binding token, value changed)`.
+/// Updates the value of a slider, of an axis of the pointer, of a key or of a
+/// part of a gamepad. Returns `(live DSP binding token, value changed)`.
 pub fn set_value(id: &str, value: f64) -> (u64, bool) {
     if let Some(axis) = id.strip_prefix("pointer ") {
         let axis = if axis == "x" { &POINTER.x } else { &POINTER.y };
         let changes = axis.changes();
         axis.set(value);
         return (0, axis.changes() != changes);
+    }
+    if let Some(key) = id.strip_prefix("key ") {
+        let changes = KEYS.changes();
+        if value > 0.0 {
+            KEYS.press(key);
+        } else {
+            KEYS.release(key);
+        }
+        return (0, KEYS.changes() != changes);
     }
     if let Some(part) = id.strip_prefix("pad ") {
         return (0, inputs::move_pad(part, value));

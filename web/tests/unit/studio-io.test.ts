@@ -11,6 +11,7 @@ import { describe, test } from "node:test";
 import { loadIoPrefs, saveIoPrefs } from "../../src/app/device-dock.ts";
 import { GamepadFeed } from "../../src/app/gamepad.ts";
 import { HydraEngine, parseHydraFromScore } from "../../src/app/hydra.ts";
+import { KeyFeed } from "../../src/app/key-feed.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import {
   encodeWav16,
@@ -314,6 +315,60 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     } finally {
       if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
       else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
+  test("a score that reads the keys gets each one that goes down or up", () => {
+    const page = new EventTarget();
+    Object.defineProperty(globalThis, "window", { configurable: true, value: page });
+    const sent: string[] = [];
+    const feed = new KeyFeed((build) => {
+      const message = build(0);
+      if (message.type === "slider") sent.push(`${message.sliderId} = ${message.value}`);
+    });
+    const moves = () => sent.splice(0);
+    let app = 0;
+    page.addEventListener("keydown", (e) => {
+      if (!e.defaultPrevented) app += 1;
+    });
+    /** Moves a key. False when the browser must not take it. */
+    const key = (type: "keydown" | "keyup", key: string, code: string, flags = {}) =>
+      page.dispatchEvent(
+        Object.assign(new Event(type, { cancelable: true }), { key, code, ...flags }),
+      );
+    const ctrlKey = true;
+    try {
+      key("keydown", "j", "KeyJ");
+      feed.sync(1, "s('bd')");
+      assert.deepEqual(moves(), [], "a score that reads no key gets nothing");
+      feed.sync(2, "s('bd').whenKey('Control:d', (x) => x.fast(2))");
+      assert.deepEqual(moves(), ["key j = 1"], "a new score gets the keys that are down");
+      key("keyup", "j", "KeyJ");
+      key("keydown", "Control", "ControlLeft", { ctrlKey });
+      assert.deepEqual(moves(), ["key j = 0", "key Control = 1"]);
+      app = 0;
+      assert.equal(key("keydown", "d", "KeyD", { ctrlKey }), false, "the score has the chord");
+      assert.equal(key("keydown", "d", "KeyD", { ctrlKey }), false);
+      assert.equal(key("keydown", "u", "KeyU", { ctrlKey }), true, "the browser has this one");
+      assert.equal(app, 3, "the shortcuts of the app still work");
+      assert.deepEqual(moves(), ["key d = 1", "key u = 1"], "a key that repeats goes once");
+      feed.sync(3, "s('bd').whenKey('d', (x) => x.fast(2))");
+      assert.deepEqual(moves(), ["key Control = 1", "key d = 1", "key u = 1"]);
+      page.dispatchEvent(new Event("blur"));
+      assert.deepEqual(moves(), ["key Control = 0", "key d = 0", "key u = 0"]);
+
+      // A Mac: Alt makes a sign of a letter, and Meta hides the end of the other keys.
+      key("keydown", "∆", "KeyJ", { altKey: true });
+      assert.deepEqual(moves(), ["key J = 1", "key Alt = 1"]);
+      key("keydown", "Meta", "MetaLeft", { metaKey: true });
+      assert.deepEqual(moves(), ["key Alt = 0", "key Meta = 1"]);
+      key("keyup", "Meta", "MetaLeft");
+      assert.deepEqual(moves(), ["key J = 0", "key Meta = 0"]);
+      key("keydown", "d", "KeyD");
+      feed.sync(3, "");
+      assert.deepEqual(moves(), ["key d = 1", "key d = 0"], "a stop lets each key go");
+    } finally {
+      delete (globalThis as { window?: unknown }).window;
     }
   });
 

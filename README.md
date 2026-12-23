@@ -81,7 +81,8 @@ MP3, MIDI, stems, and a length that runs until silence are in native rustel only
 - 16-orbit mixer with live VU meters, mute, solo, and master gain.
 - Web MIDI output (`.midi()`), and input from the controls (`midin()`) and the
   keys (`midikeys()`) of a MIDI device.
-- Buttons and sticks of up to four gamepads (`gamepad()`).
+- Buttons and sticks of up to four gamepads (`gamepad()`), and the keys that you
+  hold (`whenKey()`, `keyDown()`).
 - Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
   examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
 - Works offline: the app, the engine and each played sample stay in the browser. A
