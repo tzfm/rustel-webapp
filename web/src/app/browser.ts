@@ -186,7 +186,7 @@ export class StudioBrowser {
   private theoryLoaded = false;
   private docs: RefItem[] = [];
   private docSearch: string[] = [];
-  private docSigs: string[] = [];
+  private docPayloads: InsertPayload[] = [];
   private docsLoaded = false;
   private catalogDataLoading = false;
   private focusedDoc: RefItem | null = null;
@@ -515,7 +515,7 @@ export class StudioBrowser {
         : `${r.name}\0${r.summary}`
       ).toLowerCase(),
     );
-    this.docSigs = this.docs.map((r) => this.docSignature(r));
+    this.docPayloads = this.docs.map((doc) => this.docPayload(doc));
     this.docsLoaded = true;
   }
 
@@ -1277,7 +1277,8 @@ export class StudioBrowser {
     const key = listKey(event);
     const inBody = target === this.docEl || target === this.wrapEl;
     if (key === "Backspace" || (key === "ArrowLeft" && inBody)) this.closeDoc();
-    else if (key === "Enter" && inBody) this.insertDocItem(doc, event.shiftKey);
+    else if (key === "Enter" && inBody)
+      this.host.onInsertItem(this.docPayload(doc), event.shiftKey);
     else return false;
     return true;
   }
@@ -1448,9 +1449,10 @@ export class StudioBrowser {
     return `${doc.name}(${params})`;
   }
 
-  private insertDocItem(doc: RefItem, keepFocus: boolean): void {
-    const snippet = this.docSignature(doc);
-    this.host.onInsertItem({ kind: "doc", name: doc.name, snippet }, keepFocus);
+  private docPayload(doc: RefItem): InsertPayload {
+    return doc.tags?.includes("sound")
+      ? { kind: "sound", name: doc.name }
+      : { kind: "doc", name: doc.name, snippet: this.docSignature(doc) };
   }
 
   private buildDocDetail(doc: RefItem): HTMLElement {
@@ -1476,7 +1478,7 @@ export class StudioBrowser {
     insBtn.className = "tui-act";
     insBtn.textContent = "+ insert";
     insBtn.title = "Insert into editor (Enter)";
-    insBtn.addEventListener("click", () => this.insertDocItem(doc, false));
+    insBtn.addEventListener("click", () => this.host.onInsertItem(this.docPayload(doc), false));
 
     head.append(backBtn, sigEl, insBtn);
 
@@ -1936,7 +1938,6 @@ export class StudioBrowser {
     } else {
       const docs = this.docs;
       const search = this.docSearch;
-      const sigs = this.docSigs;
       let idx = 0;
       for (let i = 0; i < docs.length && idx < this.docRows; i += 1) {
         if (q && !search[i].includes(q)) continue;
@@ -1944,7 +1945,7 @@ export class StudioBrowser {
         this.currentRows.push({
           key: r.name,
           level: 1,
-          payload: { kind: "doc", name: r.name, snippet: sigs[i] },
+          payload: this.docPayloads[i],
           doc: r,
         });
         putRow(idx++, r.name, r.summary);
