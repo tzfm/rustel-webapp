@@ -101,6 +101,15 @@ export interface QueryResult {
   thrown: string;
 }
 
+/** The text of what a score threw. */
+export function messageOf(error: unknown): string {
+  try {
+    return String((error as Error | undefined)?.message ?? error);
+  } catch {
+    return "The score threw a value which has no text.";
+  }
+}
+
 /** A pattern of the module. The object holds a handle and nothing else. */
 export interface PatternObject {
   handle: number;

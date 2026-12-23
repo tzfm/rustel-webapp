@@ -5,7 +5,7 @@
 import type { Position, WidgetInfo } from "../protocol.ts";
 import type { SampleRequest } from "./samples.ts";
 import type { Effects, SampleSpec } from "./score/names.ts";
-import { type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
+import { messageOf, type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
 import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
 
 /** Lines the `Function` constructor puts before the body: `function anonymous(` and `) {`. */
@@ -46,14 +46,6 @@ export interface Parts {
 function refused(error: string, place?: Place): Outcome {
   if (place === undefined) return { ok: false, error };
   return { ok: false, error, position: { line: place.line + 1, column: place.column + 1 } };
-}
-
-function messageOf(error: unknown): string {
-  try {
-    return String((error as Error | undefined)?.message ?? error);
-  } catch {
-    return "The score threw a value which has no text.";
-  }
 }
 
 function offsetOf(text: string, place: Place): number {

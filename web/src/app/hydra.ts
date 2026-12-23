@@ -189,6 +189,9 @@ function argumentRanges(code: string, start: number): [from: number, to: number]
   return ranges;
 }
 
+/** The most pixels that a sketch can ask for. */
+const MAX_PICTURE_PIXELS = 4_194_304;
+
 /** Which argument of which call sets each number of the shader. */
 const SHADER_ARGUMENTS: readonly (readonly [
   name: keyof HydraUniformState,
@@ -237,6 +240,15 @@ interface HydraClock {
 /** The clock of a preset, and of a sketch that sets nothing. */
 const REAL_TIME: Readonly<HydraClock> = { speed: 1, bpm: 30 };
 
+/** The size of the picture for `setResolution(width, height)`, as native rustel limits it. */
+function pictureSize(width: number, height: number): [width: number, height: number] | undefined {
+  if (!(width > 0 && height > 0)) return undefined;
+  const edge = (pixels: number) => Math.max(64, Math.min(4096, pixels));
+  const [w, h] = [edge(Math.round(width)), edge(Math.round(height))];
+  const scale = Math.sqrt(Math.min(1, MAX_PICTURE_PIXELS / (w * h)));
+  return [edge(Math.floor(w * scale)), edge(Math.floor(h * scale))];
+}
+
 /** A statement such as `speed = 0.5`. */
 const CLOCK_RE = /(?:^|;)[ \t]*(speed|bpm|fps|time)[ \t]*=(?![=>])([^;\n]*)/gm;
 
@@ -252,6 +264,8 @@ export interface HydraSketch {
   hasGenerator: boolean;
   state: HydraUniformState;
   clock: HydraClock;
+  /** The pixels of the picture. Without it, the box on the page gives them. */
+  size?: [width: number, height: number];
   /** Each one sets an argument that moves to its value in a frame. */
   moves: ((frame: HydraFrame) => void)[];
 }
@@ -294,6 +308,12 @@ export function parseHydraFromScore(source: string): HydraSketch {
     if (Number.isFinite(value)) {
       sketch.clock[name] = Math.max(low, Math.min(high, value as number));
     }
+  }
+  for (const { 0: call, index } of code.matchAll(/(?<![\w$.])setResolution\s*\(/g)) {
+    const [width, height] = argumentRanges(code, index + call.length).map(([from, to]) =>
+      Number(readHydraArgument(source.slice(from, to))),
+    );
+    sketch.size = pictureSize(width, height) ?? sketch.size;
   }
   const chains = hydraChains(code);
   for (const [name, call, index, low, high, absent] of SHADER_ARGUMENTS) {
@@ -534,9 +554,10 @@ export class HydraEngine {
     }
     if (this.pointerAt === null) return { x: 0, y: 0 };
     const box = this.canvas.getBoundingClientRect();
+    const [width, height] = this.sketch.size ?? [box.width, box.height];
     return {
-      x: Math.max(0, Math.min(box.width, this.pointerAt.x - box.left)),
-      y: Math.max(0, Math.min(box.height, this.pointerAt.y - box.top)),
+      x: Math.max(0, Math.min(width, ((this.pointerAt.x - box.left) * width) / box.width)),
+      y: Math.max(0, Math.min(height, ((this.pointerAt.y - box.top) * height) / box.height)),
     };
   };
   private readonly onContextLost = (e: Event): void => {
@@ -799,8 +820,8 @@ export class HydraEngine {
     const maxPixels = 520_000;
     const rawArea = w * h * rawDpr * rawDpr;
     const dpr = rawArea > maxPixels ? rawDpr * Math.sqrt(maxPixels / rawArea) : rawDpr;
-    const pw = Math.max(1, Math.round(w * dpr));
-    const ph = Math.max(1, Math.round(h * dpr));
+    const size = this.preset === "score" ? this.sketch.size : undefined;
+    const [pw, ph] = size ?? [w, h].map((edge) => Math.max(1, Math.round(edge * dpr)));
     const peak = this.updateAudioBands(audioTap);
     const now = performance.now();
     const t = this.moveClock(now);
@@ -828,7 +849,8 @@ export class HydraEngine {
       }
       if (this.preset === "score" && this.sketch.moves.length > 0) {
         const { bpm } = this.sketch.clock;
-        const frame = { time: t, bpm, width: w, height: h, pointer: this.pointer, fft: this.fft };
+        const [width, height] = size ?? [w, h];
+        const frame = { time: t, bpm, width, height, pointer: this.pointer, fft: this.fft };
         for (const move of this.sketch.moves) move(frame);
         this.uniformsDirty = true;
       }
@@ -860,7 +882,7 @@ export class HydraEngine {
     // Canvas 2D graceful fallback when WebGL2 is disabled
     const ctx = this.ctx2d;
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(pw / w, 0, 0, ph / h, 0, 0);
     if (isEmpty) {
       ctx.clearRect(0, 0, w, h);
       return;

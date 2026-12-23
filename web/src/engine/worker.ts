@@ -60,6 +60,7 @@ import type { Effects, SampleSpec } from "./score/names.ts";
 import type { Transpiled } from "./transpiler.ts";
 
 const TURN_MS = 10;
+const HOOKS_PER_SEC = 30;
 const READ_TRIES = 100;
 
 type WorkerPhase = "uninit" | "standby" | "active" | "dead";
@@ -127,6 +128,9 @@ let evaluator: ReturnType<typeof createEvaluator>;
 let turning: ReturnType<typeof every> | undefined;
 let stops = 0;
 let lastGen = 0;
+/** The frames between two runs of the hooks of a sketch, and the frame of the next run. */
+let hookFrames = 0;
+let hooksAt = 0;
 /** The packs of the last score whose lists are in. */
 let listed = JSON.stringify([[], []]);
 /** The request and the packs of a score that waits for the lists. */
@@ -137,6 +141,7 @@ let awaiting = false;
 async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void> {
   await secured;
   await openEngine(message, message.sr);
+  hookFrames = message.sr / HOOKS_PER_SEC;
   evaluator = createEvaluator({
     transpiler: ensureTranspiler,
     host: scoreHost,
@@ -200,7 +205,12 @@ function turn(notifyGen = true): void {
   if (events?.length) send({ type: "traces", events });
 
   // The answer to an evaluation names its packs, and it goes before the sounds they hold.
-  if (notifyGen) drainSampleRequests();
+  if (!notifyGen) return;
+  drainSampleRequests();
+  const now = audioFrame(bridge);
+  if (!playing || now < hooksAt) return;
+  hooksAt = Math.max(hooksAt + hookFrames, now);
+  scoreHost.names.runHooks();
 }
 
 function drainSampleRequests(): void {

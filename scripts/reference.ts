@@ -37,7 +37,7 @@ const HYDRA_NAMES = new Set(
   (
     "osc noise out kaleid rotate scale color modulate modulateKaleid modulateRotate " +
     "modulateScale pixelate invert contrast saturate fft width height time speed bpm " +
-    "fast smooth offset ease fit"
+    "fast smooth offset ease fit setResolution"
   ).split(" "),
 );
 
@@ -110,6 +110,25 @@ const PAGE_ENTRIES: RefItem[] = [
     tags: ["visuals", "hydra"],
     noAutocomplete: true,
     examples: ["await initHydra()\nfps = 8\nnoise(4).out()"],
+  },
+  {
+    name: "update",
+    summary: "Runs a function 30 times a second while the sketch plays.",
+    description:
+      "Assign the function, as update = () => { ... }, or pass it, as update(() => { ... }). Each score starts without one. An error goes to the log, and the score plays on.",
+    paramDocs: [{ name: "func", type: "function", desc: "The function to run." }],
+    tags: ["visuals", "hydra"],
+    noAutocomplete: true,
+    examples: ["await initHydra()\nlet frame = 0\nupdate = () => { frame += 1 }\nosc(10).out()"],
+  },
+  {
+    name: "afterUpdate",
+    summary: "Runs a function after update, 30 times a second.",
+    description: "Takes its function as update does.",
+    paramDocs: [{ name: "func", type: "function", desc: "The function to run." }],
+    tags: ["visuals", "hydra"],
+    noAutocomplete: true,
+    examples: ["await initHydra()\nlet done = 0\nafterUpdate = () => { done += 1 }\nosc(10).out()"],
   },
 ];
 

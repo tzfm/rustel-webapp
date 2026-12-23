@@ -8,7 +8,7 @@
 
 import { HYDRA_CLOCK } from "../../hydra-clock.ts";
 import type { LanguageParser } from "../transpiler.ts";
-import { type Binding, compile, openBinding, type PatternObject } from "./binding.ts";
+import { type Binding, compile, messageOf, openBinding, type PatternObject } from "./binding.ts";
 import { installHelpers } from "./helpers.ts";
 import { installLanguages } from "./languages.ts";
 import { installNames, type ScoreNames } from "./names.ts";
@@ -16,7 +16,7 @@ import { installQuery } from "./query.ts";
 import { installRegister } from "./register.ts";
 import { installSurface, type Surface } from "./surface.ts";
 
-export { compile };
+export { compile, messageOf };
 
 /** What the transpiler knows of the source before the run. */
 export interface Hints {
@@ -71,8 +71,10 @@ export async function openScoreHost(
   surface.scope.register = registrations.register;
   const finishScore = binding.endScore;
   binding.endScore = (commit: boolean) => {
-    if (commit) registrations.commit();
-    else registrations.rollback();
+    if (commit) {
+      registrations.commit();
+      names.commit();
+    } else registrations.rollback();
     finishScore(commit);
   };
 

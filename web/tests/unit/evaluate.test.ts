@@ -43,7 +43,7 @@ async function setup(make?: (module: WebAssembly.Module) => Exports) {
   const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
   const queryLast = (start: number, end: number) =>
     binding.query(new binding.Pattern(lastHandle), start, end);
-  return { evaluate, calls, transpiler, queryLast, binding, handle: () => lastHandle };
+  return { evaluate, calls, transpiler, queryLast, host, binding, handle: () => lastHandle };
 }
 
 /** The engine at 48 kHz, and what the page tells it of the hands of a player. */
@@ -728,9 +728,38 @@ describe("a Hydra sketch", () => {
       ["fps = 'fast'", /^Hydra's fps takes a finite number$/],
       ["time = Infinity", /^Hydra's time takes a finite number$/],
       ["fps = 0", /^Hydra's fps takes a number from 1 to 240$/],
+      ["setResolution(-1, 360)", /^setResolution\(width, height\) requires finite positive dim/],
+      ["setResolution(NaN, 360)", /requires finite positive dimensions$/],
+      ["setResolution(640)", /requires finite positive dimensions$/],
     ] as const) {
       assert.match(refusal(await evaluate(sketch(code))).error, error, code);
     }
+  });
+
+  test("runs its hooks while its score plays, and logs an error one time", async () => {
+    const { evaluate, host, binding, queryLast } = await setup();
+    const { engine, turn } = stage(binding);
+    const count = "$: note('c3').fmap((v) => ({ ...v, n: u * 10 + au }))";
+    const shown = () => /n:(\d+)/.exec(new TextDecoder().decode(queryLast(0, 1).bytes))?.[1];
+    const run = (times: number) => {
+      for (let i = 0; i < times; i += 1) host.names.runHooks();
+    };
+    const hooks = "let u = 0, au = 0\nafterUpdate = () => { au = u }\nupdate(() => { u += 1 })";
+    assert.equal((await evaluate(sketch(`${hooks}\nosc(8).out()\n${count}`))).ok, true);
+    run(3);
+    assert.equal(shown(), "33", "afterUpdate runs after update");
+    // The hooks of a refused score do not run, and those of the score that plays go on.
+    refusal(await evaluate(sketch("update = () => { throw new Error('refused') }\nnope()")));
+    run(1);
+    assert.equal(shown(), "44");
+
+    const broken = "update = () => { throw new Error('boom') }\nosc(8).out()";
+    const outcome = await evaluate(sketch(broken));
+    assert.equal(outcome.ok, true);
+    run(3);
+    engine.engine_play(0);
+    const logs = turn(0).traces.flatMap(({ log }) => log ?? []);
+    assert.deepEqual(logs, ["[error] Hydra update(): boom"]);
   });
 });
 
