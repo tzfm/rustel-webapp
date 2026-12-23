@@ -1075,12 +1075,14 @@ pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
     engine.turned = frame_u64;
     let max_out = (free_records as usize).min(RECORD_CAPACITY);
     let mut written = engine.drain_queued(max_out);
-    if engine.state.is_playing() {
-        engine.fill_into(frame_u64, &mut written, max_out);
-        engine.serve_score(frame_u64);
-    }
-    engine.drain_log(frame_u64);
-    engine.publish();
+    binding::generators::as_it_plays(|| {
+        if engine.state.is_playing() {
+            engine.fill_into(frame_u64, &mut written, max_out);
+            engine.serve_score(frame_u64);
+        }
+        engine.drain_log(frame_u64);
+        engine.publish();
+    });
     engine.refresh_position();
     written as u32
 }

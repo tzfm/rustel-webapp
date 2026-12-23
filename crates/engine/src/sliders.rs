@@ -62,6 +62,16 @@ pub fn begin_score() {
     });
 }
 
+/// Changes between the sliders of a new score that runs and the ones of the score
+/// that plays.
+pub fn swap() {
+    SLIDERS.with_borrow_mut(|store| {
+        if let Some(entries) = &mut store.last_good {
+            std::mem::swap(entries, &mut store.entries);
+        }
+    });
+}
+
 /// End a score. When it does not play, the sliders of the score that plays come back.
 pub fn end_score(plays: bool) {
     SLIDERS.with_borrow_mut(|store| {
