@@ -2,7 +2,7 @@
 // and the line of `.log()` wait here for the note. So an update or a stop takes back the ones of
 // notes that did not sound yet.
 
-import type { Telemetry, TraceEvent } from "../protocol.ts";
+import type { MidiTrace, Telemetry, TraceEvent } from "../protocol.ts";
 
 /** MIDI goes to its port this many seconds early, so a short stall of the page delays no note. */
 export const MIDI_LEAD = 0.15;
@@ -10,6 +10,12 @@ export const MIDI_LEAD = 0.15;
 const SAME_START = 0.002;
 /** How long a note that went out is known, in seconds. */
 const SENT_SECS = 1;
+
+/** What an event sends to MIDI. A note counts by its number, whatever its velocity and its length. */
+function sends({ p, b }: MidiTrace): string {
+  const note = b.find(([, status]) => (status & 0xf0) === 0x90);
+  return [p, ...(note?.slice(1, 3) ?? b)].join();
+}
 
 export interface DueHost {
   /** A hidden page sleeps, for up to a minute at a time. */
@@ -85,17 +91,10 @@ export class DueEvents {
     for (const event of starts) this.host.onStart(event);
   }
 
-  /** The last version of the score sent this note before the update. */
+  /** The last version of the score sent this event before the update. */
   private wentOut({ f, g, m }: TraceEvent, near: number): boolean {
-    const note = m?.n?.[0];
-    if (note === undefined) return false;
     return this.sent.some(
-      (old) =>
-        old.g < g &&
-        Math.abs(old.f - f) < near &&
-        old.m?.n?.[0] === note &&
-        old.m.ch === m?.ch &&
-        old.m.p === m.p,
+      (old) => old.g < g && Math.abs(old.f - f) < near && m && old.m && sends(old.m) === sends(m),
     );
   }
 }
