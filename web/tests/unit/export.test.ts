@@ -1,11 +1,11 @@
-// The WAV export, through the engine Worker and the built modules. Run
+// The WAV export, through its Worker and the built modules. Run
 // `scripts/wasm-build` for `dsp`, `engine` and `transpiler` first.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import type { FromWorker } from "../../src/engine/worker.ts";
+import type { FromExport, ToExport } from "../../src/engine/export-worker.ts";
 
 const RATE = 48_000;
 const built = (name: string) =>
@@ -18,9 +18,12 @@ const built = (name: string) =>
     ),
   );
 
-function exported(text: string, seconds: number): Promise<FromWorker> {
-  const worker = new Worker(new URL("./engine-worker.ts", import.meta.url));
-  worker.postMessage({
+function exported(text: string, seconds: number): Promise<FromExport> {
+  const worker = new Worker(new URL("./engine-worker.ts", import.meta.url), {
+    workerData: "export-worker.ts",
+  });
+  const post = (message: ToExport) => worker.postMessage(message);
+  post({
     type: "ow",
     id: 1,
     e: built("engine"),
@@ -31,11 +34,11 @@ function exported(text: string, seconds: number): Promise<FromWorker> {
     sr: RATE,
     sj: null,
   });
-  return new Promise<FromWorker>((resolve, reject) => {
+  return new Promise<FromExport>((resolve, reject) => {
     worker.on("error", reject);
-    worker.on("message", (message: FromWorker) => {
+    worker.on("message", (message: FromExport) => {
       if (message.type !== "on") resolve(message);
-      else worker.postMessage({ type: "or", samples: [], fonts: [], stretches: [], variants: [] });
+      else post({ type: "or", samples: [], fonts: [], stretches: [], variants: [] });
     });
   }).finally(() => worker.terminate());
 }

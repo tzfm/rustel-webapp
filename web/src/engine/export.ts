@@ -1,9 +1,7 @@
 // The frame's side of a WAV export. The frame loads this file on the first export.
 
+import type { ExportJob, FromExport, ToExport } from "./export-worker.ts";
 import type { SampleManager } from "./samples.ts";
-import type { FromWorker, ToWorker } from "./worker.ts";
-
-type Message<M, T extends string> = Extract<M, { type: T }>;
 
 const RENDER_MS = 45_000;
 
@@ -12,18 +10,20 @@ const RENDER_MS = 45_000;
  * `stretcher` load what the frame has not loaded yet.
  */
 export async function renderWav(
-  worker: Worker,
-  job: Message<ToWorker, "ow">,
+  job: ExportJob,
   bank: () => Promise<SampleManager>,
   stretcher: () => Promise<WebAssembly.Module>,
-): Promise<FromWorker> {
-  const answer = async ({ items, ss, ba }: Message<FromWorker, "on">): Promise<void> => {
+): Promise<FromExport> {
+  // Each Worker needs an address of its own: WebKit blocks a second one with the same.
+  const url = new URL(`export-worker.js?${crypto.randomUUID()}`, import.meta.url);
+  const worker = new Worker(url, { type: "module" });
+  const answer = async ({ items, ss, ba }: Extract<FromExport, { type: "on" }>): Promise<void> => {
     const sounds = await bank()
       .then((samples) => samples.offline(items, ss, ba))
       // The export names each sound that it does not hold.
       .catch(() => ({ samples: [], fonts: [], stretches: [], variants: [] }));
     const stretchModule = sounds.stretches.length > 0 ? await stretcher() : undefined;
-    worker.postMessage({ type: "or", ...sounds, stretchModule } satisfies ToWorker, [
+    worker.postMessage({ type: "or", ...sounds, stretchModule } satisfies ToExport, [
       ...sounds.samples.map((sample) => sample.pcm.buffer),
       ...sounds.fonts.flatMap((font) => font.zones.map((zone) => zone.pcm.buffer)),
     ]);
@@ -33,7 +33,7 @@ export async function renderWav(
     return await new Promise((resolve, reject) => {
       timer = setTimeout(() => reject(new Error("Offline timeout.")), RENDER_MS);
       worker.onerror = ({ message }) => reject(new Error(message || "Offline worker failed."));
-      worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
+      worker.onmessage = ({ data }: MessageEvent<FromExport>) => {
         if (data.type === "on") answer(data).catch(reject);
         else resolve(data);
       };

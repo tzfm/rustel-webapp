@@ -1,8 +1,9 @@
-// The engine Worker in a Node thread. The Worker plays no score unless its
-// policy refuses an import, so the thread refuses the import which it tries.
+// A Worker of the engine in a Node thread: `workerData` names its file. It runs
+// no score unless its policy refuses an import, so the thread refuses the import
+// which it tries.
 
 import { registerHooks } from "node:module";
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -16,4 +17,4 @@ Object.assign(globalThis, {
     port?.on("message", (data) => listener({ data })),
   postMessage: (message: unknown, transfer?: ArrayBuffer[]) => port?.postMessage(message, transfer),
 });
-await import("../../src/engine/worker.ts");
+await import(`../../src/engine/${workerData}`);

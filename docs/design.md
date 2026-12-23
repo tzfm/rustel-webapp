@@ -204,12 +204,12 @@ size is not the browser default.
 
 ## Headers
 
-Both sites send the headers in `headers.json`. `/worker.js` on the engine site
-sends the `engineWorker` headers, where `default-src 'none'` blocks all network
-access and `'unsafe-eval'` exists for score evaluation only. The `engine` frame
-allows `connect-src 'self' https:` for validated sample fetches. The `app` page
-allows `connect-src 'self'` for lazy `examples.json` and `reference.json`
-fetches and keeps `style-src 'self'` strict.
+Both sites send the headers in `headers.json`. `/worker.js` and
+`/export-worker.js` on the engine site send the `engineWorker` headers, where
+`default-src 'none'` blocks all network access and `'unsafe-eval'` exists for
+score evaluation only. The `engine` frame allows `connect-src 'self' https:` for
+validated sample fetches. The `app` page allows `connect-src 'self'` for lazy
+`examples.json` and `reference.json` fetches and keeps `style-src 'self'` strict.
 
 ## Gate
 

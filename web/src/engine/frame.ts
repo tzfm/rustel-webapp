@@ -78,6 +78,7 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
+import type { EngineNews } from "./engine-host.ts";
 import type { BankGraph } from "./live-bank.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
@@ -102,7 +103,6 @@ let sAudioTap = false;
 let sStereoTap = false;
 let halted = false;
 let scoreOp = 0;
-let offlineSeq = 0;
 let stretchSeq = 0;
 
 const spawnStretcher = (): Worker =>
@@ -627,11 +627,10 @@ async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Prom
   const mx = new Int32Array(MX_LIMIT_CEILING + 1);
   writeMix(mx, message.mix);
   // The text has the number of each slider.
-  const rp: ToWorker[] = [...lReplays.values()];
+  const rp: EngineNews[] = [...lReplays.values()];
   const variants = sharedCatalog?.variants();
   if (variants?.length) rp.push({ type: "vb", e: variants });
   const reply = await renderWav(
-    spawnWorker(`off=${++offlineSeq}`),
     { type: "ow", id, e, d, t, text, length, sr, sj, mx, rp },
     () => getSampleMgr(sr),
     () => getMod("stretch.wasm"),

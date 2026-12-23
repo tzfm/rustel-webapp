@@ -283,7 +283,7 @@ export async function bundle(options: Options): Promise<void> {
   // Each worker boots from one bundle under its own content security policy.
   await build({
     ...common,
-    entryPoints: ["worker", "worklet", "stretch-worker"].map((name) =>
+    entryPoints: ["worker", "worklet", "export-worker", "stretch-worker"].map((name) =>
       join(root, `web/src/engine/${name}.ts`),
     ),
     outdir: engine,
