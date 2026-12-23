@@ -928,6 +928,10 @@
   color: var(--ok);
 }
 
+.pane-tab.is-setup {
+  color: var(--tok-punctuation);
+}
+
 .pane-tab.is-dragging-tab {
   opacity: 0.45;
 }

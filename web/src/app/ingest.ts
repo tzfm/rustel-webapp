@@ -10,6 +10,7 @@ import {
   saveLocalSample,
 } from "./sample-store.ts";
 import type { ScoreLanguage, StoredSet } from "./share.ts";
+import type { SetFile } from "./workstation.ts";
 
 export type AskFrameFn = (
   build: (id: number) => ToFrame,
@@ -29,8 +30,8 @@ export interface FileIngestHost extends SampleIngestHost {
   sanitizeSet(raw: unknown): StoredSet | null;
   /** With `rewind`, each play of the scene starts at its first cycle. */
   onCreateScene(name: string, text: string, lang?: ScoreLanguage, rewind?: boolean): void;
-  /** `closed` lists the scores of the file that have no tab. */
-  onLoadSet(set: StoredSet, closed: unknown): void;
+  /** `file` holds the scores without a tab and the setup too. */
+  onLoadSet(set: StoredSet, file: SetFile): void;
 }
 
 /** The language of a score by the extension of its file. */
@@ -95,7 +96,7 @@ export async function ingestFilesIntoStudio(
           scene.text = scene.text.replace(/\r\n?/g, "\n");
           scene.savedText = scene.savedText.replace(/\r\n?/g, "\n");
         }
-        host.onLoadSet(set, raw.closed);
+        host.onLoadSet(set, raw);
       } else {
         rest.push(file);
       }

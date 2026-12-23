@@ -298,6 +298,8 @@ const MENUS: MenuGroup[] = [
     rest: "ptions",
     items: [
       { id: "opt:settings", label: "Settings...", key: "Ctrl+," },
+      { id: "opt:global-prebake", label: "Global Prebake" },
+      { id: "opt:local-prebake", label: "Local Prebake" },
       { id: "opt:devices", label: "Audio, MIDI & Camera Devices...", key: "Ctrl+P" },
       { sep: true },
       {

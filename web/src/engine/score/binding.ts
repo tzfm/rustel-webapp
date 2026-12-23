@@ -167,8 +167,9 @@ export interface Binding {
   beginScore: () => void;
   /** Pins the current generation as owner of a persistent custom `register()` name. */
   pin: (name: string) => void;
-  /** Commits (`commit=true`) or discards (`commit=false`) the current score and reclaims unreachable generations. */
-  endScore: (commit: boolean) => void;
+  /** Commits (`commit=true`) or discards (`commit=false`) the current score and reclaims unreachable generations.
+   * The generation of the prebakes stays until the next one, beside the score that plays. */
+  endScore: (commit: boolean, prebakes?: boolean) => void;
   /** Number of live JS score callbacks retained in the binding table. */
   liveCallbacks: () => number;
   query: (pattern: PatternObject, begin: number, end: number) => QueryResult;
@@ -463,9 +464,11 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     pin(name) {
       pendingPins.push(name);
     },
-    endScore(commit) {
+    endScore(commit, prebakes) {
       guarded(() => wasm.bind_end_score(commit ? 1 : 0));
-      if (commit) {
+      // No score registers a name with no letter.
+      if (commit && prebakes) pinnedNames.set("", currentGen);
+      else if (commit) {
         committed = [...committed.slice(-1), { gen: currentGen, refs: new Set(currentRefs) }];
         for (const name of pendingPins) pinnedNames.set(name, currentGen);
       }

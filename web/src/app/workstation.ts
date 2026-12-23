@@ -6,6 +6,7 @@
 // - Activity rail, 1-click Layout Presets (Code / Studio / Visual / Live), and localStorage persistence
 
 import { keepOffline } from "../offline.ts";
+import type { FromFrame } from "../protocol.ts";
 import type {
   CompletionProvider,
   createEditor as CreateEditorFn,
@@ -47,6 +48,7 @@ import {
   removeTab,
 } from "./layout/tree.ts";
 import { declaredLanguage, langFieldEdit, sceneTitle, scoreTitle } from "./metadata.ts";
+import { Prebakes, refusalOf, type Scope } from "./prebakes.ts";
 import {
   type ClosedScore,
   closedScores,
@@ -87,6 +89,14 @@ const BOTTOM_PANELS = new Set<PanelTabId>([
   "log",
 ]);
 
+/** What the file of a set holds besides its scenes. */
+export interface SetFile {
+  /** The scores without a tab. */
+  closed?: unknown;
+  /** The setup of the set. */
+  prebake?: unknown;
+}
+
 /** What the workspace asks of the open Set panel. */
 export interface SetView {
   /** Shows the set as it is now. */
@@ -126,6 +136,11 @@ export interface WorkstationHost {
   onPlay?(rewind?: boolean): void;
   onStop?(): void;
   onToast?(text: string): void;
+  onLog(line: string): void;
+  /** The reason in an answer, with its place in the text. */
+  describeFailure(reply: FromFrame): string;
+  /** Plays the score of now again, with the setup of now. */
+  playAgain(): Promise<void>;
   getSidePanel(): string;
   getBottomPanel(): string;
   onActivateScene(sceneId: number): void;
@@ -285,8 +300,10 @@ export class Workstation {
   /** The scene of a replay. The set does not know it, and its negative id is never used again. */
   private tape: SceneItem | null = null;
   private tapeId = -1;
-  /** What the pane of the replay showed before, and the scene that had the focus. */
-  private beforeTape = { tab: "", scene: 0 };
+  /** The setup that runs before the scores. */
+  readonly prebakes: Prebakes;
+  /** What the pane of a replay or a prebake showed before, and the scene that had the focus. */
+  private readonly before = new Map<number, { tab: string; scene: number }>();
   /** Where the hidden editor of the stage is scrolled to. */
   private hiddenScroll: [number, number] = [0, 0];
   /** The scene in the editor of the set, and in the one of the replays. */
@@ -299,6 +316,8 @@ export class Workstation {
 
   constructor(host: WorkstationHost) {
     this.host = host;
+    this.prebakes = new Prebakes(host);
+    window.addEventListener("pagehide", () => this.prebakes.store());
     const { scenes } = host.getSet();
     for (const scene of scenes) this.savedTexts.set(scene, scene.savedText);
     this.staged = [scenes.find((s) => s.id === host.getActiveSceneId())];
@@ -316,7 +335,7 @@ export class Workstation {
       getPlayingSceneId: () => host.getPlayingSceneId(),
       onPrimarySceneChanged: (id) => host.onPrimarySceneChanged?.(id),
       onActivateScene: (sceneId) => host.onActivateScene(sceneId),
-      onCloseScene: (sceneId) => host.onCloseScene(sceneId),
+      onCloseScene: (sceneId) => this.closeScene(sceneId),
       onNewScene: () => host.onNewScene(),
       onClearScore: () => host.onAction?.("edit:clear"),
       onRenameScene: (sceneId) => host.onRenameScene(sceneId),
@@ -379,16 +398,19 @@ export class Workstation {
       const playing = this.host.isPlaying() && this.host.getPlayingSceneId() === tab.sceneId;
       const dirty = scene !== undefined && scene.text !== scene.savedText;
       const rw = scene?.rewind ? " ⟲" : "";
-      const lg = scene?.lang && scene.lang !== "strudel" ? ` [${scene.lang}]` : "";
+      const setup = scene?.setup;
+      const mark = setup ? "⚙" : replay ? "replay:" : idx + 1;
+      const moves =
+        "Drag tab to reorder or drop on any pane edge to split · Shift+arrow reorders, Alt+arrow moves it to a pane";
       return {
-        label: scene
-          ? `${replay ? "replay:" : idx + 1} ${scene.name}${lg}${rw}`
-          : `scene ${tab.sceneId}`,
+        label: scene ? `${mark} ${scene.name}${languageTag(scene)}${rw}` : `scene ${tab.sceneId}`,
         playing,
         dirty,
+        setup,
         closable: true,
-        title:
-          "Drag tab to reorder or drop on any pane edge to split · Shift+arrow reorders, Alt+arrow moves it to a pane · Double-click or F2 to rename",
+        title: setup
+          ? `Setup that runs before the scores · ${moves}`
+          : `${moves} · Double-click or F2 to rename`,
       };
     }
     const pid = tab.panelId ?? "visuals";
@@ -701,9 +723,9 @@ export class Workstation {
     void this.restorePanels().catch(() => {});
   }
 
-  /** The scenes that have a tab: the ones of the set, then the one of a replay. */
+  /** The scenes that have a tab: the ones of the set, then the prebakes and the replay. */
   scenes(): readonly SceneItem[] {
-    const { scenes } = this.host.getSet();
+    const scenes = [...this.host.getSet().scenes, ...this.prebakes.scenes()];
     return this.tape === null ? scenes : [...scenes, this.tape];
   }
 
@@ -740,22 +762,99 @@ export class Workstation {
     return nameRefusal(name, this.othersOf(this.scenes().find(({ id }) => id === activeId)));
   }
 
-  /** Why the scene with the focus is not saved, or "". */
-  saveRefusal(): string {
-    return this.onTape()
-      ? "a replay is not a scene of the set - duplicate it to keep its code"
-      : "";
+  /** Why an action is not for the scene with the focus, or "". */
+  refusalOf(action: string): string {
+    if (this.onTape()) {
+      if (action === "scene:save") {
+        return "a replay is not a scene of the set - duplicate it to keep its code";
+      }
+      return action === "scene:delete" ? "only a score can be deleted" : "";
+    }
+    const activeId = this.host.getActiveSceneId();
+    const setup = this.prebakes.scenes().find(({ id }) => id === activeId);
+    return setup ? refusalOf(setup.name, action) : "";
+  }
+
+  /** Keeps what the pane shows, for when the tab of a replay or a prebake closes. */
+  private rememberPane(sceneId: number): void {
+    const { host, dock, before } = this;
+    const pane = findLeaf(dock.getTree(), dock.paneForScenes(this.sceneIds()));
+    before.set(sceneId, { tab: pane?.activeTabId ?? "", scene: host.getActiveSceneId() });
+  }
+
+  /** Takes the tab of a replay or a prebake away. Its pane shows again what it showed before. */
+  private dropTab(sceneId: number, forget: () => void): void {
+    const { host, dock } = this;
+    const id = `scene:${sceneId}`;
+    const before = this.before.get(sceneId);
+    this.before.delete(sceneId);
+    let tree = dock.getTree();
+    const pane = findTab(tree, id)?.leaf;
+    if (before && pane?.activeTabId === id && pane.tabs.some((t) => t.id === before.tab)) {
+      tree = activateTab(tree, pane.id, before.tab);
+    }
+    tree = removeTab(tree, id);
+    if (host.getActiveSceneId() === sceneId) {
+      const left = pane && findLeaf(tree, pane.id);
+      const shown = left?.tabs.find((t) => t.id === left.activeTabId)?.sceneId;
+      const { activeId, scenes } = host.getSet();
+      const open = this.sceneIds().filter((other) => other !== sceneId);
+      const next = [shown, before?.scene, activeId].find(
+        (s) => s !== undefined && open.includes(s),
+      );
+      host.onActivateScene(next ?? scenes[0].id);
+    }
+    forget();
+    dock.setTree(tree);
+  }
+
+  /** Opens the tab of a prebake, or brings it to the front, and gives it the keyboard. */
+  openPrebake(scope: Scope): void {
+    const { host, prebakes } = this;
+    const known = prebakes.scenes();
+    const scene = prebakes.open(scope);
+    if (!known.includes(scene)) this.rememberPane(scene.id);
+    host.onActivateScene(scene.id);
+    this.syncScenes();
+    if (!isTouch()) host.getEditor?.()?.focus();
+    host.onToast?.(`${scene.name} - setup that runs before the scores`);
+  }
+
+  /** Runs the prebake of a scene. Undefined for a scene that plays. */
+  applySetup(sceneId: number): Promise<void> | undefined {
+    const { host, prebakes } = this;
+    const scope = prebakes.scopeOf(sceneId);
+    if (scope === undefined) return undefined;
+    return prebakes
+      .update(scope)
+      .then(() => {
+        const { evalAnim } = host.prefs;
+        if (evalAnim !== "off") host.editorOf(sceneId)?.flashEval(evalAnim);
+      })
+      .finally(() => this.refreshLabels());
+  }
+
+  private closeScene(sceneId: number): void {
+    const { host, prebakes } = this;
+    const scope = prebakes.scopeOf(sceneId);
+    if (scope === undefined) {
+      host.onCloseScene(sceneId);
+      return;
+    }
+    const { name } = prebakes.open(scope);
+    this.dropTab(sceneId, () => prebakes.close(scope));
+    this.refreshLabels();
+    host.onToast?.(`closed ${name} - the Options menu opens it again`);
   }
 
   /** Shows a save of a replay in the tab of the replay. With `front`, the tab opens at the end of
    * the strip, or comes to the front. The scenes of the set keep their text and their history. */
   showTape(name: string, text: string, lang: ScoreLanguage | undefined, front: boolean): void {
-    const { host, dock } = this;
+    const { host } = this;
     const focused = host.getActiveSceneId();
     if (this.tape === null) {
-      const pane = findLeaf(dock.getTree(), dock.paneForScenes(this.sceneIds()));
-      this.beforeTape = { tab: pane?.activeTabId ?? "", scene: focused };
       this.tapeId -= 1;
+      this.rememberPane(this.tapeId);
       this.tape = { id: this.tapeId, name, text, savedText: text };
     }
     const { tape } = this;
@@ -770,24 +869,13 @@ export class Workstation {
     else this.refreshLabels();
   }
 
-  /** Closes the tab of the replay. Its pane shows again what it showed before. */
+  /** Closes the tab of the replay. */
   closeTape(): void {
-    const { host, dock, tape, beforeTape } = this;
+    const { tape } = this;
     if (tape === null) return;
-    const id = `scene:${tape.id}`;
-    let tree = dock.getTree();
-    const pane = findTab(tree, id)?.leaf;
-    if (pane?.activeTabId === id && pane.tabs.some((t) => t.id === beforeTape.tab)) {
-      tree = activateTab(tree, pane.id, beforeTape.tab);
-    }
-    tree = removeTab(tree, id);
-    if (this.onTape()) {
-      const left = pane && findLeaf(tree, pane.id);
-      const shown = left?.tabs.find((t) => t.id === left.activeTabId)?.sceneId;
-      host.onActivateScene(shown ?? beforeTape.scene);
-    }
-    this.tape = null;
-    dock.setTree(tree);
+    this.dropTab(tape.id, () => {
+      this.tape = null;
+    });
     this.tabClosed(tape);
   }
 
@@ -878,12 +966,16 @@ export class Workstation {
     return kept;
   }
 
-  /** Keeps the scores that another set replaces. False when there is no room for them. */
-  keepSet(next: StoredSet, closed: unknown): boolean {
-    const kept = keepForSet(this.host.getSet().scenes, next.scenes, closed);
-    if (!kept) {
-      this.host.onToast?.("The set is not loaded - the browser has no room for your scores");
-    }
+  /** Keeps the scores that the set of a file replaces, and its prebake as one more score. False
+   * when there is no room for them. */
+  keepSet(next: StoredSet, { closed, prebake }: SetFile): boolean {
+    const { host, prebakes } = this;
+    const { scenes, setName } = host.getSet();
+    const text = prebakes.textOf(1);
+    const last = text === prebake ? scenes : [...scenes, { name: `${setName} prebake`, text }];
+    const kept = keepForSet(last, next.scenes, closed);
+    if (kept) prebakes.takeSet(prebake);
+    else host.onToast?.("The set is not loaded - the browser has no room for your scores");
     return kept;
   }
 
@@ -895,7 +987,13 @@ export class Workstation {
       const set = host.getSet();
       const scenes = set.scenes.map((scene) => ({ ...scene, text: textOf(scene) }));
       const closed = closedScores();
-      const file = { ...set, scenes, ...(closed.length > 0 ? { closed } : {}) };
+      const prebake = this.prebakes.textOf(1);
+      const file = {
+        ...set,
+        scenes,
+        ...(prebake ? { prebake } : {}),
+        ...(closed.length > 0 ? { closed } : {}),
+      };
       return {
         name: `${set.setName}.rustel-set.json`,
         text: JSON.stringify(file, null, 2),
@@ -912,10 +1010,6 @@ export class Workstation {
   /** Opens the Set panel on the scene with the focus, with the question of a delete. */
   private async askDelete(): Promise<void> {
     const { host } = this;
-    if (this.onTape()) {
-      host.onToast?.("only a score can be deleted");
-      return;
-    }
     const sceneId = host.getActiveSceneId();
     if (!this.panelEl("set")) await host.onToggleSide("set");
     else if (host.getSidePanel() !== "set") this.dock.openPanelTab("set");
@@ -944,7 +1038,7 @@ export class Workstation {
    * one waits with its text and its undo history. */
   stageEditor(scene: SceneItem): Editor | undefined {
     const { stageWrap, stageEditors, mountStageEditor } = this.host;
-    const replay = scene.id < 0;
+    const replay = scene === this.tape;
     const wraps = [...stageWrap.querySelectorAll<HTMLElement>(".editor")];
     if (replay && wraps.length === 1) {
       const wrap = document.createElement("div");
@@ -997,8 +1091,23 @@ export class Workstation {
   }
 
   refreshLabels(): void {
+    this.prebakes.store();
     this.dock.refreshTabLabels();
     this.setView?.refresh();
+    this.syncHeader();
+  }
+
+  /** Names the scene with the focus in the header. */
+  private syncHeader(): void {
+    const el = document.getElementById("hud-scene");
+    const activeId = this.host.getActiveSceneId();
+    const scene = this.scenes().find(({ id }) => id === activeId);
+    if (!el || !scene) return;
+    const dirty = scene.text !== scene.savedText;
+    const home = scene === this.tape ? "replay" : this.setName();
+    const name = `${scene.name}${languageTag(scene)}${dirty ? " ●" : ""}`;
+    el.textContent = scene.setup ? `⚙ ${name}` : `${home} ▸ ${name}`;
+    el.classList.toggle("is-dirty", dirty);
   }
 
   syncPrimary(): void {
@@ -1117,15 +1226,25 @@ export class Workstation {
       "pane:hop": () => this.dock.hopPane(),
       "focus:panel": () => this.nextPanel(),
       "scene:close": () => {
-        if (!this.setView?.closeTab()) this.host.onCloseScene(this.host.getActiveSceneId());
+        if (!this.setView?.closeTab()) this.closeScene(this.host.getActiveSceneId());
       },
       "scene:delete": () => void this.askDelete(),
       "menu:open": () => document.querySelector<HTMLElement>(".menu-trigger")?.click(),
+      "opt:global-prebake": () => this.openPrebake(0),
+      "opt:local-prebake": () => this.openPrebake(1),
     };
-    const refusal = this.saveRefusal();
-    if (refusal) own["scene:save"] = () => this.host.onToast?.(refusal);
+    const setup = this.prebakes.scopeOf(this.host.getActiveSceneId());
+    if (setup !== undefined) {
+      const save = () => {
+        this.prebakes.save(setup);
+        this.refreshLabels();
+      };
+      own["scene:save"] = () => void (this.formatOnSave()?.then(save) ?? save());
+    }
+    const refusal = this.refusalOf(action);
     const [dock, panel] = action.split(":");
-    if (Object.hasOwn(own, action)) own[action]();
+    if (refusal) this.host.onToast?.(refusal);
+    else if (Object.hasOwn(own, action)) own[action]();
     else if ((dock === "side" && panel !== "docs") || dock === "panel")
       void this.togglePanel(dock === "side", panel, menu);
     else if (action.startsWith("layout:")) this.applyPreset(action.slice(7) as LayoutPresetId);
@@ -1972,6 +2091,10 @@ export class Workstation {
 
 const languageLabel = (language: ScoreLanguage): string =>
   language[0].toUpperCase() + language.slice(1);
+
+/** What a tab says about a language that is not Strudel. */
+const languageTag = ({ lang }: SceneItem): string =>
+  lang && lang !== "strudel" ? ` [${lang}]` : "";
 
 const isTouch = (): boolean => matchMedia("(pointer:coarse)").matches;
 

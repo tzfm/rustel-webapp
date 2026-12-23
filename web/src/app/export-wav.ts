@@ -3,10 +3,12 @@
 import type { ExportLength, FromFrame, Mix } from "../protocol.ts";
 import { type AskFrameFn, reportFailure } from "./ingest.ts";
 import { selectField } from "./select-field.ts";
+import type { Workstation } from "./workstation.ts";
 
 /** What an export needs from the Studio. */
 export interface ExportHost {
   askFrame: AskFrameFn;
+  workstation(): Pick<Workstation, "prebakes"> | null;
   activeScene(): { name: string };
   /** The focused score with its unsaved edits, as the engine reads it. */
   getScore(): string;
@@ -42,16 +44,18 @@ async function exportWav(
   running = true;
   try {
     const text = host.getScore();
+    const setup = host.workstation()?.prebakes;
+    const prebakes = setup?.wanted() ?? [];
     const mix = host.getMix();
     if (limiter !== undefined) {
       mix.limitFlags = limiter ? mix.limitFlags | LIMITER_ON : mix.limitFlags & ~LIMITER_ON;
     }
     const reply = await host.askFrame(
-      (id) => ({ type: "exportWav", id, text, length, mix }),
+      (id) => ({ type: "exportWav", id, text, prebakes, length, mix }),
       undefined,
       RENDER_MS,
     );
-    if (reply.type !== "wavReady") throw new Error(host.describeFailure(reply));
+    if (reply.type !== "wavReady") throw new Error((setup ?? host).describeFailure(reply));
     const { bytes } = reply;
     downloadBlob(filename, bytes, "audio/wav");
     // A frame of the file is 4 bytes, after a header of 44 with the rate at 24.

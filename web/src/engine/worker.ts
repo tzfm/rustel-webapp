@@ -70,7 +70,7 @@ export type SliderBindings = Record<string, [number, number]>;
 export type ToWorker =
   | { type: "init"; e: WebAssembly.Module; t: WebAssembly.Module; sr: number; sb: boolean }
   | { type: "at"; b: SharedArrayBuffer; sb: boolean; o: number }
-  | { type: "hd"; id: number; text: string; tp?: Transpiled }
+  | { type: "hd"; id: number; text: string; prebakes: string[]; tp?: Transpiled }
   | { type: "pr"; id: number; s: boolean }
   | { type: "is"; json: string }
   | { type: "sl"; sliderId: string; value: number }
@@ -89,7 +89,8 @@ export type ToWorker =
   /** The lists of the packs are in, and with them those of the score of a `waits`. */
   | { type: "listed"; id: number }
   | EngineNews
-  | Extract<ToFrame, { type: "play" | "set" | "stop" | "midi" }>;
+  | (Extract<ToFrame, { type: "play" | "set" }> & { prebakes: string[] })
+  | Extract<ToFrame, { type: "prebake" | "stop" | "midi" }>;
 
 export type FromWorker =
   | { type: "ly"; rb: number; cn: Uint8Array }
@@ -265,11 +266,9 @@ function lookForSounds(): void {
 }
 
 async function evaluate(
-  message: Extract<ToWorker, { type: "play" | "set" }>,
+  message: Extract<ToWorker, { type: "play" | "set" | "prebake" }>,
   before: number,
 ): Promise<void> {
-  // An update without a line comes late by the time of its wait, so the next cycles count too.
-  const { sounds, line = -1, unit = 2 } = message;
   const starts = message.type === "play";
   const reason = refusal();
   if (reason !== null) {
@@ -280,6 +279,15 @@ async function evaluate(
     fail(message.id, "The sound was stopped while the score ran.");
     return;
   }
+  const {
+    text,
+    sounds,
+    line = -1,
+    unit = 2,
+  }: Partial<Extract<ToWorker, { type: "play" | "set" }>> = message.type === "prebake"
+    ? {}
+    : message;
+  // An update without a line comes late by the time of its wait, so the next cycles count too.
   if (line >= 0 && sounds !== "load") engine.engine_launch_at(line);
   const came = sounds === "came";
   let packs = "";
@@ -290,11 +298,11 @@ async function evaluate(
     const missing = engine.engine_await_sounds(handle, cps, starts ? 0 : line, starts ? 0 : unit);
     return missing > 0 || packs !== listed || sounds === "load";
   };
-  const outcome = await evaluator(message.text, undefined, holds);
+  const outcome = await evaluator(text, message.prebakes, undefined, holds);
   // The evaluation before the wait logged the same lines.
   if (came) engine.engine_forget_log();
   if (!outcome.ok) {
-    fail(message.id, outcome.error, outcome.position);
+    fail(message.id, outcome.error, outcome.position, outcome.prebake);
     return;
   }
   if (outcome.waits) {
@@ -334,7 +342,7 @@ async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
     send({ type: "hl", id: message.id, error: reason });
     return;
   }
-  const outcome = await evaluator(message.text, message.tp);
+  const outcome = await evaluator(message.text, message.prebakes, message.tp);
   // The Worker that plays logged the same lines.
   engine.engine_forget_log();
   send({ type: "hl", id: message.id, error: outcome.ok ? undefined : outcome.error });
@@ -424,6 +432,7 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
     case "pr":
       promote(message);
       break;
+    case "prebake":
     case "set":
     case "play":
       await evaluate(message, queuedStops);

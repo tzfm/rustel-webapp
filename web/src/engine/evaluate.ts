@@ -5,7 +5,7 @@
 import type { Position, WidgetInfo } from "../protocol.ts";
 import type { SampleRequest } from "./samples.ts";
 import type { Effects, SampleSpec } from "./score/names.ts";
-import { messageOf, type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
+import { messageOf, PREBAKE_LINES, type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
 import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
 
 /** Lines the `Function` constructor puts before the body: `function anonymous(` and `) {`. */
@@ -32,9 +32,10 @@ export type Outcome =
       sampleSpecs: SampleSpec[];
       bankAliases?: unknown[];
       preload: SampleRequest[];
-      transpiled: Transpiled;
+      transpiled?: Transpiled;
     }
-  | { ok: false; error: string; position?: Position };
+  /** `prebake` is the index of the prebake that failed. Then the score did not run. */
+  | { ok: false; error: string; position?: Position; prebake?: number };
 
 export interface Parts {
   transpiler: Transpiler | (() => Transpiler);
@@ -89,61 +90,69 @@ interface Located {
   stack?: unknown;
 }
 
-/** A frame of V8 in a dynamic Function: `    at ... (<anonymous>:line:col)` or `    at <anonymous>:line:col`. */
-const V8_FRAME = /^ +at .*<anonymous>:(\d+):(\d+)/m;
+/** A place in a dynamic Function: `at ... (<anonymous>:line:col)` in the stack of V8, and
+ * `...> Function:line:col` in Firefox. */
+const FRAME = /^(?: +at .*<anonymous>|.*> Function):(\d+):(\d+)/gm;
 
 /**
  * The place in the score text of an error from score code, or undefined.
- * Reads Firefox `fileName`/`lineNumber`/`columnNumber` first, then falls back
- * to Chrome V8 `<anonymous>:line:col` stack frames.
+ * Reads Firefox `fileName`/`lineNumber`/`columnNumber` first, then the frames
+ * of the stack. The code starts after `skipped` lines. An error in a helper of
+ * a prebake has the place of the call in the score.
  */
 export function errorPlace(
   error: unknown,
   transpiled: Transpiled,
   transpiler: Transpiler,
+  skipped = 0,
 ): Place | undefined {
-  let line = 0;
-  let column = 0;
+  let printed: Place | undefined;
   try {
     const { fileName, lineNumber, columnNumber, stack } = error as Located;
-    const frame = V8_FRAME.exec(String(stack));
-    const [atLine, atColumn] = String(fileName).endsWith("> Function")
-      ? [lineNumber, columnNumber]
-      : [frame?.[1], frame?.[2]];
-    line = Number(atLine);
-    column = Number(atColumn);
+    const places = `${fileName}:${lineNumber}:${columnNumber}\n${stack}`.matchAll(FRAME);
+    for (const [, line, column] of places) {
+      const at = Number(line) - skipped;
+      if (at > 0 && at < PREBAKE_LINES) {
+        printed = outputPlace(transpiled, {
+          line: at - 1 - FUNCTION_LINES - WRAPPER_LINES,
+          column: Math.max(0, Number(column) - 1),
+        });
+        break;
+      }
+    }
   } catch {
-    return undefined;
+    // A score can throw a value which has no text.
   }
-  // Without a place, the numbers are NaN.
-  if (!(line > 0 && column >= 0)) return undefined;
-  const printed = outputPlace(transpiled, {
-    line: line - 1 - FUNCTION_LINES - WRAPPER_LINES,
-    column: Math.max(0, column - 1),
-  });
   return printed && transpiler.original(printed.line, printed.column);
 }
 
-export function createEvaluator(
-  parts: Parts,
-): (
-  text: string,
+/** Runs the prebakes when their texts are new, and then the score. Without a text, the prebakes
+ * run alone. When `holds` answers true, the score waits. */
+export type Evaluator = (
+  text: string | undefined,
+  prebakes?: readonly string[],
   pre?: Transpiled,
   holds?: (handle: number, effects: Effects) => boolean,
-) => Promise<Outcome> {
+) => Promise<Outcome>;
+
+export function createEvaluator(parts: Parts): Evaluator {
   const { transpiler, host, player, frame } = parts;
   const getTp = () => (typeof transpiler === "function" ? transpiler() : transpiler);
+  /** The texts of the prebakes that hold, as JSON. */
+  let held = "[]";
 
-  return async function evaluate(text, pre, holds) {
+  /** Transpiles a text and gives it to `run`. The answer of `run`, or a refusal. */
+  async function attempt(
+    text: string,
+    run: (transpiled: Transpiled) => Promise<Outcome>,
+    pre?: Transpiled,
+    skipped = 0,
+  ): Promise<Outcome> {
     let transpiled: Transpiled;
-    if (pre !== undefined) {
-      transpiled = pre;
-    } else {
-      try {
-        transpiled = getTp().run(text);
-      } catch (error) {
-        return refused(messageOf(error));
-      }
+    try {
+      transpiled = pre ?? getTp().run(text, skipped > 0);
+    } catch (error) {
+      return refused(messageOf(error));
     }
     const [first] = transpiled.diagnostics;
     if (first !== undefined) {
@@ -152,8 +161,65 @@ export function createEvaluator(
         first.offset === null ? undefined : placeOfByte(text, first.offset),
       );
     }
-
     try {
+      return await run(transpiled);
+    } catch (error) {
+      if (host.binding.poisoned()) throw error;
+      return refused(
+        messageOf(error),
+        pre ? undefined : errorPlace(error, transpiled, getTp(), skipped),
+      );
+    }
+  }
+
+  function outcome(transpiled?: Transpiled): Outcome {
+    const { cps, sampleSpecs, bankAliases, preload } = host.names.effects;
+    return {
+      ok: true,
+      widgets: transpiled?.widgets ?? [],
+      miniLocations: transpiled?.mini_locations ?? [],
+      cps,
+      sampleSpecs: [...sampleSpecs],
+      bankAliases: bankAliases.length > 0 ? [...bankAliases] : undefined,
+      preload,
+      transpiled,
+    };
+  }
+
+  /** Runs these prebakes in place of the last ones. When one fails, none of them holds. */
+  async function prepare(texts: string): Promise<Outcome> {
+    const run = async ({ body }: Transpiled) => {
+      await host.prebake(body);
+      return outcome();
+    };
+    host.openPrebakes();
+    held = "[]";
+    for (const [prebake, text] of (JSON.parse(texts) as string[]).entries()) {
+      const answer = await attempt(text, run, undefined, PREBAKE_LINES);
+      if (!answer.ok) {
+        host.closePrebakes(false);
+        return { ...answer, prebake };
+      }
+    }
+    host.closePrebakes(true);
+    held = texts;
+    return outcome();
+  }
+
+  return async function evaluate(text, prebakes = [], pre, holds) {
+    const texts = JSON.stringify(prebakes);
+    if (texts !== held) {
+      const last = held;
+      const answer = await prepare(texts);
+      if (!answer.ok) {
+        // The score that plays goes on with the prebakes it knows.
+        await prepare(last);
+        return answer;
+      }
+    }
+    if (text === undefined) return outcome();
+
+    const run = async (transpiled: Transpiled) => {
       const pattern = await host.evaluate(
         transpiled.body,
         transpiled.awaits,
@@ -162,11 +228,10 @@ export function createEvaluator(
       // A callback which did not run yet can read a name that nothing defines.
       const unknown = transpiled.reads.find(([name]) => !host.defines(name));
       if (unknown !== undefined) {
-        host.binding.endScore(false);
         return refused(`${unknown[0]} is not defined`, placeOfByte(text, unknown[1]));
       }
       const { effects } = host.names;
-      const { cps, sampleSpecs, bankAliases, preload } = effects;
+      const { cps } = effects;
       const handle = host.binding.handleOf(pattern);
       let failure = player.check?.(handle, cps) ?? null;
       const waits = failure === null && holds?.(handle, effects);
@@ -174,23 +239,12 @@ export function createEvaluator(
         if (cps !== undefined) player.setCps(cps, frame());
         failure = player.setScore(handle, frame());
       }
-      host.binding.endScore(failure === null && !waits);
       if (failure !== null) return refused(failure);
-      return {
-        ok: true,
-        waits,
-        widgets: transpiled.widgets ?? [],
-        miniLocations: transpiled.mini_locations ?? [],
-        cps,
-        sampleSpecs: [...sampleSpecs],
-        bankAliases: bankAliases.length > 0 ? [...bankAliases] : undefined,
-        preload,
-        transpiled,
-      };
-    } catch (error) {
-      if (host.binding.poisoned()) throw error;
-      host.binding.endScore(false);
-      return refused(messageOf(error), pre ? undefined : errorPlace(error, transpiled, getTp()));
-    }
+      host.binding.endScore(!waits);
+      return { ...outcome(transpiled), waits };
+    };
+    const answer = await attempt(text, run, pre);
+    if (!answer.ok) host.binding.endScore(false);
+    return answer;
   };
 }

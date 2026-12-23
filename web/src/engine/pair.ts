@@ -24,7 +24,17 @@ import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
 const WATCH_MS = 20;
 const HOLD_MS = 5000;
 
-export type ToPlaying = Extract<ToFrame, { type: "play" | "set" | "stop" }>;
+export type ToPlaying = Extract<ToFrame, { type: "play" | "set" | "prebake" | "stop" }>;
+
+/** A score, with the prebakes in front of it and what the transpiler made of it. */
+interface Held {
+  text: string;
+  prebakes: string[];
+  tp?: Transpiled;
+}
+
+/** The prebakes that hold. They stay when the audio starts again. */
+let prebakes: string[] = [];
 
 export interface Parts {
   e: WebAssembly.Module;
@@ -62,7 +72,7 @@ interface Slot {
   w: Worker;
   id: number;
   g: boolean;
-  h: string | null;
+  h: Held | null;
   p: Promise<void>;
   s2: boolean;
   q: Map<string | number, Waiter>;
@@ -83,9 +93,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
   let active: Slot;
   let standby: Slot | undefined;
   let live = false;
-  let lastGood: string | null = null;
-  let lastTranspiled: Transpiled | undefined;
-  const inflight = new Map<number, string>();
+  let lastGood: Held | null = null;
+  const inflight = new Map<number, { text?: string; prebakes: string[] }>();
   let inflightSince = 0;
   let recovering: Promise<void> | undefined;
   let fatalDead = false;
@@ -179,13 +188,17 @@ export async function openPair(parts: Parts): Promise<Opened> {
         answer(slot, data.id, data);
         break;
       case "done": {
-        const text = inflight.get(data.id);
+        const asked = inflight.get(data.id);
         clearInflight(data.id);
-        if (text !== undefined || data.ss?.length || data.ba?.length) {
+        if (asked !== undefined || data.ss?.length || data.ba?.length) {
           void parts.onSs(data.ss ?? [], data.ba);
         }
         if (data.sb) parts.onSb(data.sb);
-        if (text !== undefined) remember(text, data.tp);
+        if (asked !== undefined) {
+          const { text } = asked;
+          ({ prebakes } = asked);
+          if (text !== undefined) remember({ text, prebakes, tp: data.tp });
+        }
         send({
           type: "done",
           id: data.id,
@@ -242,19 +255,19 @@ export async function openPair(parts: Parts): Promise<Opened> {
       begin(reason, 0);
     } else if (slot === standby) {
       standby = undefined;
-      if (!slot.s2) startStandby(lastGood, lastTranspiled, true);
+      if (!slot.s2) startStandby(true);
     }
   }
 
-  async function hold(slot: Slot, text: string, tp?: Transpiled): Promise<void> {
+  async function hold(slot: Slot, held: Held): Promise<void> {
     if (slot.g) return;
     slot.h = null;
     try {
       const id = ++ids;
-      const reply = await ask(slot, id, { type: "hd", id, text, tp }, HOLD_MS);
+      const reply = await ask(slot, id, { type: "hd", id, ...held }, HOLD_MS);
       const error = reply.type === "hl" ? reply.error : undefined;
       if (error === undefined) {
-        slot.h = text;
+        slot.h = held;
         slot.s2 = false;
       } else if (!slot.s2) {
         failed(slot, "trap", error);
@@ -266,15 +279,14 @@ export async function openPair(parts: Parts): Promise<Opened> {
 
   let holdPending = false;
 
-  function remember(text: string, transpiled?: Transpiled): void {
-    lastGood = text;
-    lastTranspiled = transpiled;
+  function remember(held: Held): void {
+    lastGood = held;
     if (standby !== undefined && !holdPending) {
       holdPending = true;
       const slot = standby;
       slot.p = slot.p.then(() => {
         holdPending = false;
-        if (slot === standby && lastGood !== null) return hold(slot, lastGood, lastTranspiled);
+        if (slot === standby && lastGood !== null) return hold(slot, lastGood);
       });
     }
   }
@@ -283,7 +295,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
     if (slot && !slot.g) slot.w.postMessage(msg);
   };
 
-  function startStandby(text: string | null, transpiled?: Transpiled, second = false): void {
+  function startStandby(second = false): void {
+    const held = lastGood;
     holdPending = false;
     const { slot, layout } = spawn(second, true);
     standby = slot;
@@ -292,7 +305,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
         await layout;
         await ask(slot, "ry", { type: "at", b: buffer, sb: true, o: slot.id }, HOLD_MS);
         parts.onWs((msg) => postSlot(slot, msg));
-        if (text !== null) await hold(slot, text, transpiled);
+        if (held !== null) await hold(slot, held);
         else slot.s2 = false;
       } catch (error) {
         failed(slot, "death", errText(error));
@@ -302,7 +315,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
 
   async function standbyReady(): Promise<Slot> {
     if (!live || fatalDead) throw new Error("closed");
-    if (standby === undefined) startStandby(lastGood, lastTranspiled);
+    if (standby === undefined) startStandby();
     for (;;) {
       if (!live || fatalDead) throw new Error("closed");
       const candidate = standby;
@@ -335,12 +348,9 @@ export async function openPair(parts: Parts): Promise<Opened> {
     const dead = active;
     end(dead, "The frame ended the Worker.");
     const blamed = inflight.size > 0;
-    const refused = [...inflight.keys()];
+    const refused = [...inflight];
     clearInflight();
-    if (!blamed) {
-      lastGood = null;
-      lastTranspiled = undefined;
-    }
+    if (!blamed) lastGood = null;
     let next = await standbyReady();
     if (!live || fatalDead) return;
     handOver(bridge, dead.id, next.id, 0);
@@ -355,7 +365,6 @@ export async function openPair(parts: Parts): Promise<Opened> {
       end(next, errText(error));
       if (!plays) throw error;
       lastGood = null;
-      lastTranspiled = undefined;
       plays = false;
       next = await standbyReady();
       if (!live || fatalDead) return;
@@ -370,12 +379,15 @@ export async function openPair(parts: Parts): Promise<Opened> {
     parts.onSb(reply.sb);
     const kept = plays && reply.type === "pd" && reply.playing;
     send({ type: "recovered", reason, kept, detectMs, promoteMs: performance.now() - decided });
-    for (const refusedId of refused) {
-      send({ type: "failed", id: refusedId, error: recoveryText(reason, kept) });
+    for (const [id, asked] of refused) {
+      // A prebake that ends the Worker gives no answer. The first new one gets the blame.
+      const at = asked.prebakes.findIndex((text, i) => text !== prebakes[i]);
+      const prebake = at < 0 ? undefined : at;
+      send({ type: "failed", id, error: recoveryText(reason, kept), prebake });
     }
     // This Worker looks for the sounds of no score that waits.
     send({ type: "soundsReady" });
-    startStandby(lastGood, lastTranspiled);
+    startStandby();
   }
 
   function begin(reason: Reason, detectMs: number): void {
@@ -421,7 +433,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
   // Defer standby spawn slightly so active worker + audio worklet get full cold-start CPU.
   setTimeout(() => {
     if (!fatalDead && standby === undefined && recovering === undefined) {
-      startStandby(lastGood, lastTranspiled);
+      startStandby();
     }
   }, 60);
 
@@ -445,11 +457,12 @@ export async function openPair(parts: Parts): Promise<Opened> {
         if (stopSeq !== myStop) throw new Error("The sound was stopped while the score ran.");
         setStop(bridge, false);
       }
+      const asked = { prebakes, ...message };
       if (message.type !== "stop") {
         if (inflight.size === 0) inflightSince = performance.now();
-        inflight.set(message.id, message.text);
+        inflight.set(message.id, asked);
       }
-      active.w.postMessage(message);
+      active.w.postMessage(asked);
     },
     pa: (message) => postSlot(active, message),
     bc(message) {

@@ -890,7 +890,7 @@ describe("an update which is refused, or waits for its sounds", () => {
       assert.notEqual(plays.length, 0);
       refusal(await evaluate(`${update}\nnothing()`));
       assert.deepEqual(start(), plays, "refused");
-      const waiting = await evaluate(`${update}\n${score}`, undefined, () => true);
+      const waiting = await evaluate(`${update}\n${score}`, [], undefined, () => true);
       assert.equal(waiting.ok && waiting.waits, true);
       assert.deepEqual(start(), plays, "waits");
     });

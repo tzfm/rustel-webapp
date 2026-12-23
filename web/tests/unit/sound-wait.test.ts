@@ -55,7 +55,8 @@ async function open() {
 test("a start and an update wait until each sound has come or failed", async () => {
   const { post, next, got, plays, end } = await open();
   try {
-    const start = { type: "play", text: 's("kick <sine snare>")' } as const;
+    const prebakes: string[] = [];
+    const start = { type: "play", text: 's("kick <sine snare>")', prebakes } as const;
     post({ ...start, id: 1, sounds: "wait" });
     assert.equal((await next("waits")).id, 1);
     post({ type: "listed", id: 1 });
@@ -74,7 +75,7 @@ test("a start and an update wait until each sound has come or failed", async () 
     assert.equal(plays(), true);
 
     // The score that plays goes on while an update waits, and a stop ends the wait.
-    post({ type: "set", id: 3, text: 's("hat")', sounds: "wait" });
+    post({ type: "set", id: 3, text: 's("hat")', prebakes, sounds: "wait" });
     assert.equal((await next("waits")).id, 3);
     post({ type: "listed", id: 3 });
     await next("sq");
@@ -91,7 +92,8 @@ test("a start and an update wait until each sound has come or failed", async () 
     assert.ok(!got.some((message) => message.type === "soundsReady"));
 
     // A new pack can have another file for a sound that is here.
-    const packed = { type: "play", text: 'samples({ kick: "a.wav" }); s("kick")' } as const;
+    const text = 'samples({ kick: "a.wav" }); s("kick")';
+    const packed = { type: "play", text, prebakes } as const;
     post({ ...packed, id: 6, sounds: "wait" });
     assert.equal((await next("waits")).ss.length, 1);
     post({ type: "ss", sound: "kick", variant: 0, state: "absent" });
@@ -112,13 +114,20 @@ test("a start and an update wait until each sound has come or failed", async () 
 test("a score that waits tells its log lines, and an update lists the sounds of its line", async () => {
   const { post, next, end } = await open();
   try {
-    post({ type: "play", id: 1, text: `console.log('hello'); s("kick")`, sounds: "wait" });
+    const prebakes: string[] = [];
+    post({
+      type: "play",
+      id: 1,
+      text: `console.log('hello'); s("kick")`,
+      prebakes,
+      sounds: "wait",
+    });
     assert.equal((await next("traces")).events[0].log, "hello");
-    post({ type: "play", id: 2, text: 's("sine")', sounds: "wait" });
+    post({ type: "play", id: 2, text: 's("sine")', prebakes, sounds: "wait" });
     assert.equal((await next("done")).id, 2);
     // It can come too late for its line, and then it plays from the next one on.
     const text = 's("<sine!4 kick hat sine!2 snare cp sine!90>")';
-    post({ type: "set", id: 3, text, sounds: "load", line: 4, unit: 4 });
+    post({ type: "set", id: 3, text, prebakes, sounds: "load", line: 4, unit: 4 });
     assert.equal((await next("waits")).id, 3);
     post({ type: "listed", id: 3 });
     const { items } = await next("sq");
@@ -126,6 +135,28 @@ test("a score that waits tells its log lines, and an update lists the sounds of 
       items.map(([name]) => name),
       ["kick", "hat", "snare", "cp"],
     );
+  } finally {
+    await end();
+  }
+});
+
+test("a score that waits keeps the prebakes that ran before it", async () => {
+  const { post, next, end } = await open();
+  try {
+    const prebakes = [
+      'samples({ kick: "a.wav" }); let uses = 0; globalThis.used = () => (uses += 1)',
+    ];
+    const start = { type: "play", text: 'used(); s("kick")', prebakes } as const;
+    post({ ...start, id: 1, sounds: "wait" });
+    assert.equal((await next("waits")).ss.length, 1);
+    post({ type: "listed", id: 1 });
+    assert.deepEqual((await next("sq")).items, [["kick", 0]]);
+    post({ type: "ss", sound: "kick", variant: 0, state: "failed" });
+    await next("soundsReady");
+    post({ ...start, id: 2, sounds: "came" });
+    await next("done");
+    post({ type: "set", id: 3, text: "throw new Error(used())", prebakes });
+    assert.equal((await next("failed")).error, "3");
   } finally {
     await end();
   }

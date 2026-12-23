@@ -94,6 +94,8 @@ export interface SceneItem {
   savedAt?: number;
   rewind?: boolean;
   lang?: ScoreLanguage;
+  /** A prebake: setup that runs before the scores, and does not play. */
+  setup?: true;
 }
 
 export function wrapScoreLanguage(text: string, lang?: ScoreLanguage): string {

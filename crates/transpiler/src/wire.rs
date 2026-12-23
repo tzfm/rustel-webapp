@@ -38,10 +38,21 @@ fn cached_score_options() -> &'static TranspileOptions {
     OPTIONS.get_or_init(score_options)
 }
 
-/// Transpiles one score. A score can import a script only in native rustel, so
-/// the reason of that refusal is the one of the web app.
-fn transpile(source: &str) -> TranspileOutput {
-    let mut output = rustel_transpiler::transpile(source, cached_score_options());
+/// Transpiles one score, or the text of a prebake. A place in a prebake is no
+/// place in the score, so its strings carry none. A score can import a script
+/// only in native rustel, so the reason of that refusal is the one of the web
+/// app.
+fn transpile(source: &str, prebake: bool) -> TranspileOutput {
+    let score = cached_score_options();
+    let mut output = if prebake {
+        let options = TranspileOptions {
+            emit_mini_locations: false,
+            ..score.clone()
+        };
+        rustel_transpiler::transpile(source, &options)
+    } else {
+        rustel_transpiler::transpile(source, score)
+    };
     for diagnostic in &mut output.diagnostics {
         if diagnostic.message.starts_with("dynamic import") {
             diagnostic.message =
@@ -90,8 +101,8 @@ fn reads(source: &str, output: &TranspileOutput) -> Vec<(String, usize)> {
 /// runtime asks of the output text (does the code hold an `await`) and adds the
 /// final return the evaluator of the engine adds. The text of a score which the
 /// engine refuses gets no body.
-pub fn run(source: &str) -> Run {
-    let output = transpile(source);
+pub fn run(source: &str, prebake: bool) -> Run {
+    let output = transpile(source, prebake);
     let awaits = rustel_transpiler::awaits_in_code(&output.output);
     let (body, reads) = if output.diagnostics.is_empty() {
         (
@@ -664,7 +675,7 @@ pub fn encode_lint_into(source: &str, lang: u32, out: &mut String) {
             }
         }
         _ => {
-            let output = transpile(source);
+            let output = transpile(source, false);
             for (index, diagnostic) in output.diagnostics.iter().take(8).enumerate() {
                 comma(out, index);
                 lint_entry_json(
@@ -748,15 +759,18 @@ mod tests {
 
     #[test]
     fn the_body_has_the_final_return_and_a_refused_score_has_none() {
-        assert_eq!(run("s(\"bd\")").body, "return s(m('bd', 2));");
-        assert_eq!(run("const x = 1;").body, "const x = 1;\nreturn silence;");
+        let body = |source| run(source, false).body;
+        assert_eq!(body("s(\"bd\")"), "return s(m('bd', 2));");
+        assert_eq!(body("const x = 1;"), "const x = 1;\nreturn silence;");
+        // A string of a prebake marks no place in the score.
+        assert_eq!(run("s(\"bd\")", true).body, "return s(m('bd', -1));");
         // A score with no statement names no pattern, so the body stays as is.
-        let empty = run("// nothing");
+        let empty = run("// nothing", false);
         assert_eq!(empty.body, empty.output.output);
-        let refused = run("s(\"bd\"");
+        let refused = run("s(\"bd\"", false);
         assert!(!refused.output.diagnostics.is_empty());
         assert_eq!(refused.body, "");
-        let import = run("await import('https://example.com/a.js')");
+        let import = run("await import('https://example.com/a.js')", false);
         assert!(
             import.output.diagnostics[0]
                 .message

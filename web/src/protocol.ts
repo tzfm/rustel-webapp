@@ -188,6 +188,8 @@ export type ToFrame =
       unit?: number;
       sounds?: SoundWait;
     }
+  /** The prebakes that run before each later score, in place of the last ones. */
+  | { type: "prebake"; id: number; prebakes: string[] }
   /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
   | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }
@@ -241,7 +243,14 @@ export type ToFrame =
     }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
-  | { type: "exportWav"; id: number; text: string; length: ExportLength; mix: Mix }
+  | {
+      type: "exportWav";
+      id: number;
+      text: string;
+      prebakes: string[];
+      length: ExportLength;
+      mix: Mix;
+    }
   | { type: "importMidi"; id: number; bytes: ArrayBuffer }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
@@ -335,7 +344,8 @@ export type FromFrame =
       miniLocations?: [number, number][];
       cps?: number;
     }
-  | { type: "failed"; id: number; error: string; position?: Position }
+  /** `prebake` is the index of the prebake that failed. Then the last ones hold on. */
+  | { type: "failed"; id: number; error: string; position?: Position; prebake?: number }
   | { type: "waits"; id: number }
   /** Each sound of the last score that waits has come or failed. */
   | { type: "soundsReady" }

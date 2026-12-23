@@ -59,7 +59,7 @@ fn main() -> io::Result<()> {
             .with_extension("")
             .to_string_lossy()
             .replace('\\', "/");
-        let result = wire::run(&fs::read_to_string(path)?);
+        let result = wire::run(&fs::read_to_string(path)?, false);
         let mut line = String::from("{\"name\":");
         wire::string(&mut line, &name);
         line.push_str(",\"line_map\":[");

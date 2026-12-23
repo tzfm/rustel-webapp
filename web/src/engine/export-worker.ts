@@ -48,6 +48,7 @@ export interface ExportJob {
   d: WebAssembly.Module;
   t: WebAssembly.Module;
   text: string;
+  prebakes: string[];
   length: ExportLength;
   sr: number;
   sj?: string | null;
@@ -110,9 +111,9 @@ async function render(message: ExportJob): Promise<void> {
     player: makePlayer(engine),
     frame: () => 0,
   });
-  const outcome = await evalFn(message.text);
+  const outcome = await evalFn(message.text, message.prebakes);
   if (!outcome.ok) {
-    fail(message.id, outcome.error, outcome.position);
+    fail(message.id, outcome.error, outcome.position, outcome.prebake);
     return;
   }
   message.rp?.forEach(tell);

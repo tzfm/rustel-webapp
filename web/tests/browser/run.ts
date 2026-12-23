@@ -735,6 +735,31 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("1 opens the first scene", focused() === input && input.value === whole);
   await key("b", { ctrlKey: true });
   check("Ctrl+B hides the set panel", document.getElementById("side-dock")?.hidden === true);
+
+  const type = (code: string) => {
+    input.value = code;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const setup = () => document.getElementById("hud-scene")?.textContent?.startsWith("⚙") === true;
+  const plays = () =>
+    bench.play().then(
+      () => true,
+      () => false,
+    );
+  await keys(" ", "P");
+  check("Space P opens the local prebake", setup() && focused() === input);
+  type("globalThis.tune = () => note(\"c3*8\").s('sawtooth')");
+  await key("w", { altKey: true });
+  check("Alt+W closes it", !setup() && input.value === whole);
+  type("tune()");
+  check("a score plays with a helper of the prebake", await plays());
+  await bench.stop();
+  await keys(" ", "P");
+  type("");
+  await key("w", { altKey: true });
+  check("without the prebake the helper is gone", !(await plays()));
+  type(whole);
+  check("the sound ends", await until(() => snapshot().peak === 0));
   return failures;
 }
 
@@ -980,6 +1005,7 @@ async function exportTestWav(text: string, seconds: number): Promise<ArrayBuffer
     type: "exportWav",
     id: --sampleRequestId,
     text,
+    prebakes: [],
     length: { seconds },
     mix: { master: 1, orbits: new Array(16).fill(1), limitFlags: 0, limitCeiling: -1 },
   });

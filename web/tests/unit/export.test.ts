@@ -30,6 +30,7 @@ function exported(text: string, seconds: number): Promise<FromExport> {
     d: built("dsp"),
     t: built("transpiler"),
     text,
+    prebakes: [],
     length: { seconds },
     sr: RATE,
     sj: null,

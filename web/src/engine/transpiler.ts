@@ -92,8 +92,8 @@ export interface LanguageParser {
 }
 
 export interface Transpiler extends LanguageParser {
-  /** Transpiles one score. Throws when the module trapped. */
-  run(text: string): Transpiled;
+  /** Transpiles one score, or the text of a prebake. Throws when the module trapped. */
+  run(text: string, prebake?: boolean): Transpiled;
   /** The place in the score text of a place in `output`, or undefined. */
   original(line: number, column: number): Place | undefined;
 }
@@ -102,7 +102,7 @@ export interface Transpiler extends LanguageParser {
 export interface Exports {
   memory: WebAssembly.Memory;
   tp_scratch: (bytes: number) => number;
-  tp_transpile: (bytes: number) => number;
+  tp_transpile: (bytes: number, prebake: number) => number;
   tp_parse_tidal?: (bytes: number) => number;
   tp_parse_mondo?: (bytes: number, offset: number, wrapSquare: number) => number;
   tp_result: () => number;
@@ -146,9 +146,9 @@ export function createTranspiler(
   }
 
   return {
-    run(text) {
+    run(text, prebake = false) {
       try {
-        return callJson<Transpiled>(text, (n) => wasm.tp_transpile(n));
+        return callJson<Transpiled>(text, (n) => wasm.tp_transpile(n, Number(prebake)));
       } catch (error) {
         wasm = make(module);
         throw new Error(
