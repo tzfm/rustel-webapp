@@ -3,6 +3,7 @@
 // `sliderValues`, and `setGainCurve`. The rules of a tempo, a lane, a device and
 // a slider are functions of the module, with a space in their name.
 
+import { HYDRA_CLOCK } from "../../hydra-clock.ts";
 import type { SampleRequest } from "../samples.ts";
 import type { Binding, PatternObject } from "./binding.ts";
 import { define, type Surface } from "./surface.ts";
@@ -111,9 +112,36 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     allTransforms.length = eachTransforms.length = 0;
   }
 
+  /**
+   * Hydra's clock settings are globals, so the engine sees each write. The
+   * control `speed` and the signal `time` keep their names after a number.
+   */
+  function openClock(): void {
+    for (const [name, [low, high]] of Object.entries(HYDRA_CLOCK)) {
+      const own = library[name];
+      let value: unknown = own;
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get: () => value,
+        set(next: unknown) {
+          value = next;
+          if (!hydraActive || typeof next === "function") return;
+          if (typeof next !== "number" || !Number.isFinite(next)) {
+            throw new TypeError(`Hydra's ${name} takes a finite number`);
+          }
+          if (next < low || next > high) {
+            throw new RangeError(`Hydra's ${name} takes a number from ${low} to ${high}`);
+          }
+          value = own ?? next;
+        },
+      });
+    }
+  }
+
   function reset(): void {
     clearLanes();
     hydraActive = false;
+    openClock();
     for (const name of hydraSources.splice(0)) Reflect.deleteProperty(globalThis, name);
     gainCurve = undefined;
     effects.cps = undefined;
@@ -270,8 +298,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     hydraActive = false;
   };
   const calls =
-    "osc noise voronoi gradient solid shape src render initCam " +
-    "setResolution update afterUpdate bpm fps";
+    "osc noise voronoi gradient solid shape src render initCam setResolution update afterUpdate";
   for (const fn of calls.split(" ")) {
     const orig = library[fn];
     script[fn] = orig

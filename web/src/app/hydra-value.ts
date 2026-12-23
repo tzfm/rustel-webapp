@@ -5,8 +5,10 @@
 
 /** What an argument can read while a frame is drawn. */
 export interface HydraFrame {
-  /** Seconds since the picture started. */
+  /** The seconds of Hydra's clock. */
   time: number;
+  /** The beats a minute that a list steps at. */
+  bpm: number;
   width: number;
   height: number;
   /** The pointer, in pixels from the top-left corner of the picture. */
@@ -21,9 +23,6 @@ export type HydraValue = (frame: HydraFrame) => number;
 // The limits of native rustel for one callback.
 export const MAX_ARGUMENT_LENGTH = 4096;
 const MAX_DEPTH = 24;
-
-/** Hydra steps through a list at 30 beats a minute. */
-const BEATS_PER_SECOND = 0.5;
 
 const TOKEN_RE =
   /\s+|\/\/[^\n]*|\/\*.*?\*\/|((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|\.?[a-z_$][\w$]*(?:\.[a-z_$][\w$]*)*|'[^'\\\n]*'|"[^"\\\n]*"|=>|[=!]==?|[<>]=?|&&|\|\||[-+*/%!?:(),[\]])/gisy;
@@ -79,6 +78,7 @@ for (const [index, name] of ["Quad", "Cubic", "Quart", "Quint"].entries()) {
 /** The frame for a value that is the same in each frame. */
 const STILL: HydraFrame = {
   time: 0,
+  bpm: 30,
   width: 0,
   height: 0,
   pointer: () => ({ x: 0, y: 0 }),
@@ -249,7 +249,7 @@ class ArgumentReader {
     const entry = (step: number) => entries[((step % count) + count) % count];
     this.moves = count > 1;
     return (f) => {
-      const position = f.time * speed * BEATS_PER_SECOND + offset - smooth / 2;
+      const position = (f.time * speed * f.bpm) / 60 + offset - smooth / 2;
       const step = Math.floor(position);
       const from = entry(step);
       if (smooth === 0) return from;

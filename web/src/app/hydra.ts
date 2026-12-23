@@ -3,6 +3,7 @@
 // into typed shader uniforms driven at 60 FPS by live 4-band audio FFT + peak + cycle.
 // Gracefully falls back to Canvas 2D rendering if WebGL2 is unavailable.
 
+import { HYDRA_CLOCK } from "../hydra-clock.ts";
 import { type HydraFrame, MAX_ARGUMENT_LENGTH, readHydraArgument } from "./hydra-value.ts";
 
 export type HydraPresetId = "kaleid" | "plasma" | "voronoi" | "tunnel" | "waves" | "score";
@@ -178,6 +179,22 @@ function firstNumber(text: string): number | undefined {
   return match === null ? undefined : Number(match[1]);
 }
 
+/** What the clock names of a sketch stand for. */
+interface HydraClock {
+  speed: number;
+  bpm: number;
+  /** Without it, each frame of the page draws a picture. */
+  fps?: number;
+  /** Without it, the clock runs on across updates. */
+  time?: number;
+}
+
+/** The clock of a preset, and of a sketch that sets nothing. */
+const REAL_TIME: Readonly<HydraClock> = { speed: 1, bpm: 30 };
+
+/** A statement such as `speed = 0.5`. */
+const CLOCK_RE = /(?:^|;)[ \t]*(speed|bpm|fps|time)[ \t]*=(?![=>])([^;\n]*)/gm;
+
 /** What the text of a score asks Hydra to draw. */
 export interface HydraSketch {
   /** The score calls Hydra, also when it draws nothing. */
@@ -189,6 +206,7 @@ export interface HydraSketch {
   /** The picture has more in it than a camera. */
   hasGenerator: boolean;
   state: HydraUniformState;
+  clock: HydraClock;
   /** Each one sets an argument that moves to its value in a frame. */
   moves: ((frame: HydraFrame) => void)[];
 }
@@ -202,6 +220,7 @@ export function parseHydraFromScore(source: string): HydraSketch {
     usesCam: false,
     hasGenerator: false,
     state,
+    clock: { ...REAL_TIME },
     moves: [],
   };
   if (!source.includes(".out") && !source.includes("initCam") && !source.includes("initHydra")) {
@@ -223,6 +242,14 @@ export function parseHydraFromScore(source: string): HydraSketch {
   sketch.hasHydra = sketch.hasGenerator || sketch.usesCam;
   if (!sketch.hasHydra) return sketch;
 
+  for (const [, setting, text] of code.matchAll(CLOCK_RE)) {
+    const name = setting as keyof HydraClock;
+    const value = readHydraArgument(text);
+    const [low, high] = HYDRA_CLOCK[name];
+    if (Number.isFinite(value)) {
+      sketch.clock[name] = Math.max(low, Math.min(high, value as number));
+    }
+  }
   for (const [name, call, index, low, high, absent] of SHADER_ARGUMENTS) {
     const set = (value: number) => {
       if (Number.isFinite(value)) state[name] = Math.max(low, Math.min(high, value));
@@ -438,7 +465,11 @@ export class HydraEngine {
   private lastPw = 0;
   private lastPh = 0;
   private readonly fft = new Float32Array(4);
-  private startMs = performance.now();
+  /** The seconds of Hydra's clock, up to `clockMs`. */
+  private clockTime = 0;
+  private clockMs = performance.now();
+  /** When a sketch with an `fps` draws again. */
+  private nextDrawMs = 0;
   private cachedW = 0;
   private cachedH = 0;
   private ro: ResizeObserver | null = null;
@@ -622,11 +653,39 @@ export class HydraEngine {
 
   /** Follows the sketch of a score. Returns whether the score draws a picture. */
   syncScore(source: string): boolean {
+    this.moveClock(performance.now());
     this.sketch = parseHydraFromScore(source);
+    this.clockTime = this.sketch.clock.time ?? this.clockTime;
+    this.nextDrawMs = 0;
     if (this.sketch.isSketch) this.preset = "score";
     else if (this.preset === "score") this.preset = "kaleid";
     this.uniformsDirty = true;
     return this.sketch.hasHydra;
+  }
+
+  private clock(): Readonly<HydraClock> {
+    return this.preset === "score" ? this.sketch.clock : REAL_TIME;
+  }
+
+  /** `speed` scales the time since the last move. */
+  private moveClock(now: number): number {
+    this.clockTime += (now - this.clockMs) * 0.001 * this.clock().speed;
+    this.clockMs = now;
+    return this.clockTime;
+  }
+
+  /**
+   * Whether `fps` lets the sketch draw at `now`. A draw plans the next one a
+   * period after the last plan, so the frames of the page do not change the rate.
+   */
+  private isDue(now: number): boolean {
+    const { fps } = this.clock();
+    if (fps === undefined) return true;
+    if (now < this.nextDrawMs) return false;
+    const period = 1000 / fps;
+    const next = this.nextDrawMs + period;
+    this.nextDrawMs = next < now ? now + period : next;
+    return true;
   }
 
   /** The camera, when it has a frame and the picture reads it. */
@@ -697,12 +756,16 @@ export class HydraEngine {
     const dpr = rawArea > maxPixels ? rawDpr * Math.sqrt(maxPixels / rawArea) : rawDpr;
     const pw = Math.max(1, Math.round(w * dpr));
     const ph = Math.max(1, Math.round(h * dpr));
-    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+    const peak = this.updateAudioBands(audioTap);
+    const now = performance.now();
+    const t = this.moveClock(now);
+    const isResized = this.canvas.width !== pw || this.canvas.height !== ph;
+    // Between two draws the last picture stays. A new size clears it.
+    if (!this.isDue(now) && !isResized) return;
+    if (isResized) {
       this.canvas.width = pw;
       this.canvas.height = ph;
     }
-    const peak = this.updateAudioBands(audioTap);
-    const t = (performance.now() - this.startMs) * 0.001;
     const camera = this.camera();
     const isEmpty = this.preset === "score" && !this.sketch.hasGenerator && camera === null;
 
@@ -719,7 +782,8 @@ export class HydraEngine {
         return;
       }
       if (this.preset === "score" && this.sketch.moves.length > 0) {
-        const frame = { time: t, width: w, height: h, pointer: this.pointer, fft: this.fft };
+        const { bpm } = this.sketch.clock;
+        const frame = { time: t, bpm, width: w, height: h, pointer: this.pointer, fft: this.fft };
         for (const move of this.sketch.moves) move(frame);
         this.uniformsDirty = true;
       }

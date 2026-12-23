@@ -6,6 +6,7 @@
 // an async function and the engine pumps jobs until the promise settles. This
 // file does the same with the engine of the host.
 
+import { HYDRA_CLOCK } from "../../hydra-clock.ts";
 import type { LanguageParser } from "../transpiler.ts";
 import { type Binding, compile, openBinding, type PatternObject } from "./binding.ts";
 import { installLanguages } from "./languages.ts";
@@ -90,7 +91,7 @@ export async function openScoreHost(
   });
   const known = { ...surface.scope, ...surface.script, console };
   const valid = filterParams(
-    Object.keys(known).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name)),
+    Object.keys(known).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name) && !(name in HYDRA_CLOCK)),
   ) as (keyof typeof known)[];
   for (const name of valid) paramMap.set(name, known[name]);
 
