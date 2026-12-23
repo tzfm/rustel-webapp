@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import { answers } from "../../src/app/set-panel.ts";
+import {
+  closedScores,
+  dropClosed,
+  keepClosed,
+  keepForSet,
+  setScores,
+} from "../../src/app/set-scores.ts";
+import type { SceneItem } from "../../src/app/share.ts";
+
+const KEY = "rustel.closed.v1";
+const store = new Map<string, string>();
+let room = Number.POSITIVE_INFINITY;
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      if (value.length > room) throw new Error("no room");
+      store.set(key, value);
+    },
+  },
+});
+beforeEach(() => {
+  room = Number.POSITIVE_INFINITY;
+  store.clear();
+});
+
+const scene = (id: number, name: string, text: string, more = {}): SceneItem => {
+  return { id, name, text, savedText: text, ...more };
+};
+const names = () => closedScores().map(({ name }) => name);
+
+test("a closed score stays until it is deleted, each one once", () => {
+  const night = scene(1, "night", "s('bd')", { lang: "mondo", rewind: true, savedAt: 5 });
+  assert.equal(keepClosed([night, scene(2, "night", "s('bd')"), night]), true);
+  assert.deepEqual(closedScores(), [
+    { name: "night", text: "s('bd')", lang: "mondo", savedAt: 5 },
+    { name: "night", text: "s('bd')" },
+  ]);
+  dropClosed(night);
+  assert.deepEqual(closedScores(), [{ name: "night", text: "s('bd')" }]);
+});
+
+test("without room the closed scores stay as they are", () => {
+  keepClosed([scene(1, "one", "1")]);
+  room = 60;
+  assert.equal(keepClosed([scene(2, "two", "2".repeat(60))]), false);
+  assert.deepEqual(names(), ["one"]);
+});
+
+test("another window changes the closed scores, and bad data is no score", () => {
+  assert.deepEqual(names(), []);
+  store.set(KEY, '[{"name":"a","text":"1","lang":"cobol","savedAt":"x"},{"name":2},null]');
+  assert.deepEqual(closedScores(), [{ name: "a", text: "1" }]);
+  store.set(KEY, "{");
+  assert.deepEqual(names(), []);
+});
+
+test("another set keeps the scores that it replaces", () => {
+  keepClosed([scene(9, "old", "o")]);
+  const last = [scene(1, "one", "1"), scene(2, "empty", " \n"), scene(3, "both", "b")];
+  const inFile = [{ name: "file", text: "f\r\ng" }, { name: "both", text: "b" }, "x"];
+  assert.equal(keepForSet(last, [scene(1, "both", "b")], inFile), true);
+  assert.deepEqual(names(), ["old", "one", "file"]);
+  assert.equal(closedScores().at(-1)?.text, "f\ng");
+});
+
+test("the set lists its scores by name, then by language", () => {
+  keepClosed([scene(9, "Beat", "-- @by me\nd1", { lang: "tidal" })]);
+  const open = [
+    scene(4, "zebra", "z"),
+    scene(7, "beat", "/* @by me\n @genre dub */", { savedText: "" }),
+  ];
+  const rows = setScores(open, 7).map(({ name, strip, current, unsaved, fields }) => [
+    `${strip} ${name}${current ? " on screen" : ""}${unsaved ? " unsaved" : ""}`,
+    ...fields.map((field) => field.join(" ")),
+  ]);
+  assert.deepEqual(rows, [
+    ["2 beat on screen unsaved", "by me", "genre dub"],
+    ["0 Beat", "by me"],
+    ["1 zebra"],
+  ]);
+});
+
+test("a filter finds what the lists of the terminal Studio find", () => {
+  const hits = [
+    ["chr", "chord"],
+    ["smtms", "sometimes"],
+    ["sine", "z_sine"],
+    ["pent", "major:pentatonic"],
+    ["attack", "lpAttack"],
+    ["mi", "mine"],
+    ["someto", "sometimesBy"],
+    ["lpff", "lpf"],
+    ["gian", "gain"],
+    ["supersw", "supersaw"],
+    ["doriam", "dorian"],
+    ["NIGHT", "late night"],
+    ["ght", "night"],
+    ["9", "drum909"],
+  ];
+  const misses = [
+    ["chr", "channels"],
+    ["mi", "gm_piano"],
+    ["b".repeat(50), "dorian"],
+    ["gh", "night"],
+  ];
+  assert.deepEqual(
+    hits.filter(([query, name]) => !answers(query, name)),
+    [],
+  );
+  assert.deepEqual(
+    misses.filter(([query, name]) => answers(query, name)),
+    [],
+  );
+});

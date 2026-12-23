@@ -3428,7 +3428,6 @@ describe("SampleManager waveform preview", () => {
         autoEvaluate: true,
         intellisense: true,
         limiterOn: true,
-        sceneCount: 1,
         sceneRewinds: false,
         hasError: false,
       };

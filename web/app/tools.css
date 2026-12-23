@@ -2668,9 +2668,71 @@
   border-color: var(--rule);
 }
 
-.b-ins:hover {
+.b-row .b-ins:hover {
   background: var(--accent);
   color: var(--accent-fg);
+}
+
+/* ── Set panel ───────────────────────────────────────────────────────────── */
+
+.set-num {
+  flex: 0 0 2ch;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+.b-row.is-current .b-name {
+  color: var(--accent);
+}
+
+.b-row.is-closed .b-name {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.b-row[aria-level="2"] {
+  padding-left: 18px;
+}
+
+/* The question of a delete. */
+.set-ask {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: 0 0 auto;
+  color: var(--error);
+  font-size: 12px;
+}
+
+.set-ask[hidden] {
+  display: none;
+}
+
+.set-what {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* What the selected row is. */
+.set-foot {
+  flex: 0 0 auto;
+  padding-top: 4px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.set-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.set-line:first-child {
+  color: var(--fg);
+  font-weight: 600;
 }
 
 .b-drag-ghost {
@@ -4104,6 +4166,10 @@ button.metric-chip {
     min-height: 32px;
     padding: 4px 6px;
     touch-action: manipulation;
+  }
+  /* The hint names keys. */
+  .set-panel .knob-hint {
+    display: none;
   }
   .menu-popup {
     touch-action: pan-y;

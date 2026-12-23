@@ -78,6 +78,8 @@ export interface SceneItem {
   name: string;
   text: string;
   savedText: string;
+  /** When it was last saved, in milliseconds. */
+  savedAt?: number;
   rewind?: boolean;
   lang?: ScoreLanguage;
 }
@@ -232,6 +234,7 @@ export function sanitizeStoredSet(raw: unknown, fallbackName = "web"): StoredSet
       name: s.name,
       text: s.text,
       savedText: isStr(s.savedText) ? s.savedText : s.text,
+      ...(typeof s.savedAt === "number" ? { savedAt: s.savedAt } : {}),
       ...(s.rewind === true ? { rewind: true } : {}),
       ...(s.lang === "mondo" || s.lang === "tidal" ? { lang: s.lang } : {}),
     });

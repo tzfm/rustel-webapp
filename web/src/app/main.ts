@@ -596,7 +596,6 @@ function buildMenuState(): MenuState {
     zen: zenMode.get(),
     isMobile: isMobileViewport(),
     masterMuted: masterDock.isMuted(),
-    sceneCount: activeId < 0 ? 2 : set.scenes.length,
     sceneRewinds: Boolean(activeScene().rewind),
     sceneLang: activeScene().lang ?? "strudel",
     hasError: errorText.get() !== "" || lintErr.get() !== null,
@@ -921,7 +920,7 @@ async function initWorkstation(): Promise<void> {
     bottomSplitter,
     activityRail,
     presetBar,
-    getScenes: () => set.scenes,
+    getSet: () => set,
     getActiveSceneId: () => activeId,
     getPlayingSceneId: () => playingSceneId,
     onPrimarySceneChanged(sceneId) {
@@ -952,7 +951,7 @@ async function initWorkstation(): Promise<void> {
     getBottomPanel: () => toolsInstance?.getBottomPanel() ?? "closed",
     onActivateScene: (id) => switchScene(id, true),
     onCloseScene: closeScene,
-    onNewScene: () => createScene(),
+    onNewScene: createScene,
     onRenameScene: (id) => {
       switchScene(id);
       void openSheet("rename");
@@ -1140,18 +1139,22 @@ function duplicateScene(): void {
   createScene(`${cur.name}-copy`, activeText(), cur.lang);
 }
 
-function closeScene(id: number): void {
+/** Closes the tab of a scene. Its score stays in the set, except `forGood`. */
+function closeScene(id: number, forGood = false): void {
   if (id < 0) toolsInstance?.replayer.close();
-  if (set.scenes.length <= 1) return;
-  const idx = set.scenes.findIndex((s) => s.id === id);
-  if (idx < 0) return;
+  const scene = set.scenes.find((s) => s.id === id);
+  if (!scene) return;
   clearAutoEval();
   clearStaleHash();
   flushSet();
-  const [scene] = set.scenes.splice(idx, 1);
+  if (!forGood && !workstationInstance?.keepScene(scene)) return;
+  // One scene is always open.
+  if (!set.scenes[1]) createScene(undefined, "", scene.lang);
+  const idx = set.scenes.indexOf(scene);
+  set.scenes.splice(idx, 1);
   sceneMiniLocations.delete(id);
   if (activeId === id) {
-    const next = set.scenes[Math.max(0, idx - 1)];
+    const next = set.scenes[idx] ?? set.scenes[idx - 1];
     activate(next.id);
     if (workstationInstance === null || id === primarySceneId) {
       loadSceneIntoEditor(next, next.id === playingSceneId);
@@ -1659,10 +1662,6 @@ const textOf = (id: number): string => editorForScene(id)?.text() ?? sceneById(i
 /** The score with the focus, and the code that plays it anywhere. */
 const activeText = (): string => textOf(activeId);
 const wrappedText = (): string => wrapScoreLanguage(activeText(), activeScene().lang);
-const saveFile = (name: string, data: BlobPart, mime: string, note = `Exported ${name}`) => {
-  void loadToolsMod().then((m) => m.downloadBlob(name, data, mime));
-  showToast(note);
-};
 
 async function copyShareLink(asMarkdown = false): Promise<void> {
   showToast(
@@ -1682,7 +1681,8 @@ async function ingestFiles(files: FileList, samplesOnly = false): Promise<void> 
     askFrame: ask,
     sanitizeSet: sanitizeStoredSet,
     onCreateScene: createScene,
-    onLoadSet(clean) {
+    onLoadSet(clean, closed) {
+      if (!workstationInstance?.keepSet(clean, closed)) return;
       clearAutoEval();
       clearStaleHash();
       if (playingSceneId !== null && playingSceneId >= 0) playingSceneId = -1;
@@ -1824,19 +1824,6 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-midi": () => pickMidi.click(),
   "file:import-samples": () => pickSamples.click(),
   "file:import-set": () => pickSet.click(),
-  "file:export-scene": () => {
-    const cur = activeScene();
-    saveFile(`${cur.name}.${cur.lang ?? "strudel"}`, activeText(), "text/plain");
-  },
-  "file:export-set": () => {
-    syncAllEditors();
-    saveFile(
-      `${set.setName}.rustel-set.json`,
-      JSON.stringify(set, null, 2),
-      "application/json",
-      `Exported set "${set.setName}"`,
-    );
-  },
   "file:share": () => void copyShareLink(false),
   "file:share-md": () => void copyShareLink(true),
   "file:clear-samples": clearSampleCache,
@@ -1853,7 +1840,6 @@ const ACTIONS: Record<string, () => void> = {
   "edit:slider": () => editor && inlineSlidersInstance?.focusNear(editor.caret(), editor.text()),
   "scene:new": () => createScene(),
   "scene:duplicate": duplicateScene,
-  "scene:close": () => closeScene(activeId),
   "scene:prev": () => stepScene(-1),
   "scene:next": () => stepScene(1),
   "scene:save": () => {
@@ -1891,8 +1877,6 @@ const ACTIONS: Record<string, () => void> = {
     editor?.focus();
   },
   "side:docs": () => void toggleDocs(),
-  "side:toggle": () =>
-    void setSide((toolsInstance?.getSidePanel() ?? "closed") === "closed" ? "reference" : "closed"),
   "panel:toggle": () =>
     void setBottom((toolsInstance?.getBottomPanel() ?? "closed") === "closed" ? "mixer" : "closed"),
   "viz:toggle": () => handleAction(vizMode === "off" ? "viz:pianoroll" : "viz:off"),
@@ -1921,7 +1905,7 @@ function handleAction(action: string, menu?: boolean): void {
     syncShareHash(0);
     scheduleLint(0);
     showToast(`Language: ${lang}`);
-  }
+  } else void ensureTools().then((t) => t.run(action));
 }
 
 // Lazy menu-bar hydration on first click/tap (0 first-load bytes; leaves touch swipe scrolling unblocked)

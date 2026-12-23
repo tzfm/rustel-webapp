@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Ctrl+B opens the Set panel, as in the terminal Studio. It lists every score and recorded session, with a filter for names and `@` fields. A closed tab now keeps its score in the set, and only Delete removes it, after a question. Before, closing a tab deleted the score.
 - Play a score with the keys of a MIDI device through `midikeys()`, and read the buttons and sticks of a gamepad with `gamepad()`. The Devices panel lists the gamepads. Before, both calls stopped the score.
 - Use the whole app without a mouse: arrows and Escape navigate every panel, menu, tab bar and dialog, Alt+/ opens menus, Shift+F10 cycles panels, and F1 lists all keys. Space previews and Enter inserts in Browser and Examples (double-click no longer inserts), Docs now lists every function, and the score focuses on open.
 - Vim mode now matches the terminal Studio engine (text objects, counts, Rust-style regex search, visual selections, pane keys under Ctrl+W and Space w, grouped insert undo, `:w` save / `:wq` save and close, and custom vimrc mappings in Settings > Editor), with `j k h l` navigation in panels and menus.

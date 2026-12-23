@@ -76,7 +76,7 @@ export const VIM_ACTIONS: Record<string, [label: string, action: string]> = {
   reference: ["argument values, reference", "side:reference"],
   docs: ["docs for the function", "side:docs"],
   "piano-mode": ["piano mode", "view:piano"],
-  "set-panel": ["set panel", ""],
+  "set-panel": ["set panel", "side:set"],
   mixer: ["mixer desk", "panel:mixer"],
   "visuals-one": ["toggle visuals 1", "viz:toggle"],
   "visuals-two": ["toggle visuals 2", "viz:tab"],

@@ -47,12 +47,21 @@ import {
   removeTab,
 } from "./layout/tree.ts";
 import { declaredLanguage, langFieldEdit, sceneTitle, scoreTitle } from "./metadata.ts";
-import type { SceneItem, ScoreLanguage, UserPrefs } from "./share.ts";
+import {
+  closedScores,
+  dropClosed,
+  keepClosed,
+  keepForSet,
+  type SetScore,
+  setScores,
+} from "./set-scores.ts";
+import type { SceneItem, ScoreLanguage, StoredSet, UserPrefs } from "./share.ts";
 
 export type { LayoutPresetId, PanelTabId };
 export { sceneTitle };
 
 export const PANEL_TITLES: Record<PanelTabId, string> = {
+  set: "set",
   reference: "browser",
   knobs: "knobs",
   outline: "outline",
@@ -65,7 +74,7 @@ export const PANEL_TITLES: Record<PanelTabId, string> = {
   visuals: "visuals",
 };
 
-const SIDE_PANELS = new Set<PanelTabId>(["reference", "knobs", "outline"]);
+const SIDE_PANELS = new Set<PanelTabId>(["set", "reference", "knobs", "outline"]);
 const BOTTOM_PANELS = new Set<PanelTabId>([
   "mixer",
   "memory",
@@ -74,6 +83,16 @@ const BOTTOM_PANELS = new Set<PanelTabId>([
   "problems",
   "log",
 ]);
+
+/** What the workspace asks of the open Set panel. */
+export interface SetView {
+  /** Shows the set as it is now. */
+  refresh(): void;
+  /** Asks before the score of an open scene is deleted. */
+  askFor(sceneId: number): void;
+  /** Closes the tab of the row that has the keyboard. False without the keyboard. */
+  closeTab(): boolean;
+}
 
 export interface WorkstationHost {
   splitRoot: HTMLElement;
@@ -88,8 +107,8 @@ export interface WorkstationHost {
   bottomSplitter: HTMLElement;
   activityRail: HTMLElement;
   presetBar: HTMLElement;
-  /** The scenes of the set. */
-  getScenes(): readonly SceneItem[];
+  /** The set, with the scenes that have a tab. */
+  getSet(): Readonly<StoredSet>;
   getActiveSceneId(): number;
   getPlayingSceneId(): number | null;
   onPrimarySceneChanged?(sceneId: number | null): void;
@@ -107,13 +126,11 @@ export interface WorkstationHost {
   getSidePanel(): string;
   getBottomPanel(): string;
   onActivateScene(sceneId: number): void;
-  onCloseScene(sceneId: number): void;
-  onNewScene(): void;
+  /** Closes a tab. The score stays in the set, except `forGood`. */
+  onCloseScene(sceneId: number, forGood?: boolean): void;
+  onNewScene(name?: string, text?: string, lang?: ScoreLanguage): void;
   onRenameScene(sceneId: number): void;
-  onToggleSide(
-    panel: "closed" | "knobs" | "outline" | "reference",
-    subTab?: "sounds",
-  ): void | Promise<void>;
+  onToggleSide(panel: PersistedSidePanel, subTab?: "sounds"): void | Promise<void>;
   onToggleBottom(
     panel: "closed" | "mixer" | "memory" | "examples" | "midi" | "problems" | "log",
   ): void | Promise<void>;
@@ -269,13 +286,19 @@ export class Workstation {
   private hiddenScroll: [number, number] = [0, 0];
   /** The scene in the editor of the set, and in the one of the replays. */
   private readonly staged: (SceneItem | undefined)[];
+  /** The Set panel, once it was open. */
+  setView: SetView | null = null;
+  /** The last saved text of each scene of the set. */
+  private readonly savedTexts = new WeakMap<SceneItem, string>();
   readonly restored: Promise<void>;
 
   constructor(host: WorkstationHost) {
     this.host = host;
-    this.staged = [host.getScenes().find((s) => s.id === host.getActiveSceneId())];
+    const { scenes } = host.getSet();
+    for (const scene of scenes) this.savedTexts.set(scene, scene.savedText);
+    this.staged = [scenes.find((s) => s.id === host.getActiveSceneId())];
     this.sheet = new LayoutStyleSheet();
-    const sceneIds = host.getScenes().map((s) => s.id);
+    const sceneIds = scenes.map((s) => s.id);
     this.layout = loadLayout(sceneIds, host.getActiveSceneId());
 
     this.applyDimensions = this.wireSplitters();
@@ -358,7 +381,7 @@ export class Workstation {
           : `scene ${tab.sceneId}`,
         playing,
         dirty,
-        closable: replay || this.host.getScenes().length > 1,
+        closable: true,
         title:
           "Drag tab to reorder or drop on any pane edge to split · Shift+arrow reorders, Alt+arrow moves it to a pane · Double-click or F2 to rename",
       };
@@ -515,7 +538,7 @@ export class Workstation {
         this.dock.removePanelTab(dragged.panelId);
         if (target === "side") {
           if (this.host.getSidePanel() !== dragged.panelId) {
-            void this.host.onToggleSide(dragged.panelId as "knobs" | "outline" | "reference");
+            void this.host.onToggleSide(dragged.panelId as PersistedSidePanel);
           }
         } else if (this.host.getBottomPanel() !== dragged.panelId) {
           void this.host.onToggleBottom(
@@ -624,9 +647,7 @@ export class Workstation {
           this.dock.removePanelTab(target);
         } else {
           if (this.host.getSidePanel() !== target) closeVizOnPhone();
-          void Promise.resolve(
-            this.host.onToggleSide(target as "knobs" | "outline" | "reference"),
-          ).then(enter);
+          void Promise.resolve(this.host.onToggleSide(target as PersistedSidePanel)).then(enter);
         }
         return;
       }
@@ -677,7 +698,7 @@ export class Workstation {
 
   /** The scenes that have a tab: the ones of the set, then the one of a replay. */
   scenes(): readonly SceneItem[] {
-    const scenes = this.host.getScenes();
+    const { scenes } = this.host.getSet();
     return this.tape === null ? scenes : [...scenes, this.tape];
   }
 
@@ -746,11 +767,151 @@ export class Workstation {
     this.tabClosed(tape);
   }
 
-  /** Says that a score plays on without its tab. */
-  tabClosed({ id, name }: SceneItem): void {
-    if (this.host.isPlaying() && this.host.getPlayingSceneId() === id) {
-      this.host.onToast?.(`"${name}" plays on until you stop it or play another scene`);
+  private playsOn({ id }: SceneItem): boolean {
+    return this.host.isPlaying() && this.host.getPlayingSceneId() === id;
+  }
+
+  /** Says where a score is without its tab, and that it plays on. */
+  tabClosed(scene: SceneItem): void {
+    const { name } = scene;
+    const plays = this.playsOn(scene);
+    let note = plays ? `"${name}" plays on until you stop it or play another scene` : "";
+    if (scene.id > 0) {
+      note = `closed "${name}" - it stays in the Set panel (Ctrl+B)`;
+      if (plays) note += ", and plays on until you stop it";
     }
+    if (note) this.host.onToast?.(note);
+  }
+
+  // ── The scores of the set ──────────────────────────────────────────────────
+
+  /** Every score of the set, with a tab or without one. */
+  setScores(): SetScore[] {
+    const { host } = this;
+    return setScores(host.getSet().scenes, host.getActiveSceneId());
+  }
+
+  setName(): string {
+    return this.host.getSet().setName;
+  }
+
+  /** Brings a score to the front and gives it the keyboard. A closed one gets a tab again. */
+  openScore(score: SetScore): void {
+    const { host } = this;
+    const { sceneId, name, text, lang, savedAt } = score;
+    if (sceneId === undefined) {
+      host.onNewScene(name, text, lang);
+      const scene = host.getSet().scenes.at(-1);
+      if (scene) scene.savedAt = savedAt;
+      // The set is stored by now, so the score is never without a place.
+      dropClosed(score);
+      this.setView?.refresh();
+    } else {
+      host.onActivateScene(sceneId);
+      this.focusScene(sceneId);
+    }
+    // A finger would open the keyboard of the screen.
+    if (isTouch()) host.getEditor?.()?.blur?.();
+    else host.getEditor?.()?.focus();
+  }
+
+  closeScore({ sceneId }: SetScore): void {
+    if (sceneId !== undefined) this.host.onCloseScene(sceneId);
+  }
+
+  /** Takes a score out of the set. The strip never stays without a score. */
+  deleteScore(score: SetScore): void {
+    const { host } = this;
+    const { scenes } = host.getSet();
+    const scene = scenes.find(({ id }) => id === score.sceneId);
+    let note = `deleted "${score.name}"`;
+    if (scene) {
+      const last = scenes.length === 1;
+      const plays = this.playsOn(scene);
+      if (last) {
+        const list = this.setScores();
+        const at = list.findIndex(({ sceneId }) => sceneId === scene.id);
+        const next = list[at + 1] ?? list[at - 1];
+        if (next) this.openScore(next);
+        note += next ? " · opened " : " · new empty score ";
+      }
+      host.onCloseScene(scene.id, true);
+      if (last) note += `"${host.getSet().scenes[0].name}"`;
+      if (plays) note += " · it plays on until you stop it";
+    } else dropClosed(score);
+    host.onToast?.(note);
+  }
+
+  /** Keeps a score before its tab closes. False when the browser has no room for it. */
+  keepScene(scene: SceneItem): boolean {
+    const unsaved = scene.text !== scene.savedText;
+    const kept = keepClosed([{ ...scene, savedAt: unsaved ? Date.now() : scene.savedAt }]);
+    if (!kept) {
+      this.host.onToast?.(`"${scene.name}" is not closed - the browser has no room for its text`);
+    }
+    return kept;
+  }
+
+  /** Keeps the scores that another set replaces. False when there is no room for them. */
+  keepSet(next: StoredSet, closed: unknown): boolean {
+    const kept = keepForSet(this.host.getSet().scenes, next.scenes, closed);
+    if (!kept) {
+      this.host.onToast?.("The set is not loaded - the browser has no room for your scores");
+    }
+    return kept;
+  }
+
+  /** The file of the score with the focus, or of the whole set. */
+  fileOf(action: string): { name: string; text: string; mime: string; note: string } | undefined {
+    const { host } = this;
+    const textOf = ({ id, text }: SceneItem): string => host.editorOf(id)?.text() ?? text;
+    if (action === "file:export-set") {
+      const set = host.getSet();
+      const scenes = set.scenes.map((scene) => ({ ...scene, text: textOf(scene) }));
+      const closed = closedScores();
+      const file = { ...set, scenes, ...(closed.length > 0 ? { closed } : {}) };
+      return {
+        name: `${set.setName}.rustel-set.json`,
+        text: JSON.stringify(file, null, 2),
+        mime: "application/json",
+        note: `Exported set "${set.setName}"`,
+      };
+    }
+    const scene = this.scenes().find(({ id }) => id === host.getActiveSceneId());
+    if (action !== "file:export-scene" || !scene) return undefined;
+    const name = `${scene.name}.${scene.lang ?? "strudel"}`;
+    return { name, text: textOf(scene), mime: "text/plain", note: `Exported ${name}` };
+  }
+
+  /** Opens the Set panel on the scene with the focus, with the question of a delete. */
+  private async askDelete(): Promise<void> {
+    const { host } = this;
+    if (this.onTape()) {
+      host.onToast?.("only a score can be deleted");
+      return;
+    }
+    const sceneId = host.getActiveSceneId();
+    if (!this.panelEl("set")) await host.onToggleSide("set");
+    else if (host.getSidePanel() !== "set") this.dock.openPanelTab("set");
+    this.setView?.askFor(sceneId);
+  }
+
+  /** Moves the border of a panel of the side dock, or of its pane. */
+  widenSide(panel: PanelTabId, by: number): void {
+    const say = (note: string) => this.host.onToast?.(note);
+    if (findTab(this.dock.getTree(), `panel:${panel}`)) {
+      const note = this.dock.paneCommand(by > 0 ? "wider" : "narrower");
+      if (note) say(note);
+      return;
+    }
+    const { key, min, max, initial } = panelBounds().side;
+    const clamp = (px: number): number => Math.max(min, Math.min(max, px));
+    const now = clamp(this.layout[key] ?? initial);
+    const next = clamp(now + by);
+    if (next === now) say(`the panel is as ${by > 0 ? "large" : "small"} as it goes`);
+    this.layout[key] = next;
+    this.applyDimensions();
+    saveLayout(this.layout);
   }
 
   /** Shows a scene on the stage: in the editor of the set, or in the one of the replays. The other
@@ -790,6 +951,11 @@ export class Workstation {
 
   /** Gives each scene a tab, and shows the active one. */
   syncScenes(): void {
+    for (const scene of this.host.getSet().scenes) {
+      if (this.savedTexts.has(scene)) continue;
+      this.savedTexts.set(scene, scene.savedText);
+      scene.savedAt ??= Date.now();
+    }
     const ids = this.sceneIds();
     const activeId = this.host.getActiveSceneId();
     const tree = this.dock.getTree();
@@ -797,7 +963,7 @@ export class Workstation {
     const home = findTab(next, `scene:${activeId}`);
     if (next === tree || home === null) this.dock.focusScene(activeId);
     else this.dock.setTree(activateTab(next, home.leaf.id, home.tab.id), home.leaf.id);
-    this.dock.refreshTabLabels();
+    this.refreshLabels();
   }
 
   focusScene(sceneId: number): void {
@@ -806,6 +972,7 @@ export class Workstation {
 
   refreshLabels(): void {
     this.dock.refreshTabLabels();
+    this.setView?.refresh();
   }
 
   syncPrimary(): void {
@@ -884,15 +1051,16 @@ export class Workstation {
   }
 
   /** Opens a panel and gives it the keyboard. A key gives an open panel the keyboard first, and
-   * closes the panel that has it. A menu entry closes an open panel at once. */
+   * closes the panel that has it. A menu entry closes an open panel at once, and so does the key
+   * of the Set panel. */
   private async togglePanel(side: boolean, name: string, menu: boolean): Promise<void> {
     const { host } = this;
-    const shown = side ? host.getSidePanel() : host.getBottomPanel();
-    const whole = name === "toggle";
-    const first = side ? "reference" : "mixer";
-    const panel = (whole ? (shown === "closed" ? first : shown) : name) as PanelTabId;
-    const pane = !whole ? findTab(this.dock.getTree(), `panel:${panel}`) : null;
+    const shown = host.getBottomPanel();
+    const toggle = name === "toggle";
+    const panel = (toggle ? (shown === "closed" ? "mixer" : shown) : name) as PanelTabId;
+    const pane = !toggle ? findTab(this.dock.getTree(), `panel:${panel}`) : null;
     const inPane = pane !== null;
+    const whole = toggle || (panel === "set" && !inPane);
     const el = this.panelEl(panel);
     const shownInPane = !inPane || pane.leaf.activeTabId === pane.tab.id;
     const held = shownInPane && (el?.contains(document.activeElement) ?? false);
@@ -922,6 +1090,10 @@ export class Workstation {
       "pane:split": () => this.splitRight(),
       "pane:hop": () => this.dock.hopPane(),
       "focus:panel": () => this.nextPanel(),
+      "scene:close": () => {
+        if (!this.setView?.closeTab()) this.host.onCloseScene(this.host.getActiveSceneId());
+      },
+      "scene:delete": () => void this.askDelete(),
       "menu:open": () => document.querySelector<HTMLElement>(".menu-trigger")?.click(),
     };
     const refusal = this.saveRefusal();
@@ -1048,7 +1220,11 @@ export class Workstation {
   /** Gives a scene what its score says about itself: the language it was read in, and the name
    * in its `@title`. True when the tab of the scene changed. */
   syncMetadata(scene: SceneItem, language?: ScoreLanguage): boolean {
-    const { prefs, getScenes, onToast } = this.host;
+    const { prefs, getSet, onToast } = this.host;
+    if (scene !== this.tape && this.savedTexts.get(scene) !== scene.savedText) {
+      this.savedTexts.set(scene, scene.savedText);
+      scene.savedAt = Date.now();
+    }
     if (!prefs.syncNameFromTitle || scene === this.tape) return false;
     const moved = language !== undefined && language !== (scene.lang ?? "strudel");
     if (moved) {
@@ -1057,7 +1233,7 @@ export class Workstation {
     }
     const name = sceneTitle(scene.text, scene.lang);
     if (name === null || name === scene.name) return moved;
-    if (getScenes().some((other) => other !== scene && other.name === name)) {
+    if (getSet().scenes.some((other) => other !== scene && other.name === name)) {
       // The score keeps its title, so each save would say it again.
       if (this.refusedName !== name) {
         onToast?.(`"${scene.name}" keeps its name - another scene has its @title "${name}"`);
@@ -1614,7 +1790,7 @@ export class Workstation {
       "side:knobs": "MS+k A+k",
       "side:outline": "A+o",
       "side:reference": "A+r",
-      "side:toggle": "M+b",
+      "side:set": "M+b",
       "pane:split": "M+e M+\\",
       "pane:hop": "F10",
       "focus:panel": "S+F10 S+F4",
@@ -1689,7 +1865,7 @@ export class Workstation {
         }
         return;
       }
-      const scene = /^[1-9]$/.test(k) ? this.host.getScenes()[Number(k) - 1] : undefined;
+      const scene = /^[1-9]$/.test(k) ? this.host.getSet().scenes[Number(k) - 1] : undefined;
       if (altKey && !mod && !shiftKey && scene) {
         event.preventDefault();
         this.host.onCloseMenu?.();
