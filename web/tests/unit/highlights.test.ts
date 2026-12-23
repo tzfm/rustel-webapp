@@ -148,4 +148,28 @@ describe("HighlightTracker", () => {
     assert.equal(fut.length, 1);
     assert.equal(fut[0].from, g3);
   });
+
+  test("keeps the marks of the last score until the frame where the new one plays", () => {
+    const tracker = new HighlightTracker();
+    const score = 'note("c3 e3")';
+    const c3 = score.indexOf("c3");
+    const e3 = score.indexOf("e3");
+    const marks = (frame: number) => tracker.active(frame, 48_000).map(({ from }) => from);
+
+    tracker.setGeneration(1, score);
+    tracker.push([
+      { f: 1000, d: 4800, g: 1, x: [c3, c3 + 2] },
+      { f: 20_000, d: 4800, g: 1, x: [c3, c3 + 2] },
+    ]);
+    // An edit during the evaluation reaches the marks once, and the page tells
+    // it again for the text of the new score.
+    tracker.onEdit(0, 0, 3);
+    tracker.setGeneration(2, score);
+    tracker.onEdit(0, 0, 3);
+    tracker.adoptGeneration(2, 10_000);
+    tracker.push([{ f: 20_000, d: 4800, g: 2, x: [e3, e3 + 2] }]);
+
+    assert.deepEqual(marks(2000), [c3 + 3]);
+    assert.deepEqual(marks(21_000), [e3 + 3]);
+  });
 });

@@ -110,6 +110,8 @@ struct Engine {
     audition_onset_id: u64,
     held: Vec<(u64, u64)>,
     turned: u64,
+    /// The score that plays goes on until this frame.
+    launch_frame: u64,
     requery: Requery,
     catalog: SampleCatalog,
     horizon_secs: f64,
@@ -317,22 +319,25 @@ impl Engine {
 
     /// Plays the score from its first cycle, and returns the frame of that cycle.
     fn start(&mut self, frame: u64) -> u64 {
-        let first_frame = frame.saturating_add(PLAY_LEAD_FRAMES);
+        let first_frame = frame
+            .saturating_add(PLAY_LEAD_FRAMES)
+            .max(self.launch_frame);
         let first_onset = first_frame as f64 / f64::from(self.sample_rate);
         self.generation =
             self.scheduler
                 .replace_pattern(self.pattern.clone(), first_onset, Some(self.cps));
         self.scheduler.rebase_start_anchor(first_onset);
         self.anchor = (first_onset, 0.0);
-        self.pending.clear();
-        self.pending_dirty = false;
-        self.held.clear();
+        // What the last score plays before its line stays.
+        let takeover = self.launch_frame;
+        self.pending_dirty = true;
+        self.held.retain(|(onset, _)| *onset < takeover);
         self.told.clear();
         binding::state::begin_score();
         self.requery = Requery::default();
         inputs::clear_keys();
         self.state = PlaybackState::Playing {
-            takeover_frame: 0,
+            takeover_frame: takeover,
             covered: 0,
             reach: FIRST_REACH_SECS.min(self.horizon_secs),
         };
@@ -345,7 +350,7 @@ impl Engine {
     }
 
     fn take_over(&mut self, frame: u64) {
-        let takeover = frame.saturating_add(LEAD_FRAMES);
+        let takeover = frame.saturating_add(LEAD_FRAMES).max(self.launch_frame);
         let edge = onset_frame_edge(takeover, self.sample_rate);
         if self.tempo_diverged() {
             self.anchor = (edge, self.scheduler.cycle_at_time(edge));
@@ -832,6 +837,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         audition_onset_id: 1 << 60,
         held: Vec::new(),
         turned: 0,
+        launch_frame: 0,
         requery: Requery::default(),
         catalog: SampleCatalog::default(),
         horizon_secs: HORIZON_SECS,
@@ -966,6 +972,16 @@ pub extern "C" fn engine_cycle_frame(cycle: f64) -> f64 {
     onset_frame_at(engine.scheduler.time_at_cycle(cycle), engine.sample_rate) as f64
 }
 
+/// The next score plays from the start of `cycle` of the clock that runs now.
+/// A cycle in the past holds nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_launch_at(cycle: f64) {
+    let frame = whole_frame(engine_cycle_frame(cycle));
+    if let Some(engine) = engine() {
+        engine.launch_frame = frame;
+    }
+}
+
 /// Starts the score, and returns the frame of its first cycle.
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_play(frame: f64) -> f64 {
@@ -976,6 +992,7 @@ pub extern "C" fn engine_play(frame: f64) -> f64 {
 pub extern "C" fn engine_stop() {
     if let Some(engine) = engine() {
         engine.state = PlaybackState::Stopped;
+        engine.launch_frame = 0;
         engine.pending.clear();
         engine.pending_dirty = false;
         engine.audition_pending.clear();
@@ -1931,6 +1948,58 @@ mod tests {
                     .is_some_and(|rv| (rv.wet - 0.7).abs() < 0.01)),
             "trailing flush must emit events with final slider value 0.7"
         );
+    }
+
+    #[test]
+    fn a_score_with_a_line_plays_from_it_and_the_last_one_up_to_it() {
+        const LAUNCH: u64 = 4_800;
+        const HERTZ: [f32; 8] = [165., 165., 196., 196., 220., 220., 247., 247.];
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (restarts, first_step) in [(false, 2), (true, 0)] {
+            // SAFETY: layout stays live until next init.
+            let layout = unsafe { engine_init(48_000).as_ref() }.expect("the engine starts");
+            let keep = |notes: &str| {
+                let notes = rustel_mini::mini(notes).unwrap();
+                binding::state::keep(control("note").standalone(&notes))
+            };
+            engine_set_cps(0.7, 0.0);
+            assert!(engine_set_score(keep("c3*64"), 0.0) >= 0);
+            engine_play(0.0);
+            let line = engine_cycle_frame(0.25);
+
+            let mut heard = Vec::new();
+            for frame in (0..72_000).step_by(480) {
+                let now = frame as f64;
+                if frame == LAUNCH {
+                    engine_launch_at(0.25);
+                    engine_set_cps(1.0, now);
+                    assert!(engine_set_score(keep("e3*2 g3*2 a3*2 b3*2"), now) >= 0);
+                    if restarts {
+                        assert_eq!(engine_play(now), line);
+                    }
+                }
+                // The notes of the last score still wait for room in the ring.
+                let room = if frame < LAUNCH { 0 } else { RECORD_CAPACITY };
+                let count = engine_turn(now, room as u32) as usize;
+                // SAFETY: the turn wrote `count` records.
+                let records = unsafe {
+                    std::slice::from_raw_parts(layout.records.cast::<WireEvent>(), count)
+                };
+                heard.extend(records.iter().map(|r| (r.target_frame, r.freq_hz.round())));
+            }
+            let line = line as u64;
+            let (last, new) = heard.split_at(16);
+            assert!(last.iter().all(|(at, hz)| *at < line && *hz == 131.0));
+            let expected = (0..8usize).map(|step| {
+                let hertz = HERTZ[(first_step + step) % HERTZ.len()];
+                (line + step as u64 * 6_000, hertz)
+            });
+            assert_eq!(
+                new[..8],
+                expected.collect::<Vec<_>>(),
+                "restarts: {restarts}"
+            );
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ import {
 } from "../protocol.ts";
 import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
 import type { HighlightTracker } from "./highlights.ts";
+import type { Line } from "./launch.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
 import {
   defaultSet,
@@ -1430,7 +1431,7 @@ function describe(error: Refusal): string {
   return position === undefined ? msg : `${position.line}:${position.column} · ${msg}`;
 }
 
-function handleDone(reply: FromFrame, evaluatedText?: string, targetId = activeId): number {
+function handleDone(reply: FromFrame, evaluatedText?: string): number {
   if (reply.type !== "done") throw failureOf(reply);
   if (reply.cps !== undefined) {
     currentCps.set(reply.cps);
@@ -1444,8 +1445,6 @@ function handleDone(reply: FromFrame, evaluatedText?: string, targetId = activeI
         /^\s*(?!\/\/).*(?:\binit(?:Hydra|Cam)\s*\(|\.out\s*\()/m.test(evaluatedText)) &&
       !/^\s*clearHydra\(/m.test(evaluatedText);
     toolsInstance?.syncDetachedHydraScore(evaluatedText);
-    unshown = [reply, evaluatedText, targetId];
-    showEvaluation();
     void ensureTools();
   }
   return reply.generation;
@@ -1487,7 +1486,9 @@ function scheduleAutoEval(ownerId: number): void {
     autoEvalTimer = undefined;
     if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
     const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
-    if (text !== undefined) show(evaluate(text, ownerId, false), text, ownerId, true);
+    if (text !== undefined) {
+      launch(ownerId, (line) => show(evaluate(text, ownerId, false, line), text, ownerId, true));
+    }
   }, prefs.typingPauseMs);
 }
 
@@ -1496,6 +1497,7 @@ async function runScore(
   text: string,
   targetId = activeId,
   flash = true,
+  line?: Line,
 ): Promise<number> {
   clearAutoEval();
   previewScore = previewHydra = null;
@@ -1505,9 +1507,15 @@ async function runScore(
   cur.text = editorForScene(cur.id)?.text() ?? text;
   const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
   const code = wrapScoreLanguage(text, lang);
-  const reply = await ask((id) => ({ type, id, text: code }));
+  const reply = await ask((id) => ({ type, id, text: code, line: line?.cycle }));
   // Another set can have taken the id in the meantime.
-  const playingId = sceneById(cur.id) === cur ? cur.id : -1;
+  const idNow = () => (sceneById(cur.id) === cur ? cur.id : -1);
+  if (reply.type === "done" && seq === evalSeq) {
+    unshown = [reply, text, idNow()];
+    showEvaluation();
+  }
+  await line?.reached;
+  const playingId = idNow();
   if (reply.type === "done" && type === "play" && stopSeq === myStop && phase.get() !== "broken") {
     playingSceneId = playingId;
     phase.set("playing");
@@ -1516,7 +1524,7 @@ async function runScore(
     if (reply.type === "done") return reply.generation;
     throw failureOf(reply);
   }
-  const gen = handleDone(reply, text, playingId);
+  const gen = handleDone(reply, text);
   playingSceneId = playingId;
   const ed = editorForScene(playingId);
   const liveText = ed?.text();
@@ -1547,11 +1555,24 @@ async function runScore(
   return gen;
 }
 
-const evaluate = (text: string, targetId = activeId, flash = true): Promise<number> =>
-  runScore("set", text, targetId, flash);
+const evaluate = (text: string, targetId = activeId, flash = true, line?: Line): Promise<number> =>
+  runScore("set", text, targetId, flash, line);
 
-async function play(text: string, targetId = activeId): Promise<void> {
-  await runScore("play", text, targetId);
+/** Sends an update of the score that plays on its launch line. Anything else goes out now. */
+function launch<T>(id: number, send: (line?: Line) => T): T | undefined {
+  clearAutoEval();
+  const scene = sceneById(id);
+  const seq = evalSeq;
+  if (!toolsInstance || !scene || id < 0 || phase.get() !== "playing") return send();
+  return toolsInstance.launch.hold(
+    scene.name,
+    send,
+    () => seq === evalSeq && sceneById(id) === scene,
+  );
+}
+
+async function play(text: string, targetId = activeId, line?: Line): Promise<void> {
+  await runScore("play", text, targetId, true, line);
   clearTimeout(bannerTimer);
   bannerTimer = setTimeout(() => {
     if (phase.get() === "playing" && audioState.get() !== "running") {
@@ -1643,12 +1664,14 @@ function sendScore(rewind = false, targetId = activeId): Promise<unknown> | unde
     syncEngineFramePlacement();
   }
   const text = textOf(targetId);
-  const shouldRewind = rewind || Boolean(sceneById(targetId)?.rewind);
-  const task: Promise<unknown> =
-    phase.get() === "playing" && !shouldRewind && latest.get()?.playing
-      ? evaluate(text, targetId)
-      : play(text, targetId);
-  return show(task, text, targetId);
+  const joins =
+    phase.get() === "playing" && !(rewind || sceneById(targetId)?.rewind) && latest.get()?.playing;
+  return launch(targetId, (line) => {
+    const task: Promise<unknown> = joins
+      ? evaluate(text, targetId, true, line)
+      : play(text, targetId, line);
+    return show(task, text, targetId);
+  });
 }
 
 /** Stops the sound, and with it a replay. */

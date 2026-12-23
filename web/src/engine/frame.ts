@@ -918,8 +918,12 @@ function startPump(context: AudioContext): void {
     isolated: crossOriginIsolated,
     orbitPeaks: orbitOut,
     ahead: 0,
+    cycle: null,
     outLatencyMs: (context.baseLatency || 0) * 1000,
   } as Telemetry;
+  let anchorSecond = 0;
+  let anchorCycle = 0;
+  let anchorCps = 0;
 
   let rafId = 0;
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -962,9 +966,13 @@ function startPump(context: AudioContext): void {
       playing = isStopped(sBridge) ? 0 : position[P_PLAYING];
       p.ahead = playing === 0 ? 0 : Math.max(0, wordsValue(position, P_COVERED) - frame);
       p.playing = playing !== 0;
-      const anchorSecond = wordsFloat64(position, P_SECOND);
-      const anchorCycle = wordsFloat64(position, P_CYCLE);
-      const anchorCps = wordsFloat64(position, P_CPS);
+      const second = wordsFloat64(position, P_SECOND);
+      // A new clock starts at its own second. Until then, the last one goes on.
+      if (second <= frame / sr || p.cycle === null) {
+        anchorSecond = second;
+        anchorCycle = wordsFloat64(position, P_CYCLE);
+        anchorCps = wordsFloat64(position, P_CPS);
+      }
       p.cycle =
         playing !== 0 &&
         sr > 0 &&

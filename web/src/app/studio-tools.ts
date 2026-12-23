@@ -68,6 +68,7 @@ import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
 import { isTravel, type Travel } from "./knob-ranges.ts";
 import { KnobsPanel, type KnobsScope } from "./knobs.ts";
+import { LAUNCH_UNITS, Launch } from "./launch.ts";
 import {
   convertRawLintDiags,
   type LintCatalog,
@@ -1544,6 +1545,7 @@ export class StudioTools {
   private readonly recorder: StudioRecorder;
   private readonly perfRecorder: PerformanceRecorder;
   readonly replayer: PerformanceReplayer;
+  readonly launch: Launch;
   private readonly webcam: WebcamManager;
   private readonly deviceDock: DeviceDockPopover;
   private recBtnEl: HTMLButtonElement | null = null;
@@ -1697,6 +1699,7 @@ export class StudioTools {
     });
 
     this.perfRecorder = new PerformanceRecorder();
+    this.launch = new Launch(host);
     this.replayer = new PerformanceReplayer({
       onShow: ({ name }, { text, lang }, front) =>
         host.workstation()?.showTape(name, text, lang, front),
@@ -5652,6 +5655,15 @@ export class StudioTools {
           ],
           () => this.host.getPrefs().typingPauseMs,
           (v) => this.host.onUpdatePrefs({ typingPauseMs: v }),
+        ),
+      );
+      addRow(
+        "Launch",
+        "An update waits for the next beat or cycle",
+        makeSeg(
+          LAUNCH_UNITS,
+          () => this.host.getPrefs().launch,
+          (v) => this.host.onUpdatePrefs({ launch: v }),
         ),
       );
 

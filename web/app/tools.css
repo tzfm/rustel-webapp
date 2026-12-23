@@ -4267,6 +4267,23 @@ button.metric-chip {
 
 /* ── Header Recording & Camera Privacy Indicators ────────────────────────── */
 
+/* The countdown to a launch line. The name gives way before the number does. */
+.launch-chip {
+  display: flex;
+  gap: 1ch;
+  min-width: 10ch;
+  color: var(--warn);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.launch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .rec-chip,
 .cam-chip {
   display: inline-flex;

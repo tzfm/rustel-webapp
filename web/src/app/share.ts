@@ -66,6 +66,8 @@ export interface UserPrefs {
   autoSave: boolean;
   autoEvaluate: boolean;
   typingPauseMs: 250 | 500 | 1000 | 2000;
+  /** Cycles between the lines that an update waits for. 0 is no wait. */
+  launch: 0 | 0.25 | 1 | 2 | 4 | 8;
   syncNameFromTitle: boolean;
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
@@ -129,6 +131,7 @@ const DEFAULT_PREFS: UserPrefs = {
   autoSave: true,
   autoEvaluate: true,
   typingPauseMs: 500,
+  launch: 0,
   syncNameFromTitle: true,
   highlights: true,
   highlightFadeMs: 90,
