@@ -121,6 +121,51 @@ function maskCommentsAndStrings(src: string): string {
   return chunks.join("");
 }
 
+/** The steps that no pattern has. */
+const HYDRA_STEPS = new Set(
+  (
+    "out kaleid pixelate contrast saturate " +
+    "modulate modulateKaleid modulateRotate modulateScale"
+  ).split(" "),
+);
+
+/**
+ * Blanks all code but the chains of Hydra: a lane has a `scale`, a `color` and
+ * an `invert` of its own. A chain of Hydra starts at a source or at a name
+ * that stands for one, or it has a step that no pattern has.
+ */
+function hydraChains(code: string): string {
+  const sources = new Set("osc noise voronoi shape gradient solid src".split(" "));
+  // `pic = osc(6)`, and `pic = () => osc(6)`.
+  const named = /(?<![\w$])([\w$]+)\s*=\s*(?:(?:\([^()]*\)|[\w$]+)\s*=>\s*)?([\w$]+)/g;
+  for (const [, name, first] of code.matchAll(named)) if (sources.has(first)) sources.add(name);
+
+  const open: number[] = [];
+  const closed = new Map<number, number>();
+  for (const { 0: sign, index } of code.matchAll(/[()]/g)) {
+    if (sign === "(") open.push(index);
+    else closed.set(open.pop() ?? -1, index + 1);
+  }
+
+  const step = /\s*(?:\(|\.\s*([\w$]+))/y;
+  let chains = "";
+  for (const { 0: first, index } of code.matchAll(/(?<![\w$.])[\w$]+/g)) {
+    if (index < chains.length) continue;
+    let isHydra = sources.has(first);
+    let end = index + first.length;
+    for (;;) {
+      step.lastIndex = end;
+      const next = step.exec(code);
+      if (next === null) break;
+      isHydra ||= HYDRA_STEPS.has(next[1]);
+      end = step.lastIndex;
+      if (next[1] === undefined) end = closed.get(end - 1) ?? code.length;
+    }
+    if (isHydra) chains = chains.padEnd(index) + code.slice(index, end);
+  }
+  return chains;
+}
+
 /** Where each argument of a call stands, from the place after its bracket. */
 function argumentRanges(code: string, start: number): [from: number, to: number][] {
   const ranges: [number, number][] = [];
@@ -250,17 +295,17 @@ export function parseHydraFromScore(source: string): HydraSketch {
       sketch.clock[name] = Math.max(low, Math.min(high, value as number));
     }
   }
+  const chains = hydraChains(code);
   for (const [name, call, index, low, high, absent] of SHADER_ARGUMENTS) {
     const set = (value: number) => {
       if (Number.isFinite(value)) state[name] = Math.max(low, Math.min(high, value));
     };
-    for (const match of code.matchAll(call)) {
-      const ranges = argumentRanges(code, match.index + match[0].length);
+    for (const match of chains.matchAll(call)) {
+      const ranges = argumentRanges(chains, match.index + match[0].length);
       const [from, to] = ranges[index] ?? [0, 0];
       const text = source.slice(from, to).trim();
       const value =
-        text === "" ? absent : (readHydraArgument(text) ?? firstNumber(code.slice(from, to)));
-      // A lane has a `scale` and a `color` of its own, with a name in it.
+        text === "" ? absent : (readHydraArgument(text) ?? firstNumber(chains.slice(from, to)));
       if (value === undefined) continue;
       if (typeof value === "number") set(value);
       else sketch.moves.push((frame) => set(value(frame)));

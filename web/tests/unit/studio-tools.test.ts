@@ -485,6 +485,20 @@ test("extractOutline ignores comments/strings, parseHydra handles nested parens,
   assert.equal(hydraNested.state.colorG, 0.9);
   assert.equal(hydraNested.state.colorB, 1.2);
 
+  // A lane has steps with the names of Hydra.
+  const lanes = '$: n("0 2").scale(2).invert()\n$: note("c3").every(2, x => x.rotate(3))';
+  const read = (sketch: string) => {
+    const { scale, invert, rotate } = parseHydraFromScore(`${lanes}\n${sketch}`).state;
+    return [scale, invert, rotate];
+  };
+  assert.deepEqual(read("osc(6).out()"), [1, 0, 0]);
+  assert.deepEqual(read("osc(6)\n  .scale(3).invert().rotate(1)\n  .out()"), [3, 1, 1]);
+  assert.deepEqual(read("const pic = () => osc(6)\npic().scale(3).out()"), [3, 0, 0]);
+  assert.deepEqual(
+    read("const twist = (pic) => pic.kaleid(5).rotate(1)\ntwist(osc(6)).out()"),
+    [1, 0, 1],
+  );
+
   let cleared = 0;
   let calls = 0;
   const throwingOut = {
