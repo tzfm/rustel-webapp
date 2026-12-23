@@ -72,6 +72,14 @@ Before the tempo and the sound change, the engine checks the first cycle of the
 new score. A throw, or a control which no voice takes, refuses the score, and
 the last good score keeps playing.
 
+A score can wait before it plays. A start waits for the sounds of its first two
+cycles, and an update waits for its sounds and for its launch line
+(`web/src/app/launch.ts`). The Worker then evaluates the text two times. The
+first run checks the score and lists its sounds. After it, the settings and the
+sliders of the score that plays come back. The second run, 0.3 s before the
+line, installs the score. The functions and the sample packs of the old score
+stay until the new one takes over.
+
 In play, an event for an output which the browser does not reach makes no
 sound (`crates/engine/src/outlet.rs`). The log gives each reason one time:
 `[voice refused]` for an event with no voice, and `[voice notice]` for a voice
@@ -110,7 +118,8 @@ limit for each sound. Drag-and-drop local audio files install through the same
 path. The log names a sound which no source holds, and a source of the score
 which brings no sounds, with the reason. A sound or a list that did not load
 gets another try after 5 s, and then after a longer rest, up to 1 min. When an
-update of the score gives a sound another file, the next note loads that file.
+update of the score gives a sound another file, the old file plays until the
+new one has come.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit
