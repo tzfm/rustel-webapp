@@ -24,7 +24,8 @@ export interface MidiDeviceInfo {
 
 export interface MidiCallbacks {
   onStateChange(state: MidiState, outputs: MidiDeviceInfo[], inputs: MidiDeviceInfo[]): void;
-  /** A key or a control moved, as the engine takes it. `names` has an input on each line. */
+  /** A key or a control moved, as the engine takes it. `names` has an input on each line, with a
+   * tab before one that is off. */
   onInput(names: string, move: number): void;
   /** The tempo that a clock in asks for, or the one of the score when that clock ends. */
   onClockCps?(cps: number): void;
@@ -44,7 +45,7 @@ export class MidiBridge {
   private selectedOutputId: string | null = null;
   private outputList: MIDIOutput[] = [];
   private readonly selectorCache = new Map<string, MIDIOutput | null>();
-  private inputNames = "";
+  private inputs: string[] = [];
   /** The last move of each control, for a score that starts after it. */
   private readonly controls = new Map<number, number>();
   private readonly inDisabled = new Set<string>();
@@ -102,6 +103,7 @@ export class MidiBridge {
     this.outDisabled.clear();
     for (const n of outOff) if (n) this.outDisabled.add(n);
     this.selectorCache.clear();
+    if (this.inputs.length > 0) this.tellInput(0);
   }
 
   getDisabledPorts(): { inDisabled: string[]; outDisabled: string[] } {
@@ -298,7 +300,8 @@ export class MidiBridge {
       this.cb.onSilent?.(`midin() and midikeys() hear nothing. ${this.blocked()}`);
       return;
     }
-    for (const move of [0, ...this.controls.values()]) this.cb.onInput(this.inputNames, move);
+    this.tellInput(0);
+    for (const move of this.controls.values()) this.tellInput(move);
   }
 
   private syncOutputsFromAccess(): void {
@@ -320,11 +323,11 @@ export class MidiBridge {
       const line = inputs.push({ id: input.id, name }) - 1;
       input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(name, line, event);
     }
-    const names = inputs.map((input) => input.name).join("\n");
-    if (names !== this.inputNames) {
-      this.inputNames = names;
+    const names = inputs.map((input) => input.name);
+    if (names.join("\n") !== this.inputs.join("\n")) {
+      this.inputs = names;
       this.controls.clear();
-      this.cb.onInput(names, 0);
+      this.tellInput(0);
     }
     if (this.clockOutPlaying) {
       if (this.resolveClockOut() === null) this.stopClockOut(false);
@@ -353,7 +356,12 @@ export class MidiBridge {
     const control = (line << 16) | (status << 8) | data[1];
     const move = (control << 8) | data[2];
     if (!isKey) this.controls.set(control, move);
-    this.cb.onInput(this.inputNames, move);
+    this.tellInput(move);
+  }
+
+  private tellInput(move: number): void {
+    const lines = this.inputs.map((name) => (this.isInputEnabled(name) ? name : `\t${name}`));
+    this.cb.onInput(lines.join("\n"), move);
   }
 
   /**

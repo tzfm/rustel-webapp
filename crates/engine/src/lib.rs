@@ -1342,18 +1342,18 @@ pub extern "C" fn engine_set_slider(name_len: u32, value: f64, frame: f64) -> u6
 
 /// Takes a message of a MIDI input: the place of the input in the list, the
 /// status and its two values, one byte each. The scratch holds the names of
-/// the inputs, one on each line. With no message, the log tells which input of
-/// the score is not in the list.
+/// the inputs, one on each line, with a tab before one that is off. With no
+/// message, the log tells which input of the score is off or not in the list.
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_midi(names_len: u32, message: u32, frame: f64) {
     let Some(engine) = engine() else { return };
     let Some(names) = scratch_str(&engine.scratch, names_len) else {
         return;
     };
-    let names: Vec<String> = names.lines().map(str::to_owned).collect();
     if message == 0 {
-        return inputs::check(&names);
+        return inputs::check(names);
     }
+    let names = inputs::names(names);
     let [device, message @ ..] = message.to_be_bytes();
     let frame = whole_frame(frame);
     inputs::set_clock(frame, engine.sample_rate);

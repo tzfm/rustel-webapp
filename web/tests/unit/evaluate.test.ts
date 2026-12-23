@@ -71,10 +71,10 @@ function stage(binding: Binding) {
   return {
     engine,
     slide: (id: string, value: number) => engine.engine_set_slider(text(id), value, 0),
-    /** A message of the second of two inputs, or the names of the inputs alone. */
+    /** A message of the second of three inputs, or the names of the inputs alone. The third is off. */
     midi: (frame: number, [status, first, second] = [0, 0, 0]) => {
       const move = status && (1 << 24) | (status << 16) | (first << 8) | second;
-      engine.engine_midi(text("Launchpad\nArturia KeyStep 32"), move, frame);
+      engine.engine_midi(text("Launchpad\nArturia KeyStep 32\n\tDigitakt"), move, frame);
     },
     /** The next turn: how many events go to the renderer, and their traces. */
     turn: (frame: number): { events: number; traces: TraceEvent[] } => {
@@ -416,16 +416,21 @@ describe("a score which plays", () => {
     assert.deepEqual([...notes.values()].slice(0, 3), [60, 62, 64]);
   });
 
-  test("names the MIDI input which is not there", async () => {
+  test("names the MIDI input which is off or not there", async () => {
     const { evaluate, binding, handle } = await setup();
     const { engine, turn, midi } = stage(binding);
-    await evaluate("const kb = await midikeys('Rocket')\n$: kb().s('sine')");
+    await evaluate(
+      "const kb = await midikeys('Rocket')\nconst cc = await midin('digitakt')\n$: kb().s('sine').gain(cc(7))",
+    );
     engine.engine_set_score(handle(), 0);
     engine.engine_play(0);
     midi(0);
     assert.deepEqual(
       turn(0).traces.map((trace) => trace.log),
-      ['[midi] MIDI input "Rocket" not found; available: Launchpad, Arturia KeyStep 32'],
+      [
+        '[midi] MIDI input "Rocket" not found; available: Launchpad, Arturia KeyStep 32, Digitakt',
+        "[midi] Digitakt is not enabled for MIDI in. Switch it on in the devices panel.",
+      ],
     );
   });
 
