@@ -223,6 +223,8 @@ export interface Result {
   /** A `timeStretch` score in an exported WAV: the stretched body sounds. */
   timeStretch?: boolean;
   timeStretchShort?: boolean;
+  /** The pitch of an a4 from a wavetable file of 88.2 kHz, in an exported WAV. */
+  wavetableHz?: number;
   /** An exported WAV has the lane that was solo last. */
   lastSoloExported?: boolean;
   /** A live `timeStretch` score sounds: the worker rendered and installed it. */
@@ -1477,6 +1479,7 @@ async function scores(result: Result): Promise<void> {
   // in the second second; the stretched take still sounds there, at 1 kHz.
   let timeStretch = false;
   let timeStretchShort = false;
+  let wavetableHz = 0;
   let lastSoloExported = false;
   let timeStretchLive = false;
   let timeStretchPlainPeak = 0;
@@ -1510,6 +1513,16 @@ async function scores(result: Result): Promise<void> {
     const solo = await exportTestWav('$: s("stretchtest").gain(0)\n$: s("stretchtest")', 1);
     lastSoloExported = wavRms(solo, 0, 1) > 0.05;
     await requestSample({ type: "lane", id: --sampleRequestId, action: "clear" });
+    // One period of the sine fills one frame of the table.
+    await requestSample({
+      type: "uploadSample",
+      id: --sampleRequestId,
+      sound: "wt_test",
+      variant: 0,
+      name: "wt_test.wav",
+      bytes: sineWav(1, 88_200 / 2048, 88_200),
+    });
+    wavetableHz = wavHz(await exportTestWav('note("a4").s("wt_test")', 1), 0.1, 0.9);
     // The same score on the live engine: a silent voice would mean the worker
     // never rendered the derived body.
     await bench.play('setcps(1)\ns("stretchtest")');
@@ -1626,6 +1639,7 @@ async function scores(result: Result): Promise<void> {
   };
   result.timeStretch = timeStretch;
   result.timeStretchShort = timeStretchShort;
+  result.wavetableHz = wavetableHz;
   result.lastSoloExported = lastSoloExported;
   result.timeStretchLive = timeStretchLive;
   result.timeStretchPlainPeak = timeStretchPlainPeak;
