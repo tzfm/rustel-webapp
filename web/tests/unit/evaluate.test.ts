@@ -384,6 +384,38 @@ describe("a score which plays", () => {
     assert.deepEqual(heard, ["sine 60", "square 64"]);
   });
 
+  test("keeps the start of a timeline until the music starts again", async () => {
+    const { evaluate, binding, handle } = await setup();
+    const { engine, turn } = stage(binding);
+    let frame = 0;
+    /** The note at each onset. The events of an edit take the place of the ones before. */
+    const notes = new Map<number, number | undefined>();
+    const until = (cycle: number) => {
+      for (; frame < cycle * 96_000; frame += 4_800) {
+        for (const { f, n } of turn(frame).traces) notes.set(f, n);
+      }
+    };
+    const edit = async (score: string) => {
+      assert.equal((await evaluate(score)).ok, true);
+      engine.engine_set_score(handle(), frame);
+    };
+    await edit('note("<c3 d3 e3 f3>").timeline(1)');
+    engine.engine_play(frame);
+    until(5.2);
+    await edit('note("<c4 d4 e4 f4>").timeline(1)');
+    until(7.2);
+    await edit('note("<c4 d4 e4 f4>").timeline(-1)');
+    until(10.2);
+    assert.deepEqual(
+      [...notes.values()].slice(0, 11),
+      [48, 50, 52, 53, 48, 50, 64, 65, 62, 64, 65],
+    );
+    notes.clear();
+    engine.engine_play(frame);
+    until(13);
+    assert.deepEqual([...notes.values()].slice(0, 3), [60, 62, 64]);
+  });
+
   test("names the MIDI input which is not there", async () => {
     const { evaluate, binding, handle } = await setup();
     const { engine, turn, midi } = stage(binding);

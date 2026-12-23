@@ -16,16 +16,13 @@ use rustel_core::{Pattern, QueryLimit, Value, pure, query_error_pattern};
 use rustel_fraction::Fraction;
 
 thread_local! {
-    /// The offsets of `timeline`. A new score starts them again.
+    /// The offsets of `timeline`. A new start of the music drops them.
     static TIMELINE: rustel_core::TimelineState = rustel_core::TimelineState::default();
 }
 
-/// Start a score: the timeline offsets and the default alignment go back to
-/// their start. Source: `execute_score` (`runtime/evaluation.rs`).
+/// Start a score: the default alignment goes back to its start.
+/// Source: `execute_score` (`runtime/evaluation.rs`).
 pub fn begin_score() {
-    TIMELINE.with(|state| {
-        let _ = state.take();
-    });
     crate::sliders::begin_score();
     crate::binding::state::begin_score();
     rustel_core::compose::set_default_alignment(rustel_core::compose::Alignment::In);

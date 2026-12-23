@@ -410,8 +410,7 @@ fn answered(
     })
 }
 
-/// Start a score: the offsets of `timeline` and the default alignment go back
-/// to their start.
+/// Start a score: the default alignment goes back to its start.
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_begin_score() {
     crate::binding::generators::begin_score();
