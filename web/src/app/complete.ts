@@ -11,6 +11,7 @@
 import type { RefItem, TheoryChord, TheoryScale } from "./browser.ts";
 import { editDistance } from "./edit-distance.ts";
 import type { EditorHoverTip } from "./editor.ts";
+import { writtenChord } from "./insert.ts";
 import type { LintDiagnostic } from "./lint.ts";
 import { readLastScaleName } from "./scale-name.ts";
 import {
@@ -749,13 +750,16 @@ export function computeCompletions(
         (ch) => ch.symbol,
         qualQuery,
         maxItems,
-        (ch) => ({
-          label: `${displayRoot}${ch.symbol}`,
-          insert: root === "" ? `${displayRoot}${ch.symbol}` : ch.symbol,
-          kind: "chord",
-          detail: `${ch.semis.length} voices`,
-          preview: { kind: "chord", root: displayRoot, semis: ch.semis },
-        }),
+        (ch) => {
+          const written = writtenChord(ch.symbol) || ch.symbol;
+          return {
+            label: `${displayRoot}${ch.symbol}`,
+            insert: root === "" ? `${displayRoot}${written}` : written,
+            kind: "chord",
+            detail: `${ch.semis.length} voices`,
+            preview: { kind: "chord", root: displayRoot, semis: ch.semis },
+          };
+        },
         true,
       );
       return finish(replaceFrom, top);

@@ -93,6 +93,8 @@ export interface EditorReport {
   inlineStyleCount: number;
   /** P2 verification: interactive browser scales/piano, stopped WASM audition peak, and Enter insert. */
   browserScaleCount: number;
+  /** The rows of the Chords tab, each as `C7: C E G A#`. */
+  chordRows: string[];
   pianoKeyCount: number;
   auditionPeakWhileStopped: number;
   enterInsertedScale: boolean;
@@ -1042,10 +1044,16 @@ async function scores(result: Result): Promise<void> {
   const browserBtn = document.querySelector<HTMLButtonElement>('[data-rail="reference"]');
   browserBtn?.click();
   await sleep(300);
-  const scalesTab = [
-    ...document.querySelectorAll<HTMLButtonElement>(".browser-tabs .sub-tab"),
-  ].find((b) => b.textContent === "Scales");
-  scalesTab?.click();
+  const openTab = (name: string) =>
+    [...document.querySelectorAll<HTMLButtonElement>(".browser-tabs .sub-tab")]
+      .find((b) => b.textContent === name)
+      ?.click();
+  openTab("Chords");
+  await sleep(250);
+  const chordRows = [...document.querySelectorAll(".browser-list .b-row")].map((row) =>
+    [".b-name", ".b-det"].map((part) => row.querySelector(part)?.textContent).join(": "),
+  );
+  openTab("Scales");
   await sleep(250);
   const browserScaleCount = document.querySelectorAll(".browser-list .b-row").length;
   const pianoKeyCount = document.querySelectorAll(".mini-piano .pk").length;
@@ -1618,6 +1626,7 @@ async function scores(result: Result): Promise<void> {
     splitPaneCount,
     inlineStyleCount,
     browserScaleCount,
+    chordRows,
     pianoKeyCount,
     auditionPeakWhileStopped,
     enterInsertedScale,

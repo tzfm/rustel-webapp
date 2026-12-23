@@ -19,6 +19,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { build, transform } from "esbuild";
 
 import type { RefItem, RefParamDoc } from "../web/src/app/browser.ts";
+import { writtenChord } from "../web/src/app/insert.ts";
 import { readReferenceNumbers } from "./reference-numbers.ts";
 import { sampleBanks } from "./sample-banks.ts";
 
@@ -107,10 +108,10 @@ function buildTheoryJson(coreDir: string): {
   const voicingsFile = join(coreDir, "assets/voicing-dicts.json");
   if (existsSync(voicingsFile)) {
     const parsed = JSON.parse(readFileSync(voicingsFile, "utf8")) as {
-      dicts?: Record<string, Record<string, number[][]>>;
+      default: string;
+      dicts: Record<string, Record<string, number[][]>>;
     };
-    const dicts = parsed.dicts ?? {};
-    const order = ["triads", "lefthand", "ireal"];
+    const { dicts } = parsed;
     const priority = [
       "M",
       "m",
@@ -137,17 +138,16 @@ function buildTheoryJson(coreDir: string): {
       "7sus",
       "7alt",
     ];
+    // The default voicings play the chord that the list writes, so its notes come from there.
+    const played = dicts[parsed.default];
     const pool = new Map<string, number[]>();
-    for (const dictName of order) {
-      const d = dicts[dictName];
-      if (!d) continue;
-      for (const [sym, voicings] of Object.entries(d)) {
+    for (const d of Object.values(dicts)) {
+      for (const sym of Object.keys(d)) {
         if (!sym || sym.startsWith("^") || sym.startsWith("-") || sym === "h" || sym === "h7") {
           continue;
         }
-        const first = voicings[0];
-        if (!Array.isArray(first) || first.length === 0) continue;
-        if (!pool.has(sym)) pool.set(sym, first);
+        const first = played[writtenChord(sym)]?.[0];
+        if (first) pool.set(sym, first);
       }
     }
     const pushChord = (sym: string) => {
