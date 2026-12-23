@@ -346,6 +346,10 @@ pub const VALUES: &[ValueNative] = &[
     value!("isNote", 1, |args| Ok(Value::Bool(is_note(text(at(
         args, 0
     )))))),
+    // The glue parses the text and shows the object to the score.
+    value!("voicingRegistry", 0, |_| Ok(Value::Str(
+        rustel_core::voicings::registry_json().into()
+    ))),
     value!("edo", 1, |args| rustel_core::xen::edo(text(at(args, 0)))
         .map(floats)),
     value!("bjorklund", 2, bjorklund),

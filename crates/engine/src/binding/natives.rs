@@ -5,6 +5,7 @@
 
 use crate::binding::host::{Item, call_body};
 use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY, WAITS};
+use crate::binding::json::stringify;
 use crate::binding::modulators::{modulate, modulator};
 use crate::binding::reify::{
     pure_of, reify_bridged, reify_direct, reify_list_element, sequence_args, value_of,
@@ -13,13 +14,14 @@ use crate::binding::state::{PRINTS, log, log_once};
 use crate::binding::tape::Arg;
 use rustel_core::combinators::{StackMode, is_group_update};
 use rustel_core::controls::ControlSpec;
+use rustel_core::settings::VoicingDictionaryLease;
 use rustel_core::value::FunctionRef;
 use rustel_core::{
     OrderedMap, Pattern, PrintFormat, ScheduleHook, ScheduleHookKind, Value, fastcat, pure,
-    query_error_pattern, signal_query_error, silence, slowcat, stack,
+    query_error_pattern, signal_query_error, silence, slowcat, stack, voicings,
 };
 use rustel_fraction::Fraction;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// When a name installs, relative to the registry names. A later install
 /// replaces an earlier one of the same name.
@@ -1038,7 +1040,7 @@ const BASE_EFFECTS: &[Effect] = &[
         name: "resetVoicings",
         length: 0,
         run: |_| {
-            rustel_core::voicings::reset_voicings();
+            voicings::reset_voicings();
             Ok(())
         },
     },
@@ -1107,17 +1109,22 @@ const BASE_EFFECTS: &[Effect] = &[
     },
 ];
 
-/// `set_default` (`runtime/evaluation/voicing_surface.rs`): the name of the
-/// voicing set which `voicing()` uses. A dictionary object needs the voicing
-/// registry of the host and is not supported.
+/// `set_default` (`runtime/evaluation/voicing_surface.rs`): the voicing set
+/// which `voicing()` uses, as a name or as a dictionary. The call reads the
+/// dictionary, so a later change of the object has no effect.
 fn set_default_voicings(args: &[Arg]) -> Result<(), String> {
-    match args.first() {
-        Some(Arg::Str(name)) => {
-            rustel_core::voicings::set_default_voicings(name);
-            Ok(())
-        }
-        _ => Err("a voicing dictionary is not supported by the binding".into()),
+    const DICTIONARY: &str = "\0voicing-default";
+    if let Some(Arg::Str(name)) = args.first() {
+        voicings::set_default_voicings(name);
+        return Ok(());
     }
+    let json = args.first().and_then(stringify);
+    // A dictionary which does not parse changes nothing.
+    voicings::sync_host_default_json(DICTIONARY, json.as_deref())?;
+    let retired = Arc::default();
+    let lease = VoicingDictionaryLease::new(Arc::clone(&retired), retired);
+    voicings::set_default_voicings_with_lease(DICTIONARY.into(), lease);
+    voicings::sync_host_default_json(DICTIONARY, json.as_deref())
 }
 
 /// `set_default_join` (`install/native_surface/values.rs`): the alignment of
