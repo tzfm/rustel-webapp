@@ -2,7 +2,7 @@
 // the isolated engine frame (never in the score Worker). Validates HTTPS URLs,
 // parses webaudiofontdata zone tables without eval, decodes via AudioContext,
 // releases AudioBuffers immediately, streams PCM in <=256 KiB chunks to the
-// AudioWorklet, and enforces a 64 MiB LRU resident memory ceiling.
+// AudioWorklet, and keeps all sounds under the memory limit of the device.
 
 import {
   BUNDLED_STRETCH_VARIANT,
@@ -34,8 +34,9 @@ export {
 
 import type { SampleSpec } from "./score/names.ts";
 
-/** Hard resident PCM memory ceiling across all loaded samples and soundfonts (64 MiB). */
-const MAX_RESIDENT_BYTES = 64 * 1024 * 1024;
+/** What all loaded sounds can take: 512 MiB, and less on a device with less than 8 GiB of memory. */
+const residentLimit = (): number =>
+  64 * 1024 * 1024 * Math.min(8, (navigator as { deviceMemory?: number }).deviceMemory ?? 8);
 /** Maximum single decoded local upload (64 MiB); the renderer accepts up to 64 MiB. */
 const MAX_LOCAL_BYTES = 64 * 1024 * 1024;
 /** Maximum single decoded downloaded sample (16 MiB), so a download cannot fill the bank. */
@@ -332,6 +333,7 @@ export class SampleManager {
   ) {
     this.catalog = catalog;
     const { resolveSource } = catalog;
+    const maxResident = residentLimit();
     this.close = () => cb.close?.();
     this.registerSpecs = catalog.registerSpecs;
     this.setScoreSpecs = catalog.setScoreSpecs;
@@ -395,7 +397,7 @@ export class SampleManager {
     };
 
     const evictToFit = (neededBytes: number, except?: string): void => {
-      while (residentBytes + neededBytes > MAX_RESIDENT_BYTES && evictOldest(except)) {}
+      while (residentBytes + neededBytes > maxResident && evictOldest(except)) {}
     };
 
     const stageAndCommit = async (
@@ -592,7 +594,7 @@ export class SampleManager {
         try {
           const b = decodeBase64Bytes(rawStr);
           if (typeof z.file === "string") {
-            const remaining = MAX_RESIDENT_BYTES - runningBytes;
+            const remaining = maxResident - runningBytes;
             if (remaining <= 0) throw new Error("size limit");
             d = await decodeOne(b.buffer as ArrayBuffer, Math.min(MAX_DOWNLOAD_BYTES, remaining));
           } else {
@@ -600,7 +602,7 @@ export class SampleManager {
             const toRate = cb.targetSampleRate || zoneRate;
             const dstN = Math.max(1, Math.round((srcN * toRate) / zoneRate));
             if (!srcN || dstN * 4 > MAX_DOWNLOAD_BYTES) continue;
-            if (runningBytes + dstN * 4 > MAX_RESIDENT_BYTES) throw new Error("size limit");
+            if (runningBytes + dstN * 4 > maxResident) throw new Error("size limit");
             const i16 = new Int16Array(b.buffer, b.byteOffset, srcN);
             const pcm = new Float32Array(dstN);
             const step = srcN / dstN;
@@ -617,7 +619,7 @@ export class SampleManager {
           continue;
         }
         runningBytes += d.pcm.byteLength;
-        if (runningBytes > MAX_RESIDENT_BYTES) throw new Error("size limit");
+        if (runningBytes > maxResident) throw new Error("size limit");
         const hl = loopStartRaw > 1 && loopStartRaw < loopEndRaw;
         staged.push({
           lo: z.keyRangeLow,
@@ -676,7 +678,7 @@ export class SampleManager {
           const staged = await decodeFontUrl(url);
           if (myEpoch !== epoch) return;
           const totalBytes = sumBytes(staged);
-          if (totalBytes > MAX_RESIDENT_BYTES) throw new Error("size limit");
+          if (totalBytes > maxResident) throw new Error("size limit");
           await stageAndCommit(key, sound, variant, totalBytes, staged, myEpoch, current, (ids) => {
             const zones: FontZoneMeta[] = staged.map(({ sr: _s, ch: _c, pcm: _p, ...meta }, i) => ({
               id: ids[i],
@@ -761,7 +763,7 @@ export class SampleManager {
         const ds = body.pcm.length / body.ch / body.sr;
         const parentKey = variant === BUNDLED_STRETCH_VARIANT ? undefined : `${sound}:${variant}`;
         evictToFit(bytes, parentKey);
-        if (residentBytes + bytes > MAX_RESIDENT_BYTES) {
+        if (residentBytes + bytes > maxResident) {
           throw new Error("stretch exceeds resident sample limit");
         }
         id = allocateSlotId();
@@ -873,7 +875,7 @@ export class SampleManager {
       const sources = new Map<string, { variant: number; font: boolean }>();
       const seenStretches = new Set<string>();
       const fit = (bytes: number): boolean => {
-        if (total + bytes > MAX_RESIDENT_BYTES) return false;
+        if (total + bytes > maxResident) return false;
         total += bytes;
         return true;
       };

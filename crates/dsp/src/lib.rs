@@ -39,7 +39,8 @@ pub const GENERATION: usize = 7;
 
 const RING_RECORDS: usize = 64;
 const DEFAULT_WEB_POLYPHONY: usize = 128;
-const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
+/// The host keeps its sounds under 512 MiB. One more can arrive before another leaves.
+const MAX_TOTAL_SAMPLE_BYTES: usize = 576 * 1024 * 1024;
 /// The budget of the reverbs that sound. One which does not fit stays dry.
 const MAX_REVERB_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REVERB_UNUSED_BYTES: usize = 5 * 1024 * 1024;
@@ -1541,9 +1542,16 @@ pub extern "C" fn dsp_sample_begin(
     // placing `Arc` into the lower hole and freeing `pcm` at the heap top prevents dlmalloc
     // from trapping uncoalescable staging holes between consecutively loaded samples.
     let guard_bytes = pcm_bytes.saturating_add(size_of::<usize>() * 2 + 256);
-    let mut guard = Vec::<u8>::with_capacity(guard_bytes);
+    // A device with no memory left refuses the sound, and the renderer goes on.
+    let mut guard = Vec::<u8>::new();
+    let mut pcm = Vec::<f32>::new();
+    if guard.try_reserve_exact(guard_bytes).is_err()
+        || pcm.try_reserve_exact(total_samples as usize).is_err()
+    {
+        return ptr::null_mut();
+    }
     let _ = std::hint::black_box(guard.as_mut_ptr());
-    let mut pcm = vec![0.0_f32; total_samples as usize];
+    pcm.resize(total_samples as usize, 0.0);
     drop(guard);
     let ptr = pcm.as_mut_ptr();
     dsp.staging = Some(StagingSample {
