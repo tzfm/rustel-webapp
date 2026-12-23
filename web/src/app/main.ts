@@ -2104,7 +2104,7 @@ const flushSet = (refreshUi = false, force = false): void => {
     for (const s of set.scenes) {
       if (s.savedText !== s.text) clearedDirty = true;
       s.savedText = s.text;
-      if (workstationInstance?.syncMetadata(s)) clearedDirty = true;
+      workstationInstance?.noteSave(s);
     }
   }
   saveSet();
