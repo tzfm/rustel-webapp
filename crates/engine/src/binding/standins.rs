@@ -14,14 +14,14 @@ use std::sync::LazyLock;
 
 /// The methods.
 const METHODS: &str = "\
-    angle animate bypass draw func getPainters h onPaint r ratchet rawdsp supradough w x y";
+    animate bypass draw func getPainters onPaint ratchet rawdsp supradough";
 
 /// The functions.
 const FUNCTIONS: &str = "\
     BlockWidget ClockBridge ClockCollator Cyclist DEFAULT_MAX_POLYPHONY Drawer Framer \
     SliderWidget StartRules StrudelMirror Vim Warpmode WebMidi __chooseWith __pianoroll \
     _brandBy _fitslice _irand _match _morph _polymeterListSteps _retime _slices \
-    activateTheme analysers analysersData angle applyFM applyGainCurve \
+    activateTheme analysers analysersData applyFM applyGainCurve \
     applyParameterModulators backgroundImage base64ToUnicode basicSetup buttonMap bypass \
     calculateSteps cleanupDraw cleanupDrawContext cleanupOnEnd cleanupUi clearGamepadStates \
     code2hash codemirrorSettings colorMap compartments complex connectBusModulator \
@@ -39,12 +39,12 @@ const FUNCTIONS: &str = "\
     getParamADSR getParamLfo getPattern getPerformanceTimeSeconds getPitchEnvelope \
     getPunchcardPainter getSampleBuffer getSampleBufferSource getSampleInfo getSliderWidgets \
     getSound getSuperdoughAudioController getTheme getTrigger getTriggerFunc \
-    getVibratoOscillator getWorklet getWriter getZZFX h hash2code highlightExtension \
+    getVibratoOscillator getWorklet getWriter getZZFX hash2code highlightExtension \
     highlightMiniLocations initAudio initAudioOnFirstClick initDough initEditor initTheme \
     injectStyle isControlName isFlashEnabled isPatternHighlightingEnabled loadBuffer \
     loadWorklets logKey maxPolyphony midicontrolMap midisoundMap mini2ast miniAllStrings \
     minify minimalSetup multiChannelOrbits noises onTriggerSample onTriggerSynth onceEnded \
-    oscTrigger parse parseBooleans parseControlsFromHap patternifyAST processSampleMap r \
+    oscTrigger parse parseBooleans parseControlsFromHap patternifyAST processSampleMap \
     ratchet rawdsp rawdspTrigger registerControl registerMultiControl registerSampleSource \
     registerSamplesPrefix registerSound registerSoundfonts registerWaveTable registerWidget \
     registerWorklet registerZZFXSounds releaseAudioNode renderPatternAudio repl \
@@ -56,8 +56,8 @@ const FUNCTIONS: &str = "\
     showMiniLocations simple sliderPlugin soundAlias soundMap soundfontList stackBy \
     startPresetNote steady superdough superdoughTrigger supradoughsamples tables themeColors \
     themes toggleBlockComment toggleBlockCommentByLine toggleComment toggleLineComment \
-    unicodeToBase64 updateMiniLocations updateSliderWidgets updateWidgets w waveformN \
-    webAudioTimeout webaudioOutput webaudioRepl widgetPlugin withSeed x y";
+    unicodeToBase64 updateMiniLocations updateSliderWidgets updateWidgets waveformN \
+    webAudioTimeout webaudioOutput webaudioRepl widgetPlugin withSeed";
 
 /// The motion sensors of a phone. A score reads each as a signal.
 const SENSORS: &str = "\
