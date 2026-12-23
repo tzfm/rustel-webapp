@@ -1606,6 +1606,7 @@ mod tests {
             event(&[("s", text("bd")), ("superdirt", Value::Bool(true))]),
             event(&[("s", text("sine")), ("gain", Value::F64(f64::NAN))]),
             event(&[("s", text("sawtooth")), ("n", Value::F64(4.0))]),
+            event(&[("s", text("in"))]),
         ]);
         assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
         engine_play(0.0);
@@ -1615,13 +1616,14 @@ mod tests {
             voices += engine_turn((turn * 4800) as f64, RECORD_CAPACITY as u32);
             logs.push_str(&engine().unwrap().trace_json);
         }
-        assert_eq!(voices, 2, "the synth of two cycles is all that plays");
+        assert_eq!(voices, 4, "the synth and the input of two cycles");
         assert_eq!(logs.matches("[voice refused]").count(), 3, "{logs}");
         for reason in [
             "midi() has no message to send",
             "superdirt() runs only in native rustel",
             "gain must be a finite number",
             "[voice notice] partials() and the n of a synth",
+            "plays only in native rustel: the web app gives a score no audio input",
         ] {
             assert_eq!(logs.matches(reason).count(), 1, "{reason}: {logs}");
         }
