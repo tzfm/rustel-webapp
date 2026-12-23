@@ -14,6 +14,7 @@ import { createEditor, type Editor } from "./editor.ts";
 import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
 import { GamepadFeed } from "./gamepad.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
+import { KeyFeed } from "./key-feed.ts";
 import { PointerFeed } from "./pointer.ts";
 import { playerFacingError } from "./share.ts";
 import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
@@ -439,6 +440,7 @@ let miniLocations: [number, number][] | undefined;
 let onSoundsReady: (() => void) | undefined;
 const pointer = new PointerFeed();
 const gamepad = new GamepadFeed();
+const keys = new KeyFeed(sendEngine);
 
 function clearAutoEval(): void {
   clearTimeout(autoEvalTimer);
@@ -637,6 +639,7 @@ addEventListener("message", (event: MessageEvent) => {
           audioState = data.audio;
           syncEngineFramePlacement();
         }
+        keys.sync(data.generation, playing ? lastGoodCode : "");
         if (playing && !document.hidden) {
           const { frame: f, sampleRate: sr, audioTap, slotTaps } = data;
           pointer.sync(data.generation, () => lastGoodCode, sendEngine);
