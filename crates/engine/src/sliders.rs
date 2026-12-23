@@ -118,14 +118,17 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
 /// The value of each slider of this score by its id, in the order of the score.
 pub fn values() -> OrderedMap {
     SLIDERS.with_borrow(|store| {
-        let mut active: Vec<&Entry> = store.entries.iter().filter(|e| e.active).collect();
         // A slot outlives its score, but each score gives new bindings.
-        active.sort_by_key(|entry| entry.binding);
-        OrderedMap::from_entries(
-            active
-                .into_iter()
-                .map(|entry| (entry.id.clone(), Value::F64(entry.value))),
-        )
+        let mut active: Vec<&Entry> = Vec::new();
+        for entry in store.entries.iter().filter(|entry| entry.active) {
+            let at = active.partition_point(|other| other.binding < entry.binding);
+            active.insert(at, entry);
+        }
+        let mut values = OrderedMap::new();
+        for entry in active {
+            values.insert(entry.id.clone(), Value::F64(entry.value));
+        }
+        values
     })
 }
 
