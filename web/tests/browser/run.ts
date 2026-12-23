@@ -587,6 +587,21 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("Down goes into the page", on(".sheet-body *") && !on(".settings-tab"));
   await key("Escape");
   check("Escape closes the settings", focused() === input);
+
+  const whole = input.value;
+  input.setSelectionRange(0, 0);
+  await keys("x", "w");
+  const caret = input.selectionStart;
+  await key("n", { altKey: true });
+  await keys("i", "Escape", "u");
+  check("a new scene has no undo steps", focused() === input && input.value === "");
+  await key("]", { ctrlKey: true });
+  check("a scene keeps its caret", caret > 0 && input.selectionStart === caret);
+  await key("u");
+  check("a scene keeps its undo steps", input.value === whole);
+  await key("]", { ctrlKey: true });
+  await key("w", { altKey: true });
+  check("Alt+W closes a scene", input.value === whole);
   return failures;
 }
 
