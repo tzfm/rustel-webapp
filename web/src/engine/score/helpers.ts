@@ -28,27 +28,32 @@ const mapArgs =
   (...args) =>
     run(...args.map(map));
 
-/** The voicing sets of the engine, and by name the ones a score adds. */
+/** The voicing sets of the engine and of the scores, by name. */
 function voicingHelpers(library: Record<string, Step>): object {
   const { registry } = JSON.parse(String(library.voicingRegistry()));
-  const sets = { ...registry };
-  const keep = (call: string) => ({
-    [call](name: string, dictionary: unknown, ...rest: unknown[]) {
-      library[call](name, dictionary, ...rest);
-      sets[name] = { dictionary };
-    },
-  });
+  /** The two calls differ in the last argument: a range, or options with a range. */
+  const keep =
+    (call: string, options: (last: unknown) => object | undefined) =>
+    (name: string, dictionary: unknown, last?: unknown) => {
+      library[call](name, dictionary, last);
+      registry[name] = { dictionary, ...options(last) };
+    };
+  const addVoicings = keep("addVoicings", (range = ["F3", "A4"]) => ({ range }));
   return {
     voicingRegistry: registry,
-    ...keep("addVoicings"),
-    ...keep("registerVoicings"),
+    addVoicings,
+    registerVoicings: keep("registerVoicings", (options) => options as object),
     setVoicingRange(name: string, range: unknown) {
-      if (!sets[name]) throw new Error(`setVoicingRange: there are no '${name}' voicings`);
-      library.addVoicings(name, sets[name].dictionary, range);
+      if (!registry[name]) throw new Error(`setVoicingRange: there are no '${name}' voicings`);
+      addVoicings(name, registry[name].dictionary, range);
     },
     voicingAlias(symbol: string, alias: string, dictionaries: object | object[]) {
       for (const dictionary of [dictionaries].flat() as Record<string, unknown>[]) {
         dictionary[alias] = dictionary[symbol];
+        // The engine has a copy of each set, so it takes the changed one.
+        for (const name in registry)
+          if (registry[name].dictionary === dictionary)
+            library.registerVoicings(name, dictionary, registry[name]);
       }
     },
   };

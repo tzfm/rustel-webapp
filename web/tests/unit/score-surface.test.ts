@@ -427,6 +427,12 @@ describe("a score which computes", () => {
         "C4 E4 G4 B4",
       ],
       [
+        "addVoicings('quartz', { m7: ['0 3 7 10'] });" +
+          "voicingAlias('m7', 'min', voicingRegistry.quartz.dictionary);" +
+          "return chord('Cmin').dict('quartz').voicing()",
+        "C4 Eb4 G4 Bb4",
+      ],
+      [
         "setDefaultVoicings(voicingRegistry.lefthand.dictionary); return chord('C^7').voicing()",
         "B3 D4 E4 G4",
       ],
