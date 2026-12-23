@@ -1,8 +1,8 @@
-// The helper functions of a score which computes with lists and functions. The
-// engine module has the helpers for numbers and notes. A language inside a
-// score reads such a word as text.
+// The helper functions of a score which computes with lists and functions, and
+// the voicing dictionaries of a score. The engine module has the helpers for
+// numbers and notes. A language inside a score reads such a word as text.
 //
-// Source: `install/core_utils.rs`.
+// Source: `install/core_utils.rs`, `runtime/evaluation/voicing_surface.rs`.
 
 import { curry, type Surface } from "./surface.ts";
 
@@ -28,8 +28,35 @@ const mapArgs =
   (...args) =>
     run(...args.map(map));
 
+/** The voicing sets of the engine, and by name the ones a score adds. */
+function voicingHelpers(library: Record<string, Step>): object {
+  const { registry } = JSON.parse(String(library.voicingRegistry()));
+  const sets = { ...registry };
+  const keep = (call: string) => ({
+    [call](name: string, dictionary: unknown, ...rest: unknown[]) {
+      library[call](name, dictionary, ...rest);
+      sets[name] = { dictionary };
+    },
+  });
+  return {
+    voicingRegistry: registry,
+    ...keep("addVoicings"),
+    ...keep("registerVoicings"),
+    setVoicingRange(name: string, range: unknown) {
+      if (!sets[name]) throw new Error(`setVoicingRange: there are no '${name}' voicings`);
+      library.addVoicings(name, sets[name].dictionary, range);
+    },
+    voicingAlias(symbol: string, alias: string, dictionaries: object | object[]) {
+      for (const dictionary of [dictionaries].flat() as Record<string, unknown>[]) {
+        dictionary[alias] = dictionary[symbol];
+      }
+    },
+  };
+}
+
 export function installHelpers({ scope, script }: Surface): void {
   const library = scope as Record<string, Step>;
+  Object.assign(script, voicingHelpers(library));
   Object.assign(script, {
     atob: (text: string) => atob(text),
     btoa: (text: string) => btoa(text),

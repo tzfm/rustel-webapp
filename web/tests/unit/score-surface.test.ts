@@ -383,6 +383,38 @@ describe("a score which computes", () => {
     }
   });
 
+  test("voices chords with its own dictionaries", async () => {
+    const { host } = await open();
+    const notes = async (score: string): Promise<string> => {
+      const pattern = (await host.evaluate(score, false)) as unknown as {
+        firstCycleValues: { note: string }[];
+      };
+      return pattern.firstCycleValues.map(({ note }) => note).join(" ");
+    };
+    for (const [score, expected] of [
+      ["setDefaultVoicings({ '^7': ['0 5 7 11'] }); return chord('C^7').voicing()", "C4 F4 G4 B4"],
+      [
+        "const own = { '^7': ['1P 3M 5P 7M'] }; voicingAlias('^7', 'M7', own);" +
+          "setDefaultVoicings(own); return chord('CM7').voicing()",
+        "C4 E4 G4 B4",
+      ],
+      [
+        "setDefaultVoicings(voicingRegistry.lefthand.dictionary); return chord('C^7').voicing()",
+        "B3 D4 E4 G4",
+      ],
+      [
+        "setVoicingRange('lefthand', ['C2', 'C4']);" +
+          "return m('C^7', 0).voicings('lefthand').note()",
+        "E2 G2 B2 D3",
+      ],
+    ] as const) {
+      assert.equal(await notes(score), expected, score);
+    }
+    await assert.rejects(host.evaluate("setDefaultVoicings({ '^7': 5 })", false), {
+      message: /voicings for "\^7" must be an array/,
+    });
+  });
+
   test("finds the names of the engine in window", async () => {
     const { host } = await open();
     const seen =
