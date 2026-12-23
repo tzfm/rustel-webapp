@@ -115,6 +115,8 @@ export class MasterDockMeter {
   private holdDb = FLOOR_DB;
   private holdEnd = 0;
   private clipEnd = 0;
+  /** From the start of a score to the first silent reading after its stop. */
+  private ofScore = false;
   private lastDraw = 0;
   private rested = false;
   private lastM0 = -1;
@@ -247,8 +249,16 @@ export class MasterDockMeter {
     const dt = this.lastDraw > 0 ? Math.min(0.1, (now - this.lastDraw) / 1000) : 0.016;
     this.lastDraw = now;
 
-    const dbL = linearToDb(peakL ?? peak);
-    const dbR = linearToDb(peakR ?? peak);
+    let dbL = linearToDb(peakL ?? peak);
+    let dbR = linearToDb(peakR ?? peak);
+    if (playing) {
+      this.ofScore = true;
+    } else if (this.ofScore) {
+      // A stop clears the levels. The first readings after it can be older than the stop.
+      this.ofScore = Math.max(dbL, dbR) > FLOOR_DB;
+      dbL = dbR = this.dispL = this.dispR = this.holdDb = FLOOR_DB;
+      this.clipEnd = 0;
+    }
     const maxDb = Math.max(dbL, dbR);
 
     this.dispL = dbL >= this.dispL ? dbL : Math.max(FLOOR_DB, this.dispL - FALL_PER_S * dt);
