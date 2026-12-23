@@ -132,6 +132,9 @@ export function isAllowedSampleUrl(raw: string): boolean {
   return host.includes(".") && !/^(localhost|\d+(\.\d+){3})$|^\[|\.local(host)?$/.test(host);
 }
 
+/** The rest before a failed download gets another try: 5 s, 10 s, 20 s, and at most 1 min. */
+export const nextRest = (rest = 2500): number => Math.min(2 * rest, 60_000);
+
 export async function fetchCapped(url: string, maxBytes: number): Promise<Uint8Array> {
   const res = await fetch(url, {
     mode: "cors",

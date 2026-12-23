@@ -19,6 +19,7 @@ import {
   decoder,
   isAllowedSampleUrl,
   manifestCacheStats,
+  nextRest,
   type SampleCatalog,
 } from "./sample-catalog.ts";
 
@@ -347,6 +348,8 @@ export class SampleManager {
     let rendering = false;
     const uploads = new Map<string, symbol>();
     const loads = new Map<string, Promise<void>>();
+    /** How long each sound that failed rests before it can load again. */
+    const rests = new Map<string, number>();
     const waveforms = new Map<string, [number[], number]>();
     const localRaw = new Map<string, ArrayBuffer | null>();
     let localRawBytes = 0;
@@ -433,6 +436,7 @@ export class SampleManager {
       resident.set(key, { key, sound, variant, ids, bytes, t: ++tick });
       residentBytes += bytes;
       states.set(key, "ready");
+      rests.delete(key);
       publish(ids);
       // Other installs can finish while this one waits for the worklet.
       evictToFit(0);
@@ -677,7 +681,16 @@ export class SampleManager {
           }
         }
       } catch (error) {
-        if (myEpoch === epoch && current()) markFailed(sound, variant, key, errText(error));
+        if (myEpoch !== epoch || !current()) return;
+        markFailed(sound, variant, key, errText(error));
+        const rest = nextRest(rests.get(key));
+        rests.set(key, rest);
+        setTimeout(() => {
+          if (states.get(key) !== "failed") return;
+          // The next note asks for the sound again.
+          states.set(key, "absent");
+          cb.notifyWorkersState(sound, variant, "absent");
+        }, rest);
       }
     };
 
@@ -1069,6 +1082,7 @@ export class SampleManager {
         stretchQueue,
         uploads,
         loads,
+        rests,
         waveforms,
         localRaw,
         states,
