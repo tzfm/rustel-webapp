@@ -421,16 +421,22 @@ fn sampled(call: &Call, refusal: &str, run: fn(usize) -> Pattern) -> Result<Patt
     })
 }
 
-/// `randrun(8)`: the numbers from 0 in a random order, new in each cycle.
+/// `randrun(8)`: the numbers from 0 in a random order, new in each cycle. The
+/// count can be a pattern. Source: `randrun` (`install/generators/patterns.rs`).
 fn randrun(call: &Call) -> Result<Pattern, String> {
-    // The cast makes an infinite count a refusal, and a negative one empty.
-    let count = call.arg(0).as_number().unwrap_or(0.0) as u64;
-    Ok(
+    let shuffled = |count: &Value| {
+        // The cast makes an infinite count a refusal, and a negative one empty.
+        let count = count.as_f64().unwrap_or(0.0) as u64;
         match rustel_core::charge_stepwise_entries("randrun", count) {
             Ok(()) => rustel_core::signal::randrun(count as usize),
             Err(limit) => rustel_core::query_limit_pattern(limit),
-        },
-    )
+        }
+    };
+    let count = reify_bridged(call.arg(0))?;
+    Ok(match count.as_pure() {
+        Some(count) => shuffled(&count),
+        None => count.fmap_to_pattern(shuffled).inner_join(),
+    })
 }
 
 pub const TABLE: &[Native] = &[

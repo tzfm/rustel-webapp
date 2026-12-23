@@ -210,6 +210,9 @@ export interface Result {
   /** The peak of a score which uses `register`, and of one which runs a function at query time. */
   peakRegister?: number;
   peakQueryFunction?: number;
+  /** Mondo that plays, and when Tidal starts in an export. Each worker loads both languages. */
+  peakMondo?: number;
+  onsetTidal?: number;
   /** The hostile probe: each capability with what the score saw, and the tricks. */
   probe?: Record<string, Reach>;
   tricks?: Record<string, unknown>;
@@ -805,6 +808,8 @@ const THROWS = "note(\"c3 e3\")\nthrow new Error('boom');";
 const REGISTER =
   'register(\'twice\', (n, pat) => pat.fast(n))\nnote("c3 e3 g3").s("sawtooth").twice("<2 4>")';
 const QUERY_FUNCTION = 'note("c3 e3 g3").s("sawtooth").withValue((v) => ({ ...v, gain: 0.5 }))';
+const MONDO = "mondo`$ note [c3 e3 g3] # s sawtooth # gain .8`";
+const TIDAL = 'tidal`d1 $ every 2 rev $ note "c3 e3 g3" # s "sawtooth"`';
 
 const names = (browserNames as string[]).filter((name) => !ALLOWED_GLOBALS.includes(name));
 // Names a global scope has in a browser, and no list holds.
@@ -1116,6 +1121,8 @@ async function scores(result: Result): Promise<void> {
 
   result.peakRegister = await playFromSilence(REGISTER);
   result.peakQueryFunction = await playFromSilence(QUERY_FUNCTION);
+  result.peakMondo = await playFromSilence(MONDO);
+  result.onsetTidal = wavOnset(await exportTestWav(TIDAL, 1));
 
   const hostile = await refusalOf(probeScore(location.origin, engineOrigin()));
   const reported = parseReport(hostile);

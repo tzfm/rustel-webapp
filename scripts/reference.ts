@@ -20,13 +20,15 @@ interface NativeEntry {
 }
 
 /** What `crates/reference` prints. */
-interface NativeTables extends NativeNumbers {
+export interface NativeTables extends NativeNumbers {
   functions: NativeEntry[];
   painters: NativeEntry[];
   hydra: NativeEntry[];
   sounds: NativeEntry[];
   controls: string[];
   patterns: Record<string, number>;
+  /** How each function reads its arguments. `arguments.ts` groups them. */
+  arguments: Record<string, { types: string[]; takes?: number; patterns?: boolean }>;
 }
 
 /** What only native rustel plays or draws. */
@@ -207,14 +209,16 @@ function inlinePainter(item: RefItem): RefItem {
   };
 }
 
-export function buildReferenceJson(root: string): RefItem[] {
-  const tables = JSON.parse(
+export const readNativeTables = (root: string): NativeTables =>
+  JSON.parse(
     execFileSync("cargo", ["run", "--quiet", "-p", "rustel-web-reference"], {
       cwd: root,
       encoding: "utf8",
       maxBuffer: 2 ** 28,
     }),
-  ) as NativeTables;
+  );
+
+export function buildReferenceJson(tables: NativeTables): RefItem[] {
   const numbers = readReferenceNumbers(tables);
   const controls = new Set(tables.controls);
 

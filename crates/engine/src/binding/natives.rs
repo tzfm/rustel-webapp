@@ -6,6 +6,7 @@
 use crate::binding::host::{Item, call_body};
 use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY, WAITS};
 use crate::binding::json::stringify;
+use crate::binding::languages::first_note;
 use crate::binding::modulators::{modulate, modulator};
 use crate::binding::reify::{
     pure_of, reify_bridged, reify_direct, reify_list_element, sequence_args, value_of,
@@ -237,7 +238,7 @@ const BASE: &[Native] = &[
     native!("theme", BOTH, 1, Late, styled),
     native!("fontFamily", BOTH, 1, Late, styled),
     native!("fontSize", BOTH, 1, Late, styled),
-    native!("markcss", BOTH, 1, Late, styled),
+    native!("markcss", METHOD, 1, Late, styled),
     native!("onSchedule", METHOD, 1, Late, |call| on_event(
         call,
         ScheduleHookKind::Schedule
@@ -863,18 +864,20 @@ fn piped(args: &[Arg]) -> (Option<&Pattern>, &[Arg]) {
     }
 }
 
+/// As `piped`, for a call whose own arguments can be patterns: the pattern a
+/// pipe adds holds controls, and an argument of the call does not. So it can
+/// be the only one, as in `s bd # soft`.
+pub(super) fn piped_controls(args: &[Arg]) -> (Option<&Pattern>, &[Arg]) {
+    match args.split_last() {
+        Some((Arg::Pattern(pattern), before)) if holds_controls(pattern) => (Some(pattern), before),
+        _ => (None, args),
+    }
+}
+
 /// Whether the first note of a pattern is a set of controls, as `s("bd")`
-/// makes, and not a number or a text. A first cycle with no note counts too.
+/// makes, and not a number or a text. A pattern with no note counts too.
 fn holds_controls(pattern: &Pattern) -> bool {
-    pattern
-        .query_arc(Fraction::ZERO, Fraction::ONE)
-        .first()
-        .is_none_or(|hap| {
-            matches!(
-                rustel_core::materialize_js_value(&hap.value),
-                Value::Object(_)
-            )
-        })
+    first_note(pattern).is_none_or(|value| matches!(value, Value::Object(_)))
 }
 
 fn append_value(left: &Value, right: &Value) -> Value {
@@ -949,11 +952,10 @@ fn list_control(call: &Call, name: &'static str) -> Result<Pattern, String> {
 /// `distort("0.3:1:diode")`. A list argument keeps its amount and volume. The
 /// second argument is the volume, or the pattern of the free form.
 fn distort(call: &Call, algorithm: &'static str) -> Result<Pattern, String> {
-    let (receiver, args) = match (call.this, piped(call.args)) {
-        (None, (Some(pattern), before)) if before.len() > 1 || holds_controls(pattern) => {
-            (Some(pattern), before)
-        }
-        (this, _) => (this, call.args),
+    let (receiver, args) = match call.this {
+        None if call.args.len() > 2 => piped(call.args),
+        None => piped_controls(call.args),
+        this => (this, call.args),
     };
     let amount = reify_bridged(args.first().unwrap_or(&Arg::Undefined))?.fmap(move |value| {
         match rustel_core::materialize_js_value(value) {

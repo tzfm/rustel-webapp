@@ -79,7 +79,7 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
-import type { EngineNews } from "./engine-host.ts";
+import type { EngineNews, Question } from "./engine-host.ts";
 import type { BankGraph } from "./live-bank.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
@@ -312,7 +312,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
           .load()
           .then((bank) => bank.requestBatch(items))
           .catch(sampleError),
-      onLen: lengthOf,
+      answer,
       onSb(bindings) {
         sSliders = bindings;
       },
@@ -630,6 +630,14 @@ const lengthOf: LengthOf = async (...sound) => {
   }
 };
 
+async function languagesCode(): Promise<string | undefined> {
+  const reply = await fetch(engineUrl("languages.js")).catch(noop);
+  return reply?.ok ? reply.text() : undefined;
+}
+
+/** Answers what a score asks. */
+const answer = ({ sound }: Question) => (sound ? lengthOf(...sound) : languagesCode());
+
 function writeMix(mx: Int32Array, mix: Mix): void {
   mx[MX_MASTER] = floatBits(fin(mix.master));
   for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(mix.orbits[i]));
@@ -659,7 +667,7 @@ async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Prom
     { type: "ow", id, e, d, t, text, prebakes, length, sr, sj, mx, rp },
     () => getSampleMgr(sr),
     () => getMod("stretch.wasm"),
-    lengthOf,
+    answer,
   );
   if (reply.type === "wavReady") {
     reply.refused.forEach(say);

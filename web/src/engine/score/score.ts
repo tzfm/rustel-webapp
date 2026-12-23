@@ -10,13 +10,17 @@ import { HYDRA_CLOCK } from "../../hydra-clock.ts";
 import type { LanguageParser } from "../transpiler.ts";
 import { type Binding, compile, messageOf, openBinding, type PatternObject } from "./binding.ts";
 import { installHelpers } from "./helpers.ts";
-import { installLanguages } from "./languages.ts";
+import { LANES, laneOf } from "./languages/lane.ts";
+import type { openLanguages } from "./languages.ts";
 import { installNames, type LengthOf, type ScoreNames } from "./names.ts";
 import { installQuery } from "./query.ts";
 import { installRegister } from "./register.ts";
 import { installSurface, type Surface } from "./surface.ts";
 
 export { compile, messageOf };
+
+/** Loads Mondo and Tidal. Most scores name neither, so a worker starts without them. */
+export type LoadLanguages = () => Promise<typeof openLanguages>;
 
 /** What the transpiler knows of the source before the run. */
 export interface Hints {
@@ -69,11 +73,13 @@ const namesOf = (object: object): Names =>
   Object.assign(Object.create(null), Object.getOwnPropertyDescriptors(object));
 
 const IDENT_RE = /[A-Za-z_$][\w$]*/g;
+const LANGUAGES_RE = /\b(?:tidal|mondo|mondolang|mondi)\b/;
 
 export async function openScoreHost(
   module: WebAssembly.Module,
   getParser?: () => LanguageParser,
   lengthOf?: LengthOf,
+  loadLanguages?: LoadLanguages,
 ): Promise<ScoreHost> {
   const binding = await openBinding(module);
   const surface = installSurface(binding);
@@ -81,7 +87,22 @@ export async function openScoreHost(
   const names = installNames(surface, binding, lengthOf);
   installQuery(binding, surface);
   installHelpers(surface);
-  installLanguages(surface, binding, getParser);
+  let languages: ReturnType<typeof openLanguages> | undefined;
+  for (const name of ["tidal", "mondo", "mondolang", "mondi"]) {
+    surface.scope[name] = (...args: unknown[]) => {
+      if (!languages) throw new ReferenceError(`${name} is not defined`);
+      return languages[name](...args);
+    };
+  }
+  surface.scope.initTidal = () => Promise.resolve();
+  // A bare `d1` in Mondo is a note, so only a script and Tidal see the lanes.
+  for (const name of LANES) surface.script[name] = laneOf(binding, name);
+  /** Makes the languages ready for a text that names one. */
+  async function readLanguages(body: string): Promise<void> {
+    if (languages || !getParser || !loadLanguages || !LANGUAGES_RE.test(body)) return;
+    const open = await loadLanguages();
+    languages = open(surface, binding, getParser, names.lanes);
+  }
   const registrations = installRegister(binding, surface);
   surface.scope.register = registrations.register;
   const finishScore = binding.endScore;
@@ -148,6 +169,7 @@ export async function openScoreHost(
   }
 
   async function evaluate(body: string, awaits: boolean, hints?: Hints): Promise<PatternObject> {
+    await readLanguages(body);
     begin();
     // The score text runs inside a function of its own, so a declaration of
     // the score shadows a name of the surface. The directive makes the text
@@ -210,6 +232,7 @@ export async function openScoreHost(
       before = open.map(namesOf);
     },
     async prebake(body) {
+      await readLanguages(body);
       voiced ||= /oicings?\(/.test(body);
       // The names are read as they are at each call: one prebake can replace what the other uses.
       const own: Record<string, unknown> = Object.assign(Object.create(null), {

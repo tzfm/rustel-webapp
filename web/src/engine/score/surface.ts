@@ -23,6 +23,9 @@ const PLAIN_CURRY = 8;
 const WAITS = 16;
 export const STAND_IN = 32;
 
+/** The outputs with a default for each argument, which the free form can leave out. */
+const DEFAULTED = new Set(["osc", "superdirt"]);
+
 /** What a score sees: the names of the global scope and the pattern class. */
 export interface Surface {
   Pattern: Binding["Pattern"];
@@ -34,7 +37,15 @@ export interface Surface {
    * read such a name as text or not at all. */
   script: Record<string, unknown>;
   rows: InstallRow[];
+  /** Whether a value is a set of controls, as `{ s: "bd" }`. */
+  isControls: (value: unknown) => boolean;
+  /** Whether a value is a pattern whose first note is a set of controls, as `s("bd")` makes, and
+   * not a number or a text. A pattern with no note in its first cycles counts too. */
+  holdsControls: (value: unknown) => boolean;
 }
+
+const isControls = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 type Method = (this: PatternObject, ...args: unknown[]) => unknown;
 
@@ -61,7 +72,8 @@ function setLength(fn: ScoreFunction, name: string, length: number): void {
  * The free form of a registered combinator is curried: `fast(2)` waits for a
  * pattern. The function carries a tag with its name and the arguments so far,
  * so the module reads `every(2, fast(2))` as a reference with no callback.
- * `made` sees each function that waits, with its arguments so far.
+ * `made` sees each function that waits, with its arguments so far. `ends` tells whether an
+ * argument is the pattern, for a call which can leave out the ones before it.
  * Source: the curry text inside `install_combinator` (`surface/mod.rs`).
  */
 export function curry(
@@ -69,11 +81,12 @@ export function curry(
   arity: number,
   name: string | undefined,
   made?: (fn: ScoreFunction, collected: unknown[]) => void,
+  ends?: (last: unknown) => boolean,
 ): TaggedFunction {
   const make = (collected: unknown[]): TaggedFunction => {
     const fn: TaggedFunction = (...more) => {
       const args = collected.concat(more);
-      return args.length >= arity ? raw(...args) : make(args);
+      return args.length >= arity || ends?.(args.at(-1)) ? raw(...args) : make(args);
     };
     if (name !== undefined) fn.__rustel_combinator = { name, args: collected };
     made?.(fn, collected);
@@ -112,6 +125,10 @@ export function installSurface(binding: Binding): Surface {
     setProto(name, call);
   }
 
+  const holdsControls = (value: unknown): boolean =>
+    value instanceof binding.Pattern &&
+    ((scope["host first"] as ScoreFunction)(value) as unknown[]).every(isControls);
+
   for (const row of rows) {
     const { name, index } = row;
     switch (row.kind) {
@@ -125,7 +142,9 @@ export function installSurface(binding: Binding): Surface {
           const raw = (...args: unknown[]) => binding.callCombinator(index, null, args, true);
           // A compatibility registration curries with no tag, so the function
           // passes as a callback and not as a reference.
-          scope[name] = curry(raw, row.arity, row.flags & PLAIN_CURRY ? undefined : name);
+          const tag = row.flags & PLAIN_CURRY ? undefined : name;
+          const ends = DEFAULTED.has(name) ? holdsControls : undefined;
+          scope[name] = curry(raw, row.arity, tag, undefined, ends);
         }
         break;
       }
@@ -136,9 +155,12 @@ export function installSurface(binding: Binding): Surface {
           });
         }
         if (row.flags & GLOBAL) {
-          // Default second param preserves native `length === 1` while supporting Strudel `gain(0.5, pat)`.
-          const free: ScoreFunction = (first: unknown, pat = undefined) =>
-            binding.callControl(index, null, pat ? [first, pat] : [first], true);
+          // `gain(0.5, pattern)` sets the control of the pattern.
+          const free: ScoreFunction = (...args) => {
+            if (args.length === 0) throw new TypeError(`${name}() needs a value`);
+            return binding.callControl(index, null, args.slice(0, args[1] ? 2 : 1), true);
+          };
+          setLength(free, name, 1);
           scope[name] = free;
         }
         break;
@@ -237,5 +259,5 @@ export function installSurface(binding: Binding): Surface {
       Object.defineProperty(proto, `_${name}`, found);
     }
   }
-  return { Pattern: binding.Pattern, proto, scope, script: {}, rows };
+  return { Pattern: binding.Pattern, proto, scope, script: {}, rows, isControls, holdsControls };
 }

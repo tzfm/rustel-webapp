@@ -13,17 +13,17 @@ import {
   wordsValue,
 } from "./bridge.ts";
 import {
+  type Answer,
   type EngineNews,
   engCtrlView,
   engine,
   ensureEngineViews,
   ensureTranspiler,
   fail,
-  type LengthAnswer,
-  type LengthQuestion,
   makePlayer,
   openEngine,
   post,
+  type Question,
   recBytes,
   recPtr,
   refusal,
@@ -31,7 +31,7 @@ import {
   secured,
   takeSampleReqs,
   tell,
-  tellLength,
+  told,
   turnTraces,
   writeScratchStr,
 } from "./engine-host.ts";
@@ -68,11 +68,11 @@ export interface ExportSounds {
   variants: [string, number][];
 }
 
-export type ToExport = ExportJob | ExportSounds | LengthAnswer;
+export type ToExport = ExportJob | ExportSounds | Answer;
 
 export type FromExport =
   | { type: "on"; ss: SampleSpec[]; ba?: unknown[]; items: SampleRequest[] }
-  | LengthQuestion
+  | Question
   | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
 
@@ -313,6 +313,6 @@ async function render(message: ExportJob): Promise<void> {
 
 addEventListener("message", ({ data }: MessageEvent<ToExport>) => {
   if (data.type === "or") waiter?.(data);
-  else if (data.type === "len") tellLength(data);
+  else if (data.type === "told") told(data);
   else render(data).catch((error) => send({ type: "fatal", error: errText(error) }));
 });

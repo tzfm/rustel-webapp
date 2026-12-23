@@ -7,6 +7,7 @@ use rustel_core::reference::{REFERENCE_NUMBERS, ReferenceEntry};
 use rustel_core::register::default_registry;
 use rustel_voice::SOUND_REFERENCE;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use studio::painter::{self, PAINTER_TERMINAL};
 
 /// The part of native Studio that `build.rs` finds.
@@ -47,6 +48,76 @@ fn patterns() -> Map<String, Value> {
     });
     let waveshapers = DISTORTION_ALGORITHMS.map(|name| (name.to_owned(), 1.into()));
     functions.chain(waveshapers).collect()
+}
+
+/// The step functions under their older names, each with the name it has now
+/// (`OLD_STEP_NAMES` of `install/pattern_bindings.rs`).
+const OLD_STEP_NAMES: [(&str, &str); 14] = [
+    ("timeCat", "stepcat"),
+    ("s_cat", "stepcat"),
+    ("s_taper", "shrink"),
+    ("s_taperlist", "shrinklist"),
+    ("s_add", "take"),
+    ("s_alt", "stepalt"),
+    ("s_polymeter", "polymeter"),
+    ("s_sub", "drop"),
+    ("s_expand", "expand"),
+    ("s_extend", "extend"),
+    ("s_contract", "contract"),
+    ("s_tour", "tour"),
+    ("s_zip", "zip"),
+    ("steps", "pace"),
+];
+
+/// The types of the documented arguments. Dots before the last one say that it takes all the
+/// arguments from its place on. A name with a dot in it is a field of an object argument.
+fn types(entry: &ReferenceEntry) -> Vec<String> {
+    let arguments = entry.params.iter().filter_map(|param| {
+        let name = param.name.trim_start_matches("...");
+        let repeats = name != param.name && !param.r#type.starts_with("...");
+        let dots = if repeats { "..." } else { "" };
+        (!name.contains('.')).then(|| format!("{dots}{}", param.r#type))
+    });
+    arguments.collect()
+}
+
+/// What Mondo and Tidal need to know of each function that has arguments: their types, and for a
+/// combinator how many it takes and whether it makes a pattern of each. A control is in no row: it
+/// takes one pattern. Source: `install/notation.rs`.
+fn arguments() -> Map<String, Value> {
+    let registry = rustel_ext::default_registry();
+    let mut rows = Map::new();
+    for name in registry.names() {
+        if let Some(function) = registry.get(name) {
+            let row = json!({
+                "types": types(&function.reference),
+                // The last argument is the pattern itself.
+                "takes": function.arity.saturating_sub(1),
+                "patterns": function.patternify,
+            });
+            rows.insert(name.to_owned(), row);
+        }
+    }
+    let controls: BTreeSet<_> = CONTROLS
+        .iter()
+        .flat_map(|row| row.names.iter().chain(row.aliases))
+        .collect();
+    let documented = rustel_jsruntime::reference_entries().chain(rustel_ext::reference_entries());
+    for entry in documented {
+        for name in std::iter::once(&entry.name).chain(entry.synonyms) {
+            // `diode` is a control and a function of two arguments.
+            if !controls.contains(name) || DISTORTION_ALGORITHMS.contains(name) {
+                rows.entry(*name)
+                    .or_insert_with(|| json!({ "types": types(entry) }));
+            }
+        }
+    }
+    for (old, name) in OLD_STEP_NAMES {
+        if let Some(row) = rows.get(name).cloned() {
+            rows.entry(old).or_insert(row);
+        }
+    }
+    rows
 }
 
 fn main() {
@@ -93,6 +164,7 @@ fn main() {
         "sounds": table(SOUND_REFERENCE.iter()),
         "controls": controls.copied().collect::<Value>(),
         "patterns": patterns(),
+        "arguments": arguments(),
         "travels": travels.collect::<Value>(),
         "painterOptions": options.collect::<Value>(),
     });

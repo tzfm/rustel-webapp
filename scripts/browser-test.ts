@@ -182,6 +182,8 @@ function scoreChecks(result: Result): Check[] {
     ["the generation stays after a throw", result.generationAfterThrown === result.generationAfter],
     ["a score with register plays", num(result.peakRegister) > 0],
     ["a score with a function at query time plays", num(result.peakQueryFunction) > 0],
+    ["a score in Mondo plays", num(result.peakMondo) > 0],
+    ["a score in Tidal exports", num(result.onsetTidal) < 0.1],
     ["the hostile score tried 30 capabilities or more", probed >= 30],
     ["the hostile score reached no capability", reached(result.probe).length === 0],
     ["the hostile score found no trick", found(result.tricks).length === 0],

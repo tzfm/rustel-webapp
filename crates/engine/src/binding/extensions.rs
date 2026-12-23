@@ -4,7 +4,7 @@
 //!
 //! Source: `install/extensions.rs`.
 
-use crate::binding::natives::Call;
+use crate::binding::natives::{Call, piped_controls};
 use crate::binding::reify::{reify_bridged, value_of};
 use crate::binding::state::CYCLE;
 use crate::binding::tape::Arg;
@@ -40,21 +40,25 @@ thread_local! {
 
 pub fn call(index: usize, call: &Call) -> Result<Pattern, String> {
     let (_, callable) = CALLABLES.get(index).ok_or("unknown native")?;
-    let args = call
-        .args
+    // A free call with a pattern at its end acts as the method.
+    let (this, args) = match call.this {
+        None if callable.surface.method => piped_controls(call.args),
+        this => (this, call.args),
+    };
+    let args = args
         .iter()
         .map(reify_bridged)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(match callable.behavior {
-        PatternCallableBehavior::Stateless(run) => run(&args, call.this),
-        PatternCallableBehavior::Fallible(run) => run(&args, call.this)?,
+        PatternCallableBehavior::Stateless(run) => run(&args, this),
+        PatternCallableBehavior::Fallible(run) => run(&args, this)?,
         PatternCallableBehavior::ReadState { key, call: run } => {
             let state = STATES.with_borrow(|states| {
                 states
                     .iter()
                     .find_map(|(name, state)| (*name == key).then(|| state.clone()))
             });
-            run(&state.unwrap_or_else(silence), &args, call.this)
+            run(&state.unwrap_or_else(silence), &args, this)
         }
         PatternCallableBehavior::WriteState { key } => {
             let next = args.into_iter().next().unwrap_or_else(silence);
@@ -65,7 +69,7 @@ pub fn call(index: usize, call: &Call) -> Result<Pattern, String> {
             });
             silence()
         }
-        PatternCallableBehavior::ReadCycle(run) => run(CYCLE.get(), &args, call.this),
+        PatternCallableBehavior::ReadCycle(run) => run(CYCLE.get(), &args, this),
     })
 }
 
