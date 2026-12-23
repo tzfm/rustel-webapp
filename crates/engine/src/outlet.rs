@@ -143,6 +143,11 @@ pub fn voice(
     cps: f64,
     samples: &dyn SampleLookup,
 ) -> Result<OnsetEvent, VoiceError> {
+    if value.get("talkit").is_some() {
+        return Err(VoiceError::InvalidControl(
+            "talkit() runs only in native rustel: the web app has no talkit voice.".into(),
+        ));
+    }
     let stopped = non_finite(value);
     if let Some(control) = stopped.as_ref().filter(|control| !control.sample_only) {
         return Err(control.refusal());
