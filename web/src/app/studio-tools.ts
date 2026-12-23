@@ -3218,10 +3218,10 @@ export class StudioTools {
       if (m.sampleGauge.className !== sg.cls) m.sampleGauge.className = sg.cls;
       setText(m.sampleVal, `${smpMb.toFixed(2)} / 64 MiB`);
 
-      const rg = asciiGauge(revMb, 24);
+      const rg = asciiGauge(revMb, 128);
       setText(m.reverbGauge, rg.text);
       if (m.reverbGauge.className !== rg.cls) m.reverbGauge.className = rg.cls;
-      setText(m.reverbVal, `${revMb.toFixed(2)} MiB`);
+      setText(m.reverbVal, `${revMb.toFixed(2)} / 128 MiB`);
 
       const heap = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
         ?.usedJSHeapSize;
@@ -4244,7 +4244,7 @@ export class StudioTools {
     const reverb = makeRow(
       "Convolution Reverbs",
       true,
-      "Memory of the reverbs that sound now. Past 18 MiB, a further room stays dry.",
+      "Memory of the reverbs that sound now (128 MiB cap). A room that does not fit stays dry.",
     );
     const js = makeRow("JS Heap", false, "Main-thread JavaScript heap (Chromium memory API).");
     const scenes = makeRow("Scenes in Memory", false, "Open scenes and total score text size.");
