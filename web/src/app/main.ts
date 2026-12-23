@@ -1302,11 +1302,12 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
     case "generation":
       highlightTracker?.adoptGeneration(data.generation, data.frame);
       forViz((v) => v.pruneFuture(data.generation, data.frame));
-      toolsInstance?.pruneDetachedVisuals(data.generation, data.frame);
+      toolsInstance?.onGeneration(data.generation, data.frame);
       break;
     case "telemetry":
       hasTelemetry = true;
       latest.set(data);
+      toolsInstance?.due.sync(data);
       if (phase.get() === "stopping" && !data.stopping) phase.set("ready");
       updateHud(data);
       if (phase.get() === "playing" && !document.hidden) {
@@ -1335,30 +1336,17 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
         stageHydra?.render(data.audioTap);
       }
       break;
-    case "traces": {
+    case "traces":
       highlightTracker?.push(data.events);
       inlineVizInstance?.pushTraces(data.events);
-      toolsInstance?.pushDetachedTraces(data.events);
+      void ensureTools().then((t) => t.onTraces(data.events));
       if (visualsInstance !== null) {
         visualsInstance.pushTraces(data.events);
       } else {
         for (let i = 0; i < data.events.length; i += 1) pendingTraces.push(data.events[i]);
         if (pendingTraces.length > 256) pendingTraces.splice(0, pendingTraces.length - 256);
       }
-      const t = latest.get();
-      if (t !== null) toolsInstance?.scheduleMidiTraces(data.events, t.frame, t.sampleRate);
-      for (const ev of data.events) {
-        if (ev.log !== undefined)
-          appendLog(
-            ev.log,
-            /^\[(query error|voice (refused|notice)|samples|midi|warn)\]/.test(ev.log),
-          );
-        if (ev.ln !== undefined && prefs.laneControls && !document.hidden) {
-          workstationInstance?.pulseLane(ev.ln);
-        }
-      }
       break;
-    }
     case "catalogChanged":
     case "sampleStatus":
     case "sampleWaveform":
