@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use rustel_core::Pattern;
 use rustel_core::controls::default_control_registry;
+use rustel_core::{OrderedMap, Pattern, Value, fastcat, pure};
 use rustel_web_dsp::{
     ACCEPTED, DspLayout, INBOX_RECORDS, LATE, QUANTUM, REFUSED, STALE, TELEMETRY_WORDS,
     dsp_allocations, dsp_init, dsp_render,
@@ -435,6 +435,39 @@ fn plays_a_score_pattern() {
     assert_eq!(glue.published().0, 2);
 }
 
+/// A tremolo and the LFO of a filter keep their place in the music, at
+/// whatever frame the score starts.
+fn keeps_an_lfo_in_time_with_the_score() {
+    let glue = Glue::init();
+    engine_set_cps(0.5, 0.0);
+    let controls = [
+        ("s", Value::Str("sine".into())),
+        ("tremolosync", Value::F64(6.0)),
+        ("cutoff", Value::F64(800.0)),
+        ("lprate", Value::F64(3.0)),
+    ];
+    let note = controls.map(|(name, value)| (name.to_string(), value));
+    let note = pure(Value::Object(OrderedMap::from_entries(note)));
+    let score = keep(fastcat(vec![note; 4]));
+    assert_eq!(engine_set_score(score, 0.0), 0);
+    for play in [0, 100_003] {
+        engine_play(play as f64);
+        let records = glue.run(play, 100, FREE);
+        assert!(records.len() >= 4);
+        for (n, record) in records.iter().enumerate() {
+            // Four notes in a cycle of two seconds.
+            let secs = n as f32 * 0.5;
+            let tremolo = record.controls.tremolo.expect("a tremolo");
+            assert_eq!(tremolo.time_secs, secs, "from frame {play}");
+            let mut lfos = record.controls.lfos.iter().flatten();
+            let phase = lfos.next().expect("an LFO").phase0;
+            assert_eq!(phase, (secs * 3.0).fract(), "from frame {play}");
+        }
+        engine_stop();
+    }
+    bind_free(score);
+}
+
 /// Few free records only delay the events, in onset order.
 fn delivers_every_event_with_few_free_records() {
     let glue = Glue::init();
@@ -734,6 +767,7 @@ fn engine_exports() {
     plays_sound_names();
     sounds_in_the_renderer();
     plays_a_score_pattern();
+    keeps_an_lfo_in_time_with_the_score();
     delivers_every_event_with_few_free_records();
     holds_the_budget_with_a_dense_score();
     long_overlapping_samples_never_starve_budget();

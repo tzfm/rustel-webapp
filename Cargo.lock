@@ -695,6 +695,7 @@ dependencies = [
  "rustel-voice",
  "rustel-web-dsp",
  "rustel-web-wire",
+ "serde_json",
 ]
 
 [[package]]

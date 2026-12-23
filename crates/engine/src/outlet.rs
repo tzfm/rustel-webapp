@@ -13,7 +13,9 @@ use rustel_core::{
     take_query_contained_throw, with_callback_host,
 };
 use rustel_fraction::Fraction;
-use rustel_voice::{SampleLookup, VoiceError, resolve_hap_value};
+use rustel_voice::{
+    SampleLookup, VoiceError, resolve_hap_value, resolve_voice_with_samples_detailed,
+};
 
 use crate::binding::host::HOST;
 use crate::trace::extract_midi;
@@ -121,10 +123,15 @@ fn non_finite(value: &Value) -> Option<NonFinite<'_>> {
 }
 
 /// The voice of an event, or why the event has none.
+///
+/// `cycle` is the begin of the event. A tremolo and an LFO take their start
+/// phase from it, so they keep their place in the music at whatever time the
+/// score starts.
 pub fn voice(
     value: &Value,
     duration_secs: f64,
     target_time: f64,
+    cycle: f64,
     sample_rate: u32,
     cps: f64,
     samples: &dyn SampleLookup,
@@ -135,11 +142,25 @@ pub fn voice(
     }
     // The number of the event only labels a refusal. One number for all events
     // makes one cause one message.
-    let onset = resolve_hap_value(
-        value,
+    let Some(json) = value.json_stringify() else {
+        // Such a value has no voice, and this call tells what it is.
+        return resolve_hap_value(
+            value,
+            0,
+            duration_secs,
+            target_time,
+            sample_rate,
+            cps,
+            samples,
+        );
+    };
+    let json = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let onset = resolve_voice_with_samples_detailed(
+        &json,
         0,
         duration_secs,
         target_time,
+        cycle,
         sample_rate,
         cps,
         samples,
@@ -204,7 +225,16 @@ pub fn first_refusal(
         // The time of an event is no part of the check: a humanized event can
         // start before its cycle.
         let duration_secs = hap.duration().to_f64() / cps;
-        match voice(&hap.value, duration_secs, 0.0, sample_rate, cps, samples) {
+        let checked = voice(
+            &hap.value,
+            duration_secs,
+            0.0,
+            0.0,
+            sample_rate,
+            cps,
+            samples,
+        );
+        match checked {
             Err(VoiceError::InvalidControl(message)) => Some(message),
             _ => None,
         }

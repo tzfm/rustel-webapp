@@ -21,6 +21,7 @@ rustel-transpiler = { git = "https://github.com/tzfm/rustel", branch = "main" }
 rustel-voice = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-web-dsp = { path = "crates/dsp" }
 rustel-web-wire = { path = "crates/wire" }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3
