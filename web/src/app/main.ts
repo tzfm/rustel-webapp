@@ -425,6 +425,7 @@ const masterDock = new MasterDockMeter(
     savePrefs(prefs);
     pushMixerToEngine();
     toolsInstance?.refreshMixer();
+    toolsInstance?.onPerfMixer(gain, orbitGains, orbitMuted, orbitSolo);
   },
 );
 applyThemeDom(prefs.theme);
