@@ -135,7 +135,7 @@ const HYDRA_STEPS = new Set(
  * that stands for one, or it has a step that no pattern has.
  */
 function hydraChains(code: string): string {
-  const sources = new Set("osc noise voronoi shape gradient solid src".split(" "));
+  const sources = new Set("osc noise voronoi shape gradient solid src prev".split(" "));
   // `pic = osc(6)`, and `pic = () => osc(6)`.
   const named = /(?<![\w$])([\w$]+)\s*=\s*(?:(?:\([^()]*\)|[\w$]+)\s*=>\s*)?([\w$]+)/g;
   for (const [, name, first] of code.matchAll(named)) if (sources.has(first)) sources.add(name);

@@ -414,19 +414,15 @@ fn transformers(call: &Call, name: &str, keep_original: bool) -> Result<Pattern,
 
 /// The `bite` closure of `install/pattern_bindings.rs`.
 fn bite(call: &Call) -> Result<Pattern, String> {
-    if call.args.is_empty() {
-        return Err(".bite() expects 2 inputs but got 0.".into());
-    }
-    let receiver = call.receiver()?;
-    let number = call
-        .args
-        .first()
-        .map_or_else(|| Ok(silence()), reify_bridged)?;
-    let index = call
-        .args
-        .get(1)
-        .map_or_else(|| Ok(silence()), reify_bridged)?;
-    Ok(rustel_core::combinators::bite(receiver, &number, &index))
+    let [number, index] = call.args else {
+        let count = call.args.len();
+        return Err(format!(".bite() expects 2 inputs but got {count}."));
+    };
+    Ok(rustel_core::combinators::bite(
+        call.receiver()?,
+        &reify_bridged(number)?,
+        &reify_bridged(index)?,
+    ))
 }
 
 /// `Number(x)` of the host: the coercion `coerced_number` applies.
@@ -559,8 +555,11 @@ fn arp(call: &Call) -> Result<Pattern, String> {
 fn gap(call: &Call) -> Result<Pattern, String> {
     let steps = match call.arg(0) {
         Arg::Undefined => None,
-        Arg::Num(number) => Fraction::from_f64(*number),
-        _ => None,
+        Arg::Null => Some(Fraction::ZERO),
+        steps => {
+            let steps = rustel_core::register::value_to_fraction(&value_of(steps));
+            Some(steps.ok_or("gap() needs a number of steps")?)
+        }
     };
     Ok(silence().with_steps(steps))
 }

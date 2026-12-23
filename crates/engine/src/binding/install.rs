@@ -16,6 +16,7 @@ use crate::binding::extras::{self, Callable};
 use crate::binding::natives::{self, Phase};
 use crate::binding::reify::registry;
 use crate::binding::standins;
+use crate::binding::stepwise;
 use rustel_core::compose::{Alignment, ComposeOp};
 use rustel_core::controls::{ControlSpec, default_control_registry};
 use rustel_core::register::DeclaredIn;
@@ -66,14 +67,16 @@ pub static COMBINATORS: LazyLock<Vec<(String, Callable)>> = LazyLock::new(|| {
     let names = registry.names();
     let mut all = Vec::with_capacity(names.len() + 32);
     for name in names {
+        let mut registration = registry
+            .get(name)
+            .expect("a name from the registry")
+            .clone();
+        if name == "shrink" {
+            registration.func = stepwise::shrink();
+        }
         all.push((
             name.to_owned(),
-            Callable::Registered(Box::new(
-                registry
-                    .get(name)
-                    .expect("a name from the registry")
-                    .clone(),
-            )),
+            Callable::Registered(Box::new(registration)),
         ));
     }
     for extra in EXTRAS.iter() {

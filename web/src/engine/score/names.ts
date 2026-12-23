@@ -14,8 +14,11 @@ export interface SampleSpec {
   baseUrl?: string;
 }
 
-/** A pattern, as `preload` reads its first cycle. */
-type Haps = { queryArc: (begin: number, end: number) => { value: unknown }[] };
+/** A pattern: `preload` reads its first cycle, `cps` calls its method. */
+type Haps = {
+  queryArc: (begin: number, end: number) => { value: unknown }[];
+  cps: (value: unknown) => unknown;
+};
 
 /** What a score asked of its host. A failed score changes nothing. */
 export interface Effects {
@@ -252,7 +255,9 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
     return silence;
   };
 
-  const tempo = (perMinute: boolean, lane: boolean) => (value?: unknown) => {
+  const tempo = (perMinute: boolean, lane: boolean) => (value?: unknown, on?: unknown) => {
+    // `cps(2, pattern)` is `pattern.cps(2)`, as `fast(2, pattern)` is.
+    if (lane && typeof (on as Haps)?.queryArc === "function") return (on as Haps).cps(value);
     const cps = library["host tempo"](value, perMinute, lane);
     // Anything but a number is a lane of the `cps` control.
     if (typeof cps !== "number") return cps;
@@ -267,6 +272,9 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
     effects.cps ?? (binding?.exports as unknown as HostExports)?.engine_cps?.() ?? 0.5;
 
   scope.setGainCurve = (curve?: unknown) => {
+    if (curve != null && typeof curve !== "function") {
+      throw new TypeError("setGainCurve requires a function, such as x => x * x");
+    }
     gainCurve = curve;
   };
 
@@ -384,7 +392,7 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
     hydraActive = false;
     openHooks();
   };
-  for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
+  for (const fn of "osc noise voronoi gradient solid shape src prev render initCam".split(" ")) {
     const orig = library[fn];
     script[fn] = orig
       ? (...args: unknown[]) =>

@@ -34,10 +34,38 @@ describe("a registered combinator", () => {
       name: "TypeError",
       message: ".rev() expects 0 inputs but got 1.",
     });
+    assert.throws(() => base().bite(2), {
+      name: "TypeError",
+      message: ".bite() expects 2 inputs but got 1.",
+    });
     assert.throws(() => base().fast(() => 1), {
       name: "TypeError",
       message: /does not accept a function/,
     });
+  });
+
+  test("a time which is no number is an error of the query", async () => {
+    const { scope, query } = await open();
+    const base = scope.s(scope.m("bd sd", 0)) as unknown as Pattern;
+    const wrong = scope.m("a", 0);
+    const same = ((x: Pattern) => x) as never;
+    assert.equal(query(base.loopAt(wrong)).thrown, 'loopAt: "a" is not a number');
+    assert.equal(query(base.plyWith(wrong, same)).thrown, 'plyWith: "a" is not a number');
+    assert.equal(query(base.plyForEach(wrong, same)).thrown, 'plyForEach: "a" is not a number');
+  });
+
+  test("a pair, a list of patterns and a pattern after the value", async () => {
+    const { scope, lines } = await open();
+    const m = (text: string) => scope.m(text, 0) as unknown as Pattern;
+    // One step less each time, in two parts.
+    assert.equal(lines(m("a b c d").shrink(m("1:2"))), lines(m("a b c d b c d")));
+    // The tempo of this pattern, not of the score.
+    assert.equal(lines(scope.cps(2, m("a b"))), lines(m("a b").cps(2)));
+    // Each ratio of the scale is a pattern.
+    assert.equal(
+      lines(m("0 1 2").xen([m("1:1"), m("5:4"), m("3:2")])),
+      lines(m("0 1 2").xen([1, 5 / 4, 3 / 2])),
+    );
   });
 
   test("the free form is curried and takes the pattern last", async () => {
@@ -397,6 +425,12 @@ describe("a score which computes", () => {
         "const own = { '^7': ['1P 3M 5P 7M'] }; voicingAlias('^7', 'M7', own);" +
           "setDefaultVoicings(own); return chord('CM7').voicing()",
         "C4 E4 G4 B4",
+      ],
+      [
+        "addVoicings('quartz', { m7: ['0 3 7 10'] });" +
+          "voicingAlias('m7', 'min', voicingRegistry.quartz.dictionary);" +
+          "return chord('Cmin').dict('quartz').voicing()",
+        "C4 Eb4 G4 Bb4",
       ],
       [
         "setDefaultVoicings(voicingRegistry.lefthand.dictionary); return chord('C^7').voicing()",

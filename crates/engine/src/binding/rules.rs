@@ -3,7 +3,7 @@
 //! host throws as a `TypeError`.
 
 use crate::binding::extras::Callable;
-use crate::binding::reify::{reify_bridged, sequence_args};
+use crate::binding::reify::{reify_bridged, sequence_args, xen_degrees};
 use crate::binding::tape::Arg;
 use rustel_core::compose::{self, Alignment, ComposeOp};
 use rustel_core::controls::ControlSpec;
@@ -51,6 +51,9 @@ pub fn combinator_method(
         ));
     }
     if !bare_osc && !route && expected == 1 && args.len() == 1 {
+        if let Some(degrees) = xen_degrees(name, &args[0]) {
+            return Ok(rustel_core::xen::xen_patterns(&receiver, degrees?));
+        }
         let one = [reify_bridged(&args[0])?];
         return Ok(registration.call(&one, receiver));
     }
@@ -116,13 +119,23 @@ fn device_checks(name: &str, args: &[Arg]) -> Result<(), String> {
 /// argument. The host curries the call, so this runs with all arguments.
 ///
 /// Source: the free closure of `install_combinator`.
-pub fn combinator_free(registration: &Callable, args: &[Arg]) -> Result<Pattern, String> {
+pub fn combinator_free(
+    registration: &Callable,
+    name: &str,
+    args: &[Arg],
+) -> Result<Pattern, String> {
     if args.len() < registration.arity() {
         return Err(format!(
             "expected at least {} inputs but got {}.",
             registration.arity(),
             args.len()
         ));
+    }
+    if let [scale, pattern] = args
+        && let Some(degrees) = xen_degrees(name, scale)
+    {
+        let receiver = reify_bridged(pattern)?;
+        return Ok(rustel_core::xen::xen_patterns(&receiver, degrees?));
     }
     let mut patterns = args
         .iter()
@@ -236,7 +249,7 @@ mod tests {
             arity: 3,
             body: Arc::new(|p| p[2].clone()),
         };
-        assert!(combinator_free(&body, &[Arg::Num(1.0)]).is_err());
+        assert!(combinator_free(&body, "body", &[Arg::Num(1.0)]).is_err());
         // Direct short call returns silence instead of indexing past the slice.
         let out = body.call(&[], silence());
         assert!(
