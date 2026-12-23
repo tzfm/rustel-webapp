@@ -72,6 +72,7 @@ import { type AskFrameFn, uploadAndPersistSample } from "./ingest.ts";
 import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
+import { KeyFeed } from "./key-feed.ts";
 import { isTravel, type Travel } from "./knob-ranges.ts";
 import { KnobsPanel, type KnobsScope } from "./knobs.ts";
 import { LAUNCH_UNITS, Launch } from "./launch.ts";
@@ -1585,6 +1586,7 @@ export class StudioTools {
   private readonly metrics: MetricsHud;
   private readonly pointer = new PointerFeed();
   private readonly gamepad = new GamepadFeed();
+  private readonly keys: KeyFeed;
   private ioPrefs: IoPrefs;
   private readonly midi: MidiBridge;
   private midiState: MidiState = "idle";
@@ -1624,6 +1626,7 @@ export class StudioTools {
     this.find = new FindBar(findBar, host);
     this.modalHost = modalHost;
     this.host = host;
+    this.keys = new KeyFeed(host.sendFrame);
     this.metrics = new MetricsHud();
     this.knobs = new KnobsPanel(host, {
       body: () => this.hostForSide("knobs"),
@@ -3220,8 +3223,9 @@ export class StudioTools {
   }
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
+    const score = () => this.playingText();
+    this.keys.sync(t.generation, isPlaying ? score() : "");
     if (isPlaying) {
-      const score = () => this.playingText();
       this.pointer.sync(t.generation, score, this.host.sendFrame);
       this.gamepad.sync(t.generation, score, this.host.sendFrame);
     }

@@ -26,7 +26,7 @@ use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
 use binding::inputs;
 use frames::{before_the_start, onset_frame_at, onset_frame_edge};
 use outlet::Outlet;
-use requery::{CONTROL_SECS, Requery};
+use requery::{CONTROL_SECS, KEY_SECS, Requery};
 use samples::{Expected, FontZone, SampleCatalog, SampleMeta, SlotState};
 
 pub const TEXT_CAPACITY: usize = 64 * 1024;
@@ -1350,8 +1350,9 @@ pub extern "C" fn engine_set_slider(name_len: u32, value: f64, frame: f64) -> u6
     let frame = whole_frame(frame);
     inputs::set_clock(frame, engine.sample_rate);
     let (binding, changed) = sliders::set_value(id, value);
+    let is_key = id.starts_with("key ");
     if changed {
-        engine.moved(CONTROL_SECS, frame);
+        engine.moved(if is_key { KEY_SECS } else { CONTROL_SECS }, frame);
     }
     binding
 }

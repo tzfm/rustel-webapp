@@ -270,6 +270,22 @@ describe("the hands of a player", () => {
     assert.match(haps(), /cutoff:4000 pan:-1 /);
   });
 
+  test("move a score which reads the keys", async () => {
+    const { haps, slide } = await held(
+      "$: n(0).whenKey('Control:j', (x) => x.n(1))\n$: n(2).mask(keyDown('Shift'))",
+    );
+    const played = () => haps().match(/n:\d/g);
+    assert.deepEqual(played(), ["n:0"]);
+    slide("key Control", 1);
+    slide("key Shift", 1);
+    assert.deepEqual(played(), ["n:0", "n:2"], "the chord has one more key");
+    slide("key J", 1);
+    assert.deepEqual(played(), ["n:1", "n:2"]);
+    slide("key Shift", 0);
+    slide("key Control", 0);
+    assert.deepEqual(played(), ["n:0"]);
+  });
+
   test("open a lane with a run of buttons", async () => {
     const { haps, slide } = await held("n(0).mask(gamepad(1).btnSequence('ab'))");
     for (const [part, down] of [

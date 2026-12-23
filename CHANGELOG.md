@@ -9,6 +9,7 @@
 - `.midi()` now sends all that native rustel sends: also program changes, pitch bend, aftertouch, NRPN, clock messages and the controllers of `midimaps()`. It also reads its options, as `midichannel`. Before, only notes and `ccn` with `ccv` went out.
 - In Knobs, `a` or the + button lists every option of a call, as `sync` of `lfo()`, and adds one to the score. With auto-evaluate off, a number that plays only after an update now shows "not live", as in native rustel. Before, a move of it updated the whole score.
 - Format Score now lays out a score as native rustel does. Settings > Editor sets the indent, the line width, the method chains and the lane spacing, and can format the score at each update. Before, each call went on a line of its own.
+- `whenKey()` and `keyDown()` follow the keys that you hold, and the browser leaves a chord of the score to it. Before, they never saw a key.
 - Docs lists the entries of a tag, as `tag:vis`. Settings > Reference hides kinds of entries from Docs and the suggestions, such as the FM routing matrix.
 - Ctrl+B opens the Set panel, as in the terminal Studio. It lists every score and recorded session, with a filter for names and `@` fields. A closed tab now keeps its score in the set, and only Delete removes it, after a question. Before, closing a tab deleted the score.
 - Play a score with the keys of a MIDI device through `midikeys()`, and read the buttons and sticks of a gamepad with `gamepad()`. The Devices panel lists the gamepads. Before, both calls stopped the score.
