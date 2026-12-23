@@ -69,6 +69,7 @@ interface GlobalRow {
   status: SampleSourceReport["status"];
   detail?: string;
   banks: Map<string, Bank>;
+  retry?: ReturnType<typeof setTimeout>;
 }
 
 type IndexEntry = [url: string, touched: number, bytes: number];
@@ -599,6 +600,8 @@ export function createSampleCatalog(
   let hadScoreLayer = false;
   /** The sources of the latest score, while they load. */
   let scoreNext = scoreRaw;
+  /** The lists of the score that did not load. */
+  const lost = new Set<string>();
   /** Each runs when the sources have changed. */
   const followers = new Set<() => void>();
   /** What the sources of the score did not bring. The app hears of each when it starts. */
@@ -963,7 +966,9 @@ export function createSampleCatalog(
   ): Promise<{ json: Record<string, unknown>; url: string }> => {
     if (isLocalSpec(source)) throw new Error(LOCAL_SOURCE);
     const url = resolvePackShorthand(source, GITHUB_MANIFEST);
+    if (isAllowedSampleUrl(url)) lost.add(url);
     const { json } = await fetchJsonManifest(url, { cache: true });
+    lost.delete(url);
     return { json, url };
   };
 
@@ -1002,6 +1007,7 @@ export function createSampleCatalog(
   const setScoreSpecs = async (
     specs: readonly SampleSpec[],
     aliases?: readonly unknown[],
+    rested?: number,
   ): Promise<void> => {
     const aliasList = aliases ?? [];
     if (!hadScoreLayer && specs.length === 0 && aliasList.length === 0) return;
@@ -1009,6 +1015,7 @@ export function createSampleCatalog(
     const layer = makeLayer();
     const pairs: [string, string][] = [];
     scoreNext = layer;
+    lost.clear();
     const fault = noteFault(faults);
     faults = new Set();
     for (const spec of specs) await applyScoreSpec(spec, fault, layer.banks);
@@ -1029,9 +1036,19 @@ export function createSampleCatalog(
     scoreAliases = pairs;
     rebuildScoreLayer();
     emitDiff(true);
+    if (lost.size === 0) return;
+    const rest = nextRest(rested);
+    setTimeout(() => {
+      if (scoreNext === layer) void setScoreSpecs(specs, aliases, rest);
+    }, rest);
   };
 
-  const loadGlobalRow = async (row: GlobalRow, gen: number, force = false): Promise<void> => {
+  const loadGlobalRow = async (
+    row: GlobalRow,
+    gen: number,
+    force = false,
+    rested?: number,
+  ): Promise<void> => {
     if (!row.enabled || row.status === "off" || row.status === "duplicate" || !row.url) return;
     row.status = "loading";
     row.detail = undefined;
@@ -1046,7 +1063,17 @@ export function createSampleCatalog(
     } catch (error) {
       if (gen !== globalGen) return;
       row.status = "failed";
-      row.detail = error instanceof Error ? error.message : String(error);
+      row.detail = errText(error);
+      if (row.detail === BLOCKED_URL) return;
+      const rest = nextRest(rested);
+      clearTimeout(row.retry);
+      row.retry = setTimeout(async () => {
+        if (gen !== globalGen || row.status !== "failed") return;
+        await loadGlobalRow(row, gen, false, rest);
+        if (gen !== globalGen) return;
+        rebuildGlobalLayer();
+        emitDiff(true);
+      }, rest);
     }
   };
 
