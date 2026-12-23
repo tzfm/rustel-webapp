@@ -632,6 +632,8 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await sleep(500);
     check(`a scene keeps its name while its title is "${title}"`, label() === before);
+    const place = document.getElementById("cursor-pos")?.textContent;
+    check("the footer follows the text", place === "2,11");
   }
   await key("Enter", { altKey: true });
   check("an update names a scene after its title", await until(() => label() === "▶ 2 Half"));

@@ -649,11 +649,6 @@ export function createEditor(options: EditorOptions): Editor {
 
   input.value = docText;
 
-  function rememberSel(): void {
-    lastSel = selected();
-    lastSelDir = input.selectionDirection;
-  }
-
   function pushUndo(prev: Snapshot, coalesceKey = ""): void {
     const now = performance.now();
     const top = undoStack.at(-1);
@@ -773,7 +768,6 @@ export function createEditor(options: EditorOptions): Editor {
     history = false,
   ): void {
     clearHover();
-    rememberSel();
     vim?.edited(from, to, insertLen);
     errorMark = null;
     if (from !== to || insertLen > 0) {
@@ -784,6 +778,7 @@ export function createEditor(options: EditorOptions): Editor {
     } else {
       syncDOM();
     }
+    updateCursorVisuals();
     if (scroll) ensureCaretVisible();
     options.onChange?.(docText);
   }
@@ -1656,13 +1651,8 @@ export function createEditor(options: EditorOptions): Editor {
     bracketLinesRendered = [];
 
     // Match brackets from freshly cached tokens and decorate only the 1-2 touched lines.
-    const focused = isFocused();
     activeBracket = matchBracketCached(docText, cached, lineStarts, input.selectionStart);
-    if (focused && activeBracket !== null) {
-      applyBracketDecorations(true);
-    } else {
-      lastBracketFocused = focused;
-    }
+    applyBracketDecorations(isFocused());
 
     // Sync gutter line count + O(1) active/error class updates
     if (gutterLines.length < lines.length) {
@@ -1812,8 +1802,10 @@ export function createEditor(options: EditorOptions): Editor {
     }
   }
 
+  /** Draws the caret, and tells the page where it is. */
   function updateCursorVisuals(): void {
-    rememberSel();
+    lastSel = selected();
+    lastSelDir = input.selectionDirection;
     resetCaretBlink();
     const prevBracket = activeBracket;
     const focused = isFocused();
@@ -2356,7 +2348,6 @@ export function createEditor(options: EditorOptions): Editor {
     if (isComp) compSnap ??= snap;
     else pushUndo(snap);
     docText = next;
-    resetCaretBlink();
     emitDiffEdit(prev, docText);
     if (isComp) return;
     if (completion) openAutocomplete(acAuto);
@@ -2755,7 +2746,6 @@ export function createEditor(options: EditorOptions): Editor {
     composing = false;
     flushCompUndo(docText);
     frame.classList.remove("ed-focused");
-    resetCaretBlink();
     if (acY === 0) closeAutocomplete();
     clearHover();
     updateCursorVisuals();
@@ -2831,7 +2821,6 @@ export function createEditor(options: EditorOptions): Editor {
       compSnap = null;
       endStageDrag();
       clearHover();
-      rememberSel();
       closeAutocomplete();
       errorMark = null;
       plainStringStarts = null;
