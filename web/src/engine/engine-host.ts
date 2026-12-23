@@ -134,6 +134,7 @@ interface EngineExports {
 const scope = globalThis;
 /** Sends a message to the page of the Worker. */
 export const post: typeof postMessage = postMessage.bind(scope);
+const makeFunction = scope.Function;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -250,7 +251,7 @@ const loadLanguages: LoadLanguages = async () => {
   if (code === undefined) {
     throw new Error("Mondo and Tidal did not load. Check the connection and play the score again.");
   }
-  return new Function(`${code}return languages`)().openLanguages;
+  return makeFunction(`${code}return languages`)().openLanguages;
 };
 
 /** Opens the score host with its engine, and finds the fields that the engine shares. */
