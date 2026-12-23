@@ -80,7 +80,7 @@ test("scale completion replaces the last name after its note", () => {
   const catalog = { ...complete, scales: scales.map((name) => ({ name, semis: [0] })) };
   const accept = (code: string) => {
     const caret = code.indexOf("|");
-    const text = code.replace("|", "");
+    const text = code.slice(0, caret) + code.slice(caret + 1);
     const result = computeCompletions(text, caret, catalog, 14, true);
     assert.ok(result, code);
     return text.slice(0, result.replaceFrom) + result.items[0].insert + text.slice(caret);
