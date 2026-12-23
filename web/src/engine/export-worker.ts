@@ -4,7 +4,6 @@
 import { BUNDLED_STRETCH_VARIANT, type ExportLength, type FromFrame } from "../protocol.ts";
 import {
   bitsFloat,
-  CONTROL_WORDS,
   errText,
   MAX_ORBITS,
   MX_LIMIT_CEILING,
@@ -80,9 +79,10 @@ export type FromExport =
 interface OfflineDspExports {
   memory: WebAssembly.Memory;
   dsp_init(sampleRate: number, voiceCapacity: number): number;
-  dsp_render(frame: number, records: number): number;
-  dsp_service_reverb(): number;
   dsp_set_limiter(flags: number, ceilingDb: number): void;
+  dsp_start_file(voices: number): void;
+  dsp_file_notes(records: number): void;
+  dsp_render_file(): void;
   dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
   dsp_sample_commit(id: number): number;
   dsp_sample_pcm(id: number): number;
@@ -106,8 +106,7 @@ async function render(message: ExportJob): Promise<void> {
   const sr = Math.min(96000, Math.max(8000, message.sr | 0 || 48000));
   const { length } = message;
   await openEngine(message, sr);
-  // No page follows the notes of a file.
-  engine.engine_set_traces(0);
+  engine.engine_start_file();
   if (message.sj) engine.engine_install_scales(writeScratchStr(message.sj));
   const evalFn = createEvaluator({
     transpiler: ensureTranspiler,
@@ -123,10 +122,10 @@ async function render(message: ExportJob): Promise<void> {
   message.rp?.forEach(tell);
 
   const dsp = new Wasm.Instance(message.d, {}).exports as unknown as OfflineDspExports;
-  const dspAddr = dsp.dsp_init(sr, 128);
+  const dspAddr = dsp.dsp_init(sr, 1);
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 16);
-  const [, dspInbox, dspControl, dspOutput, , , dspOrbitGains, dspMasterGain, , dspReverbNeed] = df;
+  const [, dspInbox, , dspOutput, , , dspOrbitGains, dspMasterGain] = df;
   const recordFrame = df[15] >>> 2;
 
   let nextSlot = 1;
@@ -204,21 +203,19 @@ async function render(message: ExportJob): Promise<void> {
   if (outcome.sampleSpecs.length > 0 || outcome.bankAliases?.length) {
     await fetchAndApply(outcome.sampleSpecs, [], outcome.bankAliases);
   }
-  // Cycle 0 comes after a lead, in which the reverb gets ready. The file starts at cycle 0.
-  let first = 0;
   let frames = 0;
   const maxFrames = MAX_EXPORT_SECS * sr;
   const measure = () => {
     frames =
       "cycles" in length
-        ? engine.engine_cycle_frame(length.cycles) - first
+        ? engine.engine_cycle_frame(length.cycles)
         : Math.round(length.seconds * sr);
   };
   for (let pass = 0; pass < 8; pass += 1) {
     const needed: SampleRequest[] = [];
-    first = engine.engine_play(0);
+    engine.engine_play(0);
     measure();
-    for (let f = 0; f < first + Math.min(frames, maxFrames); f += 512) {
+    for (let f = 0; f < Math.min(frames, maxFrames); f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
       const reqs = takeSampleReqs();
       if (reqs) needed.push(...reqs);
@@ -246,7 +243,6 @@ async function render(message: ExportJob): Promise<void> {
     dsp.dsp_set_limiter(mx[MX_LIMIT_FLAGS] >>> 0, bitsFloat(mx[MX_LIMIT_CEILING]));
   }
   engine.engine_play(0);
-  const lead = first * 2;
   const totalSamples = frames * 2;
   const refused: string[] = [];
   const dataBytes = totalSamples * 2;
@@ -268,51 +264,47 @@ async function render(message: ExportJob): Promise<void> {
 
   // Hoist TypedArray views out of the inner quantum loop (rebuild only if wasm grows).
   let dspBuf: ArrayBuffer | null = null;
-  let ctrlDst!: Uint32Array;
   let dspU32!: Uint32Array;
-  let revNeed!: Uint32Array;
   let mixView!: Float32Array;
 
   const syncDsp = () => {
     if (dsp.memory.buffer !== dspBuf) {
       dspBuf = dsp.memory.buffer;
-      ctrlDst = new Uint32Array(dspBuf, dspControl, CONTROL_WORDS + 1);
       dspU32 = new Uint32Array(dspBuf);
-      revNeed = new Uint32Array(dspBuf, dspReverbNeed, 1);
       mixView = new Float32Array(dspBuf, dspOutput, 256);
     }
   };
-  ensureEngineViews();
-  syncDsp();
-
-  engine.engine_set_end(first + frames);
+  engine.engine_set_end(frames);
   const recordWords = recBytes >>> 2;
   const stage = createStage(recordWords, sr);
-  let more = false;
-  for (let q = 0; q * 256 < lead + totalSamples; q += 1) {
+  ensureEngineViews();
+  dsp.dsp_start_file(engCtrlView[4]);
+  syncDsp();
+  for (let q = 0; q * 256 < totalSamples; q += 1) {
     const frame = q * 128;
-    if (((q & 3) === 0 || more) && stage.room() >= INBOX_RECORDS) {
+    let more = (q & 3) === 0;
+    while (more && stage.room() >= INBOX_RECORDS) {
       const count = engine.engine_turn(frame, INBOX_RECORDS);
       more = count === INBOX_RECORDS;
       for (const { log } of turnTraces() ?? []) refused.push(log as string);
-      ensureEngineViews();
-      ctrlDst.set(engCtrlView, 0);
-      ctrlDst[CONTROL_WORDS] = 0;
       const sent = new Uint32Array(engine.memory.buffer, recPtr, count * recordWords);
       for (let at = 0; at < sent.length; at += recordWords) {
         stage.add(sent, at, 0, wordsValue(sent, at + recordFrame));
       }
     }
-    dsp.dsp_render(frame, stage.take(frame, dspU32, dspInbox >>> 2, 0));
-    while (revNeed[0] !== 0) {
-      dsp.dsp_service_reverb();
+    for (;;) {
+      const count = stage.take(frame, dspU32, dspInbox >>> 2, 0);
+      if (count === 0) break;
+      dsp.dsp_file_notes(count);
       syncDsp();
     }
-    const base = q * 256 - lead;
+    dsp.dsp_render_file();
+    syncDsp();
+    const base = q * 256;
     const end = Math.min(256, totalSamples - base);
-    for (let i = Math.max(0, -base); i < end; i += 1) {
-      const s = mixView[i];
-      pcm16[base + i] = (s < -1 ? -1 : s > 1 ? 1 : s) * 32767;
+    for (let i = 0; i < end; i += 1) {
+      const s = Math.fround(Math.max(-1, Math.min(1, mixView[i])) * 32767);
+      pcm16[base + i] = Math.sign(s) * Math.round(Math.abs(s));
     }
   }
 

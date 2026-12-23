@@ -251,8 +251,10 @@ suite in headless Chrome.
 - The reverbs in the renderer take at most 128 MiB. A room that does not fit
   stays dry. A room gives its memory back when the score leaves it and its tail
   is over.
-- Offline WAV export runs in a short-lived sandboxed Worker. The file starts at
-  the first cycle and holds up to 120 s. A longer one is refused. The log names
-  each sound and note which the file does not hold.
+- Offline WAV export runs in a short-lived sandboxed Worker. It asks the score in
+  the time steps of the terminal, and `dsp_render_file` is the terminal's renderer
+  of a file. So both write the same file. The file starts at the first cycle and
+  holds up to 120 s. A longer one is refused. The log names each sound and note
+  which the file does not hold.
 - The tokenizer treats `${...}` inside backtick strings as mini-notation and
   regular expression literals as division.

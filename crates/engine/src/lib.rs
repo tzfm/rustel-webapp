@@ -19,7 +19,9 @@ use rustel_audio::{AudioEvent, ModTarget, OscillatorControls, SampleHold, Sample
 use rustel_core::controls::{ControlSpec, default_control_registry};
 use rustel_core::{OrderedMap, Pattern, Value, pure, settings, silence};
 use rustel_fraction::Fraction;
-use rustel_scheduler::{Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock};
+use rustel_scheduler::{
+    Clock, Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock,
+};
 use rustel_voice::{VoiceError, resolve_hap_value, with_diagnostic_policy};
 use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
 
@@ -122,7 +124,8 @@ struct Engine {
     needs_fill: bool,
     /// Where a file ends, in seconds. Playback has no end.
     end_secs: f64,
-    traces_enabled: bool,
+    /// Whether the notes go into a file. No page follows them then.
+    in_file: bool,
     events_scratch: Vec<Event>,
     /// The gain of the voice of each event in `events_scratch`.
     gains_scratch: Vec<Option<f32>>,
@@ -328,10 +331,10 @@ impl Engine {
 
     /// Plays the score from its first cycle, and returns the frame of that cycle.
     fn start(&mut self, frame: u64) -> u64 {
-        let first_frame = frame
-            .saturating_add(PLAY_LEAD_FRAMES)
-            .max(self.launch_frame);
+        let lead = if self.in_file { 0 } else { PLAY_LEAD_FRAMES };
+        let first_frame = frame.saturating_add(lead).max(self.launch_frame);
         let first_onset = first_frame as f64 / f64::from(self.sample_rate);
+        self.clock.set(first_onset);
         self.generation =
             self.scheduler
                 .replace_pattern(self.pattern.clone(), first_onset, Some(self.cps));
@@ -501,6 +504,20 @@ impl Engine {
         written
     }
 
+    /// Asks the score for a file up to `now`, in the steps of the terminal. A
+    /// function of the score can answer by the time span that it is asked for.
+    fn step_file(&mut self, now: f64, reach: f64, events: &mut Vec<Event>) -> TickStatus {
+        let mut status = TickStatus::HorizonFull;
+        while self.clock.now() <= now && status != TickStatus::Refused {
+            let step = self.clock.now();
+            binding::state::CYCLE.set(self.scheduler.cycle_at_time(step));
+            status = self.scheduler.tick(&self.clock);
+            events.append(&mut self.scheduler.drain_through(&self.clock, step + reach));
+            self.clock.advance(FILL_SLICE_SECS);
+        }
+        status
+    }
+
     fn fill_into(&mut self, frame: u64, written: &mut usize, max_out: usize) {
         let PlaybackState::Playing {
             takeover_frame,
@@ -515,14 +532,20 @@ impl Engine {
         }
         let now = frame as f64 / f64::from(self.sample_rate);
         let through = now + reach;
-        if !self.needs_fill
-            && reach >= HORIZON_SECS
-            && self.queried_secs(now) >= through - REFILL_BATCH_SECS
-        {
+        let is_covered = if self.in_file {
+            self.clock.now() > now
+        } else {
+            !self.needs_fill
+                && reach >= HORIZON_SECS
+                && self.queried_secs(now) >= through - REFILL_BATCH_SECS
+        };
+        if is_covered {
             return;
         }
         self.needs_fill = false;
-        self.clock.set(now);
+        if !self.in_file {
+            self.clock.set(now);
+        }
         self.scheduler.set_horizon(reach);
         let base_cap = if self.queried_secs(now) < now + 0.15 {
             INITIAL_FILL_EVENT_CAP
@@ -546,6 +569,10 @@ impl Engine {
         events.clear();
         let mut hit_cap = false;
         rustel_core::with_callback_host(&binding::host::HOST, || {
+            if self.in_file {
+                tick_status = self.step_file(now, reach, &mut events);
+                return;
+            }
             loop {
                 let remaining = through - self.queried_secs(now);
                 tick_status = if remaining > FILL_SLICE_SECS * 2.0 {
@@ -573,7 +600,7 @@ impl Engine {
         if hit_cap {
             self.needs_fill = true;
         }
-        let next_reach = if hit_cap {
+        let next_reach = if hit_cap || self.in_file {
             reach
         } else {
             (reach + REACH_STEP_SECS).min(HORIZON_SECS)
@@ -638,7 +665,7 @@ impl Engine {
             });
             // In play the host tells of a sound which fails to load. An export
             // has loaded all it can, so its log names the sound.
-            let host_tells = self.traces_enabled;
+            let host_tells = !self.in_file;
             for notice in notices {
                 if !(host_tells && notice.record.get("ir_fallback").is_some()) {
                     self.tell(frame, "voice notice", &notice.message);
@@ -681,7 +708,7 @@ impl Engine {
                 Err(error) => self.refuse(frame, &error.to_string()),
             }
         }
-        if self.traces_enabled {
+        if !self.in_file {
             self.trace_scratch.clear();
             self.scheduler
                 .drain_trace_events_into(&mut self.trace_scratch);
@@ -758,7 +785,7 @@ impl Engine {
         let generation = self.engine_generation();
         for line in binding::state::take_log() {
             // An export prints nothing. Its log tells what the file lacks.
-            if self.traces_enabled || line.starts_with("[query error]") {
+            if !self.in_file || line.starts_with("[query error]") {
                 trace::append_log_trace(&mut self.trace_json, frame, generation, &line);
             }
         }
@@ -860,7 +887,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         awaited: Vec::new(),
         needs_fill: true,
         end_secs: f64::INFINITY,
-        traces_enabled: true,
+        in_file: false,
         events_scratch: Vec::new(),
         gains_scratch: Vec::new(),
         trace_scratch: Vec::with_capacity(64),
@@ -1027,7 +1054,11 @@ pub extern "C" fn engine_cycle_frame(cycle: f64) -> f64 {
     let (Some(engine), Some(cycle)) = (engine(), Fraction::from_f64(cycle)) else {
         return f64::INFINITY;
     };
-    onset_frame_at(engine.scheduler.time_at_cycle(cycle), engine.sample_rate) as f64
+    let time = engine.scheduler.time_at_cycle(cycle);
+    if engine.in_file {
+        return (time * f64::from(engine.sample_rate)).round();
+    }
+    onset_frame_at(time, engine.sample_rate) as f64
 }
 
 /// The next score plays from the start of `cycle` of the clock that runs now.
@@ -1097,15 +1128,12 @@ pub extern "C" fn engine_trace_len() -> u32 {
     engine().map_or(0, |e| e.trace_json.len() as u32)
 }
 
+/// Lets the notes go into a file. The first cycle is at frame 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_set_traces(enabled: u32) {
+pub extern "C" fn engine_start_file() {
     if let Some(engine) = engine() {
-        let on = enabled != 0;
-        engine.traces_enabled = on;
-        engine.scheduler.set_trace_enabled(on);
-        if !on {
-            engine.trace_json.clear();
-        }
+        engine.in_file = true;
+        engine.scheduler.set_trace_enabled(false);
     }
 }
 
@@ -1628,7 +1656,6 @@ mod tests {
     fn a_voice_with_a_bad_control_logs_why_one_time() {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!engine_init(48_000).is_null());
-        engine_set_traces(1);
         let voice = OrderedMap::from_entries([
             ("s".to_string(), Value::Str("sine".into())),
             ("fmi".to_string(), Value::F64(2.0)),
