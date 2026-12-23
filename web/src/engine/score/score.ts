@@ -9,6 +9,7 @@
 import { HYDRA_CLOCK } from "../../hydra-clock.ts";
 import type { LanguageParser } from "../transpiler.ts";
 import { type Binding, compile, openBinding, type PatternObject } from "./binding.ts";
+import { installHelpers } from "./helpers.ts";
 import { installLanguages } from "./languages.ts";
 import { installNames, type ScoreNames } from "./names.ts";
 import { installQuery } from "./query.ts";
@@ -64,6 +65,7 @@ export async function openScoreHost(
   const silence = surface.scope.silence as PatternObject;
   const names = installNames(surface, binding);
   installQuery(binding, surface);
+  installHelpers(surface);
   installLanguages(surface, binding, getParser);
   const registrations = installRegister(binding, surface);
   surface.scope.register = registrations.register;
@@ -89,10 +91,22 @@ export async function openScoreHost(
     warn: print("warn"),
     error: print("error"),
   });
-  const known = { ...surface.scope, ...surface.script, console };
+  // The global object with the names of the surface.
+  const window = new Proxy(globalThis, {
+    get: (own, name: string) => (name in own ? own[name as never] : paramMap.get(name)),
+    has: (own, name: string) => name in own || paramMap.has(name),
+  });
+  const known: Record<string, unknown> = {
+    ...surface.scope,
+    ...surface.script,
+    window,
+    strudelScope: window,
+    rustelScope: window,
+    console,
+  };
   const valid = filterParams(
     Object.keys(known).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name) && !(name in HYDRA_CLOCK)),
-  ) as (keyof typeof known)[];
+  );
   for (const name of valid) paramMap.set(name, known[name]);
 
   let allNames: string[] | undefined;
@@ -127,7 +141,7 @@ export async function openScoreHost(
     throw new TypeError("the score does not end in a pattern");
   }
 
-  const defines = (name: string) => paramMap.has(name) || name in globalThis;
+  const defines = (name: string) => name in window;
 
   return { binding, surface, names, evaluate, defines };
 }

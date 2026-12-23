@@ -61,15 +61,22 @@ function setLength(fn: ScoreFunction, name: string, length: number): void {
  * The free form of a registered combinator is curried: `fast(2)` waits for a
  * pattern. The function carries a tag with its name and the arguments so far,
  * so the module reads `every(2, fast(2))` as a reference with no callback.
+ * `made` sees each function that waits, with its arguments so far.
  * Source: the curry text inside `install_combinator` (`surface/mod.rs`).
  */
-export function curry(raw: ScoreFunction, arity: number, name: string | undefined): TaggedFunction {
+export function curry(
+  raw: ScoreFunction,
+  arity: number,
+  name: string | undefined,
+  made?: (fn: ScoreFunction, collected: unknown[]) => void,
+): TaggedFunction {
   const make = (collected: unknown[]): TaggedFunction => {
     const fn: TaggedFunction = (...more) => {
       const args = collected.concat(more);
       return args.length >= arity ? raw(...args) : make(args);
     };
     if (name !== undefined) fn.__rustel_combinator = { name, args: collected };
+    made?.(fn, collected);
     return fn;
   };
   return make([]);

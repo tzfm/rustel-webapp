@@ -1058,6 +1058,37 @@ const BASE_EFFECTS: &[Effect] = &[
             Ok(())
         },
     },
+    // The engine has defaults of its own, so a score which sets one hears no change.
+    Effect {
+        name: "setDefault",
+        length: 2,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "resetDefaults",
+        length: 0,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "setDefaultValue",
+        length: 2,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "setDefaultValues",
+        length: 1,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "resetDefaultValues",
+        length: 0,
+        run: |_| Ok(()),
+    },
+    Effect {
+        name: "setVersionDefaults",
+        length: 1,
+        run: |_| Ok(()),
+    },
     // The synths are always there, and no event of the page reaches a score.
     Effect {
         name: "registerSynthSounds",
