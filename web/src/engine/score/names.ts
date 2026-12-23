@@ -85,6 +85,15 @@ for (const name of ["fast", "smooth", "offset", "ease", "fit"]) {
   });
 }
 
+/** The length of a sound in seconds, or why nobody knows it. The page finds it with the packs and
+ * the aliases that the score named. */
+export type LengthOf = (
+  sound: string,
+  n: number,
+  ss: SampleSpec[],
+  ba: unknown[],
+) => Promise<number | string>;
+
 interface HostExports {
   engine_cps?: () => number;
 }
@@ -93,7 +102,7 @@ interface HostExports {
  * Define the names on `surface`. The silence and the `stack` of the module
  * must already be there.
  */
-export function installNames(surface: Surface, binding?: Binding): ScoreNames {
+export function installNames(surface: Surface, binding?: Binding, lengthOf?: LengthOf): ScoreNames {
   const { scope, script, proto } = surface;
   const silence = scope.silence as PatternObject;
   const library = scope as Record<string, (...args: unknown[]) => unknown>;
@@ -281,6 +290,15 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       effects.bankAliases.push({ [source]: alias });
     } else if (clean !== undefined) effects.bankAliases.push(clean);
     return Promise.resolve();
+  };
+
+  scope.getDur = scope.getDuration = (...args: unknown[]) => {
+    const [sound, n, own] = library["host sound"](...args) as [string, number, number];
+    return lengthOf?.(sound, n, effects.sampleSpecs, effects.bankAliases).then((length) => {
+      if (typeof length === "number") return length;
+      if (own) return own;
+      throw new Error(`getDuration(): ${length}`);
+    });
   };
 
   // Records each sound to warm: a `name` or `name:variant` word, a list, or a

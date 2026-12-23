@@ -20,6 +20,8 @@ import {
   ensureEngineViews,
   ensureTranspiler,
   fail,
+  type LengthAnswer,
+  type LengthQuestion,
   makePlayer,
   openEngine,
   post,
@@ -30,6 +32,7 @@ import {
   secured,
   takeSampleReqs,
   tell,
+  tellLength,
   turnTraces,
   writeScratchStr,
 } from "./engine-host.ts";
@@ -65,10 +68,11 @@ export interface ExportSounds {
   variants: [string, number][];
 }
 
-export type ToExport = ExportJob | ExportSounds;
+export type ToExport = ExportJob | ExportSounds | LengthAnswer;
 
 export type FromExport =
   | { type: "on"; ss: SampleSpec[]; ba?: unknown[]; items: SampleRequest[] }
+  | LengthQuestion
   | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
 
@@ -316,5 +320,6 @@ async function render(message: ExportJob): Promise<void> {
 
 addEventListener("message", ({ data }: MessageEvent<ToExport>) => {
   if (data.type === "or") waiter?.(data);
+  else if (data.type === "len") tellLength(data);
   else render(data).catch((error) => send({ type: "fatal", error: errText(error) }));
 });

@@ -11,7 +11,7 @@ import type { LanguageParser } from "../transpiler.ts";
 import { type Binding, compile, messageOf, openBinding, type PatternObject } from "./binding.ts";
 import { installHelpers } from "./helpers.ts";
 import { installLanguages } from "./languages.ts";
-import { installNames, type ScoreNames } from "./names.ts";
+import { installNames, type LengthOf, type ScoreNames } from "./names.ts";
 import { installQuery } from "./query.ts";
 import { installRegister } from "./register.ts";
 import { installSurface, type Surface } from "./surface.ts";
@@ -59,11 +59,12 @@ const IDENT_RE = /[A-Za-z_$][\w$]*/g;
 export async function openScoreHost(
   module: WebAssembly.Module,
   getParser?: () => LanguageParser,
+  lengthOf?: LengthOf,
 ): Promise<ScoreHost> {
   const binding = await openBinding(module);
   const surface = installSurface(binding);
   const silence = surface.scope.silence as PatternObject;
-  const names = installNames(surface, binding);
+  const names = installNames(surface, binding, lengthOf);
   installQuery(binding, surface);
   installHelpers(surface);
   installLanguages(surface, binding, getParser);

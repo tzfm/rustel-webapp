@@ -33,7 +33,7 @@ export {
   type SampleCatalog,
 } from "./sample-catalog.ts";
 
-import type { SampleSpec } from "./score/names.ts";
+import type { LengthOf, SampleSpec } from "./score/names.ts";
 
 /** What all loaded sounds can take: 512 MiB, and less on a device with less than 8 GiB of memory. */
 const residentLimit = (): number =>
@@ -48,6 +48,8 @@ const MAX_SLOT_ID = 2047;
 const RETIRE_MS = 2500;
 /** The active and standby score workers each admit 64 stretch requests. */
 const MAX_OUTSTANDING_STRETCHES = 2 * 64;
+/** How long a score waits for the length of a sound. */
+const LENGTH_MS = 5000;
 
 export interface LocalSampleRaw {
   sound: string;
@@ -317,6 +319,7 @@ export class SampleManager {
     specs?: readonly SampleSpec[],
     aliases?: readonly unknown[],
   ) => Promise<OfflineSamplesResult>;
+  lengthOf: LengthOf;
   getCatalog: () => Promise<SampleCatalogEntry[]>;
   emitCachedWaveform: (sound: string, variant: number) => void;
   installLocalFile: (sound: string, variant: number, bytes: ArrayBuffer) => Promise<void>;
@@ -965,6 +968,22 @@ export class SampleManager {
         variants:
           specs?.length || aliases?.length || catalog.size !== before ? catalog.variants() : [],
       };
+    };
+
+    this.lengthOf = (sound, n, specs, aliases) => {
+      const measure = async () => {
+        await this.offline([], specs, aliases);
+        const known = localRaw.has(`${sound}:${n}`) || (await resolveSource(sound, n)) !== null;
+        if (!known) return `unknown sample "${sound}"`;
+        const { samples, fonts } = await this.offline([[sound, catalog.takeOf(sound, n)]]);
+        const zone = fonts[0]?.zones.find(({ lo, hi }) => lo <= 36 && 36 <= hi);
+        return (samples[0] ?? zone)?.ds ?? `failed to load sample "${sound}"`;
+      };
+      const late = `sample "${sound}" timed out while loading`;
+      return Promise.race([
+        measure(),
+        new Promise<string>((resolve) => setTimeout(() => resolve(late), LENGTH_MS)),
+      ]);
     };
 
     this.emitCachedWaveform = (sound: string, variant: number): void => {

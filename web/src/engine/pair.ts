@@ -16,7 +16,7 @@ import {
   turnCount,
 } from "./bridge.ts";
 import type { SampleRequest } from "./samples.ts";
-import type { SampleSpec } from "./score/names.ts";
+import type { LengthOf, SampleSpec } from "./score/names.ts";
 import type { Transpiled } from "./transpiler.ts";
 import { look, type Pulse, pulseAt } from "./watchdog.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
@@ -35,6 +35,7 @@ export interface Parts {
   /** The sample packs of a score. With `waits`, it settles when the lists of all packs are in. */
   onSs: (specs: SampleSpec[], aliases?: unknown[], waits?: boolean) => Promise<void>;
   onSr: (items: SampleRequest[]) => void;
+  onLen: LengthOf;
   onSb: (bindings: SliderBindings) => void;
   onWs: (postToOne: (msg: ToWorker) => void) => void;
 }
@@ -202,6 +203,14 @@ export async function openPair(parts: Parts): Promise<Opened> {
         break;
       case "sq":
         if (slot === active) parts.onSr(data.items);
+        break;
+      case "len":
+        // The score waits for a file, so its time limit waits too.
+        inflightSince = 0;
+        void parts.onLen(data.sound, data.n, data.ss, data.ba).then((length) => {
+          if (inflight.size > 0) inflightSince = performance.now();
+          postSlot(slot, { type: "len", length });
+        });
         break;
       case "si":
         send({ type: "scalesStatus", loaded: true, count: data.count });

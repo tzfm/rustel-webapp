@@ -9,6 +9,7 @@ import { CONTROL_WORDS, errText, POSITION_WORDS } from "./bridge.ts";
 import type { Player } from "./evaluate.ts";
 import type { ReadyFontMeta, ReadySampleMeta, ReadyStretchMeta, SampleRequest } from "./samples.ts";
 import { ALLOWED_GLOBALS, lockdown, requireLockdown } from "./score/lockdown.ts";
+import type { LengthOf, SampleSpec } from "./score/names.ts";
 import { openScoreHost, type ScoreHost } from "./score/score.ts";
 import { createTranspiler, type Transpiler } from "./transpiler.ts";
 
@@ -38,6 +39,16 @@ export type EngineNews =
       lane?: number;
       value?: number;
     };
+
+/** A score asks the page for the length of a sound. */
+export type LengthQuestion = {
+  type: "len";
+  sound: string;
+  n: number;
+  ss: SampleSpec[];
+  ba: unknown[];
+};
+export type LengthAnswer = { type: "len"; length: number | string };
 
 interface EngineExports {
   memory: WebAssembly.Memory;
@@ -217,13 +228,32 @@ export const makePlayer = (eng: EngineExports): Player => ({
 export const ensureTranspiler = (): Transpiler =>
   (transpilerInstance ??= createTranspiler(transpilerModule));
 
+let asked: Promise<unknown> = Promise.resolve();
+let onLength: ((length: number | string) => void) | undefined;
+
+/** Asks the page, which answers one question at a time. */
+const lengthOf: LengthOf = (sound, n, ss, ba) => {
+  const answer = asked.then(
+    () =>
+      new Promise<number | string>((resolve) => {
+        onLength = resolve;
+        post({ type: "len", sound, n, ss, ba } satisfies LengthQuestion);
+      }),
+  );
+  asked = answer;
+  return answer;
+};
+
+/** Gives the score the length that it asked for. */
+export const tellLength = ({ length }: LengthAnswer): void => onLength?.(length);
+
 /** Opens the score host with its engine, and finds the fields that the engine shares. */
 export async function openEngine(
   { e, t }: { e: WebAssembly.Module; t: WebAssembly.Module },
   sampleRate: number,
 ): Promise<void> {
   transpilerModule = t;
-  scoreHost = await openScoreHost(e, ensureTranspiler);
+  scoreHost = await openScoreHost(e, ensureTranspiler, lengthOf);
   engine = scoreHost.binding.exports as unknown as EngineExports;
   const address = engine.engine_init(sampleRate);
   if (address === 0) {

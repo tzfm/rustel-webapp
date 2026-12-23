@@ -566,6 +566,14 @@ function tagKey(name: string, bank?: Bank): string {
 
 const wrap = (v: number, n: number): number => ((v % n) + n) % n;
 
+/** The MIDI number of a note key such as `A0`, `Ds1` or `Bb4`. */
+function midiOf(key: string): number {
+  const [, step, marks, octave] = /^([a-g])([#sbf]*)(\d+)$/i.exec(key) ?? ["", "", "", ""];
+  let midi = "c d ef g a b".indexOf(step.toLowerCase()) + 12 * (Number(octave) + 1);
+  for (const mark of marks) midi += /[#s]/.test(mark) ? 1 : -1;
+  return midi;
+}
+
 export function createSampleCatalog(
   notify?: (entries: [string, number][]) => void,
   onChange?: () => void,
@@ -908,30 +916,30 @@ export function createSampleCatalog(
       }
     })());
 
-  const lookupRemote = (sound: string): [boolean, string[]] | null => {
+  const lookupRemote = (sound: string): [boolean, string[], string[]?] | null => {
     // Exact pass across layers: score -> global -> gm -> default.
     const sb = scoreLayer.banks.get(sound);
-    if (sb) return [false, sb.urls];
+    if (sb) return [false, sb.urls, sb.noteKeys];
     const gb = globalLayer.banks.get(sound);
-    if (gb) return [false, gb.urls];
+    if (gb) return [false, gb.urls, gb.noteKeys];
     const gf = gmFonts.get(sound);
     if (gf) return [true, gf];
     const db = defaultLayer.banks.get(sound);
-    if (db) return [false, db.urls];
+    if (db) return [false, db.urls, db.noteKeys];
 
     // Case-folded pass across the same layer order.
     const low = sound.toLowerCase();
     const sf = findFolded(scoreLayer, low);
-    if (sf) return [false, sf.urls];
+    if (sf) return [false, sf.urls, sf.noteKeys];
     const gbf = findFolded(globalLayer, low);
-    if (gbf) return [false, gbf.urls];
+    if (gbf) return [false, gbf.urls, gbf.noteKeys];
     const gm = gmLower.get(low) ?? (gmFonts.has(low) ? low : undefined);
     if (gm) {
       const f = gmFonts.get(gm);
       if (f) return [true, f];
     }
     const df = findFolded(defaultLayer, low);
-    if (df) return [false, df.urls];
+    if (df) return [false, df.urls, df.noteKeys];
     return null;
   };
 
@@ -941,6 +949,16 @@ export function createSampleCatalog(
     if (list.length === 0) return null;
     const variant = wrap(rawVariant, list.length);
     return [isFont, variant, isFont ? `${gmBase}/${list[variant]}.js` : list[variant]];
+  };
+
+  /** The take `n` of a sound at MIDI note 36, where a sound with no note plays. */
+  const takeOf = (sound: string, n: number): number => {
+    const roots = lookupRemote(sound)?.[2]?.map(midiOf);
+    if (!roots) return n;
+    const away = roots.map((root) => Math.abs(root - 36));
+    const first = away.indexOf(Math.min(...away));
+    const next = roots.findIndex((root, at) => at > first && root !== roots[first]);
+    return first + wrap(n, (next < 0 ? roots.length : next) - first);
   };
 
   const resolveSource = async (
@@ -1347,6 +1365,7 @@ export function createSampleCatalog(
     refreshSources: arrives(refreshSources),
     sourceReports,
     resolveSource,
+    takeOf,
     unknownReason,
     ensureDefaults,
     ensureGmFonts,

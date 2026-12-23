@@ -1793,6 +1793,41 @@ describe("SampleManager waveform preview", () => {
     }
   });
 
+  test("SampleManager.lengthOf measures a sound of a pack, or tells why it cannot", async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    // The name of a file is its length in frames.
+    globalThis.fetch = (async (input: string | URL) => {
+      const frames = parseInt(String(input).split("/").at(-1) ?? "", 10);
+      return new Response(new Uint16Array([frames]), { status: frames ? 200 : 404 });
+    }) as typeof fetch;
+    const decode = async (bytes: ArrayBuffer) => {
+      const [length] = new Uint16Array(bytes);
+      return {
+        length,
+        numberOfChannels: 1,
+        sampleRate: 48_000,
+        duration: length / 48_000,
+        getChannelData: () => new Float32Array(length),
+      } as unknown as AudioBuffer;
+    };
+    const mgr = new SampleManager(quietBank(decode, () => {}));
+    const source = {
+      _base: "https://example.com/kit/",
+      pad: ["4800.wav", "9600.wav"],
+      piano: { A0: "480.wav", C2: ["960.wav", "1440.wav"], Ds2: "2400.wav" },
+      gone: "gone.wav",
+    };
+    const lengthOf = (sound: string, n = 0) => mgr.lengthOf(sound, n, [{ source }], []);
+    assert.deepEqual([await lengthOf("pad"), await lengthOf("pad", 3)], [0.1, 0.2]);
+    // A sound with no note plays at MIDI note 36, which is C2.
+    assert.deepEqual([await lengthOf("piano"), await lengthOf("piano", 5)], [0.02, 0.03]);
+    assert.equal(await lengthOf("gone"), 'failed to load sample "gone"');
+    assert.equal(await lengthOf("nothing"), 'unknown sample "nothing"');
+  });
+
   test("all the recordings of a piano stay loaded", async () => {
     const pcm = new Float32Array(1_400_000);
     const recording = {
