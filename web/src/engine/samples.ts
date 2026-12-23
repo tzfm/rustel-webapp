@@ -161,7 +161,8 @@ export interface OfflineStretch {
 }
 
 export interface SampleManagerCallbacks {
-  decode(bytes: ArrayBuffer): Promise<AudioBuffer>;
+  /** Decodes at the rate of the audio, or at `rate`. */
+  decode(bytes: ArrayBuffer, rate?: number): Promise<AudioBuffer>;
   targetSampleRate?: number;
   installToWorklet(
     id: number,
@@ -233,6 +234,16 @@ function previewBegin(pcm: Float32Array, channels: number, sampleRate: number): 
     }
   }
   return 0;
+}
+
+/** The sample rate in the header of a WAV file. */
+function wavRate(raw: ArrayBuffer): number | undefined {
+  const view = new DataView(raw);
+  let size = 0;
+  for (let at = 12; at + 16 <= raw.byteLength; at += 8 + size + (size & 1)) {
+    if (view.getUint32(at) === 0x666d7420) return view.getUint32(at + 12, true);
+    size = view.getUint32(at + 4, true);
+  }
 }
 
 function extractInterleaved(buffer: AudioBuffer): { pcm: Float32Array; channels: number } {
@@ -472,8 +483,10 @@ export class SampleManager {
       }
     };
 
-    const decodeOne = async (raw: ArrayBuffer, limit: number) => {
-      const buf = await cb.decode(raw);
+    const decodeOne = async (raw: ArrayBuffer, limit: number, sound = "") => {
+      // A wavetable is a row of frames with 2048 samples each. Another rate breaks the frames.
+      const table = sound.startsWith("wt_");
+      const buf = await cb.decode(raw, table ? wavRate(raw) : undefined);
       const channels = Math.min(2, Math.max(1, buf.numberOfChannels));
       const estimatedBytes = buf.length * channels * 4;
       if (estimatedBytes > limit) {
@@ -489,7 +502,7 @@ export class SampleManager {
           `sample is ${(pcm.byteLength / (1024 * 1024)).toFixed(1)} MiB decoded, over the ${limit / (1024 * 1024)} MiB ${kind} limit`,
         );
       }
-      return { pcm, ch, sr: buf.sampleRate, ds: buf.duration };
+      return { pcm, ch, sr: table ? 0 : buf.sampleRate, ds: buf.duration };
     };
 
     const sumBytes = (items: readonly { pcm: Float32Array }[]): number => {
@@ -508,7 +521,7 @@ export class SampleManager {
       onInstalled?: () => void,
     ): Promise<void> => {
       const key = `${sound}:${variant}`;
-      const { pcm, ch, sr, ds } = await decodeOne(raw, limit);
+      const { pcm, ch, sr, ds } = await decodeOne(raw, limit, sound);
       if (myEpoch !== epoch || !current()) return;
       const bytes = pcm.byteLength;
       const begin = previewBegin(pcm, ch, sr);
@@ -885,7 +898,7 @@ export class SampleManager {
             }
             if (bytes) {
               const limit = raw === undefined ? MAX_DOWNLOAD_BYTES : MAX_LOCAL_BYTES;
-              sample = { sound, variant, ...(await decodeOne(bytes, limit)) };
+              sample = { sound, variant, ...(await decodeOne(bytes, limit, sound)) };
             }
           }
         } catch {

@@ -1470,7 +1470,9 @@ pub extern "C" fn dsp_reverb_bytes() -> u32 {
     dsp().map_or(0, |dsp| dsp.active_reverb_bytes() as u32)
 }
 
-/// Allocates a staging buffer for sample `id` outside `audio_scope`.
+/// Allocates a staging buffer for sample `id` outside `audio_scope`. The commit
+/// converts the samples to the rate of the renderer. With a rate of 0 it keeps
+/// them, for a wavetable: its frames have 2048 samples at any rate.
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_sample_begin(
     id: u32,
@@ -1483,7 +1485,6 @@ pub extern "C" fn dsp_sample_begin(
     };
     if id == 0
         || id as usize >= SAMPLE_BANK_CAPACITY
-        || sample_rate == 0
         || sample_rate > MAX_SAMPLE_RATE
         || !matches!(channels, 1 | 2)
         || total_samples == 0
@@ -1496,6 +1497,11 @@ pub extern "C" fn dsp_sample_begin(
         return ptr::null_mut();
     };
     let target_rate = dsp.live.sample_rate();
+    let sample_rate = if sample_rate == 0 {
+        target_rate
+    } else {
+        sample_rate
+    };
     let committed_bytes = if sample_rate != target_rate {
         let frames = u128::from(total_samples / channels);
         let predicted = frames
@@ -2253,6 +2259,16 @@ mod tests {
         assert_eq!(dsp_sample_bytes(), 0);
         assert_eq!(dsp_sample_commit(1), 8192);
         assert_eq!(dsp_sample_bytes(), 8192);
+    }
+
+    #[test]
+    fn a_rate_of_zero_keeps_the_samples() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        for (rate, bytes) in [(0, 8192), (96_000, 4096)] {
+            assert!(!dsp_sample_begin(1, rate, 1, 2048).is_null());
+            assert_eq!(dsp_sample_commit(1), bytes);
+        }
     }
 
     #[test]

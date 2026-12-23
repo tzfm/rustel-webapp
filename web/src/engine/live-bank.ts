@@ -78,7 +78,8 @@ export function liveBank(graph: BankGraph): SampleManagerCallbacks {
   };
 
   return {
-    decode: (bytes) => context.decodeAudioData(bytes),
+    decode: (bytes, rate) =>
+      (rate ? new OfflineAudioContext(1, 1, rate) : context).decodeAudioData(bytes),
     targetSampleRate: context.sampleRate,
     installToWorklet(id, sr, ch, pcm, chunkSize) {
       const from = clears;

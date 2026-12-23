@@ -596,7 +596,8 @@ async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<Samp
     getCatalog(),
   ]);
   if (!catalogMgr) {
-    const decode = (bytes: ArrayBuffer) => new OfflineAudioContext(1, 1, sr).decodeAudioData(bytes);
+    const decode = (bytes: ArrayBuffer, rate = sr) =>
+      new OfflineAudioContext(1, 1, rate).decodeAudioData(bytes);
     catalogMgr = new SampleManager(
       quietBank(decode, (entries) => activeNotify(entries)),
       catalog,
