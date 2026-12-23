@@ -1354,6 +1354,70 @@ describe("SampleManager waveform preview", () => {
     await ask("ready");
   });
 
+  test("a sound follows the sources of the score", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const files: string[] = [];
+    let sendList = (_list: Response): void => undefined;
+    t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+      const file = String(input).split("/").at(-1) ?? "";
+      if (file === "sample-banks.json") return Response.json({ sources: [] });
+      if (file === "late.json") return new Promise<Response>((resolve) => (sendList = resolve));
+      files.push(file);
+      return new Response(new Uint8Array(4), { status: file === "typo.wav" ? 404 : 200 });
+    });
+    const recording = {
+      length: 4,
+      numberOfChannels: 1,
+      sampleRate: 48_000,
+      duration: 4 / 48_000,
+      getChannelData: () => new Float32Array(4),
+    } as unknown as AudioBuffer;
+    // What the engine knows of the sound. It forgets a sound that no source names.
+    let state = "absent";
+    const mgr = new SampleManager({
+      ...quietBank(
+        async () => recording,
+        (names) => {
+          if (names.some(([, takes]) => takes === 0)) state = "absent";
+        },
+      ),
+      notifyWorkersState: (_sound, _variant, next) => {
+        state = next;
+      },
+      notifyWorkersReady: () => {
+        state = "ready";
+      },
+    });
+    const from = (file: string) =>
+      mgr.setScoreSpecs([{ source: { pad: `https://a.org/${file}` } }]);
+    const note = async () => {
+      // The engine asks for a sound that it does not have.
+      if (state === "absent") mgr.requestBatch([["pad", 0]]);
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      return state;
+    };
+    assert.equal(await note(), "failed");
+    await from("typo.wav");
+    assert.equal(await note(), "failed");
+    await from("a.wav");
+    assert.equal(await note(), "ready");
+    await from("b.wav");
+    assert.equal(await note(), "ready");
+    await mgr.setScoreSpecs([]);
+    assert.equal(state, "absent");
+    await from("b.wav");
+    assert.equal(await note(), "ready");
+    assert.deepEqual(files, ["typo.wav", "a.wav", "b.wav"]);
+
+    // The list of an earlier score changes nothing when it comes late.
+    const late = mgr.setScoreSpecs([{ source: "https://a.org/late.json" }]);
+    await from("c.wav");
+    sendList(Response.json({ pad: "old.wav" }));
+    await late;
+    assert.equal(await note(), "ready");
+    assert.equal(files.at(-1), "c.wav");
+  });
+
   test("a download can be as long as a local file, up to 64 MiB", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const originalFetch = globalThis.fetch;

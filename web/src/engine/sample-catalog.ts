@@ -569,7 +569,7 @@ export function createSampleCatalog(
   onFault?: (fault: string) => void,
 ) {
   const localNames = new Map<string, number>();
-  const scoreRaw = makeLayer();
+  let scoreRaw = makeLayer();
   const scoreLayer = makeLayer();
   const globalLayer = makeLayer();
   const defaultRaw = makeLayer();
@@ -597,6 +597,10 @@ export function createSampleCatalog(
 
   let scoreAliases: [string, string][] = [];
   let hadScoreLayer = false;
+  /** The sources of the latest score, while they load. */
+  let scoreNext = scoreRaw;
+  /** Each runs when the sources have changed. */
+  const followers = new Set<() => void>();
   /** What the sources of the score did not bring. The app hears of each when it starts. */
   let faults = new Set<string>();
   /** The sources on their way. A name is unknown when none of them brings it. */
@@ -635,6 +639,7 @@ export function createSampleCatalog(
     }
     if (diff.length > 0) notify?.(diff);
     if (notifyUi) onChange?.();
+    for (const follow of followers) follow();
   };
 
   const ingestIntoMap = (
@@ -925,29 +930,23 @@ export function createSampleCatalog(
     return null;
   };
 
+  /** The file that the sources give a sound now: whether it is a font, its take and its address. */
+  const lookup = (sound: string, rawVariant: number): [boolean, number, string] | null => {
+    const [isFont, list] = lookupRemote(sound) ?? [false, []];
+    if (list.length === 0) return null;
+    const variant = wrap(rawVariant, list.length);
+    return [isFont, variant, isFont ? `${gmBase}/${list[variant]}.js` : list[variant]];
+  };
+
   const resolveSource = async (
     sound: string,
     rawVariant: number,
   ): Promise<[boolean, number, string] | null> => {
-    let hit = lookupRemote(sound);
-    if (hit === null && sound.toLowerCase().startsWith("gm_")) {
-      await ensureGmFonts();
-      hit = lookupRemote(sound);
-    }
-    if (hit === null) {
-      await ensureDefaults();
-      hit = lookupRemote(sound);
-    }
-    if (hit === null) {
-      await arriving;
-      hit = lookupRemote(sound);
-    }
-    if (hit === null || hit[1].length === 0) return null;
-    const [isFont, list] = hit;
-    const variant = wrap(rawVariant, list.length);
-    return isFont
-      ? [true, variant, `${gmBase}/${list[variant]}.js`]
-      : [false, variant, list[variant]];
+    const now = () => lookup(sound, rawVariant);
+    if (now() === null && sound.toLowerCase().startsWith("gm_")) await ensureGmFonts();
+    if (now() === null) await ensureDefaults();
+    if (now() === null) await arriving;
+    return now();
   };
 
   const noteFault =
@@ -971,13 +970,14 @@ export function createSampleCatalog(
   const applyScoreSpec = async (
     { source, baseUrl: base }: SampleSpec,
     fault: (source: string, reason: string) => void,
+    banks: Map<string, Bank>,
   ): Promise<void> => {
     const refused: string[] = [];
     if (typeof source === "string") {
       try {
         const { json, url } = await readScoreSource(source);
         const from = baseUrl(url);
-        const added = ingestIntoMap(json, scoreRaw.banks, base, from, "score", source, refused);
+        const added = ingestIntoMap(json, banks, base, from, "score", source, refused);
         if (added + refused.length === 0) fault(source, "brought no sounds");
       } catch (error) {
         // The other sources of the score stay intact.
@@ -985,7 +985,7 @@ export function createSampleCatalog(
       }
     } else if (source !== null && typeof source === "object" && !Array.isArray(source)) {
       const map = source as Record<string, unknown>;
-      ingestIntoMap(map, scoreRaw.banks, base, "", "score", undefined, refused);
+      ingestIntoMap(map, banks, base, "", "score", undefined, refused);
     }
     const more = refused.length - 1;
     if (more >= 0) fault(more > 0 ? `${refused[0]} and ${more} more` : refused[0], BLOCKED_URL);
@@ -994,7 +994,7 @@ export function createSampleCatalog(
   const registerSpecs = async (specs: readonly SampleSpec[]): Promise<void> => {
     if (specs.length === 0) return;
     hadScoreLayer = true;
-    for (const spec of specs) await applyScoreSpec(spec, noteFault(faults));
+    for (const spec of specs) await applyScoreSpec(spec, noteFault(faults), scoreRaw.banks);
     rebuildScoreLayer();
     emitDiff(true);
   };
@@ -1006,22 +1006,27 @@ export function createSampleCatalog(
     const aliasList = aliases ?? [];
     if (!hadScoreLayer && specs.length === 0 && aliasList.length === 0) return;
     hadScoreLayer = specs.length > 0 || aliasList.length > 0;
-    clearLayer(scoreRaw);
-    scoreAliases = [];
+    const layer = makeLayer();
+    const pairs: [string, string][] = [];
+    scoreNext = layer;
     const fault = noteFault(faults);
     faults = new Set();
-    for (const spec of specs) await applyScoreSpec(spec, fault);
+    for (const spec of specs) await applyScoreSpec(spec, fault, layer.banks);
     for (const item of aliasList) {
       if (typeof item === "string") {
         try {
-          collectBankAliasPairs((await readScoreSource(item)).json, scoreAliases);
+          collectBankAliasPairs((await readScoreSource(item)).json, pairs);
         } catch (error) {
           fault(item, errText(error));
         }
       } else if (item && typeof item === "object" && !Array.isArray(item)) {
-        collectBankAliasPairs(item as Record<string, unknown>, scoreAliases);
+        collectBankAliasPairs(item as Record<string, unknown>, pairs);
       }
     }
+    // A list that comes late does not bring back the sources of an earlier score.
+    if (scoreNext !== layer) return;
+    scoreRaw = layer;
+    scoreAliases = pairs;
     rebuildScoreLayer();
     emitDiff(true);
   };
@@ -1302,6 +1307,8 @@ export function createSampleCatalog(
   };
 
   return {
+    followers,
+    lookup,
     entries,
     registerSpecs: arrives(registerSpecs),
     setScoreSpecs: arrives(setScoreSpecs),
