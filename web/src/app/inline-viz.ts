@@ -9,13 +9,13 @@
 import type { TraceEvent, WidgetInfo } from "../protocol.ts";
 import type { EditorBlockWidget, OverlayMetrics } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
+import { midiNoteName, PITCH_NAMES } from "./note-names.ts";
+import { drawPitchWheel, isSounding, readWheel } from "./pitch-wheel.ts";
 import {
   buildSpecRowBounds,
   computeLogSpectrum,
   hasVisualSlot,
   LOG_SPEC_BINS,
-  midiNoteName,
-  PITCH_NAMES,
   packRgba32,
 } from "./visuals.ts";
 import { VizOptions } from "./viz-options.ts";
@@ -101,15 +101,9 @@ const AUDIO_KINDS = new Set<InlineVizKind>(["scope", "tscope", "fscope", "spectr
 const MAX_EVENTS = 4096;
 const COMPACT_HEAD = 512;
 const TAU = Math.PI * 2;
-/** The least time that a note stays lit, so that a short hit can be seen. */
-const MIN_LIT_FRAMES = 2400;
 /** The cycles before and after now that the spiral fades over. It shows as much of the future. */
 const SPIRAL_REACH = 2;
 const FADE_STEPS = 4;
-
-function isSounding(ev: TraceEvent, now: number): boolean {
-  return now >= ev.f && now < ev.f + Math.max(ev.d, MIN_LIT_FRAMES);
-}
 
 /** The lane of a note is its pitch, or its sound when it has none. */
 function laneOf(ev: TraceEvent): number | string {
@@ -1652,8 +1646,6 @@ export class InlineVizManager {
     ctx.stroke();
   }
 
-  /** One octave on a clock face. The root is at twelve o'clock, pitch rises clockwise, and each
-   * of the `edo` steps of the octave is a dot. */
   private drawPitchwheel(
     ctx: CanvasRenderingContext2D,
     x: number,
@@ -1662,79 +1654,24 @@ export class InlineVizManager {
     h: number,
     filterSlot: number | null,
     accent: string,
-    entry: InlineWidgetEntry,
+    { options }: InlineWidgetEntry,
     fullStage: boolean,
   ): void {
-    const { options } = entry;
-    const edo = Math.floor(options.within("edo", 12, 0, 96));
-    const mode = options.text("mode") ?? "flake";
-    const root = wheelRoot(options);
-    const cx = x + w * 0.5;
-    const cy = y + h * 0.5;
-    const r = Math.min(w, h) * 0.38;
-    const across = (turn: number, radius = r): number => cx + Math.sin(TAU * turn) * radius;
-    const down = (turn: number, radius = r): number => cy - Math.cos(TAU * turn) * radius;
-    const dot = (turn: number, size: number): void => {
-      ctx.moveTo(across(turn) + size, down(turn));
-      ctx.arc(across(turn), down(turn), size, 0, TAU);
+    const { notes, tuning } = readWheel(this.events, this.eventsHead, this.nowFrame, (ev) =>
+      filterSlot === null || hasVisualSlot(ev, filterSlot)
+        ? this.normalizeColor(ev.c, accent)
+        : undefined,
+    );
+    const chosen = tuning ?? {
+      edo: Math.floor(options.within("edo", 12, 0, 96)),
+      root: wheelRoot(options),
     };
-
-    if (options.flag("circle")) {
-      ctx.strokeStyle = this.theme.rule;
-      ctx.lineWidth = fullStage ? 1.5 : 1;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, TAU);
-      ctx.stroke();
-    }
-    ctx.fillStyle = this.theme.muted;
-    ctx.globalAlpha = 0.45;
-    ctx.beginPath();
-    for (let step = 0; step < edo; step += 1) dot(step / edo, fullStage ? 3.5 : 1.5);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    if (fullStage && edo === 12 && Number.isInteger(root)) {
-      ctx.font = "12px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      for (let step = 0; step < 12; step += 1) {
-        const name = PITCH_NAMES[(((root + step) % 12) + 12) % 12];
-        ctx.fillText(name, across(step / 12, r + 18), down(step / 12, r + 18));
-      }
-    }
-
-    const now = this.nowFrame;
-    const evs = this.events;
-    const sounding: [turn: number, color: string][] = [];
-    const longest = Math.max(this.maxEventDur, MIN_LIT_FRAMES);
-    for (let i = this.firstEventAtOrAfter(now - longest); i < evs.length; i += 1) {
-      const ev = evs[i];
-      if (this.eventsMonotonic && ev.f > now) break;
-      if (ev.n === undefined || !isSounding(ev, now)) continue;
-      if (filterSlot !== null && !hasVisualSlot(ev, filterSlot)) continue;
-      const octaves = (ev.n - root) / 12;
-      sounding.push([octaves - Math.floor(octaves), this.normalizeColor(ev.c, accent)]);
-    }
-    sounding.sort((a, b) => a[0] - b[0]);
-    ctx.lineWidth = fullStage ? 3 : 1.5;
-    for (let i = 0; i < sounding.length; i += 1) {
-      const [turn, color] = sounding[i];
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
-      if (mode === "flake" || (mode === "polygon" && sounding.length > 1)) {
-        const next = sounding[(i + 1) % sounding.length][0];
-        ctx.globalAlpha = 0.6;
-        ctx.beginPath();
-        ctx.moveTo(across(turn), down(turn));
-        if (mode === "flake") ctx.lineTo(cx, cy);
-        else ctx.lineTo(across(next), down(next));
-        ctx.stroke();
-      }
-      if (options.flag("hapcircles") ?? true) {
-        ctx.globalAlpha = 0.95;
-        ctx.beginPath();
-        dot(turn, fullStage ? 7 : 3);
-        ctx.fill();
-      }
-    }
+    drawPitchWheel(ctx, [x, y, w, h], chosen, notes, {
+      isLarge: fullStage,
+      mode: options.text("mode") ?? "flake",
+      hasRing: options.flag("circle") ?? false,
+      hasDiscs: options.flag("hapcircles") ?? true,
+      theme: this.theme,
+    });
   }
 }
