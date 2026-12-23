@@ -71,7 +71,8 @@ export function placeOfByte(text: string, offset: number): Place {
   return placeOf(before, before.length);
 }
 
-function outputPlace(transpiled: Transpiled, place: Place): Place | undefined {
+/** A place in the body as a place in the output, with the name that starts there. */
+function outputPlace(transpiled: Transpiled, place: Place): (Place & { name: string }) | undefined {
   const { output, body } = transpiled;
   const added = body.length - output.length;
   let start = output.length;
@@ -80,7 +81,8 @@ function outputPlace(transpiled: Transpiled, place: Place): Place | undefined {
   if (added < 0 || body.slice(0, start) !== output.slice(0, start)) return undefined;
   const offset = offsetOf(body, place);
   if (offset < 0) return undefined;
-  return placeOf(output, offset < start ? offset : offset < start + added ? start : offset - added);
+  const at = offset < start ? offset : Math.max(start, offset - added);
+  return { ...placeOf(output, at), name: output.slice(at).replace(/[^\w$].*/s, "") };
 }
 
 interface Located {
@@ -102,11 +104,12 @@ const FRAME = /^(?: +at .*<anonymous>|.*> Function):(\d+):(\d+)/gm;
  */
 export function errorPlace(
   error: unknown,
+  text: string,
   transpiled: Transpiled,
   transpiler: Transpiler,
   skipped = 0,
 ): Place | undefined {
-  let printed: Place | undefined;
+  let printed: ReturnType<typeof outputPlace>;
   try {
     const { fileName, lineNumber, columnNumber, stack } = error as Located;
     const places = `${fileName}:${lineNumber}:${columnNumber}\n${stack}`.matchAll(FRAME);
@@ -123,7 +126,12 @@ export function errorPlace(
   } catch {
     // A score can throw a value which has no text.
   }
-  return printed && transpiler.original(printed.line, printed.column);
+  const place = printed && transpiler.original(printed.line, printed.column);
+  if (!printed || !place) return undefined;
+  const { line, column } = place;
+  // The columns do not count the label of a line, so the name can stand further right.
+  const at = (text.split("\n")[line] ?? "").indexOf(printed.name, column);
+  return { line, column: Math.max(at, column) };
 }
 
 /** Runs the prebakes when their texts are new, and then the score. Without a text, the prebakes
@@ -165,9 +173,13 @@ export function createEvaluator(parts: Parts): Evaluator {
       return await run(transpiled);
     } catch (error) {
       if (host.binding.poisoned()) throw error;
+      const message = messageOf(error);
+      // The place that a browser gives is the call around a name that nothing defines.
+      const unknown = transpiled.reads.find(([name]) => message === `${name} is not defined`);
+      if (unknown) return refused(message, placeOfByte(text, unknown[1]));
       return refused(
-        messageOf(error),
-        pre ? undefined : errorPlace(error, transpiled, getTp(), skipped),
+        message,
+        pre ? undefined : errorPlace(error, text, transpiled, getTp(), skipped),
       );
     }
   }
@@ -227,9 +239,7 @@ export function createEvaluator(parts: Parts): Evaluator {
       );
       // A callback which did not run yet can read a name that nothing defines.
       const unknown = transpiled.reads.find(([name]) => !host.defines(name));
-      if (unknown !== undefined) {
-        return refused(`${unknown[0]} is not defined`, placeOfByte(text, unknown[1]));
-      }
+      if (unknown) throw new Error(`${unknown[0]} is not defined`);
       const { effects } = host.names;
       const { cps } = effects;
       const handle = host.binding.handleOf(pattern);

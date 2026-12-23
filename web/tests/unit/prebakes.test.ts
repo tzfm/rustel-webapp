@@ -195,7 +195,7 @@ describe("a prebake that fails", () => {
     for (const [prebake, error, position] of [
       ["globalThis.a = (", /Expected `\)`/, place(1, 17)],
       ["const a = 1\nthrow new Error('boom')", /^boom$/, place(2, 7)],
-      ["globalThis.x = foo(1)", /^foo is not defined$/, place(1, 1)],
+      ["globalThis.x = foo(1)", /^foo is not defined$/, place(1, 16)],
       // Native rustel refuses these calls here, also when the prebake goes on after them.
       ["setcps(1)", /^setcps\(\) cannot run in a prebake/, place(1, 1)],
       ["try { setcpm(60) } catch {}", /^setcpm\(\) cannot run/, place(1, 7)],

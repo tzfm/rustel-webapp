@@ -126,7 +126,7 @@ describe("the position of an exception", () => {
     const transpiled = transpiler.run(text);
     assert.equal(transpiled.body, "setcps(1);\nreturn note(m('c3 e3', 15));");
     const place = (line: number, column: number) =>
-      errorPlace(fromFunction(line, column), transpiled, transpiler);
+      errorPlace(fromFunction(line, column), text, transpiled, transpiler);
     assert.deepEqual(place(0, 0), { line: 0, column: 0 });
     // `note` follows the 7 characters of `return `.
     assert.deepEqual(place(1, 7), { line: 1, column: 0 });
@@ -140,15 +140,28 @@ describe("the position of an exception", () => {
 
   test("is undefined for an error with no place, or from a file of the glue", async () => {
     const { transpiler } = await setup();
-    const transpiled = transpiler.run("note('c3')");
-    assert.equal(errorPlace(new Error("x"), transpiled, transpiler), undefined);
-    assert.equal(errorPlace(null, transpiled, transpiler), undefined);
+    const text = "note('c3')";
+    const transpiled = transpiler.run(text);
+    assert.equal(errorPlace(new Error("x"), text, transpiled, transpiler), undefined);
+    assert.equal(errorPlace(null, text, transpiled, transpiler), undefined);
     const glue = { ...fromFunction(0, 0), fileName: "worker.js" };
-    assert.equal(errorPlace(glue, transpiled, transpiler), undefined);
+    assert.equal(errorPlace(glue, text, transpiled, transpiler), undefined);
     // V8 stack frames match only genuine `at ... <anonymous>:line:col` stack lines.
     const v8 = new Error("v8 fail");
-    v8.stack = "Error: ignore <anonymous>:99:99 in message\n    at eval (<anonymous>:5:15)";
-    assert.deepEqual(errorPlace(v8, transpiled, transpiler), { line: 0, column: 5 });
+    v8.stack = "Error: ignore <anonymous>:99:99 in message\n    at eval (<anonymous>:5:13)";
+    assert.deepEqual(errorPlace(v8, text, transpiled, transpiler), { line: 0, column: 5 });
+  });
+
+  test("is the place of the name that fails, in a line with a label too", async () => {
+    const { evaluate } = await setup();
+    for (const [text, line, column] of [
+      ["s('bd').gain(kit())", 1, 14],
+      ["setcps(1)\n$: s('bd')\n  .gain(kit())", 3, 9],
+      ["$: s('bd').foo()", 1, 12],
+      ["hats: stack(s('hh'), s('sd').foo())", 1, 30],
+    ] as const) {
+      assert.deepEqual(refusal(await evaluate(text)).position, { line, column }, text);
+    }
   });
 
   test("is added to the refusal of a score which throws", async () => {
