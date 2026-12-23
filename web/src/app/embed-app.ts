@@ -342,6 +342,10 @@ let openSyncTimer: ReturnType<typeof setTimeout> | undefined;
 function updateOpenLink(code: string, immediate = false): void {
   clearTimeout(openSyncTimer);
   const seq = ++openSyncSeq;
+  if (code.trim() === "") {
+    openLink.href = `${APP_ORIGIN}/`;
+    return;
+  }
   const run = () => {
     void encodeScoreZHash(code)
       .then((hash) => {

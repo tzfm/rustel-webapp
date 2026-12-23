@@ -12,7 +12,12 @@ import {
   wrapScoreLanguage,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
-import { applyScoreHash, cancelScoreUrlSync, syncScoreUrl } from "../../src/app/share-link.ts";
+import {
+  applyScoreHash,
+  cancelScoreUrlSync,
+  shareScore,
+  syncScoreUrl,
+} from "../../src/app/share-link.ts";
 
 test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
   const store = new Map<string, string>();
@@ -218,6 +223,13 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
     // If current text changed before debounce fires, stale hash is never pushed.
     const origSetTimeout = globalThis.setTimeout;
     const origClearTimeout = globalThis.clearTimeout;
+    /** Waits until the address changed `count` times. */
+    const pushed = async (count: number): Promise<void> => {
+      for (let i = 0; i < 300 && pushes.length < count; i += 1) {
+        await new Promise((r) => origSetTimeout(r, 10));
+      }
+      assert.equal(pushes.length, count);
+    };
     let scheduledFn: (() => void) | null = null;
     (globalThis as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void) => {
       scheduledFn = fn;
@@ -239,8 +251,7 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
       syncScoreUrl(cur, () => cur);
       const fn2 = scheduledFn as (() => void) | null;
       fn2?.();
-      await new Promise((r) => origSetTimeout(r, 50));
-      assert.equal(pushes.length, 1);
+      await pushed(1);
       assert.ok(fakeLoc.hash.startsWith("#r="));
       assert.equal(await decodeScoreHash(fakeLoc.hash), cur);
 
@@ -249,12 +260,22 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
       cur = 'note("c3 e3 g3 b3")';
       syncScoreUrl(cur, () => cur, 0);
       assert.equal(scheduledFn, null);
-      await new Promise((r) => origSetTimeout(r, 50));
-      assert.equal(pushes.length, 2);
+      await pushed(2);
       assert.equal(await decodeScoreHash(fakeLoc.hash), cur);
       syncScoreUrl(cur, () => cur, 0);
       await new Promise((r) => origSetTimeout(r, 20));
       assert.equal(pushes.length, 2);
+
+      // An empty score is not in the address.
+      for (const empty of ["", " \n\n", wrapScoreLanguage("", "tidal")]) {
+        for (cur of ['note("c3")', empty]) {
+          const count = pushes.length + 1;
+          syncScoreUrl(cur, () => cur, 0);
+          await pushed(count);
+        }
+        assert.equal(pushes.at(-1), "/");
+        assert.equal(await shareScore(cur, ""), "Nothing to share, the scene is empty");
+      }
     } finally {
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
@@ -283,6 +304,12 @@ test("a link to a Tidal score opens as a Tidal scene, and once", async () => {
   // The same text in Strudel is another score.
   await applyScoreHash(await encodeScoreHash(text), set, "", sceneTitle, assert.fail);
   assert.equal(set.scenes[2].lang, undefined);
+});
+
+test("a link to an empty score opens nothing", async () => {
+  const set = defaultSet('s("bd")');
+  assert.equal(await applyScoreHash("#r=AwA", set, "", sceneTitle, assert.fail), false);
+  assert.equal(set.scenes.length, 1);
 });
 
 test("playerFacingError extracts concise cause from nested engine wrappers", () => {
