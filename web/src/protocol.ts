@@ -269,6 +269,7 @@ export type ToFrame =
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number }
+  /** Checks a text in a language, or compares two scores. The numbers are those of `tp_lint`. */
   | { type: "lint"; id: number; text: string; lang: number }
   /** Formats the statements that the range touches, or the whole score for its whole range. */
   | {

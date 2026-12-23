@@ -151,7 +151,7 @@ pub extern "C" fn tp_parse_mondo(bytes: u32, offset: i32, wrap_square: u32) -> u
 
 /// Lints `bytes` of `SCRATCH` for whole-score `lang` (`0` Strudel, `1` Mondo,
 /// `2` Tidal, `3` Mini) and stores a JSON diagnostic array for `tp_result`.
-/// Does not touch `LINE_MAP`.
+/// `4` compares two scores. Does not touch `LINE_MAP`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tp_lint(bytes: u32, lang: u32) -> u32 {
     SCRATCH.with_borrow(|scratch| {
