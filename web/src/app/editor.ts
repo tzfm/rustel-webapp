@@ -2784,6 +2784,8 @@ export function createEditor(options: EditorOptions): Editor {
       cachedVpW = vpW;
       cachedVpH = vpH;
       cachedGutterW = gw;
+      // The letters are larger while a finger is the pointer.
+      cachedMetrics = null;
       syncScrollCache();
       tileLayoutDirty = true;
       if (widthChanged || blocks.size > 0) refreshLineTops();
