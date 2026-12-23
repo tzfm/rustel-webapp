@@ -63,11 +63,9 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
+import { copyWords, createStage, INBOX_RECORDS } from "./stage.ts";
 
-const INBOX_RECORDS = 64;
 const VOICES = 128;
-const STAGE_SLOTS = 2048;
-const STAGE_MASK = STAGE_SLOTS - 1;
 const PEAK_WINDOW = 32;
 const MODULE_TELEMETRY_WORDS = 8;
 const MODULE_CONTROL_WORDS = CONTROL_WORDS + 1;
@@ -171,24 +169,9 @@ function createRenderer(
   const ringU32 = new Uint32Array(buffer, bridge.ring.byteOffset, bridge.ring.byteLength >>> 2);
   const sameSize = f[0] === recordBytes;
   const recordWords = recordBytes >>> 2;
-  const stage = new Uint8Array(STAGE_SLOTS * recordBytes);
-  const stageU32 = new Uint32Array(stage.buffer);
-  const copyWords = (
-    src: Uint32Array,
-    sOff: number,
-    dst: Uint32Array,
-    dOff: number,
-    len: number,
-  ) => {
-    for (let i = 0; i < len; i += 1) dst[dOff + i] = src[sOff + i];
-  };
-  const stageFrame = new Float64Array(STAGE_SLOTS);
-  const stageGen = new Float64Array(STAGE_SLOTS);
-  let stageHead = 0;
-  let stageTail = 0;
+  const stage = createStage(recordWords, sampleRate);
   let curGen = 0;
   let curTakeover = 0;
-  const admitFrames = Math.round(sampleRate * 0.024);
   const snapshot = new Int32Array(CONTROL_WORDS);
   const telemetry = new Int32Array(TELEMETRY_WORDS);
   const mixerScratch = new Int32Array(MIXER_WORDS);
@@ -369,20 +352,7 @@ function createRenderer(
         if (nextGen !== curGen) {
           curGen = nextGen;
           curTakeover = nextTakeover;
-          let w = stageHead;
-          for (let r = stageHead; r !== stageTail; r = (r + 1) | 0) {
-            const rs = r & STAGE_MASK;
-            if (stageGen[rs] === nextGen || stageFrame[rs] < nextTakeover) {
-              if (w !== r) {
-                const ws = w & STAGE_MASK;
-                stage.copyWithin(ws * recordBytes, rs * recordBytes, (rs + 1) * recordBytes);
-                stageGen[ws] = stageGen[rs];
-                stageFrame[ws] = stageFrame[rs];
-              }
-              w = (w + 1) | 0;
-            }
-          }
-          stageTail = w;
+          stage.flip(nextGen, nextTakeover);
         }
       } else {
         controlOk = false;
@@ -396,7 +366,7 @@ function createRenderer(
     if (stopping) stopping = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
     const inboxWordBase = inboxBase >>> 2;
     if (stopped !== 0) {
-      stageHead = stageTail = 0;
+      stage.clear();
       if (controlOk && !stopping) {
         records = Math.min(ringPending(bridge, tail), INBOX_RECORDS);
         if (records > 0) {
@@ -425,32 +395,15 @@ function createRenderer(
               const evGen = wordsValue(ringU32, uBase + genW);
               const evFrame = wordsValue(ringU32, uBase + frameW);
               if (evGen === curGen || evFrame < curTakeover) {
-                if (((stageTail - stageHead) | 0) >= STAGE_SLOTS) break;
-                const ts = stageTail & STAGE_MASK;
-                copyWords(ringU32, uBase, stageU32, ts * recordWords, recordWords);
-                stageGen[ts] = evGen;
-                stageFrame[ts] = evFrame;
-                stageTail = (stageTail + 1) | 0;
+                if (stage.room() === 0) break;
+                stage.add(ringU32, uBase, evGen, evFrame);
               }
             }
           }
           if (consumed > 0) ringRelease(bridge, consumed);
         }
       }
-      const deadline = quanta * QUANTUM + admitFrames;
-      while (records < INBOX_RECORDS && stageHead !== stageTail) {
-        const hs = stageHead & STAGE_MASK;
-        if (stageFrame[hs] > deadline) break;
-        copyWords(
-          stageU32,
-          hs * recordWords,
-          vU32,
-          inboxWordBase + records * recordWords,
-          recordWords,
-        );
-        records += 1;
-        stageHead = (stageHead + 1) | 0;
-      }
+      records = stage.take(quanta * QUANTUM, vU32, inboxWordBase, records);
     }
 
     const idleStopped =

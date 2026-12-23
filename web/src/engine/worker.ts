@@ -60,6 +60,7 @@ import type { PatternObject } from "./score/binding.ts";
 import { ALLOWED_GLOBALS, lockdown, requireLockdown } from "./score/lockdown.ts";
 import type { SampleSpec } from "./score/names.ts";
 import { openScoreHost, type ScoreHost } from "./score/score.ts";
+import { createStage, INBOX_RECORDS } from "./stage.ts";
 import { createStretchRenderer } from "./stretch.ts";
 import { createTranspiler, type Transpiled, type Transpiler } from "./transpiler.ts";
 
@@ -179,7 +180,7 @@ interface EngineExports {
   engine_trace_len(): number;
   engine_trace_ptr(): number;
   engine_set_traces(enabled: number): void;
-  engine_set_horizon(secs: number): void;
+  engine_set_end(frame: number): void;
   engine_install_scales(len: number): number;
   engine_scales_loaded(): number;
   engine_set_sample_variants(nameLen: number, count: number): void;
@@ -608,9 +609,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   engine = host.binding.exports as unknown as EngineExports;
   const engAddr = engine.engine_init(sr);
   if (engAddr === 0) throw new Error("engine init failed");
-  // Skip JSON trace encoding and use tight synchronous lookahead during offline WAV export.
+  // No page follows the notes of a file.
   engine.engine_set_traces(0);
-  engine.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
   if (message.sj) engine.engine_install_scales(writeScratchStr(message.sj));
   const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
   errPtr = ef[2];
@@ -637,8 +637,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   const dsp = new Wasm.Instance(message.d, {}).exports as unknown as OfflineDspExports;
   const dspAddr = dsp.dsp_init(sr, 128);
   if (dspAddr === 0) throw new Error("dsp init failed");
-  const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
+  const df = new Uint32Array(dsp.memory.buffer, dspAddr, 16);
   const [, dspInbox, dspControl, dspOutput, , , dspOrbitGains, dspMasterGain, , dspReverbNeed] = df;
+  const recordFrame = df[15] >>> 2;
 
   let nextSlot = 1;
   const installPcm = (sampleRate: number, channels: number, pcm: Float32Array): number => {
@@ -780,7 +781,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   // Hoist TypedArray views out of the inner quantum loop (rebuild only if wasm grows).
   let dspBuf: ArrayBuffer | null = null;
   let ctrlDst!: Uint32Array;
-  let dspU8!: Uint8Array;
+  let dspU32!: Uint32Array;
   let revNeed!: Uint32Array;
   let mixView!: Float32Array;
 
@@ -788,7 +789,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     if (dsp.memory.buffer !== dspBuf) {
       dspBuf = dsp.memory.buffer;
       ctrlDst = new Uint32Array(dspBuf, dspControl, CONTROL_WORDS + 1);
-      dspU8 = new Uint8Array(dspBuf);
+      dspU32 = new Uint32Array(dspBuf);
       revNeed = new Uint32Array(dspBuf, dspReverbNeed, 1);
       mixView = new Float32Array(dspBuf, dspOutput, 256);
     }
@@ -796,22 +797,25 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   ensureEngineViews();
   syncDsp();
 
+  engine.engine_set_end(first + frames);
+  const recordWords = recordBytes >>> 2;
+  const stage = createStage(recordWords, sr);
   let more = false;
   for (let q = 0; q * 256 < lead + totalSamples; q += 1) {
     const frame = q * 128;
-    let count = 0;
-    if ((q & 3) === 0 || more) {
-      count = engine.engine_turn(frame, 64);
-      more = count === 64;
+    if (((q & 3) === 0 || more) && stage.room() >= INBOX_RECORDS) {
+      const count = engine.engine_turn(frame, INBOX_RECORDS);
+      more = count === INBOX_RECORDS;
       for (const { log } of turnTraces() ?? []) refused.push(log as string);
       ensureEngineViews();
       ctrlDst.set(engCtrlView, 0);
       ctrlDst[CONTROL_WORDS] = 0;
-      if (count > 0) {
-        dspU8.set(engBytes.subarray(engRecords, engRecords + count * recordBytes), dspInbox);
+      const sent = new Uint32Array(engine.memory.buffer, engRecords, count * recordWords);
+      for (let at = 0; at < sent.length; at += recordWords) {
+        stage.add(sent, at, 0, wordsValue(sent, at + recordFrame));
       }
     }
-    dsp.dsp_render(frame, count);
+    dsp.dsp_render(frame, stage.take(frame, dspU32, dspInbox >>> 2, 0));
     while (revNeed[0] !== 0) {
       dsp.dsp_service_reverb();
       syncDsp();

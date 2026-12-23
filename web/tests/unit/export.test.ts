@@ -52,3 +52,25 @@ test("an exported file holds the cycles from the first frame to the last, and te
   assert.equal(reply.refused.length, 1);
   assert.match(reply.refused[0], /^\[voice refused\] nosuchsound /);
 });
+
+test("a strummed chord starts before its cycle in an exported file, next to a denser lane", async () => {
+  // The chord plays on the left. Its first note comes 0.2 s before each cycle.
+  const reply = await exported(
+    `setcps(1)
+$: note("c4,e4,g4").strum(0.2).s("sine").clip(0.1).pan(0)
+$: note("c2*16").s("sine").clip(0.1).pan(1)`,
+    1,
+  );
+  if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
+  const left = new Int16Array(reply.bytes, 44).filter((_, at) => at % 2 === 0);
+  const peak = (from: number, to: number) =>
+    left.subarray(from * RATE, to * RATE).reduce((high, sample) => Math.max(high, sample), 0);
+  assert.equal(peak(0.7, 0.799), 0);
+  assert.ok(peak(0.8, 0.85) > 1000, "the first note is on time");
+});
+
+test("an exported file tells nothing of a voice after its end", async () => {
+  const reply = await exported('setcps(1)\nnote("c4").s("<sine nosuchsound>")', 1);
+  if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
+  assert.deepEqual(reply.refused, []);
+});

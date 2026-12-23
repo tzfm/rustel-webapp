@@ -112,8 +112,9 @@ struct Engine {
     turned: u64,
     requery: Requery,
     catalog: SampleCatalog,
-    horizon_secs: f64,
     needs_fill: bool,
+    /// Where a file ends, in seconds. Playback has no end.
+    end_secs: f64,
     traces_enabled: bool,
     events_scratch: Vec<Event>,
     /// The gain of the voice of each event in `events_scratch`.
@@ -334,7 +335,7 @@ impl Engine {
         self.state = PlaybackState::Playing {
             takeover_frame: 0,
             covered: 0,
-            reach: FIRST_REACH_SECS.min(self.horizon_secs),
+            reach: FIRST_REACH_SECS,
         };
         first_frame
     }
@@ -372,7 +373,7 @@ impl Engine {
         self.state = PlaybackState::Playing {
             takeover_frame: takeover,
             covered: prev_covered,
-            reach: FIRST_REACH_SECS.min(self.horizon_secs),
+            reach: FIRST_REACH_SECS,
         };
     }
 
@@ -500,10 +501,10 @@ impl Engine {
             return;
         }
         let now = frame as f64 / f64::from(self.sample_rate);
-        let horizon = self.horizon_secs;
-        let refill_batch = REFILL_BATCH_SECS.min(horizon * 0.25);
         let through = now + reach;
-        if !self.needs_fill && reach >= horizon && self.queried_secs(now) >= through - refill_batch
+        if !self.needs_fill
+            && reach >= HORIZON_SECS
+            && self.queried_secs(now) >= through - REFILL_BATCH_SECS
         {
             return;
         }
@@ -562,7 +563,7 @@ impl Engine {
         let next_reach = if hit_cap {
             reach
         } else {
-            (reach + REACH_STEP_SECS).min(horizon)
+            (reach + REACH_STEP_SECS).min(HORIZON_SECS)
         };
         if tick_status == TickStatus::Refused {
             self.count_refused();
@@ -598,6 +599,7 @@ impl Engine {
             if event.is_part_update
                 || self.hooks.add(event, self.cps)
                 || before_the_start(event.target_time, self.sample_rate)
+                || event.target_time >= self.end_secs
             {
                 continue;
             }
@@ -834,8 +836,8 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         turned: 0,
         requery: Requery::default(),
         catalog: SampleCatalog::default(),
-        horizon_secs: HORIZON_SECS,
         needs_fill: true,
+        end_secs: f64::INFINITY,
         traces_enabled: true,
         events_scratch: Vec::new(),
         gains_scratch: Vec::new(),
@@ -1031,17 +1033,11 @@ pub extern "C" fn engine_set_traces(enabled: u32) {
     }
 }
 
+/// Sets the frame where a file ends. The voices from there on are left out.
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_set_horizon(secs: f64) {
-    if let Some(engine) = engine()
-        && secs.is_finite()
-    {
-        let h = secs.clamp(0.04, HORIZON_SECS);
-        engine.horizon_secs = h;
-        engine.scheduler.set_horizon(h);
-        if let PlaybackState::Playing { reach, .. } = &mut engine.state {
-            *reach = (*reach).min(h);
-        }
+pub extern "C" fn engine_set_end(frame: f64) {
+    if let Some(engine) = engine() {
+        engine.end_secs = frame / f64::from(engine.sample_rate);
     }
 }
 
@@ -1780,40 +1776,6 @@ mod tests {
         assert!(
             max_pending_cap <= PENDING_CAP,
             "pending capacity exceeded PENDING_CAP: {max_pending_cap} > {PENDING_CAP}"
-        );
-        assert_eq!(layout.refused.get(), 0);
-    }
-
-    #[test]
-    fn custom_horizon_bounds_synchronous_offline_lookahead() {
-        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
-        engine_set_traces(0);
-        engine_set_horizon(0.04);
-        engine_set_cps(10.0, 0.0);
-        let dense = b"c3*64";
-        unsafe { ptr::copy_nonoverlapping(dense.as_ptr(), layout.text, dense.len()) };
-        assert_eq!(engine_set_pattern(dense.len() as u32, 0, 0, 0.0), 0);
-        engine_play(0.0);
-        let mut total = 0u32;
-        let mut max_held = 0usize;
-        for turn in 0..100u64 {
-            let frame = turn * 512;
-            total += engine_turn(frame as f64, 64);
-            let eng = engine().unwrap();
-            max_held = max_held.max(eng.held.len());
-            assert!(
-                eng.pending.capacity() == 0,
-                "40ms offline horizon should emit directly without allocating pending"
-            );
-        }
-        assert!(
-            total >= 600,
-            "expected >= 600 events over ~1.07s, got {total}"
-        );
-        assert!(
-            max_held < 128,
-            "expected small in-flight pool under 40ms horizon, got {max_held}"
         );
         assert_eq!(layout.refused.get(), 0);
     }
