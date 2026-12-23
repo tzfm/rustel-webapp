@@ -252,8 +252,9 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
   };
   scope.all = pushTransform(allTransforms);
   scope.each = pushTransform(eachTransforms);
-  scope.hush = () => {
-    clearLanes();
+  // With a pattern, as in `every(2, hush)`, it is silence in place of that pattern.
+  scope.hush = (...args: unknown[]) => {
+    if (!args.some((arg) => arg instanceof surface.Pattern)) clearLanes();
     return silence;
   };
 
@@ -396,11 +397,12 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
   };
   for (const fn of "osc noise voronoi gradient solid shape src prev render initCam".split(" ")) {
     const orig = library[fn];
+    // `osc(57125, s("bd"))` is the output, and `osc(60, 0.1)` draws.
+    const draws = (args: unknown[]) =>
+      fn === "osc" && args.length > 1 && !surface.holdsControls(args.at(-1));
     script[fn] = orig
       ? (...args: unknown[]) =>
-          hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)
-            ? hydraSelf(...args)
-            : orig(...args)
+          hydraActive || args[0] === hydraChain || draws(args) ? hydraSelf(...args) : orig(...args)
       : hydraSelf;
   }
   script.setResolution = (width: unknown, height: unknown) => {

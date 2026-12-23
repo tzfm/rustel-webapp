@@ -23,6 +23,9 @@ const PLAIN_CURRY = 8;
 const WAITS = 16;
 export const STAND_IN = 32;
 
+/** The outputs with a default for each argument, which the free form can leave out. */
+const DEFAULTED = new Set(["osc", "superdirt"]);
+
 /** What a score sees: the names of the global scope and the pattern class. */
 export interface Surface {
   Pattern: Binding["Pattern"];
@@ -34,7 +37,14 @@ export interface Surface {
    * read such a name as text or not at all. */
   script: Record<string, unknown>;
   rows: InstallRow[];
+  /** Whether a value is a pattern whose first note is a set of controls, as `s("bd")` makes, and
+   * not a number or a text. A pattern with no note in its first cycles counts too. */
+  holdsControls: (value: unknown) => boolean;
 }
+
+/** Whether a value is a set of controls, as `{ s: "bd" }`. */
+export const isControls = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 type Method = (this: PatternObject, ...args: unknown[]) => unknown;
 
@@ -114,12 +124,9 @@ export function installSurface(binding: Binding): Surface {
     setProto(name, call);
   }
 
-  /** Whether a value is a pattern of controls, as `s("bd")` makes, and not of numbers. */
   const holdsControls = (value: unknown): boolean =>
     value instanceof binding.Pattern &&
-    ((scope["host first"] as ScoreFunction)(value) as unknown[]).every(
-      (v) => typeof v === "object",
-    );
+    ((scope["host first"] as ScoreFunction)(value) as unknown[]).every(isControls);
 
   for (const row of rows) {
     const { name, index } = row;
@@ -135,7 +142,7 @@ export function installSurface(binding: Binding): Surface {
           // A compatibility registration curries with no tag, so the function
           // passes as a callback and not as a reference.
           const tag = row.flags & PLAIN_CURRY ? undefined : name;
-          const ends = name === "superdirt" ? holdsControls : undefined;
+          const ends = DEFAULTED.has(name) ? holdsControls : undefined;
           scope[name] = curry(raw, row.arity, tag, undefined, ends);
         }
         break;
@@ -248,5 +255,5 @@ export function installSurface(binding: Binding): Surface {
       Object.defineProperty(proto, `_${name}`, found);
     }
   }
-  return { Pattern: binding.Pattern, proto, scope, script: {}, rows };
+  return { Pattern: binding.Pattern, proto, scope, script: {}, rows, holdsControls };
 }

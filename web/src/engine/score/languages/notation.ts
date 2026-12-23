@@ -7,7 +7,7 @@
 // Source: `install/notation.rs`.
 
 import type { Binding, PatternObject } from "../binding.ts";
-import type { Surface } from "../surface.ts";
+import { isControls, type Surface } from "../surface.ts";
 import ARGUMENTS from "./arguments.json" with { type: "json" };
 
 export type Fn = (...args: unknown[]) => unknown;
@@ -73,10 +73,6 @@ function declared(written: string): Reading {
   return reading;
 }
 
-/** Whether `value` is a set of controls, as `{ s: "bd" }`. */
-const isControls = (value: unknown): boolean =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 /** What an object itself holds under a name. An accessor has no value. */
 export const own = (object: object, name: string): unknown =>
   Object.getOwnPropertyDescriptor(object, name)?.value;
@@ -92,7 +88,7 @@ export function child(parent: Env, names: string[] = [], values: unknown[] = [])
 
 export type Notation = ReturnType<typeof openNotation>;
 
-export function openNotation({ scope, proto }: Surface, binding: Binding) {
+export function openNotation({ scope, proto, holdsControls }: Surface, binding: Binding) {
   const library = scope as Record<string, Fn>;
   const rows = new Map<string, ArgumentRow>();
   for (const row of ARGUMENTS as ArgumentRow[]) {
@@ -152,11 +148,6 @@ export function openNotation({ scope, proto }: Surface, binding: Binding) {
   /** The value of the first event of a pattern in a list, which is empty when its first cycles
    * are. */
   const first = (pattern: unknown) => library["host first"](pattern) as unknown[];
-
-  /** Whether `value` is a pattern whose first note is a set of controls, as `s bd` makes, rather
-   * than a number or a text. A pattern with no note in its first cycles counts as one. */
-  const holdsControls = (value: unknown): boolean =>
-    isPattern(value) && first(value).every(isControls);
 
   /** The value of a pattern that never changes, in a list, which is empty for any other one. */
   const held = (pattern: unknown) => library["host held"](pattern) as unknown[];

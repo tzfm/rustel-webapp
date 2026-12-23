@@ -117,7 +117,7 @@ fn device_checks(name: &str, args: &[Arg]) -> Result<(), String> {
 
 /// A registered combinator called as a free function. The pattern is the last
 /// argument. The host curries the call, so this runs with all arguments. Only
-/// `superdirt` can leave out the ones before its pattern.
+/// an output with defaults can leave out the ones before its pattern.
 ///
 /// Source: the free closure of `install_combinator`.
 pub fn combinator_free(
@@ -125,7 +125,7 @@ pub fn combinator_free(
     name: &str,
     args: &[Arg],
 ) -> Result<Pattern, String> {
-    if args.len() < registration.arity() && name != "superdirt" {
+    if args.len() < registration.arity() && !matches!(name, "osc" | "superdirt") {
         return Err(format!(
             "expected at least {} inputs but got {}.",
             registration.arity(),

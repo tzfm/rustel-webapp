@@ -12,7 +12,7 @@ const MODULE = new URL(
   "../../../target/wasm32-unknown-unknown/release/rustel_web_engine.wasm",
   import.meta.url,
 );
-const compiled = compile(readFileSync(MODULE));
+export const compiled = compile(readFileSync(MODULE));
 
 /** Any name of the score surface: callable, and every member is the same. */
 export interface Dynamic {
