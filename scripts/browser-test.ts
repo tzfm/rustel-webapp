@@ -268,6 +268,10 @@ function editorChecks(result: Result): Check[] {
       editor?.midiFailures.length === 0,
     ],
     [
+      "the painted selection stays on its text when the letters change their size",
+      num(editor?.markOff) < 3,
+    ],
+    [
       "live slider + convolution reverb renders slider and sounds",
       num(editor?.sliderCount) >= 1 && num(editor?.sliderReverbPeak) > 0,
     ],

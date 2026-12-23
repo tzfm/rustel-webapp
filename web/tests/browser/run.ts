@@ -78,6 +78,8 @@ export interface EditorReport {
   keyboardFailures: string[];
   /** What went wrong with the MIDI notes around an update and a stop. */
   midiFailures: string[];
+  /** Pixels between a word and its painted selection, after the letters changed their size. */
+  markOff: number;
   /** Slider + reverb score rendered sliders and sounded with peak > 0. */
   sliderReverbPeak: number;
   sliderCount: number;
@@ -508,6 +510,34 @@ async function midiKeepsTime(): Promise<string[]> {
   await sleep(200);
   if (soundsLater(60, stopped)) failures.push("a note sounds after a stop");
   return failures;
+}
+
+/** Selects the first line while the letters and the bars around the editor get larger, as when
+ * a finger becomes the pointer. Gives the pixels between the end of the text and the end of the
+ * painted selection. */
+async function markLeavesText(root: ShadowRoot): Promise<number> {
+  const input = root.querySelector(".ed-input") as HTMLTextAreaElement;
+  const canvas = root.querySelector(".ed-hl") as HTMLCanvasElement;
+  const line = root.querySelector(".ed-line") as HTMLElement;
+  const frame = root.querySelector(".ed-root") as HTMLElement;
+  const { style } = document.documentElement;
+  input.focus();
+  input.setSelectionRange(0, line.textContent?.length ?? 0);
+  style.setProperty("--editor-font-size", "16px");
+  frame.style.paddingBottom = "8px";
+  await sleep(300);
+  const text = document.createRange();
+  text.selectNodeContents(line);
+  const box = canvas.getBoundingClientRect();
+  const end = ((text.getBoundingClientRect().right - box.left) * canvas.width) / box.width;
+  const middle = (canvas.height * line.offsetHeight) / 2 / box.height;
+  const row = canvas.getContext("2d")?.getImageData(0, middle, canvas.width, 1).data ?? [];
+  let painted = 0;
+  for (let x = 0; x < canvas.width; x += 1) if (row[x * 4 + 3] > 0) painted = x + 1;
+  style.removeProperty("--editor-font-size");
+  frame.style.paddingBottom = "";
+  await sleep(100);
+  return Math.abs(end - painted);
 }
 
 /** The element that has the focus, also inside a shadow root. */
@@ -1381,6 +1411,7 @@ async function scores(result: Result): Promise<void> {
 
   // The keys of the editor. The score is UPDATE, and the session stays silent.
   await bench.evaluate(UPDATE);
+  const markOff = await markLeavesText(root);
   const ctrl = await keys(root, "ctrlKey");
   const meta = await keys(root, "metaKey");
 
@@ -1714,6 +1745,7 @@ async function scores(result: Result): Promise<void> {
     vimWorked,
     keyboardFailures,
     midiFailures,
+    markOff,
     sliderReverbPeak,
     sliderCount,
     playingCycle,
