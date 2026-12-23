@@ -1659,8 +1659,8 @@ function show<T>(task: Promise<T>, sent?: string, targetId = activeId, auto = fa
 }
 
 /** Goes on with a score, in its new layout when the settings ask for a format. */
-const afterFormat = <T>(id: number, next: () => T): T | Promise<T> =>
-  workstationInstance?.formatOnSave(id)?.then(next) ?? next();
+const afterFormat = <T>(id: number, next: () => T): T | Promise<void> =>
+  workstationInstance?.formatOnSave(id)?.then(() => void next()) ?? next();
 
 const sendScore = (rewind = false, targetId = activeId): Promise<unknown> | undefined =>
   afterFormat(targetId, () => sendText(rewind, targetId));

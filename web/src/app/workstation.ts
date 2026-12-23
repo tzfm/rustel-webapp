@@ -1180,10 +1180,12 @@ export class Workstation {
     if (said) this.host.onToast?.(said);
   }
 
-  /** Formats a score before an update or a save, when the settings ask for it. A score with an error
-   * stays as it is, and the update says what is wrong. */
+  /** Formats a score before an update or a save, when the settings ask for it. The score of a tape
+   * and one with an error stay as they are, and the update says what is wrong. */
   formatOnSave(sceneId = this.host.getActiveSceneId()): Promise<unknown> | undefined {
-    const ed = this.host.prefs.format.onSave ? this.host.editorOf(sceneId) : undefined;
+    const { host, tape } = this;
+    const formats = host.prefs.format.onSave && sceneId !== tape?.id;
+    const ed = formats ? host.editorOf(sceneId) : undefined;
     return ed && this.format(sceneId, ed).catch(() => {});
   }
 
