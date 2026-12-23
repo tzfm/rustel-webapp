@@ -48,10 +48,12 @@ import {
 } from "./layout/tree.ts";
 import { declaredLanguage, langFieldEdit, sceneTitle, scoreTitle } from "./metadata.ts";
 import {
+  type ClosedScore,
   closedScores,
   dropClosed,
   keepClosed,
   keepForSet,
+  nameRefusal,
   type SetScore,
   setScores,
 } from "./set-scores.ts";
@@ -716,6 +718,19 @@ export class Workstation {
     return this.tape !== null && this.host.getActiveSceneId() === this.tape.id;
   }
 
+  /** The other scores of the set, with a tab or without one. A replay is not in the set. */
+  private othersOf(scene: SceneItem | undefined): ClosedScore[] {
+    if (scene === this.tape) return [];
+    const open = this.host.getSet().scenes.filter((other) => other !== scene);
+    return [...open, ...closedScores()];
+  }
+
+  /** Why the scene with the focus cannot have a name, or "". */
+  renameRefusal(name: string): string {
+    const activeId = this.host.getActiveSceneId();
+    return nameRefusal(name, this.othersOf(this.scenes().find(({ id }) => id === activeId)));
+  }
+
   /** Why the scene with the focus is not saved, or "". */
   saveRefusal(): string {
     return this.onTape()
@@ -1237,33 +1252,36 @@ export class Workstation {
     return declared ?? scene.lang ?? "strudel";
   }
 
-  /** Gives a scene what its score says about itself: the language it was read in, and the name
-   * in its `@title`. True when the tab of the scene changed. */
-  syncMetadata(scene: SceneItem, language?: ScoreLanguage): boolean {
-    const { prefs, getSet, onToast } = this.host;
-    if (scene !== this.tape && this.savedTexts.get(scene) !== scene.savedText) {
-      this.savedTexts.set(scene, scene.savedText);
-      scene.savedAt = Date.now();
-    }
-    if (!prefs.syncNameFromTitle || scene === this.tape) return false;
-    const moved = language !== undefined && language !== (scene.lang ?? "strudel");
-    if (moved) {
+  /** Keeps when the text of a scene was saved. */
+  noteSave(scene: SceneItem): void {
+    if (this.savedTexts.get(scene) === scene.savedText) return;
+    this.savedTexts.set(scene, scene.savedText);
+    scene.savedAt = Date.now();
+  }
+
+  /** After an update or a save, gives a scene what its score says about itself: the language it
+   * was read in, and the name in its `@title`. */
+  syncMetadata(scene: SceneItem, language: ScoreLanguage = scene.lang ?? "strudel"): void {
+    const { prefs, onToast } = this.host;
+    if (scene === this.tape) return;
+    this.noteSave(scene);
+    if (!prefs.syncNameFromTitle) return;
+    if (language !== (scene.lang ?? "strudel")) {
       scene.lang = language;
       onToast?.(`"${scene.name}" is written in ${languageLabel(language)} - its @lang`);
     }
     const name = sceneTitle(scene.text, scene.lang);
-    if (name === null || name === scene.name) return moved;
-    if (getSet().scenes.some((other) => other !== scene && other.name === name)) {
-      // The score keeps its title, so each save would say it again.
+    if (name === null || name === scene.name) return;
+    if (nameRefusal(name, this.othersOf(scene))) {
+      // The score keeps its title, so each update would say it again.
       if (this.refusedName !== name) {
         onToast?.(`"${scene.name}" keeps its name - another scene has its @title "${name}"`);
       }
       this.refusedName = name;
-      return moved;
+      return;
     }
     this.refusedName = "";
     scene.name = name;
-    return true;
   }
 
   /** What to call a score: its `@title`, else the name of its scene. */

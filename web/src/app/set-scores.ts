@@ -1,7 +1,7 @@
 // The scores of the set. An open score has a tab. A closed one keeps its text here until the
 // player deletes it, the way its file stays in the folder of a set in the terminal Studio.
 
-import { scoreFields } from "./metadata.ts";
+import { isSceneName, scoreFields } from "./metadata.ts";
 import type { SceneItem, ScoreLanguage } from "./share.ts";
 
 const STORAGE_KEY = "rustel.closed.v1";
@@ -107,6 +107,15 @@ export function keepForSet(
 ): boolean {
   const gone = [...last.filter(({ text }) => text.trim() !== ""), ...readScores(closedInFile)];
   return keepClosed(gone.filter((score) => !next.some((scene) => sameScore(scene, score))));
+}
+
+/** Why a score cannot have a name next to the others of its set, or "". */
+export function nameRefusal(name: string, others: readonly ClosedScore[]): string {
+  if (!isSceneName(name)) {
+    return `"${name}" is not a scene name - use up to 40 letters, digits, spaces, "-" or "_"`;
+  }
+  const taken = others.some((other) => other.name.toLowerCase() === name.toLowerCase());
+  return taken ? `"${name}" is already in use` : "";
 }
 
 /** Every score of the set by name, then by language. */

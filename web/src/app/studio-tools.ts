@@ -5318,13 +5318,24 @@ export class StudioTools {
       inp.type = "text";
       inp.className = "sheet-input";
       inp.value = this.host.activeScene().name;
+      const problem = document.createElement("p");
+      problem.className = "sheet-msg";
+      problem.setAttribute("role", "alert");
+      problem.hidden = true;
       const save = () => {
         const next = inp.value.trim();
-        if (next && this.host.workstation()?.onTape()) {
+        const workstation = this.host.workstation();
+        problem.textContent = workstation?.renameRefusal(next) ?? "";
+        problem.hidden = problem.textContent === "";
+        if (!problem.hidden) {
+          inp.select();
+          return;
+        }
+        if (workstation?.onTape()) {
           this.replayer.rename(next);
           this.perfRecorder.store();
         }
-        if (next) this.host.onRenameScene(next);
+        this.host.onRenameScene(next);
         this.closeSheet();
       };
       inp.addEventListener("keydown", (e) => {
@@ -5341,7 +5352,7 @@ export class StudioTools {
       okBtn.className = "tui-act is-accent";
       okBtn.textContent = "[save name]";
       okBtn.addEventListener("click", save);
-      form.append(inp, okBtn);
+      form.append(inp, problem, okBtn);
       body.append(form);
       setTimeout(() => {
         inp.focus();
