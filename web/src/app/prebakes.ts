@@ -123,6 +123,11 @@ export class Prebakes {
     return text.trim() === "" ? "" : text;
   }
 
+  /** The setup that the engine runs before each score. */
+  source(): string {
+    return this.applied.join("\n");
+  }
+
   /** What the engine is to run before a score. A text that it refused does not run again. */
   wanted(): Texts {
     const pick = (scope: Scope): string => {

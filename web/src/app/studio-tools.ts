@@ -1900,7 +1900,13 @@ export class StudioTools {
 
   /** Tells the engine of the MIDI inputs: these tools, the score or the engine are new. */
   greetMidi(): void {
-    void this.midi.greet(this.host.getPlaying()?.text ?? "");
+    void this.midi.greet(this.playingText());
+  }
+
+  /** The score that plays, after the setup that ran before it. */
+  private playingText(): string {
+    const setup = this.host.workstation()?.prebakes.source() ?? "";
+    return `${setup}\n${this.host.getPlaying()?.text ?? ""}`;
   }
 
   destroy(): void {
@@ -3215,7 +3221,7 @@ export class StudioTools {
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
     if (isPlaying) {
-      const score = () => this.host.getPlaying()?.text ?? "";
+      const score = () => this.playingText();
       this.pointer.sync(t.generation, score, this.host.sendFrame);
       this.gamepad.sync(t.generation, score, this.host.sendFrame);
     }
