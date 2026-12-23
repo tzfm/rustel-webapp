@@ -421,6 +421,8 @@ export interface ToolsHost extends ExportHost, FindHost {
     solo: number;
   };
   getPrefs(): UserPrefs;
+  /** Counts the evaluations and the stops. */
+  evaluations(): number;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
   onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
   /** Evaluates the focused score when it is the one that plays. `read` can give another text of
@@ -1584,6 +1586,7 @@ export class StudioTools {
       names: () => this.intelCatalog?.complete,
       savePrefs: () => this.saveToolPrefs(),
       isMobile: isMobileTools,
+      onMove: (move, evaluates) => this.launch.onMove(move, evaluates),
     });
     const sendAud = (req: AuditionReq) =>
       host.sendFrame((id) => ({ type: "audition", id, ...req }));
@@ -2039,7 +2042,7 @@ export class StudioTools {
         const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
         if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
       }
-      const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
+      const tape = this.perfRecorder.stop(this.host.activeScene().name, audioTake);
       this.syncHeaderIndicators();
       this.showTapes();
       if (tape !== null) {
@@ -2406,7 +2409,7 @@ export class StudioTools {
       const refusal = host.workstation()?.saveRefusal();
       if (refusal) return refusal;
       host.onAction("scene:save");
-      const note = `saved "${host.getActiveSceneName()}"`;
+      const note = `saved "${host.activeScene().name}"`;
       if (verb !== "w" && verb !== "write") host.onAction("scene:close");
       return note;
     }
@@ -5242,7 +5245,7 @@ export class StudioTools {
       const inp = document.createElement("input");
       inp.type = "text";
       inp.className = "sheet-input";
-      inp.value = this.host.getActiveSceneName();
+      inp.value = this.host.activeScene().name;
       const save = () => {
         const next = inp.value.trim();
         if (next && this.host.workstation()?.onTape()) {
@@ -5279,7 +5282,7 @@ export class StudioTools {
         this.host.onToast("Score is already empty");
         return;
       }
-      const sceneName = this.host.getActiveSceneName();
+      const sceneName = this.host.activeScene().name;
       title.textContent = "clear score";
       const form = document.createElement("div");
       form.className = "sheet-form";

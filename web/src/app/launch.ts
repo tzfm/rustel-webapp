@@ -2,7 +2,7 @@
 // cycle, and the header counts the cycles to it.
 
 import type { Telemetry } from "../protocol.ts";
-import type { UserPrefs } from "./share.ts";
+import type { SceneItem, UserPrefs } from "./share.ts";
 
 /** The settings, in cycles from line to line. */
 export const LAUNCH_UNITS: readonly [UserPrefs["launch"], string][] = [
@@ -25,20 +25,30 @@ export interface Line {
   reached: Promise<void>;
 }
 
+type Scene = Pick<SceneItem, "name">;
+
 export interface LaunchHost {
   getPrefs(): Pick<UserPrefs, "launch">;
   getCps(): number;
   getTelemetry(): Pick<Telemetry, "playing" | "cycle"> | null;
+  /** The scene in the editor. */
+  activeScene(): Scene;
+  /** Counts the evaluations and the stops. */
+  evaluations(): number;
 }
 
 interface Held {
+  scene: Scene;
+  text: string;
   unit: number;
   line: number;
   /** The cycle of the last look at the clock. */
   cycle: number;
-  send(line: Line): unknown;
-  /** False when another update or a stop took its place. */
-  waits(): boolean;
+  /** The evaluation that it follows. Another one, or a stop, takes its place. */
+  after: number;
+  send(text: string, line: Line): unknown;
+  /** False when its scene is gone. */
+  stays(): boolean;
 }
 
 export class Launch {
@@ -60,21 +70,43 @@ export class Launch {
     document.getElementById("problem-badge")?.before(this.chip);
   }
 
-  /** Sends an update just before the next line, in place of one that waits. The update goes
-   * out now when the setting is off or no clock runs. */
-  hold<T>(name: string, send: (line?: Line) => T, waits: () => boolean): T | undefined {
+  /** Sends an update of a scene just before the next line, in place of one that waits. The
+   * update goes out now when the setting is off or no clock runs. */
+  hold<T>(
+    scene: Scene,
+    text: string,
+    send: (text: string, line?: Line) => T,
+    stays: () => boolean,
+  ): T | undefined {
+    // One that is due still makes its line.
+    this.tick();
     this.clear();
     const unit = this.host.getPrefs().launch;
     const cycle = this.cycle();
     if (cycle === null || !LAUNCH_UNITS.some(([cycles]) => cycles > 0 && cycles === unit)) {
-      return send();
+      return send(text);
     }
-    this.held = { unit, line: this.lineAfter(cycle, unit), cycle, send, waits };
-    this.name.textContent = `» ${name}`;
+    const line = this.lineAfter(cycle, unit);
+    const after = this.host.evaluations();
+    this.held = { scene, text, unit, line, cycle, after, send, stays };
+    this.name.textContent = `» ${scene.name}`;
     this.chip.hidden = false;
     this.timer = setInterval(() => this.tick(), TICK_MS);
     this.tick();
     return undefined;
+  }
+
+  /** Tells that a rail moved numbers of the score in the editor. The update that waits takes them
+   * too, through `move`, and it stays when the rail now evaluates the score that plays. */
+  onMove(move: (text: string) => string, evaluates: boolean): void {
+    const { held } = this;
+    if (held === null || !this.waits(held)) return;
+    if (evaluates) held.after += 1;
+    if (held.scene === this.host.activeScene()) held.text = move(held.text);
+  }
+
+  private waits({ after, stays }: Held): boolean {
+    return after === this.host.evaluations() && stays();
   }
 
   private cycle(): number | null {
@@ -96,7 +128,7 @@ export class Launch {
   private tick(): void {
     const { held } = this;
     const cycle = this.cycle();
-    if (held === null || cycle === null || !held.waits()) {
+    if (held === null || cycle === null || !this.waits(held)) {
       this.clear();
       return;
     }
@@ -115,6 +147,6 @@ export class Launch {
     void reached.then(() => {
       if (this.held === null) this.chip.hidden = true;
     });
-    held.send({ cycle: held.line, reached });
+    held.send(held.text, { cycle: held.line, reached });
   }
 }

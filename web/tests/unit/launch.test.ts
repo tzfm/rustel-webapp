@@ -22,17 +22,40 @@ globalThis.document = {
 function studio(launch: UserPrefs["launch"]) {
   spans.length = 0;
   const clock = { playing: true, cycle: 0.5 as number | null };
+  const set = { active: { name: "intro" }, evaluations: 0 };
   const sent: (Line | undefined)[] = [];
+  const texts: string[] = [];
   const held = new Launch({
     getPrefs: () => ({ launch }),
     getCps: () => 1,
     getTelemetry: () => clock,
+    activeScene: () => set.active,
+    evaluations: () => set.evaluations,
   });
   const [chip, name, count] = spans;
   return {
     clock,
+    set,
     sent,
-    hold: (scene: string, waits = () => true) => held.hold(scene, (line) => sent.push(line), waits),
+    texts,
+    hold(name: string, stays = () => true) {
+      const scene = set.active.name === name ? set.active : { name };
+      held.hold(
+        scene,
+        "lpf(500)",
+        (text, line) => {
+          set.evaluations += 1;
+          texts.push(text);
+          sent.push(line);
+        },
+        stays,
+      );
+    },
+    /** Moves a rail to 800. The move plays at once when it `evaluates`. */
+    move(evaluates: boolean) {
+      held.onMove((text) => text.replace("500", "800"), evaluates);
+      if (evaluates) set.evaluations += 1;
+    },
     /** Lets the set play for `secs`. */
     play(secs: number) {
       for (let ms = 0; ms < Math.round(secs * 1000); ms += 10) {
@@ -88,17 +111,46 @@ test("an update goes out at once when no line holds it", () => {
   assert.deepEqual(unknown.sent, [undefined]);
 });
 
+test("the moves of a rail go into the update that waits", () => {
+  const { sent, texts, set, hold, move, play } = studio(1);
+  hold("intro");
+  move(true);
+  play(0.5);
+  assert.deepEqual(texts, ["lpf(800)"]);
+
+  hold("intro");
+  move(false);
+  play(1);
+  assert.deepEqual(texts, ["lpf(800)", "lpf(800)"]);
+
+  hold("drop");
+  move(true);
+  play(1);
+  assert.deepEqual(texts.slice(2), ["lpf(500)"], "a rail moves the score in the editor only");
+
+  hold("intro");
+  set.evaluations += 1;
+  move(true);
+  play(1);
+  assert.equal(sent.length, 3, "a rail does not bring back an update that is gone");
+});
+
 test("a newer update, a stop and a restart change what waits", () => {
-  const { clock, sent, hold, play, shown } = studio(4);
-  let waits = true;
-  hold("intro", () => waits);
+  const { clock, set, sent, hold, play, shown } = studio(4);
+  let stays = true;
+  hold("intro", () => stays);
   hold("drop");
   assert.equal(shown(), "» drop in 3.5");
   play(3.4);
   assert.equal(sent.length, 1);
 
-  hold("intro", () => waits);
-  waits = false;
+  hold("intro", () => stays);
+  stays = false;
+  play(0.1);
+  assert.equal(shown(), "");
+
+  hold("intro");
+  set.evaluations += 1;
   play(0.1);
   assert.equal(shown(), "");
 

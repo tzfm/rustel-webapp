@@ -38,7 +38,8 @@ export type KnobsScope = "cursor" | "all";
 export interface KnobsHost {
   getText(): string;
   getCaret(): number;
-  getActiveSceneName(): string;
+  /** The scene in the editor. */
+  activeScene(): unknown;
   getPrefs(): { autoEvaluate: boolean };
   isPlayingActiveScene?(): boolean;
   /** The text of the last evaluation, with the numbers that its sliders play now. */
@@ -58,6 +59,9 @@ export interface KnobsFrame {
   names(): ScoreNames | undefined;
   savePrefs(): void;
   isMobile(): boolean;
+  /** Tells that a rail moved numbers, just before the evaluation of the move if one follows.
+   * `move` moves them in another text of the score. */
+  onMove(move: (text: string) => string, evaluates: boolean): void;
 }
 
 /** An option that a hand took out of its call, and how it goes back. */
@@ -150,7 +154,7 @@ export class KnobsPanel {
   private readonly grips = new Map<string, Grip>();
   private names: ScoreNames | undefined;
   /** The scene and its text, as the grips know them. */
-  private scene = "";
+  private scene: unknown;
   private text = "";
   /** The text that only rails made of the score that plays, with moves that play too. */
   private own: { playing: string; text: string } | undefined;
@@ -249,7 +253,7 @@ export class KnobsPanel {
 
   /** Takes the grips along to the text of now. */
   private follow(): void {
-    const scene = this.host.getActiveSceneName();
+    const scene = this.host.activeScene();
     const text = this.host.getText();
     const names = this.frame.names();
     if (scene !== this.scene) {
@@ -343,16 +347,19 @@ export class KnobsPanel {
     const playing = this.playing();
     if (playing === undefined) return undefined;
     this.follow();
-    let score = this.text;
-    if (!this.isClean()) {
-      const moved = readCalls(score).flatMap((call) =>
-        call.numbers
-          .filter((number) => this.isMoved(call, number) && this.plays(call, number))
-          .map((number) => ({ call, number })),
-      );
-      score = withMovedNumbers(playing, score, moved);
-    }
+    const score = this.isClean() ? this.text : this.withMoves(playing);
     return score === playing ? undefined : score;
+  }
+
+  /** An earlier text of the score, with the moved numbers that play live. */
+  private withMoves(earlier: string): string {
+    this.follow();
+    const moved = readCalls(this.text).flatMap((call) =>
+      call.numbers
+        .filter((number) => this.isMoved(call, number) && this.plays(call, number))
+        .map((number) => ({ call, number })),
+    );
+    return withMovedNumbers(earlier, this.text, moved);
   }
 
   /** Tells which rails wait for the next update: their moves play only then, or the score that
@@ -399,7 +406,12 @@ export class KnobsPanel {
     if (!this.update(knobs, note)) this.render(true);
     if (isPill || !plays) return;
     clearTimeout(this.evalTimer);
-    this.evalTimer = setTimeout(() => host.onEvaluate(() => this.nextScore()), 50);
+    const read = (): string | undefined => {
+      const score = this.nextScore();
+      this.frame.onMove((text) => this.withMoves(text), score !== undefined);
+      return score;
+    };
+    this.evalTimer = setTimeout(() => host.onEvaluate(read), 50);
   }
 
   /** The edit that puts a number on a rail, with the bounds of its slider when they changed. */

@@ -700,7 +700,8 @@ function ensureTools(): Promise<StudioTools> {
           getCps: () => currentCps.get(),
           getSceneCount: () => set.scenes.length,
           getSceneBytes: () => set.scenes.reduce((acc, s) => acc + s.text.length, 0),
-          getActiveSceneName: () => activeScene().name,
+          activeScene,
+          evaluations: () => evalSeq,
           getTelemetry: () => latest.get(),
           getLogs: () => logs,
           getMixerState: () => ({
@@ -1487,7 +1488,9 @@ function scheduleAutoEval(ownerId: number): void {
     if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
     const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
     if (text !== undefined) {
-      launch(ownerId, (line) => show(evaluate(text, ownerId, false, line), text, ownerId, true));
+      launch(ownerId, text, (now, line) =>
+        show(evaluate(now, ownerId, false, line), now, ownerId, true),
+      );
     }
   }, prefs.typingPauseMs);
 }
@@ -1549,7 +1552,8 @@ async function runScore(
   if (cur.id === activeId && !editedDuringEval) syncShareHash(0);
   scheduleLint();
   syncVisualConfig();
-  if (editedDuringEval && prefs.autoEvaluate && phase.get() === "playing") {
+  // The sliders that moved play already.
+  if (editedDuringEval && liveText !== inlineSlidersInstance?.playingText()) {
     scheduleAutoEval(cur.id);
   }
   return gen;
@@ -1559,16 +1563,15 @@ const evaluate = (text: string, targetId = activeId, flash = true, line?: Line):
   runScore("set", text, targetId, flash, line);
 
 /** Sends an update of the score that plays on its launch line. Anything else goes out now. */
-function launch<T>(id: number, send: (line?: Line) => T): T | undefined {
+function launch<T>(
+  id: number,
+  text: string,
+  send: (text: string, line?: Line) => T,
+): T | undefined {
   clearAutoEval();
   const scene = sceneById(id);
-  const seq = evalSeq;
-  if (!toolsInstance || !scene || id < 0 || phase.get() !== "playing") return send();
-  return toolsInstance.launch.hold(
-    scene.name,
-    send,
-    () => seq === evalSeq && sceneById(id) === scene,
-  );
+  if (!toolsInstance || !scene || id < 0 || phase.get() !== "playing") return send(text);
+  return toolsInstance.launch.hold(scene, text, send, () => sceneById(id) === scene);
 }
 
 async function play(text: string, targetId = activeId, line?: Line): Promise<void> {
@@ -1663,10 +1666,9 @@ function sendScore(rewind = false, targetId = activeId): Promise<unknown> | unde
     showUnlockBanner = true;
     syncEngineFramePlacement();
   }
-  const text = textOf(targetId);
   const joins =
     phase.get() === "playing" && !(rewind || sceneById(targetId)?.rewind) && latest.get()?.playing;
-  return launch(targetId, (line) => {
+  return launch(targetId, textOf(targetId), (text, line) => {
     const task: Promise<unknown> = joins
       ? evaluate(text, targetId, true, line)
       : play(text, targetId, line);
