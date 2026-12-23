@@ -179,16 +179,16 @@ describe("HighlightTracker", () => {
       { f: 1000, d: 4800, g: 1, x: [c3, c3 + 2] },
       { f: 20_000, d: 4800, g: 1, x: [c3, c3 + 2] },
     ]);
-    // An edit during the evaluation reaches the marks once, and the page tells
-    // it again for the text of the new score.
-    tracker.onEdit(0, 0, 3);
-    tracker.setGeneration(2, score);
+    // An edit during the evaluation of a score that plays from frame 10000 on, and one after it.
     tracker.onEdit(0, 0, 3);
     tracker.adoptGeneration(2, 10_000);
+    tracker.setGeneration(2, score);
+    tracker.rebind(`// ${score}`);
+    tracker.onEdit(0, 0, 1);
     tracker.push([{ f: 20_000, d: 4800, g: 2, x: [e3, e3 + 2] }]);
 
-    assert.deepEqual(marks(2000), [c3 + 3]);
-    assert.deepEqual(marks(21_000), [e3 + 3]);
+    assert.deepEqual(marks(2000), [c3 + 4]);
+    assert.deepEqual(marks(21_000), [e3 + 4]);
 
     // The text of another scene has no place for them.
     tracker.setGeneration(3, score, false);
