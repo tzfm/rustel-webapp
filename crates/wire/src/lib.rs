@@ -1,8 +1,11 @@
 //! POD contract shared by the engine and renderer wasm modules.
 
+use std::ops::{Deref, DerefMut};
+
 use rustel_audio::{
     AudioEvent, DelayControls, FilterStages, FxStage, OscillatorControls, ReverbControls,
-    SampleControls, SampleHold, SampleId, StaticBiquad, SynthSource, Waveform,
+    SampleControls, SampleHold, SampleId, StaticBiquad, SynthSource, Waveform, partials_list,
+    played_partials, register_partials,
 };
 
 /// Largest interleaved PCM body the web sample bank accepts: 16 million
@@ -13,10 +16,44 @@ pub const MAX_SAMPLE_FLOATS: usize = 16 * 1024 * 1024;
 pub const CONTROL_WORDS: usize = 9;
 pub const MAX_ORBITS: usize = 16;
 
-/// Heap-free event layout sent across the SharedArrayBuffer ring.
-pub type WireEvent = AudioEvent<()>;
+/// The partials in one record. A longer list takes more records.
+const RECORD_PARTIALS: usize = 32;
+/// The lists that can wait for their other records. A change of the score can
+/// leave one incomplete.
+const MAX_OPEN_LISTS: usize = 64;
+
+/// Heap-free record sent across the SharedArrayBuffer ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireEvent {
+    pub voice: AudioEvent<()>,
+    pub partials: WirePartials,
+}
+
+/// Partials of the wave of a voice. The registry of the engine module does not
+/// reach the renderer, so the renderer registers the list again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WirePartials {
+    /// The partials that the list asks for. A voice with no list has 0.
+    requested: u32,
+    /// Their cosine and sine terms.
+    terms: [[f32; 2]; RECORD_PARTIALS],
+}
 
 const _: () = assert!(!std::mem::needs_drop::<WireEvent>());
+
+impl Deref for WireEvent {
+    type Target = AudioEvent<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.voice
+    }
+}
+
+impl DerefMut for WireEvent {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.voice
+    }
+}
 
 fn strip_fx<K, L>(fx: FxStage<K>) -> FxStage<L> {
     FxStage {
@@ -91,9 +128,7 @@ fn remap_controls<K, L>(c: OscillatorControls<K>) -> OscillatorControls<L> {
         limit: c.limit,
         transient: c.transient,
         fx_stages: c.fx_stages.map(|stage| stage.map(strip_fx)),
-        // `PartialsControls` holds a process-local `engine.wasm` registry ID whose
-        // `CustomWave` table cannot cross the SAB into `dsp.wasm`; drop it here so
-        // stock waveforms keep sounding instead of rendering silence.
+        // The number of a wave counts only in its module. `WirePartials` has the list.
         partials: None,
     }
 }
@@ -116,16 +151,60 @@ fn remap_event<K, L>(e: AudioEvent<K>) -> AudioEvent<L> {
     }
 }
 
-pub fn pack(event: AudioEvent) -> WireEvent {
-    remap_event(event)
+/// The records of a voice, one after the other. The last one starts it.
+pub fn pack(event: AudioEvent) -> impl Iterator<Item = WireEvent> {
+    let list = event.controls.partials.as_ref().and_then(partials_list);
+    let (requested, real, imag) = list.unwrap_or_default();
+    let voice = remap_event(event);
+    let records = real.len().div_ceil(RECORD_PARTIALS).max(1);
+    (0..records).map(move |record| {
+        let mut partials = WirePartials {
+            requested: requested as u32,
+            ..WirePartials::default()
+        };
+        let from = record * RECORD_PARTIALS;
+        let list = real.iter().zip(&imag).skip(from);
+        for (term, (cos, sin)) in partials.terms.iter_mut().zip(list) {
+            *term = [*cos, *sin];
+        }
+        WireEvent { voice, partials }
+    })
 }
 
-pub fn unpack(event: WireEvent) -> AudioEvent {
-    remap_event(event)
+/// Makes voices of the records again.
+#[derive(Default)]
+pub struct Unpacker {
+    /// The lists that need more records, by the number of their voice.
+    open: Vec<(u64, Vec<[f32; 2]>)>,
+}
+
+impl Unpacker {
+    /// The voice of a record. `None` while more partials of its list come.
+    pub fn unpack(&mut self, record: WireEvent) -> Option<AudioEvent> {
+        let mut event = remap_event(record.voice);
+        let requested = record.partials.requested as usize;
+        let played = played_partials(requested);
+        if played == 0 {
+            return Some(event);
+        }
+        let open = self.open.iter().position(|(id, _)| *id == event.onset_id);
+        let mut list = open.map_or_else(Vec::new, |at| self.open.remove(at).1);
+        list.extend(record.partials.terms.iter().take(played - list.len()));
+        if list.len() < played {
+            if self.open.len() == MAX_OPEN_LISTS {
+                self.open.remove(0);
+            }
+            self.open.push((event.onset_id, list));
+            return None;
+        }
+        let (real, imag): (Vec<_>, Vec<_>) = list.iter().map(|[cos, sin]| (*cos, *sin)).unzip();
+        event.controls.partials = Some(register_partials(requested, &real, &imag));
+        Some(event)
+    }
 }
 
 pub fn canonical_event() -> WireEvent {
-    let mut event = WireEvent {
+    let mut voice = AudioEvent {
         onset_id: 0x0102_0304_0506_0708,
         generation: 9,
         ui_visuals: 0x8000_0000_0000_0001,
@@ -140,7 +219,7 @@ pub fn canonical_event() -> WireEvent {
         synth: None,
         cut: Some(2.0),
     };
-    let controls = &mut event.controls;
+    let controls = &mut voice.controls;
     controls.orbit = 3;
     controls.pan = Some(0.25);
     controls.waveform = Waveform::Square;
@@ -162,12 +241,12 @@ pub fn canonical_event() -> WireEvent {
         lp_end_hz: 1_000.0,
         ir: None,
     });
-    event.synth = Some(SynthSource::Supersaw {
+    voice.synth = Some(SynthSource::Supersaw {
         voices: 7.0,
         freqspread: 0.3,
         panspread: 0.4,
     });
-    event.sample = Some(SampleControls {
+    voice.sample = Some(SampleControls {
         sample: SampleId(42),
         playback_rate: 0.5,
         begin: 0.125,
@@ -180,5 +259,42 @@ pub fn canonical_event() -> WireEvent {
         nudge_secs: 0.01,
         cut: Some(4.0),
     });
-    event
+    let mut partials = WirePartials {
+        requested: 2,
+        ..WirePartials::default()
+    };
+    partials.terms[..2].copy_from_slice(&[[0.5, -0.25], [0.125, 1.0]]);
+    WireEvent { voice, partials }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn voice(onset_id: u64, requested: usize) -> AudioEvent {
+        let terms: Vec<f32> = (1..=played_partials(requested))
+            .map(|n| 1.0 / n as f32)
+            .collect();
+        let mut voice = remap_event(canonical_event().voice);
+        voice.onset_id = onset_id;
+        voice.controls.partials = Some(register_partials(requested, &terms, &terms));
+        voice
+    }
+
+    #[test]
+    fn a_voice_keeps_its_wave_through_the_records() {
+        let mut unpacker = Unpacker::default();
+        for requested in [1, 32, 33, 200, 2047, 3000, 4096, 5000] {
+            // The records of two voices can mix.
+            let one: Vec<_> = pack(voice(1, requested)).collect();
+            let two: Vec<_> = pack(voice(2, requested + 1)).collect();
+            let mixed = (0..two.len()).flat_map(|at| [one.get(at), two.get(at)]);
+            let voices: Vec<_> = mixed
+                .flatten()
+                .filter_map(|record| unpacker.unpack(*record))
+                .collect();
+            let sent = [voice(1, requested), voice(2, requested + 1)];
+            assert!(voices == sent, "{requested} partials");
+        }
+    }
 }

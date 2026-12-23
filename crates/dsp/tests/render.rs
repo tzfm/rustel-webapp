@@ -3,12 +3,12 @@
 use std::ptr::NonNull;
 use std::slice;
 
-use rustel_audio::OscillatorControls;
+use rustel_audio::{AudioEvent, OscillatorControls};
 use rustel_web_dsp::{
     ACCEPTED, DspLayout, GENERATION, QUANTUM, TELEMETRY_WORDS, dsp_allocations, dsp_init,
     dsp_render,
 };
-use rustel_web_wire::{CONTROL_WORDS, WireEvent};
+use rustel_web_wire::{CONTROL_WORDS, WireEvent, WirePartials};
 
 const RATE: u32 = 48_000;
 /// The stop ramp is 10 ms.
@@ -16,7 +16,7 @@ const RAMP_FRAMES: usize = RATE as usize / 100;
 
 /// One sine note with the generation of the first flip, due on frame 256.
 fn sine() -> WireEvent {
-    WireEvent {
+    let voice = AudioEvent {
         onset_id: 1,
         generation: 1,
         ui_visuals: 0,
@@ -30,6 +30,10 @@ fn sine() -> WireEvent {
         wavetable: None,
         synth: None,
         cut: None,
+    };
+    WireEvent {
+        voice,
+        partials: WirePartials::default(),
     }
 }
 

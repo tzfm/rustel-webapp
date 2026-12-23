@@ -18,7 +18,7 @@ use rustel_audio::{
     SAMPLE_BANK_CAPACITY, SampleId, ScalarBackend,
 };
 use rustel_web_wire::{
-    CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, WireEvent, canonical_event, unpack,
+    CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, Unpacker, WireEvent, canonical_event,
 };
 
 #[global_allocator]
@@ -389,6 +389,7 @@ struct Dsp {
     limiter_xfade: bool,
     kweight: KWeightState,
     inbox: Box<[MaybeUninit<WireEvent>]>,
+    unpacker: Unpacker,
     control: [u32; CONTROL_WORDS],
     last_control: [u32; CONTROL_WORDS],
     telemetry: [u32; TELEMETRY_WORDS],
@@ -583,6 +584,15 @@ impl Dsp {
         let rate = self.live.sample_rate();
         let wait = rate / 4 + if self.echoes { rate } else { 0 };
         self.control[8] == 1 || (self.control[8] == 2 && self.quiet_frames > wait)
+    }
+
+    /// Gives the voice of a record to the renderer, once all of its records are here.
+    fn push(&mut self, record: WireEvent) {
+        if let Some(event) = self.unpacker.unpack(record)
+            && !self.ring.push(event)
+        {
+            count(&mut self.telemetry[RING_REFUSED], 1);
+        }
     }
 
     fn note_reverb_need(&mut self, event: &WireEvent) {
@@ -1071,8 +1081,10 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
     live.set_max_polyphony((voice_capacity as usize).min(DEFAULT_WEB_POLYPHONY));
     let canonical = canonical_event();
     let ring = Ring::new(RING_RECORDS);
-    ring.push(unpack(canonical));
-    ring.pop();
+    if let Some(event) = Unpacker::default().unpack(canonical) {
+        ring.push(event);
+        ring.pop();
+    }
     let kweight = KWeightState::new(sample_rate);
     // Pre-warm the default `.room()` reverb spectra and fault linear-memory headroom
     // before quantum 0 so live sample loads and orbit reverbs never stall the audio
@@ -1127,6 +1139,7 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         limiter_xfade: false,
         kweight,
         inbox: Box::new_uninit_slice(INBOX_RECORDS),
+        unpacker: Unpacker::default(),
         control: [0; CONTROL_WORDS],
         last_control: [0; CONTROL_WORDS],
         telemetry: [0; TELEMETRY_WORDS],
@@ -1163,9 +1176,9 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
             out_r: ptr::null(),
             meters: ptr::null(),
             slot_mono: ptr::null(),
-            generation_offset: std::mem::offset_of!(WireEvent, generation),
-            target_frame_offset: std::mem::offset_of!(WireEvent, target_frame),
-            ui_visuals_offset: std::mem::offset_of!(WireEvent, ui_visuals),
+            generation_offset: std::mem::offset_of!(WireEvent, voice.generation),
+            target_frame_offset: std::mem::offset_of!(WireEvent, voice.target_frame),
+            ui_visuals_offset: std::mem::offset_of!(WireEvent, voice.ui_visuals),
         },
         baseline: Violations::capture(),
     });
@@ -1274,9 +1287,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
                 dsp.audition_until_frame = dsp.audition_until_frame.max(end);
                 dsp.silent_stopped = false;
             }
-            if !dsp.ring.push(unpack(event)) {
-                count(&mut dsp.telemetry[RING_REFUSED], 1);
-            }
+            dsp.push(event);
             continue;
         }
         if dsp.control[8] != 0 {
@@ -1285,9 +1296,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
         dsp.note_reverb_need(&event);
         let mut stages = event.controls.fx_stages.iter().flatten();
         dsp.echoes |= event.controls.delay.is_some() || stages.any(|stage| stage.delay.is_some());
-        if !dsp.ring.push(unpack(event)) {
-            count(&mut dsp.telemetry[RING_REFUSED], 1);
-        }
+        dsp.push(event);
     }
     let accepted = tripwire::audio_scope(|| {
         let base_mask = u64::from(dsp.visual_mask[0]) | (u64::from(dsp.visual_mask[1]) << 32);
@@ -1428,7 +1437,10 @@ pub extern "C" fn dsp_file_notes(records: u32) {
     let Some(file) = &mut dsp.file else { return };
     for index in 0..(records as usize).min(INBOX_RECORDS) {
         // SAFETY: glue copied `WireEvent` bytes verified via canonical match.
-        let event = unpack(unsafe { dsp.inbox[index].assume_init_read() });
+        let record = unsafe { dsp.inbox[index].assume_init_read() };
+        let Some(event) = dsp.unpacker.unpack(record) else {
+            continue;
+        };
         let note = OnsetEvent {
             onset_frame: event.target_frame,
             generation: event.generation,

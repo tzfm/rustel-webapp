@@ -152,6 +152,28 @@ test("the mixer is in an exported file from its first frame on", async () => {
   );
 });
 
+test("partials and the n of a synth set the wave of a voice", async () => {
+  const sound = async (score: string) => {
+    const reply = await exported(score, 1);
+    if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
+    assert.deepEqual(reply.refused, []);
+    return new Int16Array(reply.bytes, 44);
+  };
+  const differs = (a: Int16Array, b: Int16Array) =>
+    a.reduce((most, sample, at) => Math.max(most, Math.abs(sample - b[at])), 0);
+  // The first partial of a sawtooth is a sine, upside down.
+  const first = await sound('freq(2000).s("sawtooth").n(1)');
+  const sine = await sound('freq(2000).s("sine")');
+  assert.ok(sine.some((sample) => sample > 1000));
+  const flipped = sine.map((sample) => -sample);
+  assert.ok(differs(first, flipped) <= 2);
+  // A list of 40 partials is longer than a record.
+  const last = await sound(
+    'freq(50).s("user").partials(Array.from({ length: 40 }, (_, at) => Number(at === 39)))',
+  );
+  assert.ok(differs(last, sine) < 50, `${differs(last, sine)}`);
+});
+
 test("setMaxPolyphony sets how many voices sound", async () => {
   // The second note takes the voice of the first one.
   const [first, taken] = await energy(

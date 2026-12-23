@@ -75,17 +75,11 @@ pub fn unsent(value: &Value) -> Option<Cow<'static, str>> {
     }
 }
 
-/// What the voice of an event leaves out. No wave table and no live input
-/// reaches the renderer, which is a module of its own.
+/// What the voice of an event leaves out. No live input reaches the renderer.
 pub fn left_out(onset: &OnsetEvent) -> Option<&'static str> {
-    if matches!(onset.synth, Some(SynthSource::Input { .. })) {
-        return Some(
-            "s(\"in\") plays only in native rustel: the web app gives a score no audio input.",
-        );
-    }
-    onset.controls.partials.map(|_| {
-        "partials() and the n of a synth run only in native rustel: the web app plays the plain wave."
-    })
+    matches!(onset.synth, Some(SynthSource::Input { .. })).then_some(
+        "s(\"in\") plays only in native rustel: the web app gives a score no audio input.",
+    )
 }
 
 /// A control which stops its voice because it is no finite number.

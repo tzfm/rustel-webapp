@@ -208,7 +208,7 @@ fn audio_event(
     cps: f64,
     generation_base: u64,
     catalog: &SampleCatalog,
-) -> Result<(WireEvent, Option<&'static str>), VoiceError> {
+) -> Result<(AudioEvent, Option<&'static str>), VoiceError> {
     let event_cps = event
         .cps
         .filter(|c| c.is_finite() && *c > 0.0)
@@ -239,7 +239,7 @@ fn audio_event(
         cut: onset.cut,
     };
     bind_live_controls(&mut record, event.live_controls);
-    Ok((pack(record), left_out))
+    Ok((record, left_out))
 }
 
 fn voice_end(event: &WireEvent, sample_rate: u32) -> u64 {
@@ -672,32 +672,37 @@ impl Engine {
                 }
             }
             match voice {
-                Ok((record, left_out)) => {
-                    gains[at] = Some(record.gain);
+                Ok((voice, left_out)) => {
+                    gains[at] = Some(voice.gain);
                     if let Some(reason) = left_out {
                         self.tell(frame, "voice notice", reason);
                     }
-                    if self.pending.is_empty()
-                        && *written < max_out
-                        && (record.controls.group_update.is_some() || self.held.len() < SEND_BUDGET)
-                    {
-                        if record.controls.group_update.is_none() {
-                            self.held
-                                .push((record.target_frame, voice_end(&record, self.sample_rate)));
-                        }
-                        self.records[*written].write(record);
-                        *written += 1;
-                    } else {
-                        if !reserved_overflow {
-                            reserved_overflow = true;
-                            let needed = events.len() - at;
-                            if self.pending.capacity() == 0 {
-                                self.pending.reserve_exact(PENDING_CAP.max(needed));
-                            } else if needed > self.pending.capacity() - self.pending.len() {
-                                self.pending.reserve_exact(needed);
+                    for record in pack(voice) {
+                        if self.pending.is_empty()
+                            && *written < max_out
+                            && (record.controls.group_update.is_some()
+                                || self.held.len() < SEND_BUDGET)
+                        {
+                            if record.controls.group_update.is_none() {
+                                self.held.push((
+                                    record.target_frame,
+                                    voice_end(&record, self.sample_rate),
+                                ));
                             }
+                            self.records[*written].write(record);
+                            *written += 1;
+                        } else {
+                            if !reserved_overflow {
+                                reserved_overflow = true;
+                                let needed = events.len() - at;
+                                if self.pending.capacity() == 0 {
+                                    self.pending.reserve_exact(PENDING_CAP.max(needed));
+                                } else if needed > self.pending.capacity() - self.pending.len() {
+                                    self.pending.reserve_exact(needed);
+                                }
+                            }
+                            self.pending.push_back(record);
                         }
-                        self.pending.push_back(record);
                     }
                 }
                 Err(
@@ -1600,7 +1605,7 @@ pub extern "C" fn engine_audition(
         record.controls.piano = true;
         record.controls.preview_epoch = epoch;
         record.controls.live_controls[0] = AUDITION_GAIN_BINDING;
-        engine.audition_pending.push_back(pack(record));
+        engine.audition_pending.extend(pack(record));
         queued += 1;
     }
 
@@ -1641,7 +1646,7 @@ pub extern "C" fn engine_audition_stop(frame: f64) -> i32 {
         synth: None,
         cut: None,
     };
-    engine.audition_pending.push_back(pack(record));
+    engine.audition_pending.extend(pack(record));
     1
 }
 
@@ -1722,7 +1727,6 @@ mod tests {
             "midi() has no message to send",
             "superdirt() runs only in native rustel",
             "gain must be a finite number",
-            "[voice notice] partials() and the n of a synth",
             "plays only in native rustel: the web app gives a score no audio input",
             "ccn 200 is not a controller number from 0 to 127",
         ] {

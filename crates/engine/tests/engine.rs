@@ -619,11 +619,10 @@ fn history(glue: &Glue, turn: u64, notes: &str, update: &str) {
 
 /// The event without the fields a second engine counts on its own.
 fn same_event(event: &AudioEvent) -> AudioEvent {
-    AudioEvent {
-        onset_id: 0,
-        generation: 0,
-        ..*event
-    }
+    let mut event = *event;
+    event.onset_id = 0;
+    event.generation = 0;
+    event
 }
 
 /// A second engine continues the music from the position of a first engine
