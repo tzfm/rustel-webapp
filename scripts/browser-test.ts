@@ -458,10 +458,12 @@ function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
         em?.e1HasInlineScope === true &&
         em?.e1GrewForScope === true,
     ],
+    ["auto-eval sends no update without a new instruction", em?.e1KeptOnSilentPause === true],
     [
       "auto-eval reports syntax error without stopping and recovers on valid edit",
       em?.e1SyntaxErrored === true && em?.e1RecoveredByAutoEval === true,
     ],
+    ["the text that plays takes the place of an error", em?.e1BackWithoutUpdate === true],
     [
       "starting a second <rustel-embed> automatically stops the first",
       em?.e2PlayedAndStoppedE1 === true,

@@ -348,9 +348,7 @@ export class HighlightTracker {
     if (delta === 0 && from === to) return;
     this.pendingEdits.push({ from, to, delta });
     for (let i = this.head; i < this.events.length; i += 1) {
-      const { g, spans } = this.events[i];
-      // The marks of the last score followed each edit already.
-      if (g < this.activeGen) continue;
+      const { spans } = this.events[i];
       for (let j = 0; j + 1 < spans.length; j += 2) {
         const s0 = spans[j];
         const s1 = spans[j + 1];
