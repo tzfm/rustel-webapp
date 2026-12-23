@@ -743,6 +743,7 @@ function ensureTools(): Promise<StudioTools> {
             if (ed) mod.applySmartInsert(ed, ed.caret(), item, keepFocus);
           },
           getPlaying: () => nowPlaying,
+          show,
           onPreview(code, isHydra) {
             if (isHydra) {
               previewHydra = code;
@@ -1554,7 +1555,7 @@ function launch(
   id: number,
   text: string,
   send: (text: string, turn?: Turn) => Promise<unknown>,
-  rewind = false,
+  rewind?: boolean,
 ): Promise<unknown> | undefined {
   clearAutoEval();
   const scene = sceneById(id);

@@ -651,6 +651,8 @@ fn lint_entry_json(out: &mut String, message: &str, from: usize, to: Option<usiz
 
 /// Encodes syntax lint diagnostics for `source` in whole-score `lang`
 /// (`0` = Strudel, `1` = Mondo, `2` = Tidal, `3` = Mini) into `out` as a JSON array.
+/// With `4`, `source` is two Strudel scores with a NUL between them, and the array
+/// has an entry when both hold the same instructions.
 pub fn encode_lint_into(source: &str, lang: u32, out: &mut String) {
     out.clear();
     out.push('[');
@@ -672,6 +674,13 @@ pub fn encode_lint_into(source: &str, lang: u32, out: &mut String) {
                 && let Err(err) = rustel_mini::leaf_locations(source, 0)
             {
                 lint_entry_json(out, &err.message, err.offset.min(source.len()), None);
+            }
+        }
+        4 => {
+            if let Some((playing, typed)) = source.split_once('\0')
+                && rustel_transpiler::same_instructions(playing, typed)
+            {
+                lint_entry_json(out, "same instructions", 0, None);
             }
         }
         _ => {
@@ -812,5 +821,15 @@ mod tests {
         // Broken Strudel syntax produces a Strudel diagnostic
         encode_lint_into("note(\"c3\").", 0, &mut out);
         assert!(out.starts_with("[{\"m\":"), "got {out}");
+        // Two scores with the same instructions give an entry
+        for (typed, same) in [
+            ("$: s(\"bd\")\nlead:", true),
+            ("\n$: s(\"bd\")", true),
+            ("$: s(\"bd\").gain(.2)", false),
+            ("$: s(\"bd\"", false),
+        ] {
+            encode_lint_into(&format!("$: s(\"bd\")\0{typed}"), 4, &mut out);
+            assert_eq!(out != "[]", same, "{typed:?} got {out}");
+        }
     }
 }

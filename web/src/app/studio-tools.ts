@@ -460,7 +460,9 @@ export interface ToolsHost extends ExportHost, FindHost {
   onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
   /** Evaluates the focused score when it is the one that plays. `read` can give another text of
    * it, once no other evaluation is on its way. */
-  onEvaluate(read?: () => string | undefined): void;
+  onEvaluate(read?: () => string | undefined): Promise<void>;
+  /** Shows how an evaluation of a scene ends. */
+  show(task: Promise<void>, sent: string, sceneId: number): unknown;
   /** The text of the last evaluation, with the numbers that its sliders play now. */
   playingScore(): string | undefined;
   /** The sliders that play, when their score is the focused one. */

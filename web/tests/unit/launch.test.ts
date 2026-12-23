@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
 import { Launch, type Turn } from "../../src/app/launch.ts";
+import type { Prebakes } from "../../src/app/prebakes.ts";
 import type { UserPrefs } from "../../src/app/share.ts";
 
 interface FakeSpan {
@@ -22,9 +23,11 @@ globalThis.document = {
  * play, and `loads` what the engine reads before that. */
 function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "async") {
   spans.length = 0;
-  const intro = { id: 1, name: "intro" };
+  const make = (id: number, name: string) => ({ id, name, text: "", savedText: "" });
+  const intro = make(1, "intro");
   const clock = { playing: true, cycle: 0.5 as number | null };
-  const set = { active: intro, scenes: [intro, { id: 2, name: "drop" }], evaluations: 0 };
+  const set = { active: intro, scenes: [intro, make(2, "drop")], evaluations: 0 };
+  const playing = { name: "intro", text: "s('bd')" };
   const sent: Turn[] = [];
   const loads: Turn[] = [];
   const texts: string[] = [];
@@ -40,6 +43,21 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
       activeScene: () => set.active,
       hasScene: (scene) => set.scenes.some((it) => it === scene),
       evaluations: () => set.evaluations,
+      getPlaying: () => playing,
+      playingScore: () => undefined,
+      onEvaluate: async () => {},
+      show: () => {},
+      workstation: () => ({
+        languageOf: () => "strudel",
+        prebakes: { changed: false } as Prebakes,
+        refreshLabels() {},
+      }),
+      // In this set, only the blanks around a score add no instruction.
+      askFrame: async (build) => {
+        const { text } = build(1) as { text: string };
+        const [last, typed] = text.split("\0").map((score) => score.trim());
+        return { type: "linted", id: 1, diags: last === typed ? [{ m: "", o: 0 }] : [] };
+      },
       onAction: (action) => actions.push(action),
     },
     () => {},
@@ -55,7 +73,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
     }
     if (text === refusal) throw new Error("refused");
   };
-  const scene = (name: string) => set.scenes.find((it) => it.name === name) ?? { id: 9, name };
+  const scene = (name: string) => set.scenes.find((it) => it.name === name) ?? make(9, name);
   return {
     clock,
     set,
@@ -68,6 +86,12 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
     /** Presses play. `rewind` restarts the score. */
     hold: (name: string, text = "lpf(500)", rewind = false) =>
       held.hold(scene(name), text, send, rewind),
+    /** Types in the scene that plays, up to a pause. */
+    type(text: string) {
+      intro.text = text;
+      return held.hold(intro, text, send);
+    },
+    intro,
     keep: (name: string) => held.keep(scene(name), "lpf(500)", send),
     repeat: () => held.repeat(intro, send),
     refuse(text: string) {
@@ -132,6 +156,21 @@ test("an update goes out at once when no line holds it", () => {
   const unknown = studio("4" as unknown as 4);
   unknown.hold("intro");
   assert.deepEqual(unknown.sent, [{}]);
+});
+
+test("a pause in the typing sends no text without a new instruction", async () => {
+  const { intro, prefs, texts, loads, hold, type } = studio(0);
+  await type("s('bd')\n");
+  assert.deepEqual(texts, []);
+  assert.equal(intro.savedText, "s('bd')\n");
+  await type("s('bd').fast(2)");
+  assert.deepEqual(texts, ["s('bd').fast(2)"]);
+
+  // It takes the place of an update that waits.
+  prefs.launch = 4;
+  await hold("intro");
+  await type("s('bd')");
+  assert.equal(loads.length, 2);
 });
 
 test("a new setup plays on the next line, and an update that waits takes it there", async () => {

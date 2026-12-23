@@ -3,7 +3,10 @@
 // header counts the cycles to it.
 
 import type { SoundWait, Telemetry } from "../protocol.ts";
+import type { AskFrameFn } from "./ingest.ts";
+import type { PlayedScore } from "./session-tape.ts";
 import type { SceneItem, UserPrefs } from "./share.ts";
+import type { Workstation } from "./workstation.ts";
 
 /** The settings, in cycles from line to line. */
 export const LAUNCH_UNITS: readonly [UserPrefs["launch"], string][] = [
@@ -18,6 +21,8 @@ export const LAUNCH_UNITS: readonly [UserPrefs["launch"], string][] = [
 /** The engine gets an update this long before its line, to have the score ready on it. */
 const LEAD_SECS = 0.3;
 const TICK_MS = 50;
+/** Asks the check of a text whether two scores hold the same instructions. */
+const COMPARE = 4;
 
 /** How the engine takes an evaluation. */
 export interface Turn {
@@ -29,7 +34,7 @@ export interface Turn {
   reached?: Promise<void>;
 }
 
-type Scene = Pick<SceneItem, "id" | "name">;
+type Scene = Pick<SceneItem, "id" | "name" | "lang" | "text" | "savedText">;
 type Send = (text: string, turn?: Turn) => Promise<unknown>;
 
 export interface LaunchHost {
@@ -42,6 +47,15 @@ export interface LaunchHost {
   hasScene(scene: Scene): boolean;
   /** Counts the evaluations and the stops. */
   evaluations(): number;
+  /** The score that plays, and its text with the numbers that its sliders play now. */
+  getPlaying(): PlayedScore | null;
+  playingScore(): string | undefined;
+  /** Ends when no evaluation is on its way. Without a text from `read`, it evaluates nothing. */
+  onEvaluate(read: () => undefined): Promise<void>;
+  /** Shows how an evaluation of a scene ends. */
+  show(task: Promise<void>, sent: string, sceneId: number): unknown;
+  workstation(): Pick<Workstation, "languageOf" | "prebakes" | "refreshLabels"> | null;
+  askFrame: AskFrameFn;
   onAction(action: string): void;
 }
 
@@ -93,8 +107,10 @@ export class Launch {
 
   /** Sends an update of a scene just before the next line, in place of one that waits. Its sounds
    * load before that. The same update again changes nothing. Without a line and with nothing that
-   * waits, the score goes out now. */
-  hold(scene: Scene, text: string, send: Send, rewind = false): Promise<unknown> | undefined {
+   * waits, the score goes out now. A press tells whether the score begins again, and a pause in the
+   * typing does not. */
+  hold(scene: Scene, text: string, send: Send, rewind?: boolean): Promise<unknown> | undefined {
+    if (rewind === undefined) return this.type(scene, text, send);
     // One that is due still makes its line.
     this.tick();
     const { host } = this;
@@ -133,7 +149,42 @@ export class Launch {
     this.tick();
     // One that is on its way to its line can come before a new setup.
     this.sent = null;
-    return this.queue.length === 0 && this.hold(scene, "", send);
+    return this.queue.length === 0 && this.hold(scene, "", send, false);
+  }
+
+  /** Sends an update after a pause in the typing. One without a new instruction, as a new line or
+   * half a label, changes nothing: a `oneshot` lane does not play once more. */
+  private async type(scene: Scene, text: string, send: Send): Promise<void> {
+    const { host } = this;
+    await host.onEvaluate(() => undefined);
+    const evaluations = host.evaluations();
+    const waits = this.queue.length > 0 || this.sent !== null;
+    const isSilent = !waits && (await this.isSilent(scene, text));
+    // Newer text gets a pause of its own.
+    if (scene.text !== text || host.evaluations() !== evaluations || !host.isPlaying()) return;
+    if (!isSilent) {
+      void this.hold(scene, text, send, false);
+      return;
+    }
+    scene.savedText = text;
+    host.workstation()?.refreshLabels();
+    host.show(Promise.resolve(), text, scene.id);
+  }
+
+  /** Whether a text holds the instructions of the score that plays, and no other one. */
+  private async isSilent(scene: Scene, text: string): Promise<boolean> {
+    const { host } = this;
+    const { lang = "strudel", text: last } = host.getPlaying() ?? {};
+    const workstation = host.workstation();
+    const playing = host.playingScore() ?? last;
+    if (playing === undefined || !workstation || workstation.prebakes.changed) return false;
+    if (workstation.languageOf(scene, text) !== lang) return false;
+    if (text === playing || lang !== "strudel") return text === playing;
+    const both = `${playing}\0${text}`;
+    const reply = await host
+      .askFrame((id) => ({ type: "lint", id, text: both, lang: COMPARE }))
+      .catch(() => null);
+    return reply?.type === "linted" && reply.diags.length > 0;
   }
 
   /** Sends a score when its sounds are here, in place of one that waits. */

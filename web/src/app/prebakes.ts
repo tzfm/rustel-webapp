@@ -221,12 +221,16 @@ export class Prebakes {
     await host.playAgain();
   }
 
+  /** Whether a prebake has to run before a score. */
+  get changed(): boolean {
+    return this.running !== undefined || !this.holds(this.wanted());
+  }
+
   /** Runs the prebakes that changed before a score. Undefined when there are none. */
   before(): Promise<void> | undefined {
     if (this.running) return this.running.then(() => this.before());
-    const texts = this.wanted();
-    if (this.holds(texts)) return undefined;
-    return this.start(texts).then((failure) => {
+    if (!this.changed) return undefined;
+    return this.start(this.wanted()).then((failure) => {
       if (failure) throw new Error(this.describeFailure(failure));
     });
   }
