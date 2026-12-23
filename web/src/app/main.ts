@@ -615,7 +615,7 @@ function showEvaluation(): void {
   unshown = null;
   inlineSlidersInstance?.setWidgets(widgets, text, sceneById(sceneId));
   inlineVizInstance.setWidgets(widgets, text);
-  highlightTracker.setGeneration(generation, text);
+  highlightTracker.setGeneration(generation, text, sceneId === playingSceneId);
   const edits = toolsMod.textEdits(text, editorForScene(sceneId)?.text() ?? text);
   for (const e of edits) {
     highlightTracker.onEdit(e.from, e.to, e.insertLen);
@@ -1307,7 +1307,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
     case "telemetry":
       hasTelemetry = true;
       latest.set(data);
-      toolsInstance?.due.sync(data);
+      toolsInstance?.onClock(data);
       if (phase.get() === "stopping" && !data.stopping) phase.set("ready");
       updateHud(data);
       if (phase.get() === "playing" && !document.hidden) {
@@ -1477,7 +1477,7 @@ async function runScore(
   text: string,
   targetId = activeId,
   flash = true,
-  { sounds, line, reached }: Turn = {
+  { sounds, line, unit, reached }: Turn = {
     sounds: targetId < 0 || prefs.loadMode === "async" ? undefined : "wait",
   },
 ): Promise<number> {
@@ -1490,15 +1490,16 @@ async function runScore(
   cur.text = editorForScene(cur.id)?.text() ?? text;
   const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
   const code = wrapScoreLanguage(text, lang);
-  const reply = await ask((id) => ({ type, id, text: code, line, sounds }));
+  const reply = await ask((id) => ({ type, id, text: code, line, unit, sounds }));
   // Another set can have taken the id in the meantime.
   const idNow = () => (sceneById(cur.id) === cur ? cur.id : -1);
   if (reply.type === "waits") {
     if (sounds === "load") return 0;
+    const tools = await ensureTools();
     if (seq !== evalSeq) throw new Error("superseded");
     if (type === "play" && phase.get() !== "playing") phase.set("loading");
     armUnlockBanner();
-    (await ensureTools()).launch.keep(cur, text, (now, turn) =>
+    tools.launch.keep(cur, text, (now, turn) =>
       show(runScore(type, now, targetId, flash, turn), now, targetId, !flash),
     );
     return 0;
@@ -1559,10 +1560,11 @@ function launch(
   id: number,
   text: string,
   send: (text: string, turn?: Turn) => Promise<unknown>,
+  rewind = false,
 ): Promise<unknown> | undefined {
   clearAutoEval();
   const scene = sceneById(id);
-  return toolsInstance && scene ? toolsInstance.launch.hold(scene, text, send) : send(text);
+  return toolsInstance && scene ? toolsInstance.launch.hold(scene, text, send, rewind) : send(text);
 }
 
 /** Asks for a tap when a start finds the audio blocked. */
@@ -1651,8 +1653,10 @@ function show<T>(task: Promise<T>, sent?: string, targetId = activeId, auto = fa
 const afterFormat = <T>(id: number, next: () => T): T | Promise<void> =>
   workstationInstance?.formatOnSave(id)?.then(() => void next()) ?? next();
 
-const sendScore = (rewind = false, targetId = activeId): Promise<unknown> | undefined =>
-  afterFormat(targetId, () => sendText(rewind, targetId));
+const sendScore = (rewind = false, targetId = activeId): Promise<unknown> | undefined => {
+  const myStop = stopSeq;
+  return afterFormat(targetId, () => (stopSeq === myStop ? sendText(rewind, targetId) : undefined));
+};
 
 function sendText(rewind: boolean, targetId: number): Promise<unknown> | undefined {
   if (toolsInstance?.replayer.playerPlays(targetId < 0)) return;
@@ -1666,8 +1670,12 @@ function sendText(rewind: boolean, targetId: number): Promise<unknown> | undefin
   }
   const joins =
     phase.get() === "playing" && !(rewind || sceneById(targetId)?.rewind) && latest.get()?.playing;
-  return launch(targetId, textOf(targetId), (text, turn) =>
-    show(runScore(joins ? "set" : "play", text, targetId, true, turn), text, targetId),
+  return launch(
+    targetId,
+    textOf(targetId),
+    (text, turn) =>
+      show(runScore(joins ? "set" : "play", text, targetId, true, turn), text, targetId),
+    !joins,
   );
 }
 
@@ -1864,7 +1872,7 @@ const ACTIONS: Record<string, () => void> = {
   "scene:next": () => stepScene(1),
   "scene:save": () => {
     const cur = activeScene();
-    afterFormat(cur.id, () => {
+    return afterFormat(cur.id, () => {
       cur.text = cur.savedText = editorForScene(cur.id)?.text() ?? cur.text;
       workstationInstance?.syncMetadata(cur, workstationInstance.languageOf(cur, cur.text));
       saveSet();
@@ -1904,11 +1912,11 @@ const ACTIONS: Record<string, () => void> = {
   "viz:toggle": () => handleAction(vizMode === "off" ? "viz:pianoroll" : "viz:off"),
 };
 
-function handleAction(action: string, menu?: boolean): void {
+function handleAction(action: string, menu?: boolean): unknown {
   if (workstationInstance?.run(action, menu)) return;
   if (action === "opt:limiter") {
     updatePrefs({ limiterOn: !(prefs.limiterOn && !prefs.limiterBypass), limiterBypass: false });
-  } else if (action in ACTIONS) ACTIONS[action]();
+  } else if (action in ACTIONS) return ACTIONS[action]();
   else if (action in FLIP_ACTIONS) flipPref(FLIP_ACTIONS[action]);
   else if (action in SHEET_ACTIONS) void openSheet(SHEET_ACTIONS[action]);
   else if (action.startsWith("theme:")) commitTheme(action.slice(6) as ThemeId);

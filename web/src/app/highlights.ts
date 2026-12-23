@@ -283,8 +283,13 @@ export class HighlightTracker {
   }
 
   /** Takes the text of a new score. `adoptGeneration` tells from which frame on it plays, and
-   * the marks of the last score stay until then. */
-  setGeneration(generation: number, evaluatedText: string): void {
+   * the marks of the last score stay until then. The marks of another scene have no place here. */
+  setGeneration(generation: number, evaluatedText: string, isSameScene = true): void {
+    if (!isSameScene) {
+      this.events = [];
+      this.head = 0;
+      this.monotonic = true;
+    }
     this.activeGen = generation;
     this.evalSource = evaluatedText;
     this.byteMap = buildByteToUtf16(evaluatedText);

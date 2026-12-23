@@ -477,7 +477,8 @@ export interface ToolsHost extends ExportHost, FindHost {
   onReplaySlider(sliderId: string, value: number): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
-  onAction(action: string): void;
+  /** Runs an action. A save with a format gives the promise of its end. */
+  onAction(action: string): unknown;
   onCloseSide(): void;
   onCloseBottom(): void;
 }
@@ -2471,15 +2472,13 @@ export class StudioTools {
       if (refusal) return refusal;
       const scene = host.activeScene();
       const closes = verb !== "w" && verb !== "write";
-      const save = () => {
-        if (host.activeScene() !== scene) return;
-        host.onAction("scene:save");
-        if (closes) host.onAction("scene:close");
+      const close = () => {
+        if (closes && host.activeScene() === scene) host.onAction("scene:close");
       };
-      // The tab closes after a format, so the score keeps the new layout.
-      const formatted = closes && host.workstation()?.formatOnSave();
-      if (formatted) void formatted.then(save);
-      else save();
+      // The tab closes after the save, which can wait for a format.
+      const saving = host.onAction("scene:save");
+      if (saving instanceof Promise) void saving.then(close);
+      else close();
       return `saved "${scene.name}"`;
     }
     if (verb === "share") {
@@ -3047,6 +3046,12 @@ export class StudioTools {
         true,
       );
     }
+  }
+
+  /** Follows the clock of the sound. */
+  onClock(clock: Telemetry): void {
+    this.due.sync(clock);
+    this.launch.tick();
   }
 
   onGeneration(generation: number, takeoverFrame: number): void {

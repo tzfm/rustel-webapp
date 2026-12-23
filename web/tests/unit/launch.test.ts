@@ -18,17 +18,19 @@ globalThis.document = {
   getElementById: () => null,
 } as unknown as Document;
 
-/** A set at one cycle per second. The clock moves with the timers. */
+/** A set at one cycle per second. The clock moves with the timers. `sent` holds what goes out to
+ * play, and `loads` what the engine reads before that. */
 function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "async") {
   spans.length = 0;
   const intro = { id: 1, name: "intro" };
   const clock = { playing: true, cycle: 0.5 as number | null };
   const set = { active: intro, scenes: [intro, { id: 2, name: "drop" }], evaluations: 0 };
   const sent: Turn[] = [];
+  const loads: Turn[] = [];
   const texts: string[] = [];
   const actions: string[] = [];
   const prefs = { launch, loadMode };
-  let refusal: Error | undefined;
+  let refusal: string | undefined;
   const held = new Launch(
     {
       getPrefs: () => prefs,
@@ -44,10 +46,14 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
   );
   const [chip, name, count] = spans;
   const send = async (text: string, turn: Turn = {}) => {
-    if (turn.sounds !== "load") set.evaluations += 1;
-    texts.push(text);
-    sent.push(turn);
-    if (refusal) throw refusal;
+    if (turn.sounds === "load") {
+      loads.push(turn);
+    } else {
+      set.evaluations += 1;
+      texts.push(text);
+      sent.push(turn);
+    }
+    if (text === refusal) throw new Error("refused");
   };
   const scene = (name: string) => set.scenes.find((it) => it.name === name) ?? { id: 9, name };
   return {
@@ -55,13 +61,16 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
     set,
     prefs,
     sent,
+    loads,
     texts,
     actions,
     held,
-    hold: (name: string) => held.hold(scene(name), "lpf(500)", send),
+    /** Presses play. `rewind` restarts the score. */
+    hold: (name: string, text = "lpf(500)", rewind = false) =>
+      held.hold(scene(name), text, send, rewind),
     keep: (name: string) => held.keep(scene(name), "lpf(500)", send),
-    refuse(message: string) {
-      refusal = new Error(message);
+    refuse(text: string) {
+      refusal = text;
     },
     /** Moves a rail to 800. The move plays at once when it `evaluates`. */
     move(evaluates: boolean) {
@@ -85,9 +94,10 @@ beforeEach(() => {
 });
 
 test("an update goes to the engine just before the next line", async () => {
-  const { sent, hold, play, shown } = studio(2);
-  hold("intro");
+  const { sent, loads, hold, play, shown } = studio(2);
+  await hold("intro");
   assert.equal(shown(), "» intro in 1.5");
+  assert.deepEqual(loads, [{ sounds: "load", line: 2, unit: 2 }]);
   play(1);
   assert.equal(sent.length, 0);
   assert.equal(shown(), "» intro in 0.5");
@@ -100,10 +110,10 @@ test("an update goes to the engine just before the next line", async () => {
   assert.equal(shown(), "");
 });
 
-test("an update too close to a line waits for the one after it", () => {
+test("an update too close to a line waits for the one after it", async () => {
   const { clock, sent, hold, play } = studio(1);
   clock.cycle = 0.8;
-  hold("intro");
+  await hold("intro");
   play(0.5);
   assert.equal(sent.length, 0);
   play(0.5);
@@ -123,29 +133,69 @@ test("an update goes out at once when no line holds it", () => {
   assert.deepEqual(unknown.sent, [{}]);
 });
 
-test("an update loads its sounds first and lets lines pass until they are here", async () => {
+test("an update lets lines pass until its sounds are here", async () => {
   const { held, sent, hold, play, shown } = studio(1, "wait");
   await hold("intro");
-  assert.deepEqual(sent, [{ sounds: "load" }]);
   assert.equal(held.loads, true);
   play(1);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 0);
   assert.equal(shown(), "» intro in 0.5");
   held.arrived();
   assert.equal(held.loads, false);
   play(0.5);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[1].sounds, "came");
-  assert.equal(sent[1].line, 2);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].sounds, "came");
+  assert.equal(sent[0].line, 2);
 });
 
-test("an update that the engine refuses does not wait", async () => {
-  const { sent, hold, play, refuse, shown } = studio(1, "wait");
-  refuse("no");
-  await assert.rejects(hold("intro") ?? Promise.resolve(), /no/);
+test("an update that the engine refuses leaves the one before it", async () => {
+  const { held, set, sent, texts, prefs, hold, keep, play, refuse, shown } = studio(1, "wait");
+  refuse("lpf(");
+  await assert.rejects(hold("intro", "lpf(") ?? Promise.resolve(), /refused/);
   assert.equal(shown(), "");
   play(2);
+  assert.equal(sent.length, 0);
+
+  await hold("intro");
+  held.arrived();
+  await assert.rejects(hold("drop", "lpf(") ?? Promise.resolve(), /refused/);
+  assert.equal(shown(), "» intro in 0.5");
+  play(0.5);
+  assert.deepEqual(texts, ["lpf(500)"]);
+
+  // The same without a line.
+  prefs.launch = 0;
+  set.evaluations += 1;
+  keep("intro");
+  await assert.rejects(hold("intro", "lpf(") ?? Promise.resolve(), /refused/);
+  held.arrived();
+  assert.deepEqual(texts, ["lpf(500)", "lpf(500)"]);
+});
+
+test("the same update again changes nothing until it plays", async () => {
+  const { sent, texts, prefs, held, hold, play } = studio(4, "wait");
+  await hold("intro", "lpf(500)", true);
+  held.arrived();
+  assert.equal(hold("intro", "lpf(500)", true), undefined);
+  play(3.3);
   assert.equal(sent.length, 1);
+  assert.equal(hold("intro", "lpf(500)", true), undefined, "it is on its way to the line");
+  play(0.5);
+  assert.equal(hold("intro", "lpf(500)", true), undefined, "a late press means the same restart");
+  play(2);
+  await hold("intro", "lpf(500)", true);
+  held.arrived();
+  play(4);
+  assert.equal(sent.length, 2);
+
+  // Another setting is news.
+  await hold("intro", "lpf(700)");
+  held.arrived();
+  prefs.launch = 0;
+  await hold("intro", "lpf(700)");
+  held.arrived();
+  assert.deepEqual(texts.slice(2), ["lpf(700)"]);
+  assert.deepEqual(sent.at(-1), { sounds: "came" });
 });
 
 test("a score without a line plays as soon as its sounds are here", () => {
@@ -178,50 +228,50 @@ test("a start whose scene is gone stops", () => {
   assert.deepEqual(actions, ["transport:stop"]);
 });
 
-test("the moves of a rail go into the update that waits", () => {
+test("the moves of a rail go into the update that waits", async () => {
   const { sent, texts, set, hold, move, play } = studio(1);
-  hold("intro");
+  await hold("intro");
   move(true);
   play(0.5);
   assert.deepEqual(texts, ["lpf(800)"]);
 
-  hold("intro");
+  await hold("intro");
   move(false);
   play(1);
   assert.deepEqual(texts, ["lpf(800)", "lpf(800)"]);
 
-  hold("drop");
+  await hold("drop");
   move(true);
   play(1);
   assert.deepEqual(texts.slice(2), ["lpf(500)"], "a rail moves the score in the editor only");
 
-  hold("intro");
+  await hold("intro");
   set.evaluations += 1;
   move(true);
   play(1);
   assert.equal(sent.length, 3, "a rail does not bring back an update that is gone");
 });
 
-test("a newer update, a stop and a restart change what waits", () => {
+test("a newer update, a stop and a restart change what waits", async () => {
   const { clock, set, sent, actions, hold, play, shown } = studio(4);
-  hold("intro");
-  hold("drop");
+  await hold("intro");
+  await hold("drop");
   assert.equal(shown(), "» drop in 3.5");
-  play(3.4);
+  play(3.6);
   assert.equal(sent.length, 1);
 
-  hold("drop");
+  await hold("drop");
   set.scenes = set.scenes.filter(({ name }) => name !== "drop");
   play(0.1);
   assert.equal(shown(), "");
   assert.deepEqual(actions, [], "the score that plays goes on");
 
-  hold("intro");
+  await hold("intro");
   set.evaluations += 1;
   play(0.1);
   assert.equal(shown(), "");
 
-  hold("intro");
+  await hold("intro");
   clock.cycle = 0;
   play(0.1);
   assert.equal(shown(), "» intro in 3.9");

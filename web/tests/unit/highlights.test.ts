@@ -171,5 +171,10 @@ describe("HighlightTracker", () => {
 
     assert.deepEqual(marks(2000), [c3 + 3]);
     assert.deepEqual(marks(21_000), [e3 + 3]);
+
+    // The text of another scene has no place for them.
+    tracker.setGeneration(3, score, false);
+    tracker.adoptGeneration(3, 30_000);
+    assert.deepEqual(marks(22_000), []);
   });
 });
