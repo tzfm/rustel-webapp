@@ -103,10 +103,10 @@ with native rustel to use them.
 | `loadSoundfont()` | The web app reads no `.sf2` file. |
 | `websocket()`, `.mqtt()`, `.robot()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
 
-Other calls do not stop the score. An event with `.superdirt()` is silent. An
-event with `.osc()` or `.serial()` plays in the app and sends nothing. A synth
-with `partials()`, `phases()` or `n` plays its plain wave. The log gives the
-reason one time.
+Other calls do not stop the score. An event with `.superdirt()` is silent, and
+so is the live input `s("in")`. An event with `.osc()` or `.serial()` plays in
+the app and sends nothing. A synth with `partials()`, `phases()` or `n` plays
+its plain wave. The log gives the reason one time.
 
 ## How the page is built
 

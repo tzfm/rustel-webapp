@@ -7,7 +7,7 @@
 //! (`crates/runtime/src/hap_json.rs`) and the probe of a replacement
 //! (`crates/runtime/src/session/evaluation.rs`).
 
-use rustel_audio::OnsetEvent;
+use rustel_audio::{OnsetEvent, SynthSource};
 use rustel_core::{
     Hap, Pattern, QueryArcOutcome, State, TimeSpan, Value, take_query_callback_failure,
     take_query_contained_throw, with_callback_host,
@@ -72,9 +72,14 @@ pub fn unsent(value: &Value) -> Option<&'static str> {
     }
 }
 
-/// What the voice of an event leaves out. No wave table reaches the renderer,
-/// which is a module of its own.
+/// What the voice of an event leaves out. No wave table and no live input
+/// reaches the renderer, which is a module of its own.
 pub fn left_out(onset: &OnsetEvent) -> Option<&'static str> {
+    if matches!(onset.synth, Some(SynthSource::Input { .. })) {
+        return Some(
+            "s(\"in\") plays only in native rustel: the web app gives a score no audio input.",
+        );
+    }
     onset.controls.partials.map(|_| {
         "partials() and the n of a synth run only in native rustel: the web app plays the plain wave."
     })
