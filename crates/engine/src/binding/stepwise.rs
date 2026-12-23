@@ -454,6 +454,7 @@ mod tests {
             .map(|&len| Arg::List(vec![unit.clone(); len]))
             .collect();
         let pat = stepalt(&Call {
+            name: "stepalt",
             this: None,
             args: &args,
         })

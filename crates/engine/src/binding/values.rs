@@ -4,17 +4,21 @@
 //! Source: `install/native_surface/values.rs`, `install/core_utils.rs`.
 
 use crate::binding::generators::js_to_number;
-use crate::binding::install::GLOBAL;
+use crate::binding::install::{GLOBAL, METHOD};
 use crate::binding::natives::{ValueNative, js_number};
 use crate::binding::reify::{pure_of, reify_bridged, value_of};
 use crate::binding::state::CYCLE;
 use crate::binding::tape::Arg;
-use rustel_core::Value;
+use rustel_core::settings::is_key_chord_down;
 use rustel_core::util::{freq_to_midi, is_note, midi_to_freq, note_to_midi, value_to_midi};
+use rustel_core::{Hap, Value};
 use rustel_fraction::Fraction;
 
 /// The most numbers one call answers.
 const MAX_ITEMS: f64 = 4096.0;
+
+/// The most characters and the most steps of a cycle which `drawLine` writes.
+const MAX_LINE: f64 = 100_000.0;
 
 fn at(args: &[Arg], index: usize) -> &Arg {
     args.get(index).unwrap_or(&Arg::Undefined)
@@ -140,6 +144,78 @@ fn remove_undefineds(args: &[Arg]) -> Result<Value, String> {
     Ok(Value::list(full.map(value_of).collect()))
 }
 
+/// `drawLine`: the cycles of a pattern as text, with a line for each layer.
+///
+/// Source: `draw_line` (`install/native_surface/callbacks.rs`).
+fn draw_line(args: &[Arg]) -> Result<Value, String> {
+    let chars = number_or(args, 1, 60.0);
+    if !chars.is_finite() || chars > MAX_LINE {
+        return Err("drawLine width is too large".into());
+    }
+    let chars = chars.max(0.0) as usize;
+    let pattern = reify_bridged(at(args, 0))?;
+    let mut lines = vec![String::new()];
+    let mut empty = String::new();
+    let mut position = Fraction::ZERO;
+    for cycle in 0..=chars {
+        if lines[0].encode_utf16().count() >= chars {
+            break;
+        }
+        let begin = Fraction::from(cycle as i64);
+        let haps = pattern.query_arc_sorted(begin, begin + Fraction::ONE);
+        let onsets = haps.iter().filter(|hap| hap.has_onset());
+        let Some(width) = onsets.map(Hap::duration).reduce(divisor) else {
+            for line in lines.iter_mut().chain([&mut empty]) {
+                line.push_str("|.");
+            }
+            position = position + Fraction::ONE;
+            continue;
+        };
+        if width == Fraction::ZERO {
+            break;
+        }
+        let steps = (Fraction::ONE / width).to_f64();
+        if !(0.0..=MAX_LINE).contains(&steps) {
+            return Err("drawLine resolution is too large".into());
+        }
+        for line in lines.iter_mut().chain([&mut empty]) {
+            line.push('|');
+        }
+        for _ in 0..steps as usize {
+            let end = position + width;
+            let layers: Vec<(bool, &Hap)> = haps
+                .iter()
+                .filter_map(|hap| {
+                    let whole = hap.whole()?;
+                    (whole.begin <= position && whole.end >= end)
+                        .then_some((whole.begin == position, hap))
+                })
+                .collect();
+            while lines.len() < layers.len() {
+                lines.push(empty.clone());
+            }
+            for (index, line) in lines.iter_mut().enumerate() {
+                match layers.get(index) {
+                    Some((true, hap)) => line.push_str(&hap.value.show()),
+                    Some(_) => line.push('-'),
+                    None => line.push('.'),
+                }
+            }
+            empty.push('.');
+            position = end;
+        }
+    }
+    Ok(Value::Str(lines.join("\n").into()))
+}
+
+/// The greatest common divisor of two durations.
+fn divisor(mut left: Fraction, mut right: Fraction) -> Fraction {
+    while right != Fraction::ZERO {
+        (left, right) = (right, left % right);
+    }
+    left
+}
+
 fn bjorklund(args: &[Arg]) -> Result<Value, String> {
     let limit = rustel_core::euclid::MAX_EUCLID_STEPS as f64;
     let (pulses, steps) = (number(args, 0), number(args, 1));
@@ -194,10 +270,13 @@ fn tempo(args: &[Arg]) -> Result<Value, String> {
 
 macro_rules! value {
     ($name:literal, $length:literal, $run:expr) => {
+        value!($name, GLOBAL, $length, $run)
+    };
+    ($name:literal, $surface:expr, $length:literal, $run:expr) => {
         ValueNative {
             name: $name,
             length: $length,
-            surface: GLOBAL,
+            surface: $surface,
             run: $run,
         }
     };
@@ -236,6 +315,10 @@ pub const VALUES: &[ValueNative] = &[
     value!("edo", 1, |args| rustel_core::xen::edo(text(at(args, 0)))
         .map(floats)),
     value!("bjorklund", 2, bjorklund),
+    value!("drawLine", GLOBAL | METHOD, 1, draw_line),
+    value!("_keyDown", 1, |args| Ok(Value::Bool(is_key_chord_down(
+        &value_of(at(args, 0))
+    )))),
     value!("removeUndefineds", 1, remove_undefineds),
     value!("clamp", 3, |args| Ok(Value::F64(
         number(args, 0).max(number(args, 1)).min(number(args, 2))
