@@ -276,6 +276,10 @@ function editorChecks(result: Result): Check[] {
       num(editor?.sliderCount) >= 1 && num(editor?.sliderReverbPeak) > 0,
     ],
     [
+      "the page gets the clock of the engine with each picture",
+      num(editor?.clocksPerPicture) > 0.6,
+    ],
+    [
       "cycle clock advances while playing and freezes at 0.00 when stopped",
       num(editor?.playingCycle) > 0 && editor?.stoppedCycleSame === true,
     ],
@@ -458,6 +462,7 @@ function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
         em?.e1HasInlineScope === true &&
         em?.e1GrewForScope === true,
     ],
+    ["the page gets the clock of the engine with each picture", num(em?.e1ClocksPerPicture) > 0.6],
     ["auto-eval sends no update without a new instruction", em?.e1KeptOnSilentPause === true],
     [
       "auto-eval reports syntax error without stopping and recovers on valid edit",

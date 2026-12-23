@@ -1,6 +1,8 @@
 // Browser E2E test script for `/embed` and `<rustel-embed>` (`/embed.js`).
 // Runs inside the `embed` session of `scripts/browser-test.ts`.
 
+import { clocksPerPicture } from "./clock.ts";
+
 export interface EmbedSessionResult {
   error?: string;
   violations: { directive: string; blocked: string; sample: string }[];
@@ -17,6 +19,7 @@ export interface EmbedSessionResult {
     e1HasInlineSlider: boolean;
     e1HasInlineScope: boolean;
     e1GrewForScope: boolean;
+    e1ClocksPerPicture: number;
     e1KeptOnSilentPause: boolean;
     e1SyntaxErrored: boolean;
     e1BackWithoutUpdate: boolean;
@@ -173,6 +176,7 @@ async function run(): Promise<void> {
   const e1HasInlineScope = e1Has(".ed-viz-slot");
   const e1WithScope = e1.contentHeight;
   const e1GrewForScope = e1WithScope >= e1Initial + 50;
+  const e1ClocksPerPicture = f1?.contentWindow ? await clocksPerPicture(f1.contentWindow) : 0;
 
   // 3. Auto-eval: a text without a new instruction updates nothing
   let updates = 0;
@@ -236,6 +240,7 @@ async function run(): Promise<void> {
       e1HasInlineSlider,
       e1HasInlineScope,
       e1GrewForScope,
+      e1ClocksPerPicture,
       e1KeptOnSilentPause,
       e1SyntaxErrored,
       e1BackWithoutUpdate,

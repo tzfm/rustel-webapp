@@ -18,6 +18,7 @@ import type {
   ToFrame,
 } from "../../src/protocol.ts";
 import browserNames from "../conformance/firefox-worker-names.json";
+import { clocksPerPicture } from "./clock.ts";
 
 /** A refused score: its message, and its place in the score text. */
 export interface Refused {
@@ -80,6 +81,8 @@ export interface EditorReport {
   midiFailures: string[];
   /** Pixels between a word and its painted selection, after the letters changed their size. */
   markOff: number;
+  /** How many times the page got the clock of the engine for each picture. */
+  clocksPerPicture: number;
   /** Slider + reverb score rendered sliders and sounded with peak > 0. */
   sliderReverbPeak: number;
   sliderCount: number;
@@ -1287,6 +1290,7 @@ async function scores(result: Result): Promise<void> {
   // Slider + convolution reverb verification + P4 inline slider code replace & Alt+Up live rewrite
   const SLIDER_REVERB = 'note("c3 e3 g3").s("sawtooth").lpf(slider(1200, 200, 4000, 10)).room(0.5)';
   const sliderReverbPeak = await playFromSilence(SLIDER_REVERB);
+  const clocks = await clocksPerPicture(window);
   const sliderCount = document.querySelectorAll("#sliders input[type=range]").length;
   const inputP4 = root.querySelector(".ed-input") as HTMLTextAreaElement;
   const sliderNumAt = inputP4.value.indexOf("1200");
@@ -1784,6 +1788,7 @@ async function scores(result: Result): Promise<void> {
     keyboardFailures,
     midiFailures,
     markOff,
+    clocksPerPicture: clocks,
     sliderReverbPeak,
     sliderCount,
     playingCycle,
