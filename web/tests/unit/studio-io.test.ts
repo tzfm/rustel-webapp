@@ -18,7 +18,9 @@ import {
   StudioRecorder,
   trimSilence,
 } from "../../src/app/recorder.ts";
+import { writeSession } from "../../src/app/session-file.ts";
 import {
+  type PerfCue,
   PerformanceRecorder,
   PerformanceReplayer,
   type PerformanceTape,
@@ -584,6 +586,12 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     ],
   };
 
+  /** The ids that the engine gives the sliders of a score. */
+  function sliderIds(score: string): string[] {
+    const { widgets = [] } = createTranspiler(transpilerMod).run(score);
+    return widgets.map(({ id }) => id);
+  }
+
   /** A page that writes down what a replay does to it. The player has muted lane 3. */
   function replayPage() {
     const log: string[] = [];
@@ -607,7 +615,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     return { replayer: new PerformanceReplayer(host), take: () => log.splice(0) };
   }
 
-  test("PerformanceRecorder captures cues, and round-trips JSON", () => {
+  test("PerformanceRecorder captures cues, and round-trips a session file", () => {
     const store = new Map<string, string>();
     const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
@@ -620,30 +628,90 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     });
     try {
       const rec = new PerformanceRecorder();
-      rec.start({ name: "live", text: 's("bd")', lang: "strudel" });
-      rec.recordSlider("s0", 420);
+      const text = 's("bd") // é\n  .lpf(slider(400, 100, 900)).gain(slider(1))';
+      const [lpf, gain] = sliderIds(text);
+      rec.start({ name: "live", text, lang: "strudel" });
+      rec.recordSlider(lpf, 420);
+      rec.recordSlider(gain, 0.25);
       rec.recordLane("mute", 0, 1);
+      rec.recordMixer(0.5, new Array(16).fill(1), new Array(16).fill(false), -1);
       rec.recordEval({ name: "live", text: "s [bd sd]", lang: "mondo" });
       rec.recordStop();
       const tape = rec.stop("live", { sound: "recordings", variant: 0 });
       assert.ok(tape !== null);
-      assert.equal(tape.cues.length, 5);
+      assert.equal(tape.cues.length, 7);
       assert.equal(tape.wavSound, "recordings");
 
-      const reimported = parseImportedTape(JSON.stringify({ version: 1, ...tape }));
-      assert.equal(reimported.cues.length, 5);
-      // A replay reads each save in the language it was played in.
-      assert.deepEqual(
-        reimported.cues.filter((cue) => cue.kind === "eval").map(({ text, lang }) => [text, lang]),
-        [
-          ['s("bd")', undefined],
-          ["s [bd sd]", "mondo"],
-        ],
-      );
+      const file = writeSession(tape);
+      // The terminal app plays a slider move as a save of the score with the new number.
+      const sources = file.split("\n").flatMap((line) => {
+        const { source } = line === "" ? {} : JSON.parse(line);
+        return source === undefined ? [] : [Buffer.from(source, "base64").toString()];
+      });
+      assert.equal(sources[1], text.replace("400", "420"));
+      assert.equal(sources[2], text.replace("400", "420").replace("slider(1)", "slider(0.25)"));
+
+      const plain = (cues: readonly PerfCue[]) =>
+        cues.map((cue) => (cue.kind === "eval" ? { ...cue, scene: "" } : cue));
+      const reimported = parseImportedTape(file);
+      assert.deepEqual(plain(reimported.cues), plain(tape.cues));
+      assert.equal(reimported.durationMs, tape.durationMs);
+      // The page exported this JSON before.
+      const older = parseImportedTape(JSON.stringify({ version: 1, ...tape }, null, 2));
+      assert.deepEqual(older.cues, tape.cues);
     } finally {
       if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
       else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
+  });
+
+  test("a session of the terminal app opens as a tape", () => {
+    const source = (text: string) => ({ source: Buffer.from(text).toString("base64") });
+    const lines = [
+      { version: 2, recorded: "2026-12-23T01:28:00Z", keeps: "all-saves-and-diagnostics" },
+      { t: 0, kind: "log", line: { engine: "rustel" } },
+      { t: 0, kind: "control", fader_db: -20 },
+      {
+        t: 0.5,
+        kind: "save",
+        status: "installed",
+        ...source('s("bd").lpf(slider(400, 0, 900))\r\n'),
+      },
+      { t: 1, kind: "save", status: "rejected", error: "no", ...source('s("bd"') },
+      {
+        t: 2,
+        kind: "save",
+        status: "installed",
+        via: "slider",
+        ...source('s("bd").lpf(slider(500, 0, 900))\r\n'),
+      },
+      { t: 3, kind: "save", status: "installed", via: "stop", ...source("silence") },
+      { t: 4, kind: "save", status: "installed", language: "tidal", ...source('d1 $ s "bd"') },
+      { t: 5, kind: "save", status: "installed", language: "mini", ...source("bd `sd") },
+      { t: 6, kind: "save", status: "installed", ref: 0 },
+    ];
+    // A crash can cut the last line off.
+    const raw = `${lines.map((line) => JSON.stringify(line)).join("\n")}\n{"t":7,"kind":"sa`;
+    const tape = parseImportedTape(raw, "gig");
+    assert.equal(tape.name, "gig");
+    assert.equal(tape.createdAt, Date.UTC(2026, 11, 23, 1, 28));
+    const lpf = 's("bd").lpf(slider(400, 0, 900))\n';
+    assert.deepEqual(
+      tape.cues.map((cue) => {
+        if (cue.kind === "eval") return [cue.tMs, cue.text, cue.lang, cue.rewind];
+        if (cue.kind === "slider") return [cue.tMs, cue.sliderId, cue.value];
+        return [cue.tMs, cue.kind === "mixer" ? cue.master : cue.kind];
+      }),
+      [
+        [0, 0.1],
+        [500, lpf, undefined, true],
+        [2000, sliderIds(lpf)[0], 500],
+        [3000, "stop"],
+        [4000, 'd1 $ s "bd"', "tidal", true],
+        [5000, "s(`bd \\`sd`)", undefined, undefined],
+        [6000, lpf, undefined, undefined],
+      ],
+    );
   });
 
   test("a replay is silent before its first save, plays its last state on, and gives the lanes back", (t) => {

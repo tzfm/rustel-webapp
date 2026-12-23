@@ -2,11 +2,12 @@
 // Mirrors Rustel Studio's session tape recording (`app/recording.rs`) and replay timeline
 // (`replay.rs`): captures timestamped code evaluations, slider drags, mixer changes,
 // lane solo/mute toggles, and stops, replays them live through the Wasm engine with a
-// scrubbable timeline bar above the editor, and imports/exports `.rustel-session.json`.
+// scrubbable timeline bar above the editor, and imports and exports session files.
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
 import { focusBack, listKey } from "./panel-keys.ts";
 import { formatRecDuration } from "./recorder.ts";
+import { readSession } from "./session-file.ts";
 import type { ScoreLanguage } from "./share.ts";
 
 /** A score as an update read it: the name of its scene, its text and its language. */
@@ -191,8 +192,9 @@ function sanitizeStoredTape(v: unknown): PerformanceTape | null {
   };
 }
 
+/** Reads a session file, or the JSON that the page exported before. */
 export function parseImportedTape(raw: string, fallbackName = "imported-set"): PerformanceTape {
-  const parsed = JSON.parse(raw) as Partial<PerformanceTape> & { version?: number };
+  const parsed: { [key in keyof PerformanceTape]?: unknown } = readSession(raw) ?? JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.cues)) {
     throw new Error("Invalid performance tape JSON (missing cues array).");
   }
@@ -750,7 +752,7 @@ export class PerformanceReplayer {
     const dlBtn = document.createElement("button");
     dlBtn.type = "button";
     dlBtn.className = "dd-mini-btn";
-    dlBtn.textContent = "↓ json";
+    dlBtn.textContent = "↓ tape";
     dlBtn.addEventListener("click", () => {
       if (this.tape !== null) this.host.onDownloadTape(this.tape);
     });

@@ -848,7 +848,7 @@ export class DeviceDockPopover {
     const impBtn = document.createElement("button");
     impBtn.type = "button";
     impBtn.className = "dd-mini-btn";
-    impBtn.textContent = "import .json";
+    impBtn.textContent = "import tape";
     impBtn.addEventListener("click", () => this.host.onImportTape());
     perfHdr.append(perfLbl, impBtn);
     body.append(perfHdr);
@@ -870,11 +870,11 @@ export class DeviceDockPopover {
           this.close();
           this.host.onReplayTape(tape);
         });
-        const jsonBtn = document.createElement("button");
-        jsonBtn.type = "button";
-        jsonBtn.className = "dd-mini-btn";
-        jsonBtn.textContent = "↓ json";
-        jsonBtn.addEventListener("click", () => this.host.onDownloadTape(tape));
+        const tapeBtn = document.createElement("button");
+        tapeBtn.type = "button";
+        tapeBtn.className = "dd-mini-btn";
+        tapeBtn.textContent = "↓ tape";
+        tapeBtn.addEventListener("click", () => this.host.onDownloadTape(tape));
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "dd-mini-btn";
@@ -884,7 +884,7 @@ export class DeviceDockPopover {
           this.host.onDeleteTape(tape.id);
           this.renderBody();
         });
-        row.append(info, repBtn, jsonBtn, delBtn);
+        row.append(info, repBtn, tapeBtn, delBtn);
         tList.append(row);
       }
       body.append(tList);
