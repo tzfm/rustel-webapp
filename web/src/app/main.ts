@@ -780,7 +780,7 @@ function ensureTools(): Promise<StudioTools> {
           onUploadFiles(files) {
             void ingestFiles(files, true);
           },
-          onClearSamples: clearSampleCache,
+          onClearSamples: () => sendFireAndForget((id) => ({ type: "clearSampleCache", id })),
           onClearLogs() {
             logs.length = 0;
             warnCount.set(0);
@@ -849,13 +849,6 @@ function ensureTools(): Promise<StudioTools> {
 }
 
 if (prefs.showMetrics) void ensureTools();
-
-function clearSampleCache(): void {
-  sendFireAndForget((id) => ({ type: "clearSampleCache", id }));
-  toolsInstance?.onSoundsUpdated();
-  appendLog("Sample cache cleared");
-  showToast("Sample cache cleared");
-}
 
 function applyDropInsert(target: Editor | undefined, offset: number, rawPayload: string): void {
   if (target !== undefined && toolsMod !== null && rawPayload) {
@@ -1882,7 +1875,7 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-midi": () => pickMidi.click(),
   "file:import-samples": () => pickSamples.click(),
   "file:import-set": () => pickSet.click(),
-  "file:clear-samples": clearSampleCache,
+  "file:clear-samples": withTools((t) => t.clearSamples()),
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),
