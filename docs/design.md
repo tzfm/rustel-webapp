@@ -107,9 +107,9 @@ PCM, releases the `AudioBuffer` immediately, streams PCM to the AudioWorklet in
 64 KiB chunks, and enforces a 512 MiB resident memory ceiling with a 64 MiB
 limit for each sound. Drag-and-drop local audio files install through the same
 path. The log names a sound which no source holds, and a source of the score
-which brings no sounds, with the reason. A failed download gets another try
-after 5 s, and then after a longer rest, up to 1 min. When an update of the
-score gives a sound another file, the next note loads that file.
+which brings no sounds, with the reason. A sound or a list that did not load
+gets another try after 5 s, and then after a longer rest, up to 1 min. When an
+update of the score gives a sound another file, the next note loads that file.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit

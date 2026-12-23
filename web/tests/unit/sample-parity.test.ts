@@ -363,6 +363,40 @@ describe("Studio sample parity", () => {
     }
   });
 
+  test("a list that did not load gets another try", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const list = "https://example.com/kit/strudel.json";
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      calls += 1;
+      return calls < 3 ? new Response("", { status: 503 }) : Response.json({ pad: "pad.wav" });
+    });
+    const after = async (ms: number, catalog: ReturnType<typeof createSampleCatalog>) => {
+      t.mock.timers.tick(ms);
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      return catalog.lookup("pad", 0)?.[2];
+    };
+    const score = createSampleCatalog();
+    const settings = createSampleCatalog();
+    for (const [catalog, load] of [
+      [score, () => score.setScoreSpecs([{ source: list }])],
+      [settings, () => settings.setGlobalSources([{ spec: list, enabled: true }])],
+    ] as const) {
+      calls = 0;
+      await load();
+      assert.equal(await after(5000, catalog), undefined);
+      assert.equal(await after(5000, catalog), undefined, "the second rest is longer");
+      assert.equal(await after(5000, catalog), "https://example.com/kit/pad.wav");
+      assert.equal(calls, 3);
+    }
+
+    calls = 0;
+    await score.setScoreSpecs([{ source: list }]);
+    await score.setScoreSpecs([]);
+    await after(5000, score);
+    assert.equal(calls, 1, "a score without the list does not ask for it");
+  });
+
   test("planLocalAudioUploads groups folders and subfolders, skips hidden files, and sorts numerically", () => {
     const mk = (name: string, rel?: string, type = "audio/wav") => {
       const f = new File([new Uint8Array([1])], name, { type });
