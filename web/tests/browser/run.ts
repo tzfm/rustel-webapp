@@ -689,6 +689,7 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("Alt+2 shows the second scene", input.value === "");
   const label = () => document.querySelector(".pane-tab.is-active .pane-tab-label")?.textContent;
   const before = label();
+  check("a new scene gets the first free name", before === "2 scene 1");
   for (const title of ["Ha", "Half"]) {
     input.value = `// @title ${title}\nnote("c3")`;
     input.dispatchEvent(new Event("input", { bubbles: true }));

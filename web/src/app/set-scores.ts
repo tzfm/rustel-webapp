@@ -1,7 +1,7 @@
 // The scores of the set. An open score has a tab. A closed one keeps its text here until the
 // player deletes it, the way its file stays in the folder of a set in the terminal Studio.
 
-import { isSceneName, scoreFields } from "./metadata.ts";
+import { isSceneName, sceneTitle, scoreFields } from "./metadata.ts";
 import type { SceneItem, ScoreLanguage } from "./share.ts";
 
 const STORAGE_KEY = "rustel.closed.v1";
@@ -109,13 +109,41 @@ export function keepForSet(
   return keepClosed(gone.filter((score) => !next.some((scene) => sameScore(scene, score))));
 }
 
+const isTaken = (name: string, others: readonly ClosedScore[]): boolean =>
+  others.some((other) => other.name.toLowerCase() === name.toLowerCase());
+
+/** The name, or the next free one of its series: "demo 2" when another score is "demo". */
+export function freeName(name: string, others: readonly ClosedScore[]): string {
+  const [, base, last] = /^(.+) ([1-9]\d{0,5})$/u.exec(name) ?? ["", name, "1"];
+  let free = name;
+  for (let number = Number(last) + 1; isTaken(free, others); number += 1) {
+    const end = ` ${number}`;
+    const start = Array.from(base)
+      .slice(0, 40 - end.length)
+      .join("");
+    free = start.trimEnd() + end;
+  }
+  return free;
+}
+
+/** The name of a scene for the score of a link: its `@title`, else `name`. A closed score with
+ * the same text is the score of the link. */
+export function linkName(
+  text: string,
+  lang: ScoreLanguage | undefined,
+  name: string,
+  open: readonly SceneItem[],
+): string {
+  const others = closedScores().filter((score) => score.text !== text);
+  return freeName(sceneTitle(text, lang) ?? name, [...open, ...others]);
+}
+
 /** Why a score cannot have a name next to the others of its set, or "". */
 export function nameRefusal(name: string, others: readonly ClosedScore[]): string {
   if (!isSceneName(name)) {
     return `"${name}" is not a scene name - use up to 40 letters, digits, spaces, "-" or "_"`;
   }
-  const taken = others.some((other) => other.name.toLowerCase() === name.toLowerCase());
-  return taken ? `"${name}" is already in use` : "";
+  return isTaken(name, others) ? `"${name}" is already in use` : "";
 }
 
 /** Every score of the set by name, then by language. */

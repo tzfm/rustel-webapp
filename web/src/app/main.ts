@@ -1115,14 +1115,14 @@ function switchScene(id: number, fromDock = false): void {
   toolsInstance?.onEditorChanged();
 }
 
-function createScene(name?: string, text = "", lang?: ScoreLanguage, rewind = false): void {
+function createScene(name = "scene 1", text = "", lang?: ScoreLanguage, rewind = false): void {
   clearAutoEval();
   clearStaleHash();
   syncActiveText();
   const id = set.nextId++;
   const scene: SceneItem = {
     id,
-    name: name ?? `scene${id}`,
+    name: workstationInstance?.newName(name) ?? name,
     text,
     savedText: text,
     ...(lang && lang !== "strudel" ? { lang } : {}),
@@ -1139,7 +1139,7 @@ function createScene(name?: string, text = "", lang?: ScoreLanguage, rewind = fa
 
 function duplicateScene(): void {
   const cur = activeScene();
-  createScene(`${cur.name}-copy`, activeText(), cur.lang);
+  createScene(cur.name, activeText(), cur.lang);
 }
 
 /** Closes the tab of a scene. Its score stays in the set, except `forGood`. */
@@ -2081,8 +2081,8 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
   const selfHash = lsGet("rustel.selfHash") ?? "";
   if (location.hash.length > 1 && location.hash !== selfHash) {
     const ok = await Promise.all([loadToolsMod(), workstationMod])
-      .then(([m, { sceneTitle }]) =>
-        m.applyScoreHash(location.hash, set, fallbackText, sceneTitle, () => {
+      .then(([m, { linkName }]) =>
+        m.applyScoreHash(location.hash, set, fallbackText, linkName, () => {
           showToast("Invalid or corrupt share link");
           clearStaleHash();
         }),

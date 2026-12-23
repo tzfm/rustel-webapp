@@ -2,7 +2,7 @@
 // score of a link that is opened. A link holds Mondo and Tidal scores in a mondo`...`
 // or tidal`...` call, which every player of Strudel scores can read.
 
-import type { ScoreLanguage, StoredSet } from "./share.ts";
+import type { SceneItem, ScoreLanguage, StoredSet } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 
 let shareHashSeq = 0;
@@ -117,7 +117,12 @@ export async function applyScoreHash(
   hash: string,
   set: StoredSet,
   fallbackText: string,
-  titleName: (text: string, lang?: ScoreLanguage) => string | null,
+  nameOf: (
+    text: string,
+    lang: ScoreLanguage | undefined,
+    name: string,
+    open: readonly SceneItem[],
+  ) => string,
   onInvalid: () => void,
 ): Promise<boolean> {
   const code = await decodeScoreHash(hash).catch(() => null);
@@ -137,12 +142,12 @@ export async function applyScoreHash(
   if (existing !== undefined) {
     set.activeId = existing.id;
   } else if (set.scenes.length === 1 && cur.text === fallbackText) {
-    Object.assign(cur, { text, savedText: text, lang, name: titleName(text, lang) ?? cur.name });
+    Object.assign(cur, { text, savedText: text, lang, name: nameOf(text, lang, cur.name, []) });
   } else {
     const id = set.nextId++;
     set.scenes.push({
       id,
-      name: titleName(text, lang) ?? "shared",
+      name: nameOf(text, lang, "shared", set.scenes),
       text,
       savedText: text,
       ...(lang ? { lang } : {}),
