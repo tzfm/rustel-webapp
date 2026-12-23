@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { describe, test } from "node:test";
+import type { ScoreHost } from "../../src/engine/score/score.ts";
 import { STAND_IN } from "../../src/engine/score/surface.ts";
 import { open, type Pattern } from "./score-fixture.ts";
 
@@ -318,6 +319,75 @@ describe("a name of another host", () => {
       const same = rows.filter((row) => row.name === name && row.flags & flags & ~STAND_IN);
       assert.equal(same.length, 1, name);
     }
+  });
+});
+
+describe("a score which computes", () => {
+  /** The value of an expression of a score. */
+  async function answer(host: ScoreHost, expression: string): Promise<unknown> {
+    const pattern = await host.evaluate(`return pure(JSON.stringify(${expression}))`, false);
+    return JSON.parse((pattern as unknown as { firstCycleValues: string[] }).firstCycleValues[0]);
+  }
+
+  test("has the helper functions of native rustel", async () => {
+    const { host } = await open();
+    for (const [expression, expected] of [
+      ["flatten([[1, 2], [3], 4, [[5]]])", [1, 2, 3, 4, [5]]],
+      [
+        "pairs([1, 2, 3])",
+        [
+          [1, 2],
+          [2, 3],
+        ],
+      ],
+      ["rotate([1, 2, 3], 1)", [2, 3, 1]],
+      ["splitAt(1, [1, 2, 3])", [[1], [2, 3]]],
+      ["zipWith((a, b) => a + b, [1, 2], [10, 20])", [11, 22]],
+      ["listRange(2, 5)", [2, 3, 4, 5]],
+      ["uniq([3, '3', 1, 3])", [3, 1]],
+      ["uniqsort([3, 1, 1, 2])", [1, 2, 3]],
+      ["uniqsortr([3, 1, 1].map((step) => Fraction(step))).map(Number)", [1, 3]],
+      ["averageArray([1, 2, 6])", 3],
+      ["objectMap({ a: 1 }, (value, key, at) => [value, key, at])", { a: [1, "a", 0] }],
+      ["objectMap([3, 4], (value, at) => value * at)", [0, 4]],
+      ["compose((x) => x + 1, (x) => x * 2)(3)", 8],
+      ["pipe((x) => x + 1, (x) => x * 2)(3)", 7],
+      ["curry((a, b, c) => [a, b, c])(1)(2, 3)", [1, 2, 3]],
+      ["numeralArgs((a, b) => [a, b])('3', 'c3')", [3, 48]],
+      ["fractionalArgs((a, b) => [a, b])('q', '2')", [0.25, 2]],
+      ["[nanFallback('x', 7), nanFallback(5, 7)]", [7, 5]],
+      ["stringifyValues({ a: 1, b: 'x' }, true)", "a:1 b:x"],
+      ["[cycleToSeconds(2, 0.5), getEventOffsetMs(1.5, 1), getSoundIndex(-1, 3)]", [4, 500, 2]],
+      ["[tokenizeNote('c#4'), tokenizeNote('x')]", [["c", "#", 4], []]],
+      ["[isNoteWithOctave('c4'), isNoteWithOctave('c-1')]", [true, false]],
+      ["[sol2note(61, 'solfeggio'), sol2note(60, 'indian')]", ["Reb4", "Sa4"]],
+      ["[getAccidentalsOffset('##'), getControlName('lpf')]", [2, "cutoff"]],
+      ["setDefaultValues({ gain: 1 }) ?? atob(btoa('hi'))", "hi"],
+    ] as const) {
+      assert.deepEqual(await answer(host, expression), expected, expression);
+    }
+  });
+
+  test("reads and changes the number of steps of a pattern", async () => {
+    const { host } = await open();
+    for (const [expression, expected] of [
+      ["m('a [b c] d', 0)._steps.toFraction()", "3"],
+      ["m('a b', 0).withSteps((steps) => steps.mul(2))._steps.toFraction()", "4"],
+      [
+        "[m('a b', 0).hasSteps, saw.hasSteps, saw.withSteps((steps) => steps).hasSteps]",
+        [true, false, false],
+      ],
+      ["m('a b', 0)._firstCycle().length", 2],
+    ] as const) {
+      assert.deepEqual(await answer(host, expression), expected, expression);
+    }
+  });
+
+  test("finds the names of the engine in window", async () => {
+    const { host } = await open();
+    const seen =
+      "[typeof window.note, 'stack' in window, (window.mine = 4, mine), delete window.mine]";
+    assert.deepEqual(await answer(host, seen), ["function", true, 4, true]);
   });
 });
 

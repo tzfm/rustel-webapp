@@ -9,8 +9,12 @@ use crate::binding::natives::{ValueNative, js_number};
 use crate::binding::reify::{pure_of, reify_bridged, value_of};
 use crate::binding::state::CYCLE;
 use crate::binding::tape::Arg;
+use rustel_core::controls::default_control_registry;
 use rustel_core::settings::is_key_chord_down;
-use rustel_core::util::{freq_to_midi, is_note, midi_to_freq, note_to_midi, value_to_midi};
+use rustel_core::util::{
+    accidentals_offset, freq_to_midi, is_note, is_note_with_octave, midi_to_freq, note_to_midi,
+    parse_fractional, parse_numeral, sol_to_note, sound_index, tokenize_note, value_to_midi,
+};
 use rustel_core::{Hap, Value};
 use rustel_fraction::Fraction;
 
@@ -133,6 +137,37 @@ fn midi_to_note(args: &[Arg]) -> Result<Value, String> {
     ))
 }
 
+/// `tokenizeNote("c#4")`: the letter, the accidentals and the octave. An empty
+/// list for a text which is no note.
+fn tokens(args: &[Arg]) -> Result<Value, String> {
+    let parts = tokenize_note(text(at(args, 0))).map(|token| {
+        vec![
+            Value::Str(token.pitch_class.to_string().into()),
+            Value::Str(token.accidentals.into()),
+            token.octave.map_or(Value::Undefined, Value::F64),
+        ]
+    });
+    Ok(Value::list(parts.unwrap_or_default()))
+}
+
+/// `sol2note(60, "solfeggio")`: a MIDI number as a note of a notation. A
+/// notation of seven notes has no name for the numbers above its last note.
+fn note_in_notation(args: &[Arg]) -> Result<Value, String> {
+    let midi = number(args, 0);
+    let name = sol_to_note(midi as i32, text(at(args, 1)))
+        .unwrap_or_else(|| format!("undefined{}", (midi / 12.0).floor() - 1.0));
+    Ok(Value::Str(name.into()))
+}
+
+/// The number of steps in a cycle of a pattern, as the text of a fraction.
+fn steps(args: &[Arg]) -> Result<Value, String> {
+    let steps = match at(args, 0) {
+        Arg::Pattern(pattern) => pattern.steps(),
+        _ => None,
+    };
+    Ok(steps.map_or(Value::Undefined, |steps| Value::Str(steps.show().into())))
+}
+
 /// `removeUndefineds([s("bd"), undefined])`: the list without its empty items.
 fn remove_undefineds(args: &[Arg]) -> Result<Value, String> {
     let Arg::List(items) = at(args, 0) else {
@@ -250,8 +285,7 @@ fn tempo(args: &[Arg]) -> Result<Value, String> {
     };
     if lane && settled.as_f64().is_none() {
         let lane = reify_bridged(value)?.fmap(|value| {
-            let cps =
-                rustel_core::util::parse_numeral(value).map_or_else(|_| value.clone(), Value::F64);
+            let cps = parse_numeral(value).map_or_else(|_| value.clone(), Value::F64);
             Value::object([("cps".into(), cps)])
         });
         return Ok(value_of(&Arg::Pattern(lane)));
@@ -326,6 +360,32 @@ pub const VALUES: &[ValueNative] = &[
     value!("_mod", 2, |args| Ok(Value::F64(
         number(args, 0).rem_euclid(number(args, 1))
     ))),
+    value!("parseNumeral", 1, |args| parse_numeral(&value_of(at(
+        args, 0
+    )))
+    .map(Value::F64)),
+    value!("parseFractional", 1, |args| parse_fractional(&value_of(
+        at(args, 0)
+    ))
+    .map(Value::F64)),
+    value!("isNoteWithOctave", 1, |args| Ok(Value::Bool(
+        is_note_with_octave(text(at(args, 0)))
+    ))),
+    value!("tokenizeNote", 1, tokens),
+    value!("sol2note", 1, note_in_notation),
+    value!("getAccidentalsOffset", 1, |args| Ok(Value::F64(f64::from(
+        accidentals_offset(text(at(args, 0)))
+    )))),
+    value!("getSoundIndex", 2, |args| Ok(Value::F64(sound_index(
+        Some(number_or(args, 0, 0.0)),
+        number(args, 1) as usize
+    ) as f64))),
+    value!("getControlName", 1, |args| {
+        let name = at(args, 0);
+        let control = default_control_registry().canonical_name(text(name));
+        Ok(control.map_or_else(|| value_of(name), |control| Value::Str(control.into())))
+    }),
+    value!("host steps", 1, steps),
     value!("host tempo", 3, tempo),
     value!("host sliders", 0, |_| Ok(Value::Object(
         crate::sliders::values()

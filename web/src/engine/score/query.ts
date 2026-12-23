@@ -8,7 +8,7 @@
 // hap helpers of `install/compat/patterns.rs`.
 
 import type { Binding, PatternObject } from "./binding.ts";
-import { FractionFunction, Hap, State, TimeSpan } from "./objects.ts";
+import { Fraction, FractionFunction, Hap, State, TimeSpan } from "./objects.ts";
 import { define, type Surface } from "./surface.ts";
 import { isScoreFunction, type ScoreFunction } from "./tape.ts";
 
@@ -26,6 +26,8 @@ interface Queried extends PatternObject {
   withQuerySpan(map: (span: TimeSpan) => TimeSpan): Queried;
   withValue(map: unknown): Queried;
   bindWhole(choose: Choose, map: (value: unknown) => unknown): Queried;
+  setSteps(steps: unknown): Queried;
+  _steps: Fraction | undefined;
   stripContext(): Queried;
   discreteOnly(): Queried;
 }
@@ -88,6 +90,17 @@ export function installQuery(binding: Binding, surface: Surface): void {
     },
     setContext(context: Hap["context"]) {
       return this.withHap((hap) => hap.setContext(context));
+    },
+    /** The number of steps in a cycle, or undefined for a pattern with no steps. */
+    get _steps() {
+      const steps = library["host steps"](this) as string | undefined;
+      return steps && new Fraction(steps);
+    },
+    get hasSteps() {
+      return this._steps !== undefined;
+    },
+    withSteps(map: (steps: Fraction) => unknown) {
+      return this.setSteps(this._steps && map(this._steps));
     },
     withLoc(start: unknown, end: unknown) {
       return library["host span"](this, start, end);
@@ -156,5 +169,9 @@ export function installQuery(binding: Binding, surface: Surface): void {
       return this.bindWhole(choose, (map) => (library.reify(values) as Queried).withValue(map));
     },
   };
-  Object.defineProperties(proto, Object.getOwnPropertyDescriptors(methods));
+  for (const [name, method] of Object.entries(Object.getOwnPropertyDescriptors(methods))) {
+    Object.defineProperty(proto, name, method);
+    // The raw name, as `installSurface` gives one to the methods of the module.
+    if (method.value && !(`_${name}` in proto)) Object.defineProperty(proto, `_${name}`, method);
+  }
 }
