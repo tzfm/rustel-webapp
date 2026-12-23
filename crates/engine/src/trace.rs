@@ -7,14 +7,15 @@ use crate::frames::onset_frame_at;
 /// Hard per-turn cap so dense scores apply backpressure and never flood UI memory.
 pub const MAX_TRACE_PER_TURN: usize = 128;
 
+/// The port that an event names, as the score gives it.
 pub enum MidiPort<'a> {
-    Str(&'a str),
-    Int(i64),
+    Name(&'a str),
+    Number(f64),
 }
 
 /// The MIDI output of an event. Each number is a MIDI data byte.
 pub struct MidiData<'a> {
-    pub port: Option<MidiPort<'a>>,
+    pub port: MidiPort<'a>,
     pub channel: u8,
     /// The note number and its velocity.
     pub note: Option<(u8, u8)>,
@@ -45,11 +46,10 @@ pub fn extract_midi(value: &Value) -> Option<MidiData<'_>> {
     let Value::Object(map) = value else {
         return None;
     };
-    let port_val = map.get("midiport")?;
-    let port = match port_val {
-        Value::Str(text) if !text.is_empty() => Some(MidiPort::Str(text)),
-        Value::F64(n) if n.is_finite() => Some(MidiPort::Int(*n as i64)),
-        _ => None,
+    let port = match map.get("midiport")? {
+        Value::Str(text) => MidiPort::Name(text),
+        Value::F64(number) if number.is_finite() => MidiPort::Number(*number),
+        _ => return None,
     };
     let channel = number(map, "midichan")
         .filter(|channel| channel.is_finite())
@@ -93,13 +93,6 @@ fn push_u64(out: &mut String, mut value: u64) {
     }
     // SAFETY: `buf[i..]` contains ASCII digits only.
     out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
-}
-
-fn push_i64(out: &mut String, value: i64) {
-    if value < 0 {
-        out.push('-');
-    }
-    push_u64(out, value.unsigned_abs());
 }
 
 /// Writes a frequency as a MIDI note number.
@@ -299,16 +292,10 @@ pub fn encode_turn_traces(
             if let Some(midi) = midi {
                 out.push_str(",\"m\":{\"ch\":");
                 push_u64(out, u64::from(midi.channel));
-                if let Some(port) = midi.port {
-                    out.push_str(",\"p\":");
-                    match port {
-                        MidiPort::Str(text) => push_json_str(out, text),
-                        MidiPort::Int(num) => {
-                            out.push('"');
-                            push_i64(out, num);
-                            out.push('"');
-                        }
-                    }
+                out.push_str(",\"p\":");
+                match midi.port {
+                    MidiPort::Name(text) => push_json_str(out, text),
+                    MidiPort::Number(number) => push_json_str(out, &number.to_string()),
                 }
                 for (name, bytes) in [("n", midi.note), ("cc", midi.control)] {
                     if let Some((number, value)) = bytes {
@@ -371,7 +358,7 @@ mod tests {
         str_map.insert("ccv".into(), Value::F64(1.0));
         let str_val = Value::Object(str_map);
         let midi = extract_midi(&str_val).expect("midi data");
-        assert!(matches!(midi.port, Some(MidiPort::Str("IAC Bus 1"))));
+        assert!(matches!(midi.port, MidiPort::Name("IAC Bus 1")));
         assert_eq!(midi.channel, 3);
         assert_eq!(midi.note, Some((60, 95)));
         assert_eq!(midi.control, None, "200 is no controller number");
@@ -383,7 +370,7 @@ mod tests {
         int_map.insert("ccv".into(), Value::F64(1.5));
         let int_val = Value::Object(int_map);
         let midi_int = extract_midi(&int_val).expect("numeric port midi data");
-        assert!(matches!(midi_int.port, Some(MidiPort::Int(2))));
+        assert!(matches!(midi_int.port, MidiPort::Number(2.0)));
         assert_eq!(midi_int.control, Some((74, 127)));
         assert!(refused_controller(&int_val).is_none());
 
@@ -391,18 +378,14 @@ mod tests {
     }
 
     #[test]
-    fn push_fixed_and_i64_format_accurately() {
+    fn push_fixed_formats_accurately() {
         let mut out = String::new();
         push_fixed(&mut out, 60.25, 100, 2);
         out.push('|');
         push_fixed(&mut out, -0.125, 1000, 3);
         out.push('|');
         push_fixed(&mut out, 0.0004, 10_000, 4);
-        out.push('|');
-        push_i64(&mut out, -42);
-        out.push('|');
-        push_i64(&mut out, 0);
-        assert_eq!(out, "60.25|-0.125|0.0004|-42|0");
+        assert_eq!(out, "60.25|-0.125|0.0004");
     }
 
     #[test]

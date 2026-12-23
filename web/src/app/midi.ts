@@ -31,6 +31,8 @@ export interface MidiCallbacks {
   onSilent?(reason: string): void;
 }
 
+const portName = ({ name, id }: MIDIPort): string => name || id;
+
 export class MidiBridge {
   private readonly cb: MidiCallbacks;
   private state: MidiState;
@@ -38,9 +40,7 @@ export class MidiBridge {
   private opening: Promise<boolean> | undefined;
   private unsent = "";
   private selectedOutputId: string | null = null;
-  private defaultOutput: MIDIOutput | null = null;
   private outputList: MIDIOutput[] = [];
-  private outputNamesLower: string[] = [];
   private readonly selectorCache = new Map<string, MIDIOutput | null>();
   private inputNames = "";
   /** The last move of each control, for a score that starts after it. */
@@ -89,24 +89,7 @@ export class MidiBridge {
 
   setSelectedOutput(id: string | null): void {
     this.selectedOutputId = id;
-    this.syncDefaultOutput();
     this.selectorCache.clear();
-  }
-
-  private syncDefaultOutput(): void {
-    if (this.access === null) {
-      this.defaultOutput = null;
-      return;
-    }
-    const chosen =
-      this.selectedOutputId !== null
-        ? (this.access.outputs.get(this.selectedOutputId) ?? null)
-        : null;
-    if (chosen !== null && this.isOutputEnabled(chosen.name || chosen.id)) {
-      this.defaultOutput = chosen;
-      return;
-    }
-    this.defaultOutput = this.outputList.find((o) => this.isOutputEnabled(o.name || o.id)) ?? null;
   }
 
   setDisabledPorts(inOff: readonly string[], outOff: readonly string[]): void {
@@ -115,7 +98,6 @@ export class MidiBridge {
     this.outDisabled.clear();
     for (const n of outOff) if (n) this.outDisabled.add(n);
     this.selectorCache.clear();
-    this.syncDefaultOutput();
   }
 
   getDisabledPorts(): { inDisabled: string[]; outDisabled: string[] } {
@@ -147,7 +129,6 @@ export class MidiBridge {
     if (enabled) this.outDisabled.delete(name);
     else this.outDisabled.add(name);
     this.selectorCache.clear();
-    this.syncDefaultOutput();
     return enabled;
   }
 
@@ -312,36 +293,20 @@ export class MidiBridge {
 
   private syncOutputsFromAccess(): void {
     if (this.access === null) return;
-    this.outputList = [];
-    this.outputNamesLower = [];
+    this.outputList = [...this.access.outputs.values()];
     this.selectorCache.clear();
-    for (const out of this.access.outputs.values()) {
-      this.outputList.push(out);
-      this.outputNamesLower.push((out.name ?? "").toLowerCase());
-    }
-    this.syncDefaultOutput();
   }
 
   private refreshPorts(): void {
     if (this.access === null) return;
     this.syncOutputsFromAccess();
-    const outputs: MidiDeviceInfo[] = this.outputList.map((out) => ({
-      id: out.id,
-      name: out.name || out.id,
-    }));
-    if (
-      (this.selectedOutputId === null || !this.access.outputs.has(this.selectedOutputId)) &&
-      outputs.length > 0
-    ) {
-      this.selectedOutputId = outputs[0].id;
-      this.syncDefaultOutput();
-    } else if (outputs.length === 0) {
-      this.selectedOutputId = null;
-      this.syncDefaultOutput();
+    const outputs = this.outputList.map((out) => ({ id: out.id, name: portName(out) }));
+    if (!this.access.outputs.has(this.selectedOutputId ?? "")) {
+      this.selectedOutputId = outputs[0]?.id ?? null;
     }
     const inputs: MidiDeviceInfo[] = [];
     for (const input of this.access.inputs.values()) {
-      const name = input.name || input.id;
+      const name = portName(input);
       const line = inputs.push({ id: input.id, name }) - 1;
       input.onmidimessage = (event: MIDIMessageEvent) => this.handleInput(name, line, event);
     }
@@ -381,36 +346,48 @@ export class MidiBridge {
     this.cb.onInput(this.inputNames, move);
   }
 
-  private resolveOutput(portSelector?: string): MIDIOutput | null {
-    if (this.access === null) return null;
-    if (portSelector === undefined || portSelector === "") {
-      return this.defaultOutput;
-    }
-    const cached = this.selectorCache.get(portSelector);
+  /**
+   * The output that a score names, as native rustel reads the name: the number of a port, a full
+   * name, or a part of a name. Port 0 is the default output, the first one until the panel names
+   * another. Without such a port, or with one that is off, nothing plays, and the log tells why.
+   */
+  private resolveOutput(selector: string): MIDIOutput | null {
+    const cached = this.selectorCache.get(selector);
     if (cached !== undefined) return cached;
-    const low = portSelector.toLowerCase();
-    const named = this.outputList.filter((_, i) => this.outputNamesLower[i].includes(low));
-    const numbered = this.outputList[Number(portSelector)];
-    if (named.length === 0 && numbered !== undefined) named.push(numbered);
-    // A selector without a port plays on the default one. A port that is off plays nothing.
-    let resolved = this.defaultOutput;
-    if (named.length > 0) {
-      resolved = named.find((out) => this.isOutputEnabled(out.name || out.id)) ?? null;
-      if (resolved === null) {
-        const port = named[0].name || named[0].id;
-        this.cb.onSilent?.(
-          `${port} is not enabled for MIDI out. Switch it on in the devices panel.`,
-        );
-      }
+    const outputs = this.outputList;
+    const text = selector.trim();
+    const low = text.toLowerCase();
+    const index = /^\+?\d+$/.test(text) ? Number(text) : -1;
+    const named = (matches: (name: string) => boolean) =>
+      text === "" ? undefined : outputs.find((out) => matches(portName(out)));
+    const out =
+      index < 0
+        ? (named((name) => name === text) ?? named((name) => name.toLowerCase().includes(low)))
+        : (index === 0 && this.access?.outputs.get(this.selectedOutputId ?? "")) || outputs[index];
+    let why = "";
+    if (out === undefined) {
+      const ports = outputs.map(portName).join(", ");
+      why =
+        index < 0
+          ? `MIDI port "${selector}" not found; available: ${ports}`
+          : `MIDI port index ${text} is out of range; ${outputs.length} port(s) available: ${ports}`;
+    } else if (!this.isOutputEnabled(portName(out))) {
+      why = `${portName(out)} is not enabled for MIDI out. Switch it on in the devices panel.`;
     }
-    if (this.selectorCache.size < 64) this.selectorCache.set(portSelector, resolved);
-    return resolved;
+    const port = why === "" && out !== undefined ? out : null;
+    if (this.selectorCache.size < 64) {
+      this.selectorCache.set(selector, port);
+      if (why !== "") this.cb.onSilent?.(why);
+    }
+    return port;
   }
 
   /** Why no message leaves the page, or an empty text. */
-  private blocked(): string {
+  blocked(): string {
     if (this.state === "unsupported") return "This browser has no Web MIDI.";
-    if (this.state === "denied") return "The browser gives this page no access to MIDI.";
+    if (this.state === "denied") {
+      return "The browser gives this page no access to MIDI. Allow it in the settings of the browser for this site.";
+    }
     if (this.state === "ready" && this.outputList.length === 0) return "There is no MIDI output.";
     return "";
   }
@@ -474,6 +451,7 @@ export class MidiBridge {
   /** Sends All Notes Off (CC 123) on every channel of every connected output. */
   panic(): void {
     this.unsent = "";
+    this.selectorCache.clear();
     if (this.access === null) return;
     if (this.outputList.length === 0 && this.access.outputs.size > 0) {
       this.syncOutputsFromAccess();
@@ -512,9 +490,7 @@ export class MidiBridge {
       }
       this.access = null;
     }
-    this.defaultOutput = null;
     this.outputList = [];
-    this.outputNamesLower = [];
     this.selectorCache.clear();
   }
 }

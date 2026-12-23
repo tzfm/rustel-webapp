@@ -4922,27 +4922,26 @@ export class StudioTools {
     const row = document.createElement("div");
     row.className = "panel-row";
 
-    if (info.state === "unsupported") {
-      const p = document.createElement("p");
-      p.className = "panel-muted";
-      p.textContent = "Web MIDI API is not available in this browser context.";
-      body.append(p);
-      return;
-    }
-
     if (info.state !== "ready") {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tui-act is-accent";
-      btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
-      btn.addEventListener("click", () => void this.midi.enable());
-      row.append(btn);
-      body.append(row);
+      if (info.state !== "unsupported") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tui-act is-accent";
+        btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
+        btn.addEventListener("click", () => void this.midi.enable());
+        row.append(btn);
+        body.append(row);
+      }
+      const why = document.createElement("p");
+      why.className = "panel-muted";
+      why.textContent = bridge.blocked();
+      body.append(why);
       return;
     }
 
     const sel = document.createElement("select");
-    const outputs = info.outputs.filter((out) => bridge.isOutputEnabled(out.name));
+    sel.title = "Where .midi() plays: its port 0";
+    const { outputs } = info;
     if (outputs.length === 0) {
       const opt = document.createElement("option");
       opt.textContent = "no midi outputs";
@@ -4951,7 +4950,7 @@ export class StudioTools {
       for (const out of outputs) {
         const opt = document.createElement("option");
         opt.value = out.id;
-        opt.textContent = out.name;
+        opt.textContent = bridge.isOutputEnabled(out.name) ? out.name : `${out.name} (off)`;
         if (out.id === info.selectedOut) opt.selected = true;
         sel.append(opt);
       }

@@ -1019,25 +1019,19 @@ export class DeviceDockPopover {
     const info = this.host.getMidiInfo();
     const bridge = this.host.getMidiBridge();
 
-    if (info.state === "unsupported") {
-      const p = document.createElement("div");
-      p.className = "dd-hint";
-      p.textContent = "Web MIDI API is not available in this browser context.";
-      body.append(p);
-      return;
-    }
-
     if (info.state !== "ready") {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tui-act is-accent";
-      btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
-      btn.addEventListener("click", () => this.host.onEnableMidi());
-      body.append(btn);
-
+      if (info.state !== "unsupported") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tui-act is-accent";
+        btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
+        btn.addEventListener("click", () => this.host.onEnableMidi());
+        body.append(btn);
+      }
       const hint = document.createElement("div");
       hint.className = "dd-hint";
       hint.textContent =
+        bridge?.blocked() ||
         "Enable Web MIDI to configure MIDI controllers, per-port In/Out routing, and 24 PPQN MIDI Clock Sync In/Out.";
       body.append(hint);
       return;

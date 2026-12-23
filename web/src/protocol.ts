@@ -32,8 +32,8 @@ export interface WidgetInfo {
 export interface MidiTrace {
   /** The channel, from 1. */
   ch: number;
-  /** The name or the number of the port. */
-  p?: string;
+  /** The name or the number of the port, as the score gives it. */
+  p: string;
   /** The note and its velocity. */
   n?: [number, number];
   /** The controller and its value. */

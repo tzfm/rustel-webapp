@@ -232,7 +232,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         onInput() {},
         onSilent: (reason) => unsent.push(reason),
       });
-      const note: TraceEvent[] = [{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102] } }];
+      const note: TraceEvent[] = [{ f: 0, d: 4800, g: 1, m: { ch: 1, p: "0", n: [60, 102] } }];
       const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
       bridge.scheduleTraces([{ f: 0, d: 4800, g: 1 }], 0, 48_000);
       assert.equal(asked, 0, "a score with no MIDI must not ask for the ports");
@@ -331,7 +331,9 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       value: {
         requestMIDIAccess: async () => ({
           inputs: new Map([["in-1", mockInput]]),
-          outputs: new Map(["KeyStep", "Digitakt"].map((port) => [port, output(port)])),
+          outputs: new Map(
+            ["KeyStep", "Digitakt", "Through 0"].map((port) => [port, output(port)]),
+          ),
           onstatechange: null,
         }),
       },
@@ -403,7 +405,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       }
 
       // A note plays earlier or later by the offset of its port, or by the one of all ports.
-      const note: TraceEvent[] = [{ f: 48_000, d: 4800, g: 1, m: { ch: 1, n: [60, 102] } }];
+      const note: TraceEvent[] = [{ f: 48_000, d: 4800, g: 1, m: { ch: 1, p: "0", n: [60, 102] } }];
       for (const [all, own, expected] of [
         [30, {}, 1030],
         [30, { KeyStep: -200 }, 800],
@@ -417,17 +419,35 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         assert.ok(Math.abs(off - on - 99) < 1e-6, "the note keeps its length");
       }
 
-      // A port which is off plays nothing, and no other port plays its notes.
-      const portsOf = (p: string) => {
+      // A port has a number, a name or a part of a name. Port 0 is the one that the panel names.
+      const portOf = (p: string) => {
         bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102], p } }], 0, 48_000);
-        return sentOut.splice(0).map(({ port }) => port);
+        return sentOut.splice(0)[1]?.port;
       };
-      assert.deepEqual(portsOf("keystep"), ["KeyStep", "KeyStep"]);
+      for (const [name, port] of [
+        ["0", "KeyStep"],
+        [" 1 ", "Digitakt"],
+        ["Through 0", "Through 0"],
+        ["TAKT", "Digitakt"],
+      ]) {
+        assert.equal(portOf(name), port, name);
+      }
+      bridge.setSelectedOutput("Digitakt");
+      assert.equal(portOf("0"), "Digitakt");
+      // Any other name plays nothing, and so does a port which is off. The log tells each one once.
       assert.equal(bridge.toggleOutput("KeyStep"), false);
-      assert.deepEqual([portsOf("keystep"), portsOf("0"), portsOf("keystep")], [[], [], []]);
-      const off = "KeyStep is not enabled for MIDI out. Switch it on in the devices panel.";
-      assert.deepEqual(silent, [off, off], "each name is told once");
-      assert.deepEqual(portsOf("no such port"), ["Digitakt", "Digitakt"]);
+      for (const name of ["", " ", "3", "1.5", "nope", "step", "step"]) {
+        assert.equal(portOf(name), undefined, name);
+      }
+      const ports = "available: KeyStep, Digitakt, Through 0";
+      assert.deepEqual(silent, [
+        `MIDI port "" not found; ${ports}`,
+        `MIDI port " " not found; ${ports}`,
+        `MIDI port index 3 is out of range; 3 port(s) ${ports}`,
+        `MIDI port "1.5" not found; ${ports}`,
+        `MIDI port "nope" not found; ${ports}`,
+        "KeyStep is not enabled for MIDI out. Switch it on in the devices panel.",
+      ]);
       bridge.dispose();
     } finally {
       if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
