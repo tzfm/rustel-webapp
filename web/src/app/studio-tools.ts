@@ -2455,44 +2455,6 @@ export class StudioTools {
         const low = key.toLowerCase();
         if (!refByName.has(low)) refByName.set(low, item);
       };
-      const hydraDocs: RefItem[] = [
-        {
-          name: "initHydra",
-          summary: "Built-in WebGL2 Hydra visual synth (optional; Hydra chains work directly).",
-          description:
-            "Initializes Hydra visuals. In Rustel, Hydra is always built-in so await initHydra() is optional and s0.initCam() / osc().out() also work directly.",
-          params: [],
-          tags: ["visuals", "hydra"],
-          examples: ["await initHydra()\ns0.initCam()\nsrc(s0).kaleid(4).out()"],
-        },
-        {
-          name: "initCam",
-          summary: "Feeds the enabled webcam into Hydra source s0 for src(s0).out().",
-          params: [],
-          tags: ["visuals", "hydra"],
-          examples: ["s0.initCam()\nsrc(s0).out()"],
-        },
-        {
-          name: "s0",
-          summary: "Hydra external visual source buffer (webcam input).",
-          valueOnly: true,
-          tags: ["visuals", "hydra"],
-          examples: ["s0.initCam()\nsrc(s0).out()"],
-        },
-        {
-          name: "voronoi",
-          summary: "Hydra Voronoi cellular shader source.",
-          params: ["scale", "speed", "blending"],
-          tags: ["visuals", "hydra"],
-          examples: ["voronoi(6, 0.3).color(0.4, 0.9, 1).out()"],
-        },
-      ];
-      for (const h of hydraDocs) {
-        if (!refByName.has(h.name)) {
-          refs.push(h);
-          registerRef(h.name, h);
-        }
-      }
       for (const r of refs) {
         if (!r.params && r.paramDocs && r.paramDocs.length > 0) {
           r.params = r.paramDocs.map((p) => p.name);

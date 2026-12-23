@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsp", "crates/engine", "crates/midi", "crates/stretch", "crates/transpiler", "crates/wire"]
+members = ["crates/dsp", "crates/engine", "crates/midi", "crates/reference", "crates/stretch", "crates/transpiler", "crates/wire"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,6 +13,7 @@ rustel-audio = { git = "https://github.com/tzfm/rustel", branch = "main", defaul
 rustel-core = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-ext = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-fraction = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
+rustel-jsruntime = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-midi = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-mini = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
 rustel-scheduler = { git = "https://github.com/tzfm/rustel", branch = "main", default-features = false }
