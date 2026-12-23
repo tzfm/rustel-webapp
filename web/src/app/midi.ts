@@ -3,7 +3,7 @@
 // controls and keys to the engine Worker for `midin()` and `midikeys()`. Works
 // in Chrome and Firefox.
 
-import type { TraceEvent } from "../protocol.ts";
+import type { MidiTrace, TraceEvent } from "../protocol.ts";
 import { ClockIn, PULSES_PER_CYCLE } from "./midi-clock.ts";
 
 export type MidiState = "unsupported" | "idle" | "ready" | "denied";
@@ -14,6 +14,8 @@ const CLOCK_AHEAD_MS = 60;
 /** Pulses this late stay out: the page slept. Later ones go out at once, so the hardware
  * keeps its place. */
 const CLOCK_LOST_MS = 1000;
+/** An event this late does not play, as in native rustel. */
+const LATE_MS = 500;
 
 export interface MidiDeviceInfo {
   id: string;
@@ -63,6 +65,8 @@ export class MidiBridge {
   private readonly msg3 = new Uint8Array(3);
   private lastInActivity = 0;
   private lastOutActivity = 0;
+  /** The events that wait for the ports to open. */
+  private waiting: { m: MidiTrace; due: number; frameMs: number }[] = [];
 
   constructor(callbacks: MidiCallbacks) {
     this.cb = callbacks;
@@ -272,12 +276,12 @@ export class MidiBridge {
       this.state = "ready";
       access.onstatechange = () => this.refreshPorts();
       this.refreshPorts();
-      return true;
     } catch {
       this.state = "denied";
       this.cb.onStateChange(this.state, [], []);
-      return false;
     }
+    this.sendWaiting();
+    return this.state === "ready";
   }
 
   /** Tells a new score that reads MIDI of the inputs and the controls. As in
@@ -394,11 +398,25 @@ export class MidiBridge {
 
   /**
    * Sends the MIDI messages of engine trace events, each one with its time. The
-   * first one asks for the ports, as native rustel opens a port on first use.
+   * first one opens the ports, as in native rustel, and waits for them.
    */
   scheduleTraces(events: readonly TraceEvent[], nowFrame: number, sampleRate: number): void {
-    if (!events.some((ev) => ev.m !== undefined)) return;
+    const now = performance.now();
+    const frameMs = 1000 / sampleRate;
+    for (const { f, m } of events) {
+      if (m) this.waiting.push({ m, due: now + (f - nowFrame) * frameMs, frameMs });
+    }
+    if (this.waiting.length === 0) return;
     if (this.state === "idle") void this.enable();
+    this.sendWaiting();
+  }
+
+  private sendWaiting(): void {
+    const now = performance.now();
+    const waiting = this.waiting.filter(({ due }) => due > now - LATE_MS);
+    const opening = this.state === "idle";
+    this.waiting = opening ? waiting : [];
+    if (opening || waiting.length === 0) return;
     if (this.access !== null && this.outputList.length === 0 && this.access.outputs.size > 0) {
       this.syncOutputsFromAccess();
     }
@@ -408,15 +426,13 @@ export class MidiBridge {
       if (blocked !== "") this.cb.onSilent?.(`midi() sends no message. ${blocked}`);
     }
     if (this.outputList.length === 0) return;
-    const nowMs = performance.now();
-    const frameMs = 1000 / sampleRate;
-    for (const { f, m } of events) {
-      const out = m && this.resolveOutput(m.p);
-      if (!out) continue;
-      const start = nowMs + Math.max(0, (f - nowFrame) * frameMs + this.offsetOf(out));
+    for (const { m, due, frameMs } of waiting) {
+      const out = this.resolveOutput(m.p);
+      if (out === null) continue;
+      const start = Math.max(now, due + this.offsetOf(out));
       try {
         for (const [at, ...bytes] of m.b) out.send(bytes, start + at * frameMs);
-        this.lastOutActivity = nowMs;
+        this.lastOutActivity = now;
       } catch {
         // Ignore disconnected or invalid-timestamp device errors.
       }
@@ -425,6 +441,7 @@ export class MidiBridge {
 
   /** Sends All Notes Off (CC 123) on every channel of every connected output. */
   panic(): void {
+    this.waiting = [];
     this.unsent = "";
     this.selectorCache.clear();
     if (this.access === null) return;

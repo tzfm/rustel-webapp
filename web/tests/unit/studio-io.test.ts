@@ -253,15 +253,24 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       assert.equal(sent.length, 2);
       bridge.dispose();
 
+      // The first notes wait for the ports. One that is too late by then does not play.
+      const waits = new MidiBridge({ onStateChange() {}, onInput() {} });
+      waits.scheduleTraces(note, 48_000, 48_000);
+      waits.scheduleTraces(note, 4800, 48_000);
+      assert.equal(sent.length, 2, "the ports are not open yet");
+      await settled();
+      assert.equal(sent.length, 4);
+      waits.dispose();
+
       // A clock port of an earlier visit opens the ports with the first play.
       const clocked = new MidiBridge({ onStateChange() {}, onInput() {} });
       clocked.setClockOut("Synth");
       clocked.setTransportClock(false, 0.5);
-      assert.equal(asked, 1);
+      assert.equal(asked, 2);
       sent.length = 0;
       clocked.setTransportClock(true, 0.5);
       await settled();
-      assert.equal(asked, 2);
+      assert.equal(asked, 3);
       assert.deepEqual(sent.slice(0, 2), [[0xfa], [0xf8]]);
       clocked.dispose();
       assert.deepEqual(sent.pop(), [0xfc]);
