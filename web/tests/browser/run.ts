@@ -1057,7 +1057,8 @@ async function scores(result: Result): Promise<void> {
   result.sampleRate = last.sampleRate;
   result.generationBefore = last.generation;
   result.generationAfter = await bench.evaluate(UPDATE);
-  peakPlaying = Math.max(peakPlaying, await peakWhenSounding(1500));
+  // The old score rings out, and the first note of the update comes within a second.
+  peakPlaying = Math.max(peakPlaying, await peakOver(1500));
 
   // A score which fails changes nothing: the sound and the generation stay.
   result.syntax = await refusalOf(SYNTAX);
