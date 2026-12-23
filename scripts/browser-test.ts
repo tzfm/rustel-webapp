@@ -465,6 +465,7 @@ function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
         em?.e1GrewForScope === true,
     ],
     ["the page gets the clock of the engine with each picture", num(em?.e1ClocksPerPicture) > 0.6],
+    ["the hidden engine frame leaves the keyboard to the page", em?.e1FrameLeavesKeyboard === true],
     ["auto-eval sends no update without a new instruction", em?.e1KeptOnSilentPause === true],
     [
       "auto-eval reports syntax error without stopping and recovers on valid edit",

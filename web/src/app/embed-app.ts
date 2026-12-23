@@ -103,7 +103,10 @@ function setStatus(kind: EmbedPhase, text: string, fullTitle?: string): void {
   if (fullTitle) statusEl.title = fullTitle;
   else statusEl.removeAttribute("title");
   evalBtn.classList.toggle("is-playing", playing);
-  stopBtn.disabled = !playing && kind !== "loading";
+  const canStop = playing || kind === "loading";
+  // A button that turns off loses the keyboard.
+  if (!canStop && document.hasFocus() && document.activeElement === stopBtn) evalBtn.focus();
+  stopBtn.disabled = !canStop;
 }
 
 function showPlaying(): void {
@@ -124,14 +127,19 @@ const waiting = new Map<number, (reply: FromFrame) => void>();
 
 function syncEngineFramePlacement(): void {
   if (engineFrame === null) return;
+  // Tab skips the frame, unless the frame shows its button. A parked frame lets go of the
+  // keyboard, which a click on its button gave it.
+  engineFrame.tabIndex = -1;
   if (!engineFrameReady || audioState === "running") {
     showUnlockBanner = false;
     clearTimeout(unlockBannerTimer);
     engineFrame.className = "engine-parked";
+    engineFrame.blur();
     return;
   }
   if (playing && (showUnlockBanner || audioState === "interrupted")) {
     engineFrame.className = "engine-banner";
+    engineFrame.tabIndex = 0;
     return;
   }
   engineFrame.className = "engine-parked";
@@ -155,6 +163,7 @@ function ensureEngineFrame(): Promise<void> {
   frame.allow = "cross-origin-isolated; autoplay";
   frame.src = `${ENGINE_ORIGIN}/frame.html`;
   frame.className = "engine-parked";
+  frame.tabIndex = -1;
   engineFrame = frame;
   engineLoaded = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -820,6 +829,8 @@ async function boot(): Promise<void> {
   if (shadow !== null && typeof CSSStyleSheet === "function") {
     const compact = new CSSStyleSheet();
     compact.replaceSync(".ed-code{min-height:2.9em}.ed-stage{padding:6px 10px 10px}");
+    const input = shadow.querySelector("textarea");
+    input?.setAttribute("aria-description", "Escape, then Tab leaves the editor.");
     shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, compact];
     const stageEl = shadow.querySelector<HTMLElement>(".ed-stage");
     if (stageEl !== null && typeof ResizeObserver !== "undefined") {
