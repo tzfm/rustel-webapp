@@ -37,12 +37,8 @@ import type { SampleSpec } from "./score/names.ts";
 /** What all loaded sounds can take: 512 MiB, and less on a device with less than 8 GiB of memory. */
 const residentLimit = (): number =>
   64 * 1024 * 1024 * Math.min(8, (navigator as { deviceMemory?: number }).deviceMemory ?? 8);
-/** Maximum single decoded local upload (64 MiB); the renderer accepts up to 64 MiB. */
-const MAX_LOCAL_BYTES = 64 * 1024 * 1024;
-/** Maximum single decoded downloaded sample (16 MiB), so a download cannot fill the bank. */
-const MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024;
-/** Maximum single audio or soundfont fetch size (8 MiB). */
-const MAX_FETCH_BYTES = 8 * 1024 * 1024;
+/** What one sound can take, as a file and decoded. The renderer accepts no more. */
+const MAX_SOUND_BYTES = 64 * 1024 * 1024;
 /** Maximum PCM floats transferred in one chunk (16K floats = 64 KiB) to avoid audio thread stalls. */
 const CHUNK_FLOATS = 16_384;
 /** Valid sample slot IDs in rustel-audio: 1..2047 (0 = bundled bd). */
@@ -485,25 +481,14 @@ export class SampleManager {
       }
     };
 
-    const decodeOne = async (raw: ArrayBuffer, limit: number, sound = "") => {
+    const decodeOne = async (raw: ArrayBuffer, sound = "") => {
       // A wavetable is a row of frames with 2048 samples each. Another rate breaks the frames.
       const table = sound.startsWith("wt_");
       const buf = await cb.decode(raw, table ? wavRate(raw) : undefined);
-      const channels = Math.min(2, Math.max(1, buf.numberOfChannels));
-      const estimatedBytes = buf.length * channels * 4;
-      if (estimatedBytes > limit) {
-        const kind = limit === MAX_LOCAL_BYTES ? "local" : "download";
-        throw new Error(
-          `sample is ${(estimatedBytes / (1024 * 1024)).toFixed(1)} MiB decoded, over the ${limit / (1024 * 1024)} MiB ${kind} limit`,
-        );
-      }
+      const mib = (buf.length * Math.min(2, buf.numberOfChannels) * 4) / (1024 * 1024);
+      if (mib > 64)
+        throw new Error(`sample is ${mib.toFixed(1)} MiB decoded, over the 64 MiB limit`);
       const { pcm, channels: ch } = extractInterleaved(buf);
-      if (pcm.byteLength > limit) {
-        const kind = limit === MAX_LOCAL_BYTES ? "local" : "download";
-        throw new Error(
-          `sample is ${(pcm.byteLength / (1024 * 1024)).toFixed(1)} MiB decoded, over the ${limit / (1024 * 1024)} MiB ${kind} limit`,
-        );
-      }
       return { pcm, ch, sr: table ? 0 : buf.sampleRate, ds: buf.duration };
     };
 
@@ -517,13 +502,12 @@ export class SampleManager {
       sound: string,
       variant: number,
       raw: ArrayBuffer,
-      limit: number,
       myEpoch = epoch,
       current: () => boolean = () => true,
       onInstalled?: () => void,
     ): Promise<void> => {
       const key = `${sound}:${variant}`;
-      const { pcm, ch, sr, ds } = await decodeOne(raw, limit, sound);
+      const { pcm, ch, sr, ds } = await decodeOne(raw, sound);
       if (myEpoch !== epoch || !current()) return;
       const bytes = pcm.byteLength;
       const begin = previewBegin(pcm, ch, sr);
@@ -577,7 +561,7 @@ export class SampleManager {
 
     const decodeFontUrl = async (url: string): Promise<StagedZone[]> => {
       const rawZones = parseWebAudioFontZones(
-        decoder.decode(await fetchAudio(url, MAX_FETCH_BYTES)),
+        decoder.decode(await fetchAudio(url, MAX_SOUND_BYTES)),
       );
       const fin = (v: unknown): v is number => Number.isFinite(v);
       const num = (v: unknown, fallback = 0) => (fin(v) ? v : fallback);
@@ -594,14 +578,12 @@ export class SampleManager {
         try {
           const b = decodeBase64Bytes(rawStr);
           if (typeof z.file === "string") {
-            const remaining = maxResident - runningBytes;
-            if (remaining <= 0) throw new Error("size limit");
-            d = await decodeOne(b.buffer as ArrayBuffer, Math.min(MAX_DOWNLOAD_BYTES, remaining));
+            d = await decodeOne(b.buffer as ArrayBuffer);
           } else {
             const srcN = b.byteLength >> 1;
             const toRate = cb.targetSampleRate || zoneRate;
             const dstN = Math.max(1, Math.round((srcN * toRate) / zoneRate));
-            if (!srcN || dstN * 4 > MAX_DOWNLOAD_BYTES) continue;
+            if (!srcN || dstN * 4 > MAX_SOUND_BYTES) continue;
             if (runningBytes + dstN * 4 > maxResident) throw new Error("size limit");
             const i16 = new Int16Array(b.buffer, b.byteOffset, srcN);
             const pcm = new Float32Array(dstN);
@@ -651,7 +633,6 @@ export class SampleManager {
             sound,
             rawVariant,
             local.slice(0),
-            MAX_LOCAL_BYTES,
             myEpoch,
             () => localRaw.get(localKey) === local,
           );
@@ -690,16 +671,9 @@ export class SampleManager {
             cb.onStatus(sound, variant, "ready", `${zones.length} zones`);
           });
         } else {
-          const bytes = await fetchAudio(url, MAX_FETCH_BYTES);
+          const bytes = await fetchAudio(url, MAX_SOUND_BYTES);
           if (myEpoch === epoch) {
-            await installDecoded(
-              sound,
-              variant,
-              bytes.buffer as ArrayBuffer,
-              MAX_DOWNLOAD_BYTES,
-              myEpoch,
-              current,
-            );
+            await installDecoded(sound, variant, bytes.buffer as ArrayBuffer, myEpoch, current);
           }
         }
       } catch (error) {
@@ -748,11 +722,10 @@ export class SampleManager {
           } else {
             const src = await resolveSource(sound, variant);
             if (!src || src[0]) throw new Error("the source is not available");
-            data = (await fetchAudio(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer;
+            data = (await fetchAudio(src[2], MAX_SOUND_BYTES)).buffer as ArrayBuffer;
           }
           if (!current()) return;
-          const limit = raw === undefined ? MAX_DOWNLOAD_BYTES : MAX_LOCAL_BYTES;
-          const { pcm, ch, sr } = await decodeOne(data, limit);
+          const { pcm, ch, sr } = await decodeOne(data);
           job = { pcm, ch, sr, begin, end, ratio };
         }
         if (!current()) return;
@@ -895,13 +868,10 @@ export class SampleManager {
               if (src && isAllowedSampleUrl(src[2])) {
                 [font, variant] = src;
                 if (font) zones = await decodeFontUrl(src[2]);
-                else bytes = (await fetchAudio(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer;
+                else bytes = (await fetchAudio(src[2], MAX_SOUND_BYTES)).buffer as ArrayBuffer;
               }
             }
-            if (bytes) {
-              const limit = raw === undefined ? MAX_DOWNLOAD_BYTES : MAX_LOCAL_BYTES;
-              sample = { sound, variant, ...(await decodeOne(bytes, limit, sound)) };
-            }
+            if (bytes) sample = { sound, variant, ...(await decodeOne(bytes, sound)) };
           }
         } catch {
           // The export can still stretch a source installed in an earlier pass.
@@ -961,7 +931,7 @@ export class SampleManager {
       localRaw.delete(lk);
       if (raw) {
         for (const [key, prior] of localRaw) {
-          if (localRawBytes + raw.byteLength <= MAX_LOCAL_BYTES) break;
+          if (localRawBytes + raw.byteLength <= MAX_SOUND_BYTES) break;
           if (prior) {
             localRawBytes -= prior.byteLength;
             localRaw.set(key, null);
@@ -986,20 +956,12 @@ export class SampleManager {
       uploads.set(lk, upload);
       const current = () => uploads.get(lk) === upload;
       // decodeAudioData consumes its input. Retain file bytes only after the new take is installed.
-      const raw = bytes.byteLength <= MAX_LOCAL_BYTES ? bytes : null;
+      const raw = bytes.byteLength <= MAX_SOUND_BYTES ? bytes : null;
       try {
-        await installDecoded(
-          clean,
-          v,
-          raw ? bytes.slice(0) : bytes,
-          MAX_LOCAL_BYTES,
-          myEpoch,
-          current,
-          () => {
-            discardStretches(clean, v);
-            storeLocalRaw(clean, v, raw);
-          },
-        );
+        await installDecoded(clean, v, raw ? bytes.slice(0) : bytes, myEpoch, current, () => {
+          discardStretches(clean, v);
+          storeLocalRaw(clean, v, raw);
+        });
       } finally {
         if (current()) uploads.delete(lk);
       }
@@ -1046,7 +1008,7 @@ export class SampleManager {
       for (const item of items) {
         const clean = cleanSoundName(item.sound);
         const v = Math.max(0, item.variant | 0);
-        const raw = item.bytes.byteLength <= MAX_LOCAL_BYTES ? item.bytes : null;
+        const raw = item.bytes.byteLength <= MAX_SOUND_BYTES ? item.bytes : null;
         storeLocalRaw(clean, v, raw);
       }
     };

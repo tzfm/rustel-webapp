@@ -137,7 +137,7 @@ export async function fetchCapped(url: string, maxBytes: number): Promise<Uint8A
     mode: "cors",
     credentials: "omit",
     redirect: "error",
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(60_000),
   });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
   if (res.url && !isAllowedSampleUrl(res.url)) throw new Error(BLOCKED_URL);
