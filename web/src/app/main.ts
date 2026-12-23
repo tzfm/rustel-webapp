@@ -785,11 +785,7 @@ function ensureTools(): Promise<StudioTools> {
             logs.length = 0;
             warnCount.set(0);
           },
-          onMidiClockCps: (cps) => currentCps.set(cps),
-          onMidiClockTransport(action) {
-            if (action === "start" && phase.get() !== "playing") sendScore(true);
-            else if (action === "stop" && phase.get() === "playing") void stopScore();
-          },
+          onMidiClockCps: showTempo,
           isPlaying: () => phase.get() === "playing",
           isPlayingActiveScene: () => phase.get() === "playing" && activeId === playingSceneId,
           sendFrame: sendFireAndForget,
@@ -1430,12 +1426,16 @@ function describe(error: Refusal): string {
   return position === undefined ? msg : `${position.line}:${position.column} · ${msg}`;
 }
 
+function showTempo(cps: number): void {
+  currentCps.set(cps);
+  forViz((v) => v.setCps(cps));
+}
+
 function handleDone(reply: FromFrame, evaluatedText?: string, targetId = activeId): number {
   if (reply.type !== "done") throw failureOf(reply);
   if (reply.cps !== undefined) {
-    currentCps.set(reply.cps);
-    forViz((v) => v.setCps(reply.cps as number));
-    toolsInstance?.setDetachedCps(reply.cps);
+    showTempo(reply.cps);
+    toolsInstance?.onScoreTempo(reply.cps);
   }
   if (evaluatedText !== undefined) {
     scoreHasHydra =
@@ -2192,9 +2192,10 @@ effect(() => {
 
 effect(() => {
   const cps = currentCps.get();
+  const playing = phase.get() === "playing";
   lastTempoText = formatTempoText(cps, 0);
   tempoEl.textContent = lastTempoText;
-  toolsInstance?.onTransportChange(phase.get() === "playing", cps);
+  toolsInstance?.onTransportChange(playing, cps);
 });
 
 effect(() => {

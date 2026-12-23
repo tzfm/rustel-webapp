@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- MIDI output has an offset from -500 to 500 ms, one for all ports and one for each port, in the Devices panel, which Ctrl+P now opens. An outside MIDI clock now sets only the tempo. Before, its Start and Stop also started and stopped the score.
 - Ctrl+B opens the Set panel, as in the terminal Studio. It lists every score and recorded session, with a filter for names and `@` fields. A closed tab now keeps its score in the set, and only Delete removes it, after a question. Before, closing a tab deleted the score.
 - Play a score with the keys of a MIDI device through `midikeys()`, and read the buttons and sticks of a gamepad with `gamepad()`. The Devices panel lists the gamepads. Before, both calls stopped the score.
 - Use the whole app without a mouse: arrows and Escape navigate every panel, menu, tab bar and dialog, Alt+/ opens menus, Shift+F10 cycles panels, and F1 lists all keys. Space previews and Enter inserts in Browser and Examples (double-click no longer inserts), Docs now lists every function, and the score focuses on open.
