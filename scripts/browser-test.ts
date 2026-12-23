@@ -471,6 +471,7 @@ function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
       em?.e1SyntaxErrored === true && em?.e1RecoveredByAutoEval === true,
     ],
     ["the text that plays takes the place of an error", em?.e1BackWithoutUpdate === true],
+    ["a score reads the keys that are held", em?.e1ReadsKeys === true],
     [
       "starting a second <rustel-embed> automatically stops the first",
       em?.e2PlayedAndStoppedE1 === true,

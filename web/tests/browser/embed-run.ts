@@ -24,6 +24,7 @@ export interface EmbedSessionResult {
     e1SyntaxErrored: boolean;
     e1BackWithoutUpdate: boolean;
     e1RecoveredByAutoEval: boolean;
+    e1ReadsKeys: boolean;
     e2PlayedAndStoppedE1: boolean;
     e2StoppedCleanly: boolean;
     heights: { e1Initial: number; e1WithScope: number; e2: number };
@@ -211,7 +212,30 @@ async function run(): Promise<void> {
   await e1RecoverP;
   const e1RecoveredByAutoEval = e1Is("is-playing");
 
-  // 5. Multi-embed coordination: starting e2 automatically stops e1
+  // 5. The notes of a score that reads a key play while the key is down
+  const e1Marks = e1EdRoot?.querySelector<HTMLCanvasElement>("canvas.ed-hl");
+  const e1HasMark = (): boolean => {
+    const { width = 1, height = 1 } = e1Marks ?? {};
+    const pixels = e1Marks?.getContext("2d")?.getImageData(0, 0, width, height).data;
+    return pixels?.some((value, i) => i % 4 === 3 && value > 20) === true;
+  };
+  /** Whether a note gets its mark, or the last one loses it, within a time. */
+  const e1Marked = async (is: boolean, ms: number): Promise<boolean> => {
+    for (const end = performance.now() + ms; performance.now() < end; await sleep(20)) {
+      if (e1HasMark() === is) return true;
+    }
+    return false;
+  };
+  const e1KeysP = waitForEvent(e1, "rustel-playing");
+  e1.setCode('$: note("c3*8").s("triangle").mask(keyDown("j"))');
+  await e1KeysP;
+  const isQuiet = (await e1Marked(false, 3000)) && !(await e1Marked(true, 500));
+  const j = { key: "j", code: "KeyJ" };
+  f1?.contentWindow?.dispatchEvent(new KeyboardEvent("keydown", j));
+  const e1ReadsKeys = isQuiet && (await e1Marked(true, 3000));
+  f1?.contentWindow?.dispatchEvent(new KeyboardEvent("keyup", j));
+
+  // 6. Multi-embed coordination: starting e2 automatically stops e1
   const e2PlayP = waitForEvent(e2, "rustel-playing");
   const e1StopP = waitForEvent(e1, "rustel-stopped");
   e2.eval();
@@ -219,7 +243,7 @@ async function run(): Promise<void> {
   const e2PlayedAndStoppedE1 =
     e2.getAttribute("data-playing") === "true" && e1.getAttribute("data-playing") === null;
 
-  // 6. Explicit Stop on e2
+  // 7. Explicit Stop on e2
   const e2StopP = waitForEvent(e2, "rustel-stopped");
   e2.stop();
   await e2StopP;
@@ -245,6 +269,7 @@ async function run(): Promise<void> {
       e1SyntaxErrored,
       e1BackWithoutUpdate,
       e1RecoveredByAutoEval,
+      e1ReadsKeys,
       e2PlayedAndStoppedE1,
       e2StoppedCleanly,
       heights: { e1Initial, e1WithScope, e2: h2 },
