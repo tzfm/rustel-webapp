@@ -916,7 +916,7 @@ describe("the length of a sound", () => {
   });
 });
 
-describe("an update which is refused, or waits for its sounds", () => {
+describe("an update which is refused, or waits for something", () => {
   // A score, and an update which writes something that the score still reads.
   const UPDATES: [writes: string, score: string, update: string][] = [
     ["the default chords", "chord('C^7').voicing()", "setDefaultVoicings('lefthand')"],
@@ -955,8 +955,10 @@ describe("an update which is refused, or waits for its sounds", () => {
       assert.notEqual(plays.length, 0);
       refusal(await evaluate(`${update}\nnothing()`));
       assert.deepEqual(start(), plays, "refused");
-      const waiting = await evaluate(`${update}\n${score}`, [], undefined, () => true);
-      assert.equal(waiting.ok && waiting.waits, true);
+      const waiting = evaluate(`${update}\nawait 0\n${score}`, [], undefined, () => true);
+      assert.deepEqual(start(), plays, "loads");
+      const outcome = await waiting;
+      assert.equal(outcome.ok && outcome.waits, true);
       assert.deepEqual(start(), plays, "waits");
     });
   }

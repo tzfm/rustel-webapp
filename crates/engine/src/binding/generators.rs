@@ -45,6 +45,22 @@ pub fn end_score(plays: bool) {
     }
 }
 
+/// Runs `play` with the settings and the sliders of the score that plays, also
+/// while a new score loads something.
+pub fn as_it_plays<T>(play: impl FnOnce() -> T) -> T {
+    let Some(last) = LAST_GOOD.with_borrow(Option::clone) else {
+        return play();
+    };
+    let settings = RuntimeSettings::ambient();
+    let next = RuntimeSettings::snapshot_current();
+    settings.replace_with(&last);
+    crate::sliders::swap();
+    let played = play();
+    crate::sliders::swap();
+    settings.replace_with(&next);
+    played
+}
+
 fn combinator(name: &str) -> Result<&'static rustel_core::register::Registration, String> {
     registry()
         .get(name)
