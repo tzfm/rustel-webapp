@@ -122,13 +122,17 @@ function expandCompressedBytes(bytes: Uint8Array): Uint8Array {
   return new Uint8Array(out);
 }
 
-function toBase64Url(bytes: Uint8Array): string {
+export function toBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return btoa(bin);
 }
 
-function fromBase64Url(str: string): Uint8Array {
+const toBase64Url = (bytes: Uint8Array): string =>
+  toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+
+/** Reads base64, also in the alphabet of a URL. */
+export function fromBase64(str: string): Uint8Array {
   const unpadded = str.replace(/=+$/g, "").replace(/-/g, "+").replace(/_/g, "/");
   if (unpadded.length % 4 === 1) throw new Error("invalid base64 length");
   const pad = unpadded.length % 4 === 0 ? "" : "====".slice(unpadded.length % 4);
@@ -215,12 +219,12 @@ export async function decodeScoreHash(hash: string): Promise<string | null> {
       (body.startsWith("r=") || body.startsWith("z=")) &&
       typeof DecompressionStream !== "undefined"
     ) {
-      const bytes = fromBase64Url(body.slice(2));
+      const bytes = fromBase64(body.slice(2));
       const inflated = await runTransform(new DecompressionStream("deflate-raw"), bytes);
       const finalBytes = body.startsWith("r=") ? expandCompressedBytes(inflated) : inflated;
       return decoder.decode(finalBytes);
     }
-    const bytes = fromBase64Url(decodeURIComponent(body));
+    const bytes = fromBase64(decodeURIComponent(body));
     return decoder.decode(bytes);
   } catch {
     return null;

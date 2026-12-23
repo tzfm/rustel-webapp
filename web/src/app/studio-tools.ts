@@ -88,6 +88,7 @@ import {
 } from "./sample-store.ts";
 import { maskCommentsAndStrings, skipQuotedEnd, textEdits } from "./score-text.ts";
 import { selectField } from "./select-field.ts";
+import { writeSession } from "./session-file.ts";
 import {
   PerformanceRecorder,
   PerformanceReplayer,
@@ -2048,9 +2049,9 @@ export class StudioTools {
   }
 
   private downloadTape(tape: PerformanceTape): void {
-    const payload = JSON.stringify({ version: 1, ...tape }, null, 2);
-    downloadBlob(`${tape.name}.rustel-session.json`, payload, "application/json");
-    this.host.onToast(`Exported ${tape.name}.rustel-session.json`);
+    const file = `${tape.name}.rustel-session`;
+    downloadBlob(file, writeSession(tape), "application/octet-stream");
+    this.host.onToast(`Exported ${file}`);
   }
 
   private pickImportTape(): void {
@@ -2058,7 +2059,7 @@ export class StudioTools {
     if (this.tapePickerEl === null) {
       const inp = document.createElement("input");
       inp.type = "file";
-      inp.accept = ".json";
+      inp.accept = ".rustel-session,.json";
       inp.hidden = true;
       inp.addEventListener("change", () => {
         const f = inp.files?.[0];
@@ -2068,7 +2069,7 @@ export class StudioTools {
           .text()
           .then((raw) => {
             const tape = this.perfRecorder.addImported(
-              parseImportedTape(raw, f.name.replace(/\.json$/i, "")),
+              parseImportedTape(raw, f.name.replace(/(\.rustel-session)?(\.json)?$/i, "")),
             );
             this.deviceDock.refresh();
             this.openReplay(tape, false);
