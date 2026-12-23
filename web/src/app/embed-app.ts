@@ -15,6 +15,7 @@ import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
 import { GamepadFeed } from "./gamepad.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
 import { PointerFeed } from "./pointer.ts";
+import { textEdits } from "./score-text.ts";
 import { playerFacingError } from "./share.ts";
 import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
 
@@ -298,6 +299,17 @@ function syncEditorWidgets(): void {
   scheduleResize();
 }
 
+/** Takes the widgets of a score, and moves them with the edits of its text since then. */
+function placeWidgets(widgets: WidgetInfo[], score: string): void {
+  sliders?.setWidgets(widgets, score);
+  inlineViz?.setWidgets(widgets, score);
+  for (const { from, to, insertLen, text } of textEdits(score, editor?.text() ?? score)) {
+    sliders?.onEdit(from, to, insertLen, text);
+    inlineViz?.onEdit(from, to, insertLen, text);
+  }
+  renderTouchSliders(widgets);
+}
+
 function ensureWidgetsLoaded(): Promise<void> {
   if (sliders !== null && inlineViz !== null) return Promise.resolve();
   if (widgetsLoading !== null) return widgetsLoading;
@@ -321,9 +333,7 @@ function ensureWidgetsLoaded(): Promise<void> {
       inlineViz = new VCls();
       inlineViz.setCps(currentCps);
       if (pendingWidgets !== null) {
-        sliders.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
-        inlineViz.setWidgets(pendingWidgets.widgets, pendingWidgets.text);
-        renderTouchSliders(pendingWidgets.widgets);
+        placeWidgets(pendingWidgets.widgets, pendingWidgets.text);
         pendingWidgets = null;
       }
       syncEditorWidgets();
@@ -417,6 +427,11 @@ function clearAutoEval(): void {
   autoEvalTimer = undefined;
 }
 
+function scheduleAutoEval(): void {
+  clearAutoEval();
+  autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
+}
+
 function failureOf(reply: FromFrame): Refusal {
   if (reply.type === "failed") {
     return Object.assign(new Error(reply.error), { position: reply.position });
@@ -429,8 +444,13 @@ function formatError(err: Refusal): string {
   return err.position !== undefined ? `${err.position.line}:${err.position.column} ${msg}` : msg;
 }
 
-async function runEval(isAuto = false, sounds: SoundWait = "wait"): Promise<void> {
-  if (editor === null) return;
+/** Evaluates the score. One that waited for its sounds comes back with its `code`. */
+async function runEval(
+  isAuto = false,
+  sounds: SoundWait = "wait",
+  code = editor?.text(),
+): Promise<void> {
+  if (editor === null || code === undefined) return;
   if (!isAuto) {
     primeAudioSession();
     if (engineBroken !== null) {
@@ -440,7 +460,6 @@ async function runEval(isAuto = false, sounds: SoundWait = "wait"): Promise<void
     }
   }
   clearAutoEval();
-  const code = editor.text();
   if (isAuto && code === lastGoodCode) return;
   const seq = ++evalSeq;
   const mode: "play" | "set" = playing ? "set" : "play";
@@ -456,7 +475,7 @@ async function runEval(isAuto = false, sounds: SoundWait = "wait"): Promise<void
       });
       if (!playing) setStatus("loading", "loading sounds…");
       await ready;
-      if (seq === evalSeq) await runEval(isAuto, "came");
+      if (seq === evalSeq) await runEval(isAuto, "came", code);
       return;
     }
     if (reply.type !== "done") throw failureOf(reply);
@@ -468,16 +487,16 @@ async function runEval(isAuto = false, sounds: SoundWait = "wait"): Promise<void
       inlineViz?.setCps(reply.cps);
     }
     highlights.setGeneration(reply.generation, code);
+    const edits = textEdits(code, editor.text());
+    for (const { from, to, insertLen } of edits) highlights.onEdit(from, to, insertLen);
     editor.setMiniLocations(
       reply.miniLocations !== undefined
-        ? findPlainStringsFromBytes(code, reply.miniLocations)
+        ? findPlainStringsFromBytes(code, reply.miniLocations, edits)
         : null,
     );
     if (reply.widgets !== undefined) {
       if (sliders !== null && inlineViz !== null) {
-        sliders.setWidgets(reply.widgets, code);
-        inlineViz.setWidgets(reply.widgets, code);
-        renderTouchSliders(reply.widgets);
+        placeWidgets(reply.widgets, code);
         syncEditorWidgets();
       } else if (reply.widgets.length > 0) {
         pendingWidgets = { widgets: reply.widgets, text: code };
@@ -488,6 +507,8 @@ async function runEval(isAuto = false, sounds: SoundWait = "wait"): Promise<void
     }
     syncVisualSubscriptions();
     if (!isAuto) editor.flashEval("flash");
+    // The sliders that moved play already.
+    if (autoEvalEnabled && editor.text() !== (sliders?.playingText() ?? code)) scheduleAutoEval();
     setStatus("playing", "playing");
     postToParent({ type: "rustel-embed:playing" });
     if (mode === "play") {
@@ -664,10 +685,7 @@ addEventListener("message", (event: MessageEvent) => {
           void ensureWidgetsLoaded();
         }
         scheduleResize();
-        if (playing && autoEvalEnabled) {
-          clearAutoEval();
-          autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
-        }
+        if (playing && autoEvalEnabled) scheduleAutoEval();
       }
       break;
     case "rustel-embed:eval":
@@ -736,10 +754,7 @@ async function boot(): Promise<void> {
     onChange: (nextText) => {
       updateOpenLink(nextText);
       scheduleResize();
-      if (playing && autoEvalEnabled && !sliders?.isRewriting()) {
-        clearAutoEval();
-        autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
-      }
+      if (playing && autoEvalEnabled && !sliders?.isRewriting()) scheduleAutoEval();
     },
     onEdit: (from, to, insertLen, history) => {
       const nextText = ed.text();
