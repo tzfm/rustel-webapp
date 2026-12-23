@@ -1337,6 +1337,8 @@ export function createSampleCatalog(
     followers,
     lookup,
     entries,
+    /** Settles when no source is on its way. */
+    arrived: () => arriving,
     registerSpecs: arrives(registerSpecs),
     setScoreSpecs: arrives(setScoreSpecs),
     setGlobalSources: arrives(setGlobalSources),

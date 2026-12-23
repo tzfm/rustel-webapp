@@ -9,11 +9,13 @@
 import { dropOffline } from "../offline-reset.ts";
 import type {
   FormatOptions,
+  FromFrame,
   RawLintDiag,
   SampleCacheStats,
   SampleCatalogEntry,
   SampleSourceConfig,
   SampleSourceReport,
+  SampleStatusEvent,
   Telemetry,
   ToFrame,
   TraceEvent,
@@ -85,6 +87,7 @@ import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
 import { focusBack, keepFocus, listKey, useVimLists, wirePanelKeys } from "./panel-keys.ts";
 import { PointerFeed } from "./pointer.ts";
+import { Readiness } from "./readiness.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import { KINDS } from "./reference-kinds.ts";
 import {
@@ -108,6 +111,7 @@ import { SetPanel } from "./set-panel.ts";
 import type {
   EvalAnim,
   LimiterCharacter,
+  SceneItem,
   ScoreLanguage,
   SpectrumStyle,
   ThemeId,
@@ -434,6 +438,11 @@ export interface ToolsHost extends ExportHost, FindHost {
   getPrefs(): UserPrefs;
   /** Counts the evaluations and the stops. */
   evaluations(): number;
+  /** The scene in the editor. */
+  activeScene(): SceneItem;
+  hasScene(scene: Pick<SceneItem, "id">): boolean;
+  /** The errors of the score. */
+  getProblems(): number;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
   onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
   /** Evaluates the focused score when it is the one that plays. `read` can give another text of
@@ -468,6 +477,14 @@ export interface ToolsHost extends ExportHost, FindHost {
   onCloseSide(): void;
   onCloseBottom(): void;
 }
+
+/** What the engine frame tells of the sounds and the scales. */
+type SoundNews = Extract<
+  FromFrame,
+  {
+    type: "catalogChanged" | "sampleStatus" | "sampleWaveform" | "scalesStatus" | "soundsReady";
+  }
+>;
 
 const ORBIT_SCAN_RE = /\/\/|\/\*|["'`]|\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
 
@@ -1562,6 +1579,7 @@ export class StudioTools {
   private readonly perfRecorder: PerformanceRecorder;
   readonly replayer: PerformanceReplayer;
   readonly launch: Launch;
+  readonly readiness: Readiness;
   private readonly webcam: WebcamManager;
   private readonly deviceDock: DeviceDockPopover;
   private recBtnEl: HTMLButtonElement | null = null;
@@ -1720,7 +1738,17 @@ export class StudioTools {
     });
 
     this.perfRecorder = new PerformanceRecorder();
-    this.launch = new Launch(host);
+    this.launch = new Launch(host, () => this.readiness.refresh());
+    this.readiness = new Readiness({
+      getProblems: () => host.getProblems(),
+      getText: () => host.getText(),
+      evaluations: () => host.evaluations(),
+      waits: () => this.launch.loads,
+      onOpen: () => {
+        host.onAction("edit:jump-error");
+        if (!this.isPanelActive("log")) host.onAction("panel:log");
+      },
+    });
     this.replayer = new PerformanceReplayer({
       onShow: ({ name }, { text, lang }, front) =>
         host.workstation()?.showTape(name, text, lang, front),
@@ -2640,6 +2668,7 @@ export class StudioTools {
   /** Updates the diagnostics list shown in the Problems panel. */
   setDiagnostics(diags: readonly LintDiagnostic[]): void {
     this.diagnostics = diags;
+    this.readiness.refresh();
     if (this.isPanelActive("problems")) {
       this.renderProblems();
     }
@@ -3327,8 +3356,33 @@ export class StudioTools {
     });
   }
 
-  onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
-    this.browser.onSampleWaveform(sound, variant, peaks, durationSecs);
+  onSoundNews(news: SoundNews): void {
+    const { host } = this;
+    switch (news.type) {
+      case "catalogChanged":
+        this.onSoundsUpdated();
+        break;
+      case "sampleStatus": {
+        if (news.stretch) break;
+        const { sound, variant, state, detail } = news;
+        this.onSampleStatus(news);
+        if (state === "loading") break;
+        const isFailed = state === "failed";
+        const why = isFailed ? ` (${detail ?? "error"})` : "";
+        host.onLog(`Sample ${state}: ${sound}:${variant}${why}`, isFailed);
+        break;
+      }
+      case "sampleWaveform":
+        this.browser.onSampleWaveform(news.sound, news.variant, news.peaks, news.durationSecs);
+        break;
+      case "scalesStatus":
+        if (news.loaded) host.onLog(`Loaded ${news.count ?? 0} Tune.js microtonal scales.`);
+        else if (news.error) host.onLog(`Scale table error: ${news.error}`, true);
+        break;
+      case "soundsReady":
+        this.launch.arrived();
+        break;
+    }
   }
 
   // ── Side Columns ───────────────────────────────────────────────────────────
@@ -4305,11 +4359,9 @@ export class StudioTools {
     if (t !== null) this.onTelemetry(t, this.host.isPlaying());
   }
 
-  onSampleStatus(
-    sound: string,
-    variant: number,
-    state: "loading" | "ready" | "failed" | "evicted",
-  ): void {
+  private onSampleStatus(status: SampleStatusEvent): void {
+    const { sound, variant, state } = status;
+    this.readiness.onSampleStatus(status);
     this.completionMenu.onSampleStatus(sound, variant, state);
     if (this.exPreviewId === null || this.exPreviewKind !== "music") return;
     const key = `${sound}:${variant}`;
@@ -5682,6 +5734,18 @@ export class StudioTools {
           LAUNCH_UNITS,
           () => this.host.getPrefs().launch,
           (v) => this.host.onUpdatePrefs({ launch: v }),
+        ),
+      );
+      addRow(
+        "Load mode",
+        "wait plays a score once the sounds of its first two cycles are here, async leaves out late notes",
+        makeSeg<UserPrefs["loadMode"]>(
+          [
+            ["wait", "wait"],
+            ["async", "async"],
+          ],
+          () => this.host.getPrefs().loadMode,
+          (v) => this.host.onUpdatePrefs({ loadMode: v }),
         ),
       );
       const format = () => ({ ...FORMAT_DEFAULTS, ...this.host.getPrefs().format });

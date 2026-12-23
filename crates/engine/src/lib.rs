@@ -114,6 +114,8 @@ struct Engine {
     launch_frame: u64,
     requery: Requery,
     catalog: SampleCatalog,
+    /// The sounds of the score that waits for them.
+    awaited: Vec<samples::Wanted>,
     needs_fill: bool,
     /// Where a file ends, in seconds. Playback has no end.
     end_secs: f64,
@@ -842,6 +844,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         launch_frame: 0,
         requery: Requery::default(),
         catalog: SampleCatalog::default(),
+        awaited: Vec::new(),
         needs_fill: true,
         end_secs: f64::INFINITY,
         traces_enabled: true,
@@ -943,6 +946,42 @@ pub extern "C" fn engine_check_score(handle: u32, cps: f64) -> i32 {
         &Expected(&engine.catalog),
     );
     refusal.map_or(0, |reason| engine.fail(&reason))
+}
+
+/// Lists the sounds of the first two cycles of a score, and tells how many have
+/// neither come nor failed. `restarts` is not 0 for a score which plays from its
+/// first cycle. A handle which names no pattern goes through the last list again:
+/// it asks the host for the sounds which are missing, and drops the others.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_await_sounds(handle: u32, cps: f64, restarts: u32) -> u32 {
+    let Some(engine) = engine() else { return 0 };
+    let catalog = &engine.catalog;
+    if let Some(pattern) = binding::state::pattern(handle) {
+        let now = engine.turned as f64 / f64::from(engine.sample_rate);
+        let begin = if restarts == 0 && engine.state.is_playing() {
+            engine.scheduler.cycle_at_time(now)
+        } else {
+            0.0
+        };
+        engine.awaited = outlet::sounds_ahead(
+            &pattern,
+            Fraction::from_f64(begin).unwrap_or_else(|| Fraction::from(0)),
+            engine.sample_rate,
+            if cps > 0.0 { cps } else { engine.cps },
+            catalog,
+        );
+        let missing = engine.awaited.iter().filter(|wanted| catalog.lacks(wanted));
+        return missing.count() as u32;
+    }
+    engine.awaited.retain(|wanted| catalog.awaits(wanted));
+    engine.awaited.len() as u32
+}
+
+/// Drops what the last score logged. The host calls it for a score which it
+/// evaluated before, and which logged the same lines then.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_forget_log() {
+    binding::state::forget_log();
 }
 
 #[unsafe(no_mangle)]
@@ -2031,6 +2070,56 @@ mod tests {
             (pub_cps - 2.0).abs() < 1e-6,
             "expected 2.0 cps, got {pub_cps}"
         );
+    }
+
+    /// Each sound of the first two cycles keeps the score waiting until it has
+    /// come or failed. A synth and the bundled `bd` do not.
+    #[test]
+    fn a_score_waits_for_the_sounds_of_its_first_two_cycles() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_init(48_000).is_null());
+        let sounds = |names: &[&str]| {
+            rustel_core::fastcat(
+                names
+                    .iter()
+                    .map(|name| {
+                        let sound = ("s".to_string(), Value::Str((*name).into()));
+                        pure(Value::Object(OrderedMap::from_entries([sound])))
+                    })
+                    .collect(),
+            )
+        };
+        let score = rustel_core::slowcat(vec![
+            sounds(&["sine", "bd", "kick", "kick"]),
+            sounds(&["snare", "hat"]),
+            sounds(&["late"]),
+        ]);
+        let named = |name: &str| {
+            let len = name.len();
+            let ptr = engine_scratch(len as u32);
+            unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, len) };
+            len as u32
+        };
+        let handle = binding::state::keep(score);
+        let again = || engine_await_sounds(u32::MAX, 0.0, 0);
+        let asked = || engine().unwrap().catalog.take_requests_json();
+        engine_register_sample(named("hat"), 0, 4, 0.2, 0.0);
+        assert_eq!(engine_await_sounds(handle, 0.5, 1), 2);
+        assert_eq!(asked(), "");
+        // The packs of the score have another file for a sound that was here.
+        engine_set_sample_state(named("hat"), 0, 0);
+        assert_eq!(again(), 3);
+        assert_eq!(asked(), r#"[["kick",0],["snare",0],["hat",0]]"#);
+        engine_set_sample_state(named("kick"), 0, 1);
+        assert_eq!(again(), 3);
+        engine_register_sample(named("kick"), 0, 5, 0.2, 0.0);
+        engine_register_sample(named("hat"), 0, 4, 0.2, 0.0);
+        assert_eq!(again(), 1);
+        engine_set_sample_state(named("snare"), 0, 3);
+        assert_eq!(again(), 0);
+        // The host drops a sound for another one. The wait is over.
+        engine_set_sample_state(named("kick"), 0, 0);
+        assert_eq!(again(), 0);
     }
 
     #[test]

@@ -20,6 +20,7 @@ import {
   controlGeneration,
   errText,
   floatBits,
+  isPlaying,
   isStopped,
   liveControlPush,
   lockRead,
@@ -83,6 +84,7 @@ import type { BankGraph } from "./live-bank.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
+import type { SampleSpec } from "./score/names.ts";
 import type { SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
 
@@ -278,6 +280,8 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     if (context === startedCtx) send({ type: "fatal", error: errText(error) });
   };
   let hadScoreSpecs = false;
+  let scoreSpecs: SampleSpec[] = [];
+  let scoreAliases: unknown[] = [];
   let scalesInstalled = false;
   const [pair, dspModule] = await Promise.all([
     openPair({
@@ -286,12 +290,22 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       sr: context.sampleRate,
       first,
       send,
-      onSs: (specs, aliases) => {
-        if (!hadScoreSpecs && specs.length === 0 && !aliases?.length) return;
-        hadScoreSpecs = specs.length > 0 || Boolean(aliases?.length);
-        void getCatalog()
-          .then((cat) => cat.setScoreSpecs(specs, aliases))
-          .catch(sampleError);
+      async onSs(ss, ba = [], waits) {
+        // The score that plays keeps its sounds while the next one waits.
+        const keeps = waits && isPlaying(sBridge);
+        const specs = keeps ? [...scoreSpecs, ...ss] : ss;
+        const aliases = keeps ? [...scoreAliases, ...ba] : ba;
+        if (!keeps) [scoreSpecs, scoreAliases] = [ss, ba];
+        const has = specs.length + aliases.length > 0;
+        const changes = has || hadScoreSpecs;
+        hadScoreSpecs = has;
+        try {
+          const catalog = waits || changes ? await getCatalog() : undefined;
+          if (changes) void catalog?.setScoreSpecs(specs, aliases);
+          if (waits) await catalog?.arrived();
+        } catch (error) {
+          sampleError(error);
+        }
       },
       onSr: (items) =>
         void samples

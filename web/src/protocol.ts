@@ -172,10 +172,18 @@ export interface FormatEdit {
   text: string;
 }
 
+/**
+ * What an evaluation does about sounds of its first two cycles that are still to come. With `wait`
+ * it leaves the score that plays alone and answers `waits`, and `soundsReady` follows. With `load`
+ * it does so in any case. `came` sends the score again after that. Without this, the score plays
+ * now, and the notes of a sound that comes late are left out.
+ */
+export type SoundWait = "wait" | "load" | "came";
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
   /** With `line`, the score that plays goes on until that cycle. */
-  | { type: "play" | "set"; id: number; text: string; line?: number }
+  | { type: "play" | "set"; id: number; text: string; line?: number; sounds?: SoundWait }
   /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
   | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }
@@ -323,6 +331,9 @@ export type FromFrame =
       cps?: number;
     }
   | { type: "failed"; id: number; error: string; position?: Position }
+  | { type: "waits"; id: number }
+  /** Each sound of the last score that waits has come or failed. */
+  | { type: "soundsReady" }
   | { type: "allocations"; id: number; count: number }
   | { type: "traces"; events: TraceEvent[] }
   | SampleStatusEvent
@@ -355,7 +366,7 @@ export type Refusal = Error & { position?: Position };
 
 export interface Bench {
   evaluate(text: string): Promise<number>;
-  play(text?: string): Promise<void>;
+  play(text?: string): Promise<number>;
   stop(): Promise<void>;
   telemetry(): Telemetry | null;
   recovery(): Recovered | null;

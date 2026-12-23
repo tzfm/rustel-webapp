@@ -56,7 +56,7 @@ import {
 import { createEvaluator } from "./evaluate.ts";
 import type { SampleRequest } from "./samples.ts";
 import type { PatternObject } from "./score/binding.ts";
-import type { SampleSpec } from "./score/names.ts";
+import type { Effects, SampleSpec } from "./score/names.ts";
 import type { Transpiled } from "./transpiler.ts";
 
 const TURN_MS = 10;
@@ -85,6 +85,8 @@ export type ToWorker =
       choke?: boolean;
     }
   | { type: "auditionStop" }
+  /** The lists of the packs are in, and with them those of the score of a `waits`. */
+  | { type: "listed"; id: number }
   | EngineNews
   | Extract<ToFrame, { type: "play" | "set" | "stop" | "midi" }>;
 
@@ -109,7 +111,8 @@ export type FromWorker =
   | { type: "generation"; generation: number; frame: number }
   | { type: "sq"; items: SampleRequest[] }
   | { type: "si"; count: number }
-  | Extract<FromFrame, { type: "failed" | "fatal" }>;
+  | { type: "waits"; id: number; ss: SampleSpec[]; ba?: unknown[] }
+  | Extract<FromFrame, { type: "soundsReady" | "failed" | "fatal" }>;
 
 // Captured at module load before lockdown removes globals.
 const scope = globalThis;
@@ -124,6 +127,12 @@ let evaluator: ReturnType<typeof createEvaluator>;
 let turning: ReturnType<typeof every> | undefined;
 let stops = 0;
 let lastGen = 0;
+/** The packs of the last score whose lists are in. */
+let listed = JSON.stringify([[], []]);
+/** The request and the packs of a score that waits for the lists. */
+let unlisted = { id: 0, packs: "" };
+/** A score waits for the sounds that the engine asked for. */
+let awaiting = false;
 
 async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void> {
   await secured;
@@ -226,6 +235,7 @@ function startTurns(): void {
   turning = every(() => {
     try {
       turn();
+      if (awaiting) lookForSounds();
     } catch (error) {
       crash(error);
     }
@@ -237,26 +247,54 @@ function stopTurns(): void {
   turning = undefined;
 }
 
+/** Tells the page when the sounds of the score that waits are here. */
+function lookForSounds(): void {
+  // No score has this handle, so the engine looks for the sounds of the last one.
+  awaiting = engine.engine_await_sounds(-1, 0, 0) > 0;
+  if (awaiting) drainSampleRequests();
+  else send({ type: "soundsReady" });
+}
+
 async function evaluate(
   message: Extract<ToWorker, { type: "play" | "set" }>,
   before: number,
 ): Promise<void> {
+  const { sounds } = message;
+  const starts = message.type === "play";
   const reason = refusal();
   if (reason !== null) {
     fail(message.id, reason);
     return;
   }
-  if (message.type === "play" && stops !== before) {
+  if (starts && stops !== before) {
     fail(message.id, "The sound was stopped while the score ran.");
     return;
   }
   if (message.line) engine.engine_launch_at(message.line);
-  const outcome = await evaluator(message.text);
+  const came = sounds === "came";
+  let packs = "";
+  // Another pack can bring another file for a sound that is here.
+  const holds = (handle: number, { cps = 0, sampleSpecs, bankAliases }: Effects) => {
+    packs = JSON.stringify([sampleSpecs, bankAliases]);
+    if (came || !sounds) return false;
+    const missing = engine.engine_await_sounds(handle, cps, starts ? 1 : 0);
+    return missing > 0 || packs !== listed || sounds === "load";
+  };
+  const outcome = await evaluator(message.text, undefined, holds);
+  // The evaluation before the wait logged the same lines.
+  if (came) engine.engine_forget_log();
   if (!outcome.ok) {
     fail(message.id, outcome.error, outcome.position);
     return;
   }
-  if (message.type === "play") {
+  if (outcome.waits) {
+    awaiting = false;
+    unlisted = { id: message.id, packs };
+    send({ type: "waits", id: message.id, ss: outcome.sampleSpecs, ba: outcome.bankAliases });
+    return;
+  }
+  if (packs !== listed) listed = "";
+  if (starts) {
     if (stops !== before) {
       fail(message.id, "The sound was stopped while the score ran.");
       return;
@@ -386,6 +424,11 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
       }
       break;
     }
+    case "listed":
+      if (message.id !== unlisted.id) break;
+      listed = unlisted.packs;
+      lookForSounds();
+      break;
     case "cps":
       if (message.cps > 0) {
         engine.engine_set_cps(message.cps, phase === "active" ? audioFrame(bridge) : 0);
@@ -406,6 +449,8 @@ addEventListener("message", (event: MessageEvent<ToWorker>) => {
   if (message.type === "stop") {
     stops += 1;
     engine?.engine_stop();
+    awaiting = false;
+    unlisted.id = 0;
     return;
   }
   if (phase === "dead") return;

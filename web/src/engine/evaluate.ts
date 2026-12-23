@@ -4,7 +4,7 @@
 
 import type { Position, WidgetInfo } from "../protocol.ts";
 import type { SampleRequest } from "./samples.ts";
-import type { SampleSpec } from "./score/names.ts";
+import type { Effects, SampleSpec } from "./score/names.ts";
 import { type ScoreHost, WRAPPER_LINES } from "./score/score.ts";
 import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
 
@@ -24,6 +24,8 @@ export interface Player {
 export type Outcome =
   | {
       ok: true;
+      /** The score waits for its sounds, and nothing plays it yet. */
+      waits?: boolean;
       widgets: WidgetInfo[];
       miniLocations: [number, number][];
       cps?: number;
@@ -132,11 +134,15 @@ export function errorPlace(
 
 export function createEvaluator(
   parts: Parts,
-): (text: string, pre?: Transpiled) => Promise<Outcome> {
+): (
+  text: string,
+  pre?: Transpiled,
+  holds?: (handle: number, effects: Effects) => boolean,
+) => Promise<Outcome> {
   const { transpiler, host, player, frame } = parts;
   const getTp = () => (typeof transpiler === "function" ? transpiler() : transpiler);
 
-  return async function evaluate(text, pre) {
+  return async function evaluate(text, pre, holds) {
     let transpiled: Transpiled;
     if (pre !== undefined) {
       transpiled = pre;
@@ -167,17 +173,20 @@ export function createEvaluator(
         host.binding.endScore(false);
         return refused(`${unknown[0]} is not defined`, placeOfByte(text, unknown[1]));
       }
-      const { cps, sampleSpecs, bankAliases, preload } = host.names.effects;
+      const { effects } = host.names;
+      const { cps, sampleSpecs, bankAliases, preload } = effects;
       const handle = host.binding.handleOf(pattern);
       let failure = player.check?.(handle, cps) ?? null;
-      if (failure === null) {
+      const waits = failure === null && holds?.(handle, effects);
+      if (failure === null && !waits) {
         if (cps !== undefined) player.setCps(cps, frame());
         failure = player.setScore(handle, frame());
       }
-      host.binding.endScore(failure === null);
+      host.binding.endScore(failure === null && !waits);
       if (failure !== null) return refused(failure);
       return {
         ok: true,
+        waits,
         widgets: transpiled.widgets ?? [],
         miniLocations: transpiled.mini_locations ?? [],
         cps,

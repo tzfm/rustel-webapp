@@ -17,7 +17,7 @@ import {
 } from "../protocol.ts";
 import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from "./editor.ts";
 import type { HighlightTracker } from "./highlights.ts";
-import type { Line } from "./launch.ts";
+import type { Turn } from "./launch.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
 import {
   defaultSet,
@@ -63,8 +63,9 @@ const ENGINE_ORIGIN = __ENGINE_ORIGIN__;
 const ANSWER_MS = 20_000;
 const MAX_LOGS = 200;
 
-/** "stopping" is a stopped score whose sound still rings out. */
-type AppPhase = "booting" | "ready" | "playing" | "stopping" | "broken";
+/** "loading" is a start that waits for its sounds, and "stopping" is a stopped score whose sound
+ * still rings out. */
+type AppPhase = "booting" | "ready" | "loading" | "playing" | "stopping" | "broken";
 
 const el = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const lsGet = (k: string): string | null => {
@@ -91,7 +92,6 @@ const vimToggleBtn = el<HTMLButtonElement>("vim-toggle");
 const stateDot = el("state-dot");
 const stateWord = el("state-word");
 const playTag = el("play-tag");
-const problemBadge = el<HTMLButtonElement>("problem-badge");
 const warnBadge = el<HTMLButtonElement>("warn-badge");
 const tempoEl = el("tempo");
 const hudStats = el("hud-stats");
@@ -701,7 +701,9 @@ function ensureTools(): Promise<StudioTools> {
           getSceneCount: () => set.scenes.length,
           getSceneBytes: () => set.scenes.reduce((acc, s) => acc + s.text.length, 0),
           activeScene,
+          hasScene: (scene) => sceneById(scene.id) === scene,
           evaluations: () => evalSeq,
+          getProblems: () => (errorText.get() ? 1 : (lintErr.get()?.count ?? 0)),
           getTelemetry: () => latest.get(),
           getLogs: () => logs,
           getMixerState: () => ({
@@ -724,7 +726,8 @@ function ensureTools(): Promise<StudioTools> {
             } while (last !== settled);
             const text = read ? read() : activeEditor()?.text();
             if (text !== undefined && phase.get() === "playing" && activeId === playingSceneId) {
-              show(evaluate(text, activeId, !read), text);
+              // The moves of a rail play at once.
+              show(evaluate(text, activeId, !read, read && {}), text);
             }
           },
           playingScore: () => inlineSlidersInstance?.playingText(),
@@ -1181,7 +1184,7 @@ let lastTempoText = "";
 let lastStatusText = "";
 
 const statusOf = (p: AppPhase): string =>
-  p === "playing" ? p : p === "stopping" ? "ringing out, stop again to cut" : "ready";
+  p === "stopping" ? "ringing out, stop again to cut" : /ing$/.test(p) ? p : "ready";
 
 function setStatusText(text: string): void {
   if (text !== lastStatusText) {
@@ -1287,9 +1290,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
             return sendFireAndForget((id) => ({ type: "play", id, text: previewScore as string }));
           }
           if (
-            p === "ready" ||
-            p === "broken" ||
-            (p === "playing" && (data.reset || !latest.get()?.playing))
+            p === "playing"
+              ? data.reset || !latest.get()?.playing
+              : p !== "booting" && p !== "stopping"
           ) {
             sendScore();
           }
@@ -1357,26 +1360,11 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       break;
     }
     case "catalogChanged":
-      toolsInstance?.onSoundsUpdated();
-      break;
-    case "sampleStatus": {
-      if (data.stretch) break;
-      const { sound, variant, state, detail } = data;
-      toolsInstance?.onSampleStatus(sound, variant, state);
-      if (state !== "loading") {
-        appendLog(
-          `Sample ${state}: ${sound}:${variant}${state === "failed" ? ` (${detail ?? "error"})` : ""}`,
-          state === "failed",
-        );
-      }
-      break;
-    }
+    case "sampleStatus":
     case "sampleWaveform":
-      toolsInstance?.onSampleWaveform(data.sound, data.variant, data.peaks, data.durationSecs);
-      break;
     case "scalesStatus":
-      if (data.loaded) appendLog(`Loaded ${data.count ?? 0} Tune.js microtonal scales.`);
-      else if (data.error) appendLog(`Scale table error: ${data.error}`, true);
+    case "soundsReady":
+      void ensureTools().then((tools) => tools.onSoundNews(data));
       break;
     case "recChunk":
       recChunkSink.fn?.(data.pcm, data.sampleRate);
@@ -1488,8 +1476,8 @@ function scheduleAutoEval(ownerId: number): void {
     if (!prefs.autoEvaluate || phase.get() !== "playing" || ownerId !== playingSceneId) return;
     const text = editorForScene(ownerId)?.text() ?? sceneById(ownerId)?.text;
     if (text !== undefined) {
-      launch(ownerId, text, (now, line) =>
-        show(evaluate(now, ownerId, false, line), now, ownerId, true),
+      launch(ownerId, text, (now, turn) =>
+        show(evaluate(now, ownerId, false, turn), now, ownerId, true),
       );
     }
   }, prefs.typingPauseMs);
@@ -1500,24 +1488,38 @@ async function runScore(
   text: string,
   targetId = activeId,
   flash = true,
-  line?: Line,
+  { sounds, line, reached }: Turn = {
+    sounds: targetId < 0 || prefs.loadMode === "async" ? undefined : "wait",
+  },
 ): Promise<number> {
   clearAutoEval();
   previewScore = previewHydra = null;
-  const seq = ++evalSeq;
+  // The score that plays stays the last evaluation while an update loads its sounds.
+  const seq = sounds === "load" ? evalSeq : ++evalSeq;
   const myStop = stopSeq;
   const cur = sceneById(targetId) ?? activeScene();
   cur.text = editorForScene(cur.id)?.text() ?? text;
   const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
   const code = wrapScoreLanguage(text, lang);
-  const reply = await ask((id) => ({ type, id, text: code, line: line?.cycle }));
+  const reply = await ask((id) => ({ type, id, text: code, line, sounds }));
   // Another set can have taken the id in the meantime.
   const idNow = () => (sceneById(cur.id) === cur ? cur.id : -1);
+  if (reply.type === "waits") {
+    if (sounds === "load") return 0;
+    if (seq !== evalSeq) throw new Error("superseded");
+    if (type === "play" && phase.get() !== "playing") phase.set("loading");
+    armUnlockBanner();
+    (await ensureTools()).launch.keep(cur, text, (now, turn) =>
+      show(runScore(type, now, targetId, flash, turn), now, targetId, !flash),
+    );
+    return 0;
+  }
+  if (reply.type !== "done" && phase.get() === "loading") phase.set("ready");
   if (reply.type === "done" && seq === evalSeq) {
     unshown = [reply, text, idNow()];
     showEvaluation();
   }
-  await line?.reached;
+  await reached;
   const playingId = idNow();
   if (reply.type === "done" && type === "play" && stopSeq === myStop && phase.get() !== "broken") {
     playingSceneId = playingId;
@@ -1545,6 +1547,7 @@ async function runScore(
   if (type === "play") {
     void ensureTools();
     pushMixerToEngine();
+    armUnlockBanner();
   }
   toolsInstance?.onPerfEval(nowPlaying, type === "play");
   renderSceneTabs();
@@ -1559,26 +1562,25 @@ async function runScore(
   return gen;
 }
 
-const evaluate = (text: string, targetId = activeId, flash = true, line?: Line): Promise<number> =>
-  runScore("set", text, targetId, flash, line);
+const evaluate = (text: string, targetId = activeId, flash = true, turn?: Turn): Promise<number> =>
+  runScore("set", text, targetId, flash, turn);
 
 /** Sends an update of the score that plays on its launch line. Anything else goes out now. */
-function launch<T>(
+function launch(
   id: number,
   text: string,
-  send: (text: string, line?: Line) => T,
-): T | undefined {
+  send: (text: string, turn?: Turn) => Promise<unknown>,
+): Promise<unknown> | undefined {
   clearAutoEval();
   const scene = sceneById(id);
-  if (!toolsInstance || !scene || id < 0 || phase.get() !== "playing") return send(text);
-  return toolsInstance.launch.hold(scene, text, send, () => sceneById(id) === scene);
+  return toolsInstance && scene ? toolsInstance.launch.hold(scene, text, send) : send(text);
 }
 
-async function play(text: string, targetId = activeId, line?: Line): Promise<void> {
-  await runScore("play", text, targetId, true, line);
+/** Asks for a tap when a start finds the audio blocked. */
+function armUnlockBanner(): void {
   clearTimeout(bannerTimer);
   bannerTimer = setTimeout(() => {
-    if (phase.get() === "playing" && audioState.get() !== "running") {
+    if (/playing|loading/.test(phase.get()) && audioState.get() !== "running") {
       showUnlockBanner = true;
       syncEngineFramePlacement();
     }
@@ -1675,12 +1677,9 @@ function sendText(rewind: boolean, targetId: number): Promise<unknown> | undefin
   }
   const joins =
     phase.get() === "playing" && !(rewind || sceneById(targetId)?.rewind) && latest.get()?.playing;
-  return launch(targetId, textOf(targetId), (text, line) => {
-    const task: Promise<unknown> = joins
-      ? evaluate(text, targetId, true, line)
-      : play(text, targetId, line);
-    return show(task, text, targetId);
-  });
+  return launch(targetId, textOf(targetId), (text, turn) =>
+    show(runScore(joins ? "set" : "play", text, targetId, true, turn), text, targetId),
+  );
 }
 
 /** Stops the sound, and with it a replay. */
@@ -1962,7 +1961,6 @@ for (const [node, fn] of [
   [recBtn, withTools((t) => t.onRecBtnClick())],
   [stopBtn, stopScore],
   [vimToggleBtn, () => handleAction("opt:vim")],
-  [problemBadge, jumpToError],
   [errorBtn, jumpToError],
   [warnBadge, () => void setBottom("log")],
   [hudStats, () => void setBottom("memory")],
@@ -2186,21 +2184,10 @@ effect(() => {
     prevErrText = err;
     if (toolsMod !== null) scheduleLint(0);
   }
-  const lint = err === "" ? lintErr.get() : null;
-  const shown = err || lint?.msg || "";
-  const ok = shown === "";
-  errorBtn.hidden = ok;
-  errorBtn.textContent = ok ? "" : `✗ ${shown}`;
-  const count = err ? 1 : (lint?.count ?? 0);
-  const narrow = isNarrow.get();
-  problemBadge.className = ok ? "go-chip is-ok" : "go-chip is-err";
-  problemBadge.textContent = ok
-    ? narrow
-      ? "✓"
-      : "✓ ready"
-    : narrow
-      ? "✗"
-      : `✗ ${count} problem${count === 1 ? "" : "s"}`;
+  const shown = err || lintErr.get()?.msg || "";
+  errorBtn.hidden = !shown;
+  errorBtn.textContent = shown && `✗ ${shown}`;
+  toolsInstance?.readiness.refresh();
 });
 
 effect(() => {
@@ -2238,8 +2225,8 @@ effect(() => {
   const unavailable = p === "booting" || !armed;
   playBtn.disabled = unavailable;
   rewindBtn.disabled = unavailable;
-  const sounds = p === "playing" || p === "stopping";
-  stopBtn.disabled = unavailable || !sounds;
+  const sounds = !unavailable && /ing$/.test(p);
+  stopBtn.disabled = !sounds;
   workstationInstance?.syncTransport(p === "playing", unavailable, sounds);
   playTag.textContent = p === "playing" ? "▶ eval" : "▶ play";
   stateWord.className = sounds ? `state-word ${p}` : "state-word";
@@ -2268,7 +2255,7 @@ const bench: Bench = {
     const current = await editorReady;
     if (text !== undefined) current.setText(text);
     const sent = current.text();
-    return show(play(sent), sent);
+    return show(runScore("play", sent), sent);
   },
   stop: stopScore,
   telemetry: () => latest.get(),

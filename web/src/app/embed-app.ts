@@ -6,6 +6,7 @@ import {
   type FromFrame,
   type Refusal,
   recoveryText,
+  type SoundWait,
   type ToFrame,
   type WidgetInfo,
 } from "../protocol.ts";
@@ -403,6 +404,7 @@ function scheduleResize(): void {
 let evalSeq = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let lastGoodCode = "";
+let onSoundsReady: (() => void) | undefined;
 const pointer = new PointerFeed();
 const gamepad = new GamepadFeed();
 
@@ -423,7 +425,7 @@ function formatError(err: Refusal): string {
   return err.position !== undefined ? `${err.position.line}:${err.position.column} ${msg}` : msg;
 }
 
-async function runEval(isAuto = false): Promise<void> {
+async function runEval(isAuto = false, sounds: SoundWait = "wait"): Promise<void> {
   if (editor === null) return;
   if (!isAuto) {
     primeAudioSession();
@@ -442,8 +444,17 @@ async function runEval(isAuto = false): Promise<void> {
     setStatus("loading", engineLoaded === null ? "loading engine…" : "evaluating…");
   }
   try {
-    const reply = await askEngine((id) => ({ type: mode, id, text: code }));
+    const reply = await askEngine((id) => ({ type: mode, id, text: code, sounds }));
     if (seq !== evalSeq) return;
+    if (reply.type === "waits") {
+      const ready = new Promise<void>((done) => {
+        onSoundsReady = done;
+      });
+      if (!playing) setStatus("loading", "loading sounds…");
+      await ready;
+      if (seq === evalSeq) await runEval(isAuto, "came");
+      return;
+    }
     if (reply.type !== "done") throw failureOf(reply);
     playing = true;
     lastGoodCode = code;
@@ -618,6 +629,9 @@ addEventListener("message", (event: MessageEvent) => {
         postToParent({ type: "rustel-embed:error", message: msg });
         break;
       }
+      case "soundsReady":
+        onSoundsReady?.();
+        break;
       case "catalogChanged":
       case "sampleStatus":
       case "sampleWaveform":

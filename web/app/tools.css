@@ -4301,6 +4301,17 @@ button.metric-chip {
   }
 }
 
+.go-chip.is-warn,
+.state-word.loading {
+  color: var(--warn);
+}
+
+@media (max-width: 519px) {
+  .go-chip span {
+    display: none;
+  }
+}
+
 /* ── Header Recording & Camera Privacy Indicators ────────────────────────── */
 
 /* The countdown to a launch line. The name gives way before the number does. */

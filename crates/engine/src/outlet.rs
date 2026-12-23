@@ -20,6 +20,7 @@ use rustel_voice::{
 };
 
 use crate::binding::host::HOST;
+use crate::samples::{Awaited, SampleCatalog, Wanted};
 use crate::trace::{extract_midi, refused_controller};
 
 /// More events than this in one cycle are not checked. The scheduler plays
@@ -183,6 +184,71 @@ pub fn voice(
     }
 }
 
+/// Whether an event plays a voice whose sound has a name.
+fn has_voice(hap: &Hap) -> bool {
+    let unexpanded = |name| {
+        hap.value
+            .get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                text.contains(|c: char| c.is_whitespace() || MINI_CHARS.contains(c))
+            })
+    };
+    // A function of the score can take the place of the sound.
+    let replaced = hap
+        .schedule_hooks()
+        .is_some_and(|hooks| hooks.iter().any(|hook| hook.dominant));
+    hap.has_onset()
+        && !replaced
+        && hap.value.as_object().is_some()
+        && matches!(of(&hap.value), Outlet::Voice)
+        && !unexpanded("n")
+        && !unexpanded("s")
+}
+
+/// The voice of an event of a score which does not play yet. The time of the
+/// event is no part of the check: a humanized event can start before its cycle.
+fn checked_voice(
+    hap: &Hap,
+    sample_rate: u32,
+    cps: f64,
+    samples: &dyn SampleLookup,
+) -> Result<OnsetEvent, VoiceError> {
+    let duration_secs = hap.duration().to_f64() / cps;
+    voice(
+        &hap.value,
+        duration_secs,
+        0.0,
+        0.0,
+        sample_rate,
+        cps,
+        samples,
+    )
+}
+
+/// The sounds which a score plays in its first two cycles from `begin` on.
+pub fn sounds_ahead(
+    pattern: &Pattern,
+    begin: Fraction,
+    sample_rate: u32,
+    cps: f64,
+    catalog: &SampleCatalog,
+) -> Vec<Wanted> {
+    let window = State::new(TimeSpan::new(begin, begin + Fraction::from(2)));
+    let queried = with_callback_host(&HOST, || {
+        pattern.query_arc_outcome_with_budget(&window, CHECK_HAP_BUDGET)
+    });
+    // The check of the score and its playback tell of an error.
+    let _ = (take_query_contained_throw(), take_query_callback_failure());
+    let samples = Awaited::new(catalog);
+    if let Ok(QueryArcOutcome::Haps(haps)) = queried {
+        for hap in haps.iter().filter(|hap| has_voice(hap)) {
+            let _ = checked_voice(hap, sample_rate, cps, &samples);
+        }
+    }
+    samples.into_list()
+}
+
 /// Why a new score does not play: its first cycle throws, or holds a control
 /// which no voice takes. A sound that the app does not have is no reason, as
 /// the rest of the score plays. `playing` tells that another score plays.
@@ -213,48 +279,12 @@ pub fn first_refusal(
     if let Some(message) = contained.or(failed.filter(|_| haps.is_empty())) {
         return threw(message);
     }
-    let refused = |hap: &Hap| {
-        let unexpanded = |name| {
-            hap.value
-                .get(name)
-                .and_then(Value::as_str)
-                .is_some_and(|text| {
-                    text.contains(|c: char| c.is_whitespace() || MINI_CHARS.contains(c))
-                })
-        };
-        // A function of the score can take the place of the sound.
-        let replaced = hap
-            .schedule_hooks()
-            .is_some_and(|hooks| hooks.iter().any(|hook| hook.dominant));
-        if replaced
-            || hap.value.as_object().is_none()
-            || !matches!(of(&hap.value), Outlet::Voice)
-            || unexpanded("n")
-            || unexpanded("s")
-        {
-            return None;
-        }
-        // The time of an event is no part of the check: a humanized event can
-        // start before its cycle.
-        let duration_secs = hap.duration().to_f64() / cps;
-        let checked = voice(
-            &hap.value,
-            duration_secs,
-            0.0,
-            0.0,
-            sample_rate,
-            cps,
-            samples,
-        );
-        match checked {
+    let message = haps.iter().filter(|hap| has_voice(hap)).find_map(|hap| {
+        match checked_voice(hap, sample_rate, cps, samples) {
             Err(VoiceError::InvalidControl(message)) => Some(message),
             _ => None,
         }
-    };
-    let message = haps
-        .iter()
-        .filter(|hap| hap.has_onset())
-        .find_map(refused)?;
+    })?;
     Some(format!(
         "{score} contains an invalid audio control ({message}); {kept}"
     ))
