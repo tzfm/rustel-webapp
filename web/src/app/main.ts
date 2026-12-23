@@ -434,9 +434,11 @@ syncChromeVisibility();
 // ── Visuals & Live Sliders ───────────────────────────────────────────────────
 
 let highlightTracker: HighlightTracker | null = null;
+type Evaluation = [reply: Extract<FromFrame, { type: "done" }>, text: string, sceneId: number];
 /** What an evaluation gave, until the tools are there to show it. */
-let unshown: [reply: Extract<FromFrame, { type: "done" }>, text: string, sceneId: number] | null =
-  null;
+let unshown: Evaluation | null = null;
+/** The last one that they showed. */
+let shown: Evaluation | null = null;
 const sceneMiniLocations = new Map<number, Set<number>>();
 let visualsInstance: VisualEngine | null = null;
 let inlineVizInstance: InlineVizManager | null = null;
@@ -607,25 +609,31 @@ const provideCompletions: CompletionProvider = (text, caret, auto) => {
   return toolsInstance?.completions(text, caret, auto);
 };
 
+/** Puts what the last evaluation gave where the text of `now` has it. */
+function rebind(now: string): void {
+  for (const it of [highlightTracker, inlineVizInstance, inlineSlidersInstance]) it?.rebind(now);
+  if (!shown || !toolsMod) return;
+  const [{ miniLocations }, text, sceneId] = shown;
+  const starts = toolsMod.findPlainStringsFromBytes(text, miniLocations, now);
+  const isPrimary = sceneId === primarySceneId;
+  if (starts !== null) {
+    sceneMiniLocations.set(sceneId, starts);
+    if (isPrimary) editor?.setMiniLocations(starts);
+  }
+  syncEditorWidgets(isPrimary);
+  syncVisualConfig();
+}
+
 /** Shows what the last evaluation gave, at its places in the text of now. */
 function showEvaluation(): void {
   if (!unshown || !toolsMod || !highlightTracker || !inlineVizInstance) return;
-  const [{ generation, miniLocations, widgets = [] }, text, sceneId] = unshown;
+  const [{ generation, widgets = [] }, text, sceneId] = unshown;
+  shown = unshown;
   unshown = null;
   inlineSlidersInstance?.setWidgets(widgets, text, sceneById(sceneId));
   inlineVizInstance.setWidgets(widgets, text);
   highlightTracker.setGeneration(generation, text, sceneId === playingSceneId);
-  const edits = toolsMod.textEdits(text, editorForScene(sceneId)?.text() ?? text);
-  for (const e of edits) {
-    highlightTracker.onEdit(e.from, e.to, e.insertLen);
-    inlineVizInstance.onEdit(e.from, e.to, e.insertLen, e.text);
-  }
-  const starts = toolsMod.findPlainStringsFromBytes(text, miniLocations, edits);
-  if (starts !== null) {
-    sceneMiniLocations.set(sceneId, starts);
-    if (sceneId === primarySceneId) editor?.setMiniLocations(starts);
-  }
-  syncEditorWidgets(sceneId === primarySceneId);
+  rebind(editorForScene(sceneId)?.text() ?? text);
   inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, sendSlider);
 }
 
@@ -744,6 +752,7 @@ function ensureTools(): Promise<StudioTools> {
           },
           getPlaying: () => nowPlaying,
           show,
+          rebind,
           onPreview(code, isHydra) {
             if (isHydra) {
               previewHydra = code;

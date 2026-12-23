@@ -2323,6 +2323,51 @@ describe("SampleManager waveform preview", () => {
     assert.equal(mgr.getEntries().length, 0);
   });
 
+  test("a call that was broken and mended has its slider and its scope again", () => {
+    const src = 's("saw").lpf(slider(1200, 100, 8000, 10))._scope()';
+    const sliders = new InlineSliderManager({
+      onLiveValue() {},
+      onRewriteLiteral() {},
+      onRedraw() {},
+    });
+    const visuals = new InlineVizManager();
+    const at = src.indexOf("_scope");
+    const slider = makeWidget("s0", src, "1200", "slider(1200, 100, 8000, 10)", 100, 8000, 10);
+    const scope = {
+      ...slider,
+      id: "w0",
+      widget_type: "_scope",
+      call_from: at - 1,
+      call_to: at + 8,
+    };
+    const managers = [sliders, visuals];
+    for (const it of managers) it.setWidgets([slider, scope], src);
+    const shown = () => [
+      ...sliders.getEntries().map((e) => e.callFrom),
+      ...visuals.getWidgets().map((w) => w.startOffset),
+    ];
+    const places = shown();
+    assert.equal(places.length, 2);
+
+    // The `d` of `slider` and the `p` of `_scope` go, and come back.
+    let text = src;
+    for (const from of [src.indexOf("der("), src.indexOf("pe()")]) {
+      const broken = `${src.slice(0, from)}${src.slice(from + 1)}`;
+      for (const it of managers) it.onEdit(from, from + 1, 0, broken);
+      text = src;
+      for (const it of managers) it.onEdit(from, from, 1, text);
+    }
+    assert.deepEqual(shown(), []);
+    assert.equal(visuals.audioMask().needsTap, false);
+    text = `// new\n${text}`;
+    for (const it of managers) it.rebind(text);
+    assert.deepEqual(
+      shown(),
+      places.map((place) => place + 7),
+    );
+    assert.equal(visuals.audioMask().needsTap, true);
+  });
+
   test("detectStringContext handles escaped quotes, backslashes, comments, and multiline templates", () => {
     // Escaped quote inside string stays open; escaped backslash before quote closes string.
     const s1 = 'const a = "hi \\"there\\""; const b = "ok\\\\"; s("bd ';
