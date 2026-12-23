@@ -4,7 +4,7 @@ import { DEFAULT_SIZES, type PanelSizes } from "./dimensions.ts";
 import { createInitialTree, type LayoutNode, panelTab, validateTree } from "./tree.ts";
 
 export type LayoutPresetId = "code" | "studio" | "visual" | "live";
-export type PersistedSidePanel = "closed" | "knobs" | "outline" | "reference";
+export type PersistedSidePanel = "closed" | "set" | "knobs" | "outline" | "reference";
 export type PersistedBottomPanel =
   | "closed"
   | "mixer"
@@ -24,7 +24,7 @@ export interface PersistedLayout extends PanelSizes {
 
 const STORAGE_KEY = "rustel.layout.v1";
 
-const VALID_SIDE = new Set<string>(["closed", "knobs", "outline", "reference"]);
+const VALID_SIDE = new Set<string>(["closed", "set", "knobs", "outline", "reference"]);
 const VALID_BOTTOM = new Set<string>([
   "closed",
   "mixer",

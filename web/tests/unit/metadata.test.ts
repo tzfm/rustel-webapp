@@ -4,6 +4,7 @@ import {
   declaredLanguage,
   langFieldEdit,
   sanitizeSceneName,
+  scoreFields,
   scoreTitle,
 } from "../../src/app/metadata.ts";
 import type { ScoreLanguage } from "../../src/app/share.ts";
@@ -27,6 +28,14 @@ test("a title is read from the leading comments of the score's own language", ()
   for (const [text, language, title] of titles) {
     assert.equal(scoreTitle(text, language), title, text);
   }
+});
+
+test("every field of the leading comments has its value", () => {
+  const fields = (text: string, language?: ScoreLanguage) =>
+    Object.fromEntries(scoreFields(text, language));
+  const text = "// @title night\n// @\n\n/* @by me, you\n * @draft\n */\n$: s('bd') // @late no";
+  assert.deepEqual(fields(text), { title: "night", by: "me, you", draft: "" });
+  assert.deepEqual(fields("-- @genre dub\nd1", "tidal"), { genre: "dub" });
 });
 
 test("sanitizeSceneName matches rustel-studio scenes.rs rules", () => {

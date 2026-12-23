@@ -96,6 +96,7 @@ import {
   type PlayedScore,
   parseImportedTape,
 } from "./session-tape.ts";
+import { SetPanel } from "./set-panel.ts";
 import type {
   EvalAnim,
   LimiterCharacter,
@@ -384,7 +385,7 @@ function asciiGauge(value: number, max: number, width = 16): { text: string; cls
   return { text, cls };
 }
 
-export type SidePanelId = "closed" | "knobs" | "outline" | "reference";
+export type SidePanelId = "closed" | "set" | "knobs" | "outline" | "reference";
 export type BottomPanelId =
   | "closed"
   | "mixer"
@@ -1538,6 +1539,7 @@ export class StudioTools {
   private readonly knobs: KnobsPanel;
   private readonly piano: PianoSynth;
   private readonly browser: StudioBrowser;
+  private readonly setPanel: SetPanel;
   private readonly completionMenu = new CompletionMenu();
   private readonly metrics: MetricsHud;
   private readonly pointer = new PointerFeed();
@@ -1609,6 +1611,23 @@ export class StudioTools {
       },
       onClose: () => {
         if (!this.detachedHosts.has("reference")) host.onCloseSide();
+        host.onFocusEditor();
+      },
+      onToast: (text) => host.onToast(text),
+    });
+    this.setPanel = new SetPanel({
+      workstation: () => host.workstation(),
+      getTapes: () => this.perfRecorder.getTapes(),
+      onOpenTape: (tape) => {
+        if (!this.openReplay(tape, false)) return;
+        // Its first score shows in a tab.
+        this.replayer.seek(0);
+        host.onFocusEditor();
+      },
+      onDeleteTape: (tape) => this.deleteTape(tape.id),
+      onLeave: () => {
+        // Without the other panels this one covers the score.
+        if (document.querySelector(".is-zen")) host.onCloseSide();
         host.onFocusEditor();
       },
       onToast: (text) => host.onToast(text),
@@ -1755,10 +1774,7 @@ export class StudioTools {
       onToggleRecSample: () => this.toggleRecSample(),
       onReplayTape: (tape) => this.openReplay(tape, true),
       onDownloadTape: (tape) => this.downloadTape(tape),
-      onDeleteTape: (id) => {
-        this.perfRecorder.deleteTape(id);
-        this.deviceDock.refresh();
-      },
+      onDeleteTape: (id) => this.deleteTape(id),
       onImportTape: () => this.pickImportTape(),
       onInsertTake: (take: RecordedTake) => {
         host.onInsertSnippet(`s("${take.sound}:${take.variant}")`);
@@ -2026,7 +2042,7 @@ export class StudioTools {
       }
       const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
       this.syncHeaderIndicators();
-      this.deviceDock.refresh();
+      this.showTapes();
       if (tape !== null) {
         this.host.onLog(
           `Saved live performance "${tape.name}" (${tape.cues.length} cues, ${formatRecDuration(tape.durationMs)}).`,
@@ -2042,10 +2058,22 @@ export class StudioTools {
   }
 
   /** A tape records what the player does, so none replays while another one is recorded. */
-  private openReplay(tape: PerformanceTape, autoStart: boolean): void {
-    if (this.perfRecorder.isRecording()) {
-      this.host.onToast("Stop live performance recording first (Ctrl+Shift+P)");
-    } else this.replayer.open(tape, autoStart);
+  private openReplay(tape: PerformanceTape, autoStart: boolean): boolean {
+    const free = !this.perfRecorder.isRecording();
+    if (free) this.replayer.open(tape, autoStart);
+    else this.host.onToast("Stop live performance recording first (Ctrl+Shift+P)");
+    return free;
+  }
+
+  /** Shows the recorded sessions as they are now. */
+  private showTapes(): void {
+    this.deviceDock.refresh();
+    this.setPanel.refresh();
+  }
+
+  private deleteTape(id: number): void {
+    this.perfRecorder.deleteTape(id);
+    this.showTapes();
   }
 
   private downloadTape(tape: PerformanceTape): void {
@@ -2071,7 +2099,7 @@ export class StudioTools {
             const tape = this.perfRecorder.addImported(
               parseImportedTape(raw, f.name.replace(/(\.rustel-session)?(\.json)?$/i, "")),
             );
-            this.deviceDock.refresh();
+            this.showTapes();
             this.openReplay(tape, false);
             this.host.onToast(`Imported performance "${tape.name}" (${tape.cues.length} cues)`);
           })
@@ -2226,6 +2254,14 @@ export class StudioTools {
       hydra: "hydra",
     };
     return `viz · ${short[m] ?? m}`;
+  }
+
+  /** Saves the score with the focus, or the whole set, to a file. */
+  run(action: string): void {
+    const file = this.host.workstation()?.fileOf(action);
+    if (!file) return;
+    downloadBlob(file.name, file.text, file.mime);
+    this.host.onToast(file.note);
   }
 
   getSidePanel(): SidePanelId {
@@ -2395,7 +2431,7 @@ export class StudioTools {
     this.piano.setEnabled(!this.piano.isEnabled());
   }
 
-  private hostForSide(id: "knobs" | "outline" | "reference"): HTMLElement {
+  private hostForSide(id: "set" | "knobs" | "outline" | "reference"): HTMLElement {
     return this.detachedHosts.get(id) ?? this.sideBody;
   }
 
@@ -2838,6 +2874,9 @@ export class StudioTools {
     this.lastProblemsSig = "";
 
     switch (panelId) {
+      case "set":
+        this.setPanel.mount(scroll);
+        break;
       case "knobs":
         this.knobs.render(true);
         break;
@@ -2876,6 +2915,7 @@ export class StudioTools {
       if (panelId === "log" && this.bottomPanel !== "log") this.logListEl = null;
       if (panelId === "outline" && this.sidePanel !== "outline") this.outlineItems = [];
       if (panelId === "knobs" && this.sidePanel !== "knobs") this.knobs.release();
+      if (panelId === "set") this.setPanel.unmount(scroll);
       if (panelId === "problems" && this.bottomPanel !== "problems") this.lastProblemsSig = "";
       if (panelId === "examples" && this.bottomPanel !== "examples") {
         this.exPreviewBarEl = this.exListEl = null;
@@ -3006,6 +3046,7 @@ export class StudioTools {
     this.sideEl.hidden = id === "closed";
     if (!this.detachedHosts.has("outline")) this.outlineItems = [];
     if (!this.detachedHosts.has("knobs")) this.knobs.release();
+    if (id !== "set") this.setPanel.unmount(this.sideBody);
     if (id === "closed") return;
     this.renderSide();
   }
@@ -3317,6 +3358,10 @@ export class StudioTools {
   private renderSide(): void {
     this.lastOutlineText = "";
     switch (this.sidePanel) {
+      case "set":
+        this.sideTitle.textContent = `set · ${this.host.workstation()?.setName() ?? ""}`;
+        this.setPanel.mount(this.hostForSide("set"));
+        break;
       case "knobs":
         this.sideTitle.textContent = "knobs";
         this.knobs.render(true);
@@ -5362,7 +5407,7 @@ export class StudioTools {
         ["F9 / Alt+L", "Log, the same way"],
         ["Alt+E", "Problems, the same way"],
         ["Ctrl+P", "Web MIDI, the same way"],
-        ["Ctrl+B", "Toggle side dock"],
+        ["Ctrl+B", "Set panel: the scores and the recorded sessions"],
         ["Ctrl+E / Ctrl+\\", "Split pane right"],
         ["F10", "Go to the next pane"],
         ["Shift+F10 / Shift+F4", "Go to the next panel, the rail, then the score"],

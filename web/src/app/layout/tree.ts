@@ -3,6 +3,7 @@
 export type TabKind = "scene" | "panel";
 
 export type PanelTabId =
+  | "set"
   | "reference"
   | "knobs"
   | "outline"
@@ -485,6 +486,7 @@ export function reconcileScenes(
 }
 
 export const VALID_PANELS = new Set<PanelTabId>([
+  "set",
   "reference",
   "knobs",
   "outline",

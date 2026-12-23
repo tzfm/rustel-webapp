@@ -32,7 +32,6 @@ export interface MenuState {
   autoEvaluate: boolean;
   intellisense: boolean;
   limiterOn: boolean;
-  sceneCount: number;
   sceneRewinds: boolean;
   sceneLang?: ScoreLanguage;
   hasError: boolean;
@@ -113,12 +112,8 @@ const MENUS: MenuGroup[] = [
       { id: "scene:new", label: "New Scene", key: "Alt+N" },
       { id: "scene:duplicate", label: "Duplicate Scene", key: "F3" },
       { id: "scene:rename", label: "Rename Scene...", key: "F2" },
-      {
-        id: "scene:close",
-        label: "Close Scene",
-        key: "Alt+W",
-        disabled: (s) => s.sceneCount <= 1,
-      },
+      { id: "scene:close", label: "Close Scene", key: "Alt+W" },
+      { id: "scene:delete", label: "Delete Scene..." },
       { sep: true },
       { id: "scene:prev", label: "Previous Scene", key: "Ctrl+[" },
       { id: "scene:next", label: "Next Scene", key: "Ctrl+]" },
@@ -206,6 +201,12 @@ const MENUS: MenuGroup[] = [
     mnemonic: "V",
     rest: "iew",
     items: [
+      {
+        id: "side:set",
+        label: "Set Panel",
+        key: "Ctrl+B",
+        checked: (s) => s.sidePanel === "set",
+      },
       {
         id: "side:knobs",
         label: "Knobs",

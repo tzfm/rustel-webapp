@@ -54,8 +54,8 @@ function leadingComments(text: string, { lines, blocks }: Comments): string {
   }
 }
 
-/** The first field with this key. */
-function findField(text: string, key: string, comments: Comments): Field | undefined {
+/** The fields in the comments at the top of a text. */
+function* fieldsIn(text: string, comments: Comments): Generator<Field> {
   let from = 0;
   for (const line of leadingComments(text, comments).split("\n")) {
     const to = Math.min(from + line.length + 1, text.length);
@@ -64,15 +64,27 @@ function findField(text: string, key: string, comments: Comments): Field | undef
     const opener = marker || (/^(?:\/\*)?\*?/.exec(line.slice(indent))?.[0] ?? "");
     const rest = line.slice(indent + opener.length).trimEnd();
     const body = marker ? rest : rest.replace(/\*\/$/, "").trimEnd();
-    const [head, at, name, gap, value] = /^(\s*@)(\S+)(\s*)(.*)$/s.exec(body) ?? [];
-    if (head !== undefined && name === key) {
+    const [head, at, key, gap, value] = /^(\s*@)(\S+)(\s*)(.*)$/s.exec(body) ?? [];
+    if (head !== undefined) {
       const markerAt = from + indent;
-      const valueAt = markerAt + opener.length + at.length + name.length + gap.length;
-      return { key, value, valueAt, marker, markerAt, from, to };
+      const valueAt = markerAt + opener.length + at.length + key.length + gap.length;
+      yield { key, value, valueAt, marker, markerAt, from, to };
     }
     from = to;
   }
 }
+
+/** The first field with this key. */
+function findField(text: string, key: string, comments: Comments): Field | undefined {
+  for (const field of fieldsIn(text, comments)) if (field.key === key) return field;
+}
+
+/** Every field of a score with its value, in the order of the text. */
+export const scoreFields = (
+  text: string,
+  language: ScoreLanguage = "strudel",
+): [key: string, value: string][] =>
+  Array.from(fieldsIn(text, COMMENTS[language]), ({ key, value }) => [key, value]);
 
 /** The `@title` of a score. */
 export function scoreTitle(text: string, language: ScoreLanguage = "strudel"): string | undefined {

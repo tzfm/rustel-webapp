@@ -29,7 +29,8 @@ export interface FileIngestHost extends SampleIngestHost {
   sanitizeSet(raw: unknown): StoredSet | null;
   /** With `rewind`, each play of the scene starts at its first cycle. */
   onCreateScene(name: string, text: string, lang?: ScoreLanguage, rewind?: boolean): void;
-  onLoadSet(set: StoredSet): void;
+  /** `closed` lists the scores of the file that have no tab. */
+  onLoadSet(set: StoredSet, closed: unknown): void;
 }
 
 /** The language of a score by the extension of its file. */
@@ -87,13 +88,14 @@ export async function ingestFilesIntoStudio(
       } else if (ext === "mid" || ext === "midi") {
         await importMidi(file, name, host);
       } else if (ext === "json") {
-        const set = host.sanitizeSet(JSON.parse(await file.text()));
+        const raw = JSON.parse(await file.text());
+        const set = host.sanitizeSet(raw);
         if (!set) throw new Error("the file is not a set with scenes");
         for (const scene of set.scenes) {
           scene.text = scene.text.replace(/\r\n?/g, "\n");
           scene.savedText = scene.savedText.replace(/\r\n?/g, "\n");
         }
-        host.onLoadSet(set);
+        host.onLoadSet(set, raw.closed);
       } else {
         rest.push(file);
       }

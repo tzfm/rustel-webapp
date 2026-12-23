@@ -549,7 +549,7 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await keys("ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight");
   await key("m");
   check("a letter goes to an entry", focused().textContent?.startsWith("M") === true);
-  await keys("Home", "Enter");
+  await keys("Home", "ArrowDown", "Enter");
   check("Enter opens the knobs", await until(() => on(".knob-range")));
   const value = input.value;
   await key("l");
@@ -610,6 +610,18 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await key("]", { ctrlKey: true });
   await key("w", { altKey: true });
   check("Alt+W closes a scene", input.value === whole);
+  await key("b", { ctrlKey: true });
+  const kept = () => document.querySelector(".set-panel .is-closed");
+  check("Ctrl+B lists the closed scene", on(".browser-list") && kept() !== null);
+  for (let step = 0; step < 9 && row() !== kept(); step += 1) await key("j");
+  await keys("Delete", "Escape");
+  check("Escape keeps it", kept() !== null);
+  await keys("Delete", "Enter");
+  check("Enter deletes it", kept() === null);
+  await key("1");
+  check("1 opens the first scene", focused() === input && input.value === whole);
+  await key("b", { ctrlKey: true });
+  check("Ctrl+B hides the set panel", document.getElementById("side-dock")?.hidden === true);
   return failures;
 }
 

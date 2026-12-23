@@ -40,6 +40,8 @@ Open `http://127.0.0.1:8080/` in Firefox or Chrome.
 | Escape, then Tab | Leave the editor |
 | Alt+/ | Open the menus |
 | Alt+R, Alt+K, Alt+O, F4, F9 | Open the browser, the knobs, the outline, the mixer or the log, go to it, or close it |
+| Ctrl+B | Show or hide the Set panel, with every score and recorded session |
+| Alt+W | Close the tab. Its score stays in the Set panel |
 | F10, Shift+F10 | Go to the next pane, the next panel |
 | Escape in a panel | Go back to the score |
 | F1 | List all keys |
