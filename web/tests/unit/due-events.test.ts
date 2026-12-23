@@ -15,10 +15,11 @@ const note = (at: number, key: number, g = 1): TraceEvent => ({
 });
 
 /** A queue on a clock that starts at zero, and what comes out of it. */
-function queue(hidden = false) {
+function queue(hidden = false, early = 0) {
   const page = { hidden, midi: [] as string[], starts: [] as string[] };
   const due = new DueEvents({
     hidden: () => page.hidden,
+    offsets: () => [early, 0],
     onMidi: (events, frame) => {
       for (const { f, m } of events)
         page.midi.push(`${m?.b[0][2] ?? "start"} in ${(f - frame) / RATE}`);
@@ -39,6 +40,12 @@ test("a note goes to the port shortly before it sounds", () => {
   assert.deepEqual(page.midi, ["48 in 0.125"]);
   at(0.875);
   assert.deepEqual(page.midi, ["48 in 0.125", "50 in 0.125"]);
+});
+
+test("a note of a port with an offset to the front goes out that much earlier", () => {
+  const { due, page } = queue(false, 0.5);
+  due.push([note(0.625, 48), note(0.75, 50)], 0);
+  assert.deepEqual(page.midi, ["48 in 0.625"]);
 });
 
 test("an update takes back the notes it replaces, and a stop takes back all", () => {

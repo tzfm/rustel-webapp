@@ -165,6 +165,12 @@ export class MidiBridge {
     this.portOffsets = new Map(Object.entries(ports));
   }
 
+  /** How many seconds the offsets move a message at most, to the front and to the back. */
+  offsetSecs(): [early: number, late: number] {
+    const all = [0, this.offsetMs, ...this.portOffsets.values()];
+    return [-Math.min(...all) / 1000, Math.max(...all) / 1000];
+  }
+
   private offsetOf(out: MIDIOutput): number {
     return this.portOffsets.get(out.name || out.id) ?? this.offsetMs;
   }

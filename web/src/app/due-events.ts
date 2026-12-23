@@ -5,7 +5,7 @@
 import type { MidiTrace, Telemetry, TraceEvent } from "../protocol.ts";
 
 /** MIDI goes to its port this many seconds early, so a short stall of the page delays no note. */
-export const MIDI_LEAD = 0.15;
+const MIDI_LEAD = 0.15;
 /** The copies of a note in two versions of a score start this close together, in seconds. */
 const SAME_START = 0.002;
 /** How long a note that went out is known, in seconds. */
@@ -20,6 +20,8 @@ function sends({ p, b }: MidiTrace): string {
 export interface DueHost {
   /** A hidden page sleeps, for up to a minute at a time. */
   hidden(): boolean;
+  /** How many seconds the offsets of the ports move a message, to the front and to the back. */
+  offsets(): [early: number, late: number];
   /** Sends the MIDI messages of events. `frame` is the time of now on the audio clock. */
   onMidi(events: readonly TraceEvent[], frame: number, sampleRate: number): void;
   /** An event with a log line or a lane starts. */
@@ -71,12 +73,19 @@ export class DueEvents {
     this.sent = [];
   }
 
+  /** How many seconds a message that went to its port can wait there. */
+  inPort(): number {
+    const [early, late] = this.host.offsets();
+    return MIDI_LEAD + early + late;
+  }
+
   /** Hands out what is due. A hidden page sends all its MIDI, as it can miss the time of a note. */
   flush(ms = performance.now()): void {
     if (this.clock === null) return;
     const { sampleRate } = this.clock;
     const now = this.clock.frame + ((ms - this.clock.ms) * sampleRate) / 1000;
-    const until = this.host.hidden() ? Number.POSITIVE_INFINITY : now + MIDI_LEAD * sampleRate;
+    const lead = this.host.hidden() ? Number.POSITIVE_INFINITY : MIDI_LEAD + this.host.offsets()[0];
+    const until = now + lead * sampleRate;
     const midi = this.midi.filter((event) => event.f <= until);
     if (midi.length > 0) {
       this.midi = this.midi.filter((event) => event.f > until);

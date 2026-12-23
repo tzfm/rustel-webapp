@@ -48,7 +48,7 @@ import {
   saveIoPrefs,
   WebcamManager,
 } from "./device-dock.ts";
-import { DueEvents, MIDI_LEAD } from "./due-events.ts";
+import { DueEvents } from "./due-events.ts";
 import type { EditorHoverTip, OverlayMetrics } from "./editor.ts";
 import {
   composeExamplePreview,
@@ -1684,6 +1684,7 @@ export class StudioTools {
 
     this.due = new DueEvents({
       hidden: () => document.hidden,
+      offsets: () => this.midi.offsetSecs(),
       onMidi: (events, frame, sampleRate) => {
         clearTimeout(this.lastPanic);
         this.midi.scheduleTraces(events, frame, sampleRate);
@@ -3335,7 +3336,7 @@ export class StudioTools {
     this.midi.panic();
     // A note that went to the port early starts after this.
     clearTimeout(this.lastPanic);
-    this.lastPanic = setTimeout(() => this.midi.panic(), MIDI_LEAD * 1000);
+    this.lastPanic = setTimeout(() => this.midi.panic(), this.due.inPort() * 1000);
     if (log) this.host.onLog("Sent MIDI All Notes Off.");
   }
 
