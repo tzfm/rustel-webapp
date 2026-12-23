@@ -578,7 +578,7 @@ function syncHoverAndDoc(hoverOffset: number | null): void {
       curSelStart,
       curSelEnd,
       activeDiagnostics,
-      intelCatalog?.complete.refByName ?? null,
+      intelCatalog?.complete ?? null,
     );
   }
 }
@@ -2016,9 +2016,10 @@ function mountStageEditor(parent: HTMLElement, text = ""): Editor {
       syncHoverAndDoc(offset);
     },
     onTipClick(tip) {
-      if (tip.docName) {
+      const { doc } = tip;
+      if (doc) {
         void ensureTools()
-          .then((t) => t.openDocByName(tip.docName as string))
+          .then((t) => t.openDoc(doc))
           .then(() => workstationInstance?.syncDockSplitters());
       } else {
         void setBottom("problems");

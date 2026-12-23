@@ -89,6 +89,12 @@ fn push_i64(out: &mut String, value: i64) {
     push_u64(out, value.unsigned_abs());
 }
 
+/// Writes a frequency as a MIDI note number.
+fn push_pitch(out: &mut String, hertz: f32) {
+    let midi = 69.0 + 12.0 * (f64::from(hertz) * (1.0 / 440.0)).log2();
+    push_fixed(out, midi, 100, 2);
+}
+
 fn push_fixed(out: &mut String, value: f64, scale: u64, digits: usize) {
     let digits = digits.min(4);
     let scaled = (value * scale as f64).round() as i64;
@@ -216,9 +222,8 @@ pub fn encode_turn_traces(
             && freq.is_finite()
             && freq > 0.0
         {
-            let midi = 69.0 + 12.0 * (f64::from(freq) * (1.0 / 440.0)).log2();
             out.push_str(",\"n\":");
-            push_fixed(out, midi, 100, 2);
+            push_pitch(out, freq);
         }
         if let Some(sound) = &trace.sound {
             out.push_str(",\"s\":");
@@ -263,8 +268,15 @@ pub fn encode_turn_traces(
             push_u64(out, u64::from(lane));
         }
         if let Some(scale) = &trace.scale {
-            out.push_str(",\"edo\":");
+            out.push_str(",\"t\":[");
             push_u64(out, u64::from(scale.edo));
+            out.push(',');
+            push_pitch(out, scale.root_hz);
+            for step in &scale.degree_indexes {
+                out.push(',');
+                push_u64(out, u64::from(*step));
+            }
+            out.push(']');
         }
         if let Some(ev) = matched {
             if let Some(log) = &ev.log_line {
@@ -491,7 +503,12 @@ mod tests {
             active_label: None,
             theme: None,
             group_update: false,
-            scale: None,
+            scale: Some(rustel_scheduler::TraceEdoScale {
+                edo: 19,
+                root_hz: 261.6256,
+                degree_indexes: vec![0, 3, 6],
+                interval_labels: Vec::new(),
+            }),
             frequency_hz: Some(440.0),
             gain: None,
             sample: None,
@@ -523,5 +540,6 @@ mod tests {
         assert!(json.contains("\"a\":0.400"), "got {json}");
         // One cycle at event cps 2.0 is 0.5 s = 24000 frames, not 96000 at session cps 0.5.
         assert!(json.contains("\"d\":24000"), "got {json}");
+        assert!(json.contains("\"t\":[19,60.00,0,3,6]"), "got {json}");
     }
 }

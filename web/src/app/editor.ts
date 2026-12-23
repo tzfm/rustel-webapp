@@ -6,6 +6,7 @@
 // single constructed CSSStyleSheet adopted by the open shadow root, so the app
 // page's `style-src 'self'` CSP sees zero violations.
 
+import type { RefItem } from "./browser.ts";
 import { commentEdit } from "./comment.ts";
 import { indentAfter } from "./indent.ts";
 import type { MinimapController } from "./minimap.ts";
@@ -112,7 +113,8 @@ export interface EditorHoverTip {
   message: string;
   severity: "error" | "warning" | "info";
   badge?: string;
-  docName?: string;
+  /** What the tip is about, when Docs has more on it. */
+  doc?: RefItem;
 }
 
 export interface OverlayMetrics {

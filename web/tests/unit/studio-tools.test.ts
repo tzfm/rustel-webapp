@@ -24,7 +24,7 @@ import { sanitizeStoredSet } from "../../src/app/share.ts";
 import { extractOutline, scanTextOrbitMask } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
 import { importMidi } from "../../src/engine/midi.ts";
-import type { ToFrame, WidgetInfo } from "../../src/protocol.ts";
+import type { ToFrame, TraceEvent, WidgetInfo } from "../../src/protocol.ts";
 
 const MIDI = new WebAssembly.Module(
   readFileSync(
@@ -75,7 +75,7 @@ test("extractKnobsAtCaret finds chained numeric controls and slider() bounds", (
     "  .gain(slider(0.7, 0, 1.2, 0.05))",
   ].join("\n");
   const caret = score.indexOf("lpf(900)");
-  const knobs = extractKnobsAtCaret(score, caret, { reference: REFERENCE });
+  const knobs = extractKnobsAtCaret(score, caret, { names: { refByName: REFERENCE } });
   const labels = knobs.map((k) => k.label);
   assert.deepEqual(labels, ["lpf", "resonance", "room", "orbit", "slider"]);
   assert.equal(knobs[0].log, true);
@@ -118,7 +118,7 @@ const edited = (text: string, edit?: { from: number; to: number; insert: string 
 test("a number has a rail wherever it stands, and a count stays whole", () => {
   const score =
     'setcpm(26)\n$: gain(0.2, lpf(30000, chop(4, off(1/8, x => x.add(2.5), s("saw")))))';
-  const rails = extractAllKnobs(score, { reference: REFERENCE });
+  const rails = extractAllKnobs(score, { names: { refByName: REFERENCE } });
   assert.deepEqual(
     rails.map(({ label, value }) => [label, value]),
     [
@@ -137,7 +137,7 @@ test("a number has a rail wherever it stands, and a count stays whole", () => {
 
 test("the call at the caret offers its options, and an option goes back as it was", () => {
   const offered = (score: string, at: string) =>
-    extractKnobsAtCaret(score, score.indexOf(at) + 1, { reference: REFERENCE }).map(
+    extractKnobsAtCaret(score, score.indexOf(at) + 1, { names: { refByName: REFERENCE } }).map(
       ({ label, value, number }) => [label, value, number !== undefined],
     );
   const score = 's("bd").lpf({ cycles: 4 })._pianoroll({ playhead: slider(0.3) /* now */ })';
@@ -1131,7 +1131,12 @@ test("createEditorMinimap lazily creates and cleans up owned canvas and shadow s
 });
 
 /** Draws an inline visual of two notes, C4 and then G4, and returns the calls to its canvas. */
-function paintInline(type: string, options: string, frame: number): [string, ...unknown[]][] {
+function paintInline(
+  type: string,
+  options: string,
+  frame: number,
+  tuning?: TraceEvent["t"],
+): [string, ...unknown[]][] {
   const calls: [string, ...unknown[]][] = [];
   const ctx = new Proxy({} as Record<string, unknown>, {
     get: (own, name: string) => own[name] ?? ((...args: unknown[]) => calls.push([name, ...args])),
@@ -1141,7 +1146,7 @@ function paintInline(type: string, options: string, frame: number): [string, ...
   const widget = { id: "v", widget_type: type, call_from: 0, call_to: 4, visual_slot: 0, options };
   viz.setWidgets([widget as unknown as WidgetInfo], "call");
   viz.pushTraces([
-    { f: 48_000, d: 12_000, g: 1, n: 60, v: 1 },
+    { f: 48_000, d: 12_000, g: 1, n: 60, v: 1, t: tuning },
     { f: 60_000, d: 12_000, g: 1, n: 67, v: 1 },
   ]);
   viz.updateFrame(frame, 48_000);
@@ -1162,6 +1167,21 @@ test("inline visuals follow the options of their call", () => {
   // One dot for each step of the octave, and one for the note that sounds.
   assert.equal(drawn("arc", "_pitchwheel", "").length, 13);
   assert.equal(drawn("arc", "_pitchwheel", "{ 'edo': 19 }").length, 20);
+});
+
+test("the pitch wheel takes the tuning of the notes before its own options", () => {
+  const wheel = (frame: number, tuning?: TraceEvent["t"]) =>
+    paintInline("_pitchwheel", "{ edo: 5, root: 'a' }", frame, tuning);
+  const steps = (calls: [string, ...unknown[]][]) =>
+    calls.filter(([name]) => name === "arc").map(([, x, y]) => [x, y] as [number, number]);
+  const tuned = wheel(48_000, [19, 60, 0, 3, 6]);
+  // The 19 steps of the octave, and the note that sounds. It is the root, at twelve o'clock.
+  assert.equal(steps(tuned).length, 20);
+  assert.deepEqual(steps(tuned)[19], steps(tuned)[0]);
+  assert.ok(tuned.some(([name, text]) => name === "fillText" && text === "19 edo"));
+  // The next note has no tuning, so the wheel keeps the last one.
+  assert.equal(steps(wheel(60_000, [19, 60, 0, 3, 6])).length, 20);
+  assert.equal(steps(wheel(48_000)).length, 6);
 });
 
 test("the inline wordfall lets each note fall in its own lane", () => {

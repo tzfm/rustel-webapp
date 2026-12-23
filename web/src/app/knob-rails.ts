@@ -2,7 +2,8 @@
 
 import { isFrequency, isLogTravel } from "./inline-sliders.ts";
 import { type CallNumber, callAt, readCalls, type ScoreCall, type Span } from "./knob-calls.ts";
-import { isOption, type Reference, type Travel, travelOf } from "./knob-ranges.ts";
+import { isOption, type Travel, travelOf } from "./knob-ranges.ts";
+import { namesAt, type Reference, type ScoreNames } from "./score-names.ts";
 
 /** A number of the score, or an option that the score leaves out. */
 export interface ParsedKnob extends Span {
@@ -31,7 +32,7 @@ export interface AbsentOption {
 
 /** What there is to know next to the score. */
 export interface KnobSource {
-  reference?: Reference;
+  names?: ScoreNames;
   /** The call at the caret also has rails for the options that it leaves out. */
   caret?: number;
   /** The travel of a rail that has one already. */
@@ -44,8 +45,12 @@ const SUGGESTED = 10;
 
 type Row = ParsedKnob & { at: number; order: number };
 
-function railsOf(call: ScoreCall, source: KnobSource, suggest: boolean): Row[] {
-  const { reference } = source;
+function railsOf(
+  call: ScoreCall,
+  reference: Reference | undefined,
+  source: KnobSource,
+  suggest: boolean,
+): Row[] {
   const entry = reference?.get(call.name);
   const options = entry?.options ?? [];
   const home = (call.options?.open ?? call.open) + 1;
@@ -118,7 +123,10 @@ function railsOf(call: ScoreCall, source: KnobSource, suggest: boolean): Row[] {
 export function extractAllKnobs(text: string, source: KnobSource = {}): ParsedKnob[] {
   const calls = readCalls(text);
   const here = source.caret === undefined ? undefined : callAt(calls, source.caret);
-  const rows = calls.flatMap((call) => railsOf(call, source, call === here));
+  const { names } = source;
+  const rows = calls.flatMap((call) =>
+    railsOf(call, names && namesAt(text, call.from, names), source, call === here),
+  );
   rows.sort((a, b) => a.at - b.at || a.order - b.order || a.from - b.from);
   let [line, read] = [1, 0];
   return rows.map(({ at, order: _, ...knob }) => {

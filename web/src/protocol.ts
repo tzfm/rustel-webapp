@@ -63,6 +63,9 @@ export interface TraceEvent {
   x?: number[];
   /** 0-based score lane index if tagged. */
   ln?: number;
+  /** The tuning of `edoScale`: the steps of an octave, the root as a MIDI note number, and the
+   * steps of the scale. */
+  t?: [edo: number, root: number, ...degrees: number[]];
   /** `.log()` text if present. */
   log?: string;
   /** `.midi()` payload if present. */

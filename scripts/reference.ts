@@ -52,7 +52,7 @@ const PAGE_ENTRIES: RefItem[] = [
   {
     name: "initCam",
     summary: "Feeds the enabled webcam into Hydra source s0 for src(s0).out().",
-    tags: ["visuals", "hydra"],
+    tags: ["visuals", "hydra", "method"],
     examples: ["s0.initCam()\nsrc(s0).out()"],
   },
   {

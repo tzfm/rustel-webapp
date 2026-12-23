@@ -24,9 +24,10 @@ import {
   type KnobSource,
   type ParsedKnob,
 } from "./knob-rails.ts";
-import { type Reference, type Travel, widened } from "./knob-ranges.ts";
+import { type Travel, widened } from "./knob-ranges.ts";
 import { numbersThatPlay, withMovedNumbers } from "./live-numbers.ts";
 import { arrowNames, keepFocus, listKey } from "./panel-keys.ts";
+import type { ScoreNames } from "./score-names.ts";
 import { placeAfter, textEdits } from "./score-text.ts";
 
 export type KnobsScope = "cursor" | "all";
@@ -52,7 +53,7 @@ export interface KnobsHost {
 /** Where the panel is, and what it knows. */
 export interface KnobsFrame {
   body(): HTMLElement;
-  reference(): Reference | undefined;
+  names(): ScoreNames | undefined;
   savePrefs(): void;
   isMobile(): boolean;
 }
@@ -141,7 +142,7 @@ export class KnobsPanel {
   private leaveForm: (() => void) | undefined;
   private writing = false;
   private readonly grips = new Map<string, Grip>();
-  private reference: Reference | undefined;
+  private names: ScoreNames | undefined;
   /** The scene and its text, as the grips know them. */
   private scene = "";
   private text = "";
@@ -244,7 +245,7 @@ export class KnobsPanel {
   private follow(): void {
     const scene = this.host.getActiveSceneName();
     const text = this.host.getText();
-    const reference = this.frame.reference();
+    const names = this.frame.names();
     if (scene !== this.scene) {
       this.grips.clear();
       this.own = undefined;
@@ -261,10 +262,10 @@ export class KnobsPanel {
         this.grips.set(gripKey(call, grip.place), grip);
       }
     }
-    if (reference !== this.reference) for (const grip of this.grips.values()) delete grip.travel;
+    if (names !== this.names) for (const grip of this.grips.values()) delete grip.travel;
     this.scene = scene;
     this.text = text;
-    this.reference = reference;
+    this.names = names;
   }
 
   private gripOf({ call, place }: ParsedKnob): Grip {
@@ -289,7 +290,7 @@ export class KnobsPanel {
       absent.set(from, [...(absent.get(from) ?? []), option]);
     }
     const source: KnobSource = {
-      reference: this.reference,
+      names: this.names,
       caret,
       travel: (call, place, value) => {
         const held = this.grips.get(gripKey(call, place))?.travel;

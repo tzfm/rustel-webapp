@@ -5,6 +5,8 @@
 import type { TraceEvent } from "../protocol.ts";
 import type { HighlightSpan } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
+import { midiNoteName } from "./note-names.ts";
+import { drawPitchWheel, readWheel } from "./pitch-wheel.ts";
 
 export type VisualMode =
   | "pianoroll"
@@ -29,17 +31,6 @@ const MAX_EVENTS = 6144;
 const COMPACT_HEAD = 512;
 const FFT_N = 512;
 export const LOG_SPEC_BINS = 64;
-export const PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-const MIDI_NOTE_NAMES: readonly string[] = Array.from(
-  { length: 128 },
-  (_, m) => `${PITCH_NAMES[m % 12]}${Math.floor(m / 12) - 1}`,
-);
-
-export function midiNoteName(n: number): string {
-  const rn = Math.round(n);
-  if (rn >= 0 && rn < 128) return MIDI_NOTE_NAMES[rn];
-  return `${PITCH_NAMES[((rn % 12) + 12) % 12]}${Math.floor(n / 12) - 1}`;
-}
 
 function parseRgbTuple(css: string): readonly [number, number, number] {
   const rgba = colorWithAlpha(css, 1);
@@ -194,7 +185,7 @@ function colorFor(ev: TraceEvent, palette: readonly string[]): string {
   return idx >= 0 ? palette[idx] : (ev.c as string);
 }
 
-// Precomputed Hann window, bit-reversal, twiddle, log-spectrum bins, and pitchwheel trig tables.
+// Precomputed Hann window, bit-reversal, twiddle, and log-spectrum bins.
 const SPEC_BINS = LOG_SPEC_BINS;
 const SPEC_MAX_BIN = FFT_N / 2 - 1;
 const SPEC_INV_NORM_SQ = 1 / (FFT_N * 0.25 * (FFT_N * 0.25));
@@ -206,8 +197,6 @@ const SPEC_F0 = new Uint16Array(SPEC_BINS);
 const SPEC_F1 = new Uint16Array(SPEC_BINS);
 const SHARED_FFT_RE = new Float32Array(FFT_N);
 const SHARED_FFT_IM = new Float32Array(FFT_N);
-const PC_COS = new Float32Array(12);
-const PC_SIN = new Float32Array(12);
 for (let i = 0; i < FFT_N; i += 1) {
   HANN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_N - 1)));
   let rev = 0;
@@ -231,11 +220,6 @@ for (let b = 0; b < SPEC_BINS; b += 1) {
   );
   SPEC_F0[b] = f0;
   SPEC_F1[b] = f1;
-}
-for (let pc = 0; pc < 12; pc += 1) {
-  const angle = (pc / 12) * Math.PI * 2 - Math.PI / 2;
-  PC_COS[pc] = Math.cos(angle);
-  PC_SIN[pc] = Math.sin(angle);
 }
 
 const EMPTY_HIGHLIGHTS: readonly HighlightSpan[] = [];
@@ -1508,95 +1492,21 @@ export class VisualEngine {
     h: number,
     nowFrame: number,
   ): void {
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const r = Math.min(w, h) * 0.38;
-
-    ctx.strokeStyle = this.theme.rule;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, TWO_PI);
-    ctx.stroke();
-
-    let seenMask = 0;
-    let activeCount = 0;
-    const lookback = this.maxEventDur > 2400 ? this.maxEventDur : 2400;
-    const startIdx = this.firstEventAtOrAfter(nowFrame - lookback);
-    for (let i = startIdx; i < this.events.length; i += 1) {
-      const ev = this.events[i];
-      if (this.eventsMonotonic && ev.f > nowFrame) break;
-      if (ev.n === undefined) continue;
-      if (nowFrame < ev.f || nowFrame > ev.f + (ev.d > 2400 ? ev.d : 2400)) continue;
-      const pc = ((Math.round(ev.n) % 12) + 12) % 12;
-      const bit = 1 << pc;
-      if ((seenMask & bit) === 0) {
-        seenMask |= bit;
-        activeCount += 1;
-      }
-    }
-
-    if (activeCount >= 2) {
-      ctx.strokeStyle = this.theme.accent;
-      ctx.fillStyle = this.theme.accentFill16;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      let first = true;
-      for (let pc = 0; pc < 12; pc += 1) {
-        if ((seenMask & (1 << pc)) === 0) continue;
-        const x = cx + PC_COS[pc] * r;
-        const y = cy + PC_SIN[pc] * r;
-        if (first) {
-          ctx.moveTo(x, y);
-          first = false;
-        } else {
-          ctx.lineTo(x, y);
-        }
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    const labelR = r + 16;
-    ctx.font = "11px ui-monospace, monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    // Batch all inactive dots in one path and all inactive labels under one fillStyle.
-    if (activeCount < 12) {
-      ctx.fillStyle = this.theme.rule;
-      ctx.beginPath();
-      for (let pc = 0; pc < 12; pc += 1) {
-        if ((seenMask & (1 << pc)) !== 0) continue;
-        const x = cx + PC_COS[pc] * r;
-        const y = cy + PC_SIN[pc] * r;
-        ctx.moveTo(x + 4, y);
-        ctx.arc(x, y, 4, 0, TWO_PI);
-      }
-      ctx.fill();
-
-      ctx.fillStyle = this.theme.muted;
-      for (let pc = 0; pc < 12; pc += 1) {
-        if ((seenMask & (1 << pc)) !== 0) continue;
-        ctx.fillText(PITCH_NAMES[pc], cx + PC_COS[pc] * labelR, cy + PC_SIN[pc] * labelR);
-      }
-    }
-
-    if (activeCount > 0) {
-      const pal = this.theme.palette;
-      for (let pc = 0; pc < 12; pc += 1) {
-        if ((seenMask & (1 << pc)) === 0) continue;
-        ctx.fillStyle = pal[pc % pal.length];
-        ctx.beginPath();
-        ctx.arc(cx + PC_COS[pc] * r, cy + PC_SIN[pc] * r, 7, 0, TWO_PI);
-        ctx.fill();
-      }
-      ctx.fillStyle = this.theme.fg;
-      for (let pc = 0; pc < 12; pc += 1) {
-        if ((seenMask & (1 << pc)) === 0) continue;
-        ctx.fillText(PITCH_NAMES[pc], cx + PC_COS[pc] * labelR, cy + PC_SIN[pc] * labelR);
-      }
-    }
+    const { theme } = this;
+    const { notes, tuning = { edo: 12, root: 0 } } = readWheel(
+      this.events,
+      this.eventsHead,
+      nowFrame,
+      (_, i) => this.eventColors[i],
+    );
+    drawPitchWheel(ctx, [0, 0, w, h], tuning, notes, {
+      isLarge: true,
+      mode: "polygon",
+      hasRing: true,
+      hasDiscs: true,
+      shape: { edge: theme.accent, fill: theme.accentFill16 },
+      theme,
+    });
   }
 
   private drawWordfall(
