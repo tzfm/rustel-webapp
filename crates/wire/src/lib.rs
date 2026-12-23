@@ -6,9 +6,8 @@ use rustel_audio::{
 };
 
 /// Largest interleaved PCM body the web sample bank accepts: 16 million
-/// floats, 64 MiB. A long local take, such as an 87 s stereo 44.1 kHz file, is
-/// 29.2 MiB (30.6 MB) decoded and must fit; the host caps a downloaded sample
-/// at 16 MiB.
+/// floats, 64 MiB. A long take, such as an 87 s stereo 44.1 kHz file, is
+/// 29.2 MiB (30.6 MB) decoded and must fit.
 pub const MAX_SAMPLE_FLOATS: usize = 16 * 1024 * 1024;
 
 pub const CONTROL_WORDS: usize = 9;

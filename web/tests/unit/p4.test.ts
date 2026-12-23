@@ -1314,52 +1314,36 @@ describe("SampleManager waveform preview", () => {
     assert.ok(meta.bytes < 64 * 1024 * 1024, `${meta.bytes} bytes`);
   });
 
-  test("SampleManager refuses a downloaded take over 16 MiB and keeps local at 64 MiB", async () => {
+  test("a download can be as long as a local file, up to 64 MiB", async () => {
     const originalFetch = globalThis.fetch;
+    // The file of a low piano note has 10 MiB.
     globalThis.fetch = (async () =>
-      new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })) as typeof fetch;
-    try {
-      // 2.3 M stereo 44.1 kHz frames: 17.5 MiB decoded, over the download limit.
-      const frames = 2_300_000;
-      const channel = new Float32Array(frames).fill(0.1);
-      let failure = "";
-      const done = new Promise<void>((resolve) => {
+      new Response(new Uint8Array(10 * 1024 * 1024), { status: 200 })) as typeof fetch;
+    const load = (frames: number) =>
+      new Promise<string>((resolve) => {
+        const recording = {
+          length: frames,
+          numberOfChannels: 2,
+          sampleRate: 44_100,
+          duration: frames / 44_100,
+          getChannelData: () => new Float32Array(frames),
+        } as unknown as AudioBuffer;
         const mgr = new SampleManager({
-          decode: async () =>
-            ({
-              length: frames,
-              numberOfChannels: 2,
-              sampleRate: 44_100,
-              duration: frames / 44_100,
-              getChannelData: () => channel,
-            }) as unknown as AudioBuffer,
-          installToWorklet: () => true,
-          evictFromWorklet() {},
-          clearWorkletSamples() {},
-          notifyWorkersVariantsBatch() {},
-          notifyWorkersReady() {},
-          notifyWorkersFontReady() {},
-          notifyWorkersState() {},
-          onStatus(_sound, _variant, state, detail) {
-            if (state === "failed") {
-              failure = detail ?? "";
-              resolve();
-            }
+          ...quietBank(
+            async () => recording,
+            () => {},
+          ),
+          onStatus(_sound, _variant, state, detail = "") {
+            if (state !== "loading") resolve(`${state} ${detail}`);
           },
         });
         void mgr
-          .registerSpecs([
-            {
-              source: {
-                _base: "https://example.com/kit/",
-                pad: ["pad.wav"],
-              },
-            },
-          ])
+          .registerSpecs([{ source: { _base: "https://example.com/kit/", pad: ["pad.wav"] } }])
           .then(() => mgr.requestBatch([["pad", 0]]));
       });
-      await done;
-      assert.ok(failure.includes("download limit"), failure);
+    try {
+      assert.equal(await load(2_300_000), "ready ");
+      assert.match(await load(8_500_000), /^failed sample is 64.8 MiB decoded, over the 64 MiB/);
     } finally {
       globalThis.fetch = originalFetch;
     }
