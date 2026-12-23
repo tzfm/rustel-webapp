@@ -7,6 +7,7 @@ import { domKey, isChar, keyParts, parseVimrc } from "./vim-maps.ts";
 
 export { sharedRegister } from "./vim.ts";
 export { parseVimrc, VIM_ACTIONS } from "./vim-maps.ts";
+export { findAll } from "./vim-regex.ts";
 
 /** What the player sets for Vim. */
 export interface VimPrefs {
@@ -222,6 +223,16 @@ export class EditorVim extends VimController {
         if (!this.normal) return;
         if (this.paste(event.clipboardData?.getData("text/plain") ?? "")) event.preventDefault();
         else this.interrupt();
+      },
+      { signal },
+    );
+    // The app looks for a search of the score before it opens its find bar.
+    input.addEventListener(
+      "find",
+      (event) => {
+        if (!this.isEnabled()) return;
+        event.preventDefault();
+        this.openSearch();
       },
       { signal },
     );

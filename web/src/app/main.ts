@@ -690,6 +690,7 @@ function ensureTools(): Promise<StudioTools> {
         modalHost,
         {
           workstation: () => workstationInstance,
+          getEditor: activeEditor,
           getText: () => activeEditor()?.text() ?? "",
           getScore: wrappedText,
           getMix,
@@ -1831,9 +1832,9 @@ const ACTIONS: Record<string, () => void> = {
   "edit:redo": () => activeEditor()?.redo(),
   "edit:comment": () => activeEditor()?.toggleComment(),
   "edit:find": () => {
-    if (toolsInstance) return toolsInstance.openFind();
+    if (toolsInstance) return toolsInstance.find.open();
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-    void ensureTools().then((t) => t.openFind());
+    void ensureTools().then((t) => t.find.open());
   },
   "edit:autocomplete": withTools(() => activeEditor()?.openAutocomplete()),
   "edit:jump-error": jumpToError,

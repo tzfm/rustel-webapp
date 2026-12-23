@@ -54,6 +54,7 @@ import {
   tokenizeExampleCode,
 } from "./example-helpers.ts";
 import { downloadBlob, type ExportHost, exportCommand, exportForm } from "./export-wav.ts";
+import { FindBar, type FindHost } from "./find-bar.ts";
 import { GamepadFeed } from "./gamepad.ts";
 import {
   findPlainStringsFromBytes,
@@ -396,7 +397,7 @@ export type BottomPanelId =
   | "log";
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
-export interface ToolsHost extends ExportHost {
+export interface ToolsHost extends ExportHost, FindHost {
   /** The panes, the lanes and the tabs. Null until they are there. */
   workstation(): Workstation | null;
   getText(): string;
@@ -450,7 +451,6 @@ export interface ToolsHost extends ExportHost {
   onAction(action: string): void;
   onCloseSide(): void;
   onCloseBottom(): void;
-  onFocusEditor(): void;
 }
 
 const ORBIT_SCAN_RE = /\/\/|\/\*|["'`]|\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
@@ -1384,7 +1384,7 @@ export class StudioTools {
   private readonly bottomEl: HTMLElement;
   private readonly bottomBody: HTMLElement;
   private readonly bottomTitle: HTMLElement;
-  private readonly findBar: HTMLElement;
+  readonly find: FindBar;
   private readonly modalHost: HTMLElement;
 
   private sidePanel: SidePanelId = "closed";
@@ -1526,14 +1526,6 @@ export class StudioTools {
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
 
-  // Find bar state
-  private findOpen = false;
-  private findInput: HTMLInputElement | null = null;
-  private findCountEl: HTMLElement | null = null;
-  private findRegex = false;
-  private findCase = false;
-  private findMatches: [number, number][] = [];
-  private findIdx = 0;
   private settingsTab = "appearance";
 
   private readonly knobs: KnobsPanel;
@@ -1578,7 +1570,7 @@ export class StudioTools {
     this.bottomEl = bottomEl;
     this.bottomTitle = bottomTitle;
     this.bottomBody = bottomBody;
-    this.findBar = findBar;
+    this.find = new FindBar(findBar, host);
     this.modalHost = modalHost;
     this.host = host;
     this.metrics = new MetricsHud();
@@ -3076,7 +3068,7 @@ export class StudioTools {
       const nextMask = this.computeActiveOrbitMask();
       if (nextMask !== this.activeOrbitMask) this.syncMixerOrbits(nextMask);
     }
-    if (this.findOpen) this.runFind(false);
+    this.find.refresh();
   }
 
   onEditorChanged(): void {
@@ -3084,7 +3076,7 @@ export class StudioTools {
       !this.isPanelActive("knobs") &&
       !this.isPanelActive("outline") &&
       !this.isPanelActive("mixer") &&
-      !this.findOpen
+      !this.find.isOpen()
     ) {
       return;
     }
@@ -5106,150 +5098,6 @@ export class StudioTools {
     draw();
   }
 
-  // ── Inline Find Bar ────────────────────────────────────────────────────────
-
-  openFind(): void {
-    this.findOpen = true;
-    this.findBar.hidden = false;
-    if (this.findInput === null) {
-      this.findBar.replaceChildren();
-      const lbl = document.createElement("span");
-      lbl.className = "find-lbl";
-      lbl.textContent = "find";
-
-      const inp = document.createElement("input");
-      inp.type = "search";
-      inp.className = "find-input";
-      inp.placeholder = "Search in score...";
-      this.findInput = inp;
-
-      const count = document.createElement("span");
-      count.className = "find-count";
-      count.textContent = "0/0";
-      this.findCountEl = count;
-
-      const caseBtn = document.createElement("button");
-      caseBtn.type = "button";
-      caseBtn.className = "tui-btn";
-      caseBtn.textContent = "Aa";
-      caseBtn.title = "Match case";
-      caseBtn.setAttribute("aria-pressed", "false");
-      caseBtn.addEventListener("click", () => {
-        this.findCase = !this.findCase;
-        caseBtn.setAttribute("aria-pressed", String(this.findCase));
-        this.runFind(true);
-      });
-
-      const rxBtn = document.createElement("button");
-      rxBtn.type = "button";
-      rxBtn.className = "tui-btn";
-      rxBtn.textContent = ".*";
-      rxBtn.title = "Regular expression";
-      rxBtn.setAttribute("aria-pressed", "false");
-      rxBtn.addEventListener("click", () => {
-        this.findRegex = !this.findRegex;
-        rxBtn.setAttribute("aria-pressed", String(this.findRegex));
-        this.runFind(true);
-      });
-
-      const prevBtn = document.createElement("button");
-      prevBtn.type = "button";
-      prevBtn.className = "tui-btn";
-      prevBtn.textContent = "↑";
-      prevBtn.title = "Previous match (Shift+Enter)";
-      prevBtn.addEventListener("click", () => this.stepFind(-1));
-
-      const nextBtn = document.createElement("button");
-      nextBtn.type = "button";
-      nextBtn.className = "tui-btn";
-      nextBtn.textContent = "↓";
-      nextBtn.title = "Next match (Enter)";
-      nextBtn.addEventListener("click", () => this.stepFind(1));
-
-      const closeBtn = document.createElement("button");
-      closeBtn.type = "button";
-      closeBtn.className = "tui-x";
-      closeBtn.textContent = "×";
-      closeBtn.title = "Close (Esc)";
-      closeBtn.addEventListener("click", () => this.closeFind());
-
-      inp.addEventListener("input", () => this.runFind(true));
-      inp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === "F3") {
-          e.preventDefault();
-          this.stepFind(e.shiftKey ? -1 : 1);
-        }
-      });
-      this.findBar.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          this.closeFind();
-        }
-      });
-
-      this.findBar.append(lbl, inp, count, caseBtn, rxBtn, prevBtn, nextBtn, closeBtn);
-    }
-    this.findInput.focus();
-    this.findInput.select();
-    this.runFind(false);
-  }
-
-  closeFind(): void {
-    this.findOpen = false;
-    this.findBar.hidden = true;
-    this.host.onFocusEditor();
-  }
-
-  private jumpFindMatch(): void {
-    const match = this.findMatches[this.findIdx];
-    if (match === undefined) return;
-    const keepFindFocus = this.findInput !== null && document.activeElement === this.findInput;
-    this.host.onJumpOffset(match[0], match[1], false);
-    // WebKit/Safari may focus the editor textarea on setSelectionRange(); keep typing in Find.
-    if (keepFindFocus && this.findInput !== null && document.activeElement !== this.findInput) {
-      this.findInput.focus({ preventScroll: true });
-    }
-  }
-
-  private runFind(jump: boolean): void {
-    const q = this.findInput?.value ?? "";
-    this.findMatches = [];
-    if (q !== "") {
-      const text = this.host.getText();
-      try {
-        const flags = this.findCase ? "g" : "gi";
-        const rx = this.findRegex
-          ? new RegExp(q, flags)
-          : new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
-        for (const m of text.matchAll(rx)) {
-          if (m[0].length === 0) break;
-          const idx = m.index ?? 0;
-          this.findMatches.push([idx, idx + m[0].length]);
-          if (this.findMatches.length >= 2000) break;
-        }
-      } catch {
-        if (this.findCountEl) this.findCountEl.textContent = "bad regex";
-        return;
-      }
-    }
-    if (this.findIdx >= this.findMatches.length) this.findIdx = 0;
-    this.updateFindCounter();
-    if (jump && this.findMatches.length > 0) this.jumpFindMatch();
-  }
-
-  private stepFind(delta: number): void {
-    if (this.findMatches.length === 0) return;
-    this.findIdx = (this.findIdx + delta + this.findMatches.length) % this.findMatches.length;
-    this.updateFindCounter();
-    this.jumpFindMatch();
-  }
-
-  private updateFindCounter(): void {
-    if (!this.findCountEl) return;
-    this.findCountEl.textContent =
-      this.findMatches.length === 0 ? "0/0" : `${this.findIdx + 1}/${this.findMatches.length}`;
-  }
-
   // ── Modal Sheets ───────────────────────────────────────────────────────────
 
   closeSheet(): void {
@@ -5353,7 +5201,7 @@ export class StudioTools {
         ["Ctrl+Shift+Enter / Ctrl+Shift+S / Shift+F5", "Rewind Update (restart from cycle 0)"],
         ["Ctrl+Shift+U / Shift+F7", "Toggle Rewind on Play (⟲) for current scene"],
         ["Ctrl+. / Alt+. / Ctrl+G", "Stop playback immediately"],
-        ["Ctrl+F / Ctrl+Shift+Y", "Find in score (text or regex)"],
+        ["Ctrl+F / Ctrl+Shift+Y", "Find in score (with Vim keys, the same as /)"],
         ["Ctrl+/ / Ctrl+7", "Toggle line comment"],
         ["Alt+Space / Ctrl+I / Cmd+I", "Trigger autocomplete"],
         ["Alt+S / Alt+Shift+S", "Copy Share URL / Markdown link"],

@@ -63,6 +63,22 @@ describe("Vim keys", () => {
     assert.equal(new Score("").keys("i").vim.mode(), "insert");
   });
 
+  test("Find searches from every mode, and n walks the matches", () => {
+    const text = "one two one three one";
+    for (const before of ["", "i", "vl", "2d", ":w", "?two"]) {
+      const score = new Score(text).keys(before);
+      score.vim.openSearch();
+      assert.equal(score.label, "/", before);
+      assert.equal(score.keys("one<CR>").caret, 8, before);
+      assert.equal(score.keys("n").caret, 18, before);
+      assert.equal(score.text, text, before);
+    }
+    const indented = new Score("  foo\n").keys("o");
+    indented.vim.openSearch();
+    assert.equal(indented.text, "  foo\n\n");
+    assert.equal(indented.keys("<Esc>u").text, "  foo\n");
+  });
+
   test("one Insert is one undo step, and . types it again", () => {
     const score = new Score("bd").keys("ihh <BS><BS>~<Esc>");
     assert.equal(score.text, "h~bd");

@@ -1247,6 +1247,11 @@
   width: 190px;
 }
 
+/* The buttons stay where they are when the count changes. */
+.find-count {
+  min-width: 11ch;
+}
+
 .panel-search {
   width: 100%;
   margin-bottom: 6px;
@@ -2198,6 +2203,7 @@
   }
   .find-count {
     flex: 0 0 auto;
+    min-width: 0;
     font-size: 11px;
     white-space: nowrap;
   }
