@@ -294,7 +294,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
         // The score that plays keeps its sounds while the next one waits. The last source wins.
         const keeps = waits && isPlaying(sBridge);
         const specs = keeps ? [...ss, ...scoreSpecs] : ss;
-        const aliases = keeps ? [...scoreAliases, ...ba] : ba;
+        const aliases = keeps ? [...ba, ...scoreAliases] : ba;
         if (!keeps) [scoreSpecs, scoreAliases] = [ss, ba];
         const has = specs.length + aliases.length > 0;
         const changes = has || hadScoreSpecs;
