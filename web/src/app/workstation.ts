@@ -1689,11 +1689,13 @@ export class Workstation {
         }
         return;
       }
-      const scenes = this.host.getScenes();
-      if (altKey && !mod && !shiftKey && k >= "1" && k <= "9" && scenes[Number(k) - 1]) {
+      const scene = /^[1-9]$/.test(k) ? this.host.getScenes()[Number(k) - 1] : undefined;
+      if (altKey && !mod && !shiftKey && scene) {
         event.preventDefault();
         this.host.onCloseMenu?.();
-        this.host.onActivateScene(scenes[Number(k) - 1].id);
+        this.host.onActivateScene(scene.id);
+        this.focusScene(scene.id);
+        this.host.getEditor?.()?.focus();
         return;
       }
       const mods = `${mod ? "M" : ""}${altKey ? "A" : ""}${shiftKey ? "S" : ""}`;

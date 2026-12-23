@@ -1090,7 +1090,7 @@ function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
 }
 
 function syncActiveText(): void {
-  const ed = activeEditor();
+  const ed = editorForScene(activeId);
   if (ed !== undefined) activeScene().text = ed.text();
 }
 
