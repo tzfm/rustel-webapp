@@ -22,11 +22,22 @@ export interface IoPrefs {
   midiClockOut: string;
   midiInDisabled: string[];
   midiOutDisabled: string[];
+  /** Milliseconds that a MIDI output sends later. A negative number is earlier. */
+  midiOffsetMs: number;
+  /** The offset of a port in place of the one for all, by its name. */
+  midiPortOffsets: Record<string, number>;
   hydraWebcam: boolean;
   webcamDeviceId: string;
 }
 
 const IO_PREFS_KEY = "rustel.io.v1";
+const MAX_OFFSET_MS = 500;
+
+/** A MIDI output offset within its limits, or undefined for a value that is no number. */
+function readOffset(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.max(-MAX_OFFSET_MS, Math.min(MAX_OFFSET_MS, Math.round(value)));
+}
 
 export function defaultIoPrefs(): IoPrefs {
   return {
@@ -38,9 +49,17 @@ export function defaultIoPrefs(): IoPrefs {
     midiClockOut: "",
     midiInDisabled: [],
     midiOutDisabled: [],
+    midiOffsetMs: 0,
+    midiPortOffsets: {},
     hydraWebcam: false,
     webcamDeviceId: "",
   };
+}
+
+/** A port that is off carries no clock. */
+export function releaseClocks(io: IoPrefs): void {
+  if (io.midiInDisabled.includes(io.midiClockIn)) io.midiClockIn = "";
+  if (io.midiOutDisabled.includes(io.midiClockOut)) io.midiClockOut = "";
 }
 
 export function loadIoPrefs(): IoPrefs {
@@ -61,6 +80,12 @@ export function loadIoPrefs(): IoPrefs {
     if (Array.isArray(p.midiOutDisabled)) {
       base.midiOutDisabled = p.midiOutDisabled.filter((x): x is string => typeof x === "string");
     }
+    base.midiOffsetMs = readOffset(p.midiOffsetMs) ?? 0;
+    for (const [port, value] of Object.entries(p.midiPortOffsets ?? {})) {
+      const ms = readOffset(value);
+      if (ms !== undefined) base.midiPortOffsets[port] = ms;
+    }
+    releaseClocks(base);
     if (typeof p.hydraWebcam === "boolean") base.hydraWebcam = p.hydraWebcam;
     if (typeof p.webcamDeviceId === "string") base.webcamDeviceId = p.webcamDeviceId;
   } catch {
@@ -262,6 +287,58 @@ export async function enumerateStudioDevices(): Promise<EnumeratedDevices> {
   } catch {
     return { outputs: [], inputs: [], cameras: [], sinkSupported };
   }
+}
+
+// ── MIDI fields of the dock, the MIDI panel and the settings ─────────────────
+
+/** Picks the port of a MIDI clock, from the ports that are on. */
+export function clockField(
+  midi: MidiBridge,
+  way: "in" | "out",
+  label: string,
+  onPick: (port: string) => void,
+  extraClass = "",
+): HTMLElement {
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", label);
+  const offer = (value: string, text: string) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    select.append(option);
+  };
+  const ports = midi.clockPorts(way);
+  const port = way === "in" ? midi.getClockIn() : midi.getClockOut();
+  offer("", "none");
+  for (const name of ports) offer(name, name);
+  if (port !== "" && !ports.includes(port)) offer(port, `${port} (offline)`);
+  select.value = port;
+  select.addEventListener("change", () => onPick(select.value));
+  return selectField(select, extraClass);
+}
+
+/** Takes a MIDI output offset in milliseconds. An empty field stands for `empty`. */
+export function offsetField(
+  label: string,
+  ms: number | undefined,
+  empty: number,
+  onChange: (ms: number | undefined) => void,
+): HTMLInputElement {
+  const input = document.createElement("input");
+  input.type = "number";
+  input.className = "sheet-input dd-offset";
+  input.min = String(-MAX_OFFSET_MS);
+  input.max = String(MAX_OFFSET_MS);
+  input.placeholder = String(empty);
+  input.value = String(ms ?? "");
+  input.title = "Milliseconds. A negative number sends earlier.";
+  input.setAttribute("aria-label", label);
+  input.addEventListener("change", () => {
+    const next = readOffset(input.valueAsNumber);
+    input.value = String(next ?? "");
+    onChange(next);
+  });
+  return input;
 }
 
 // ── Bottom-Left Rustel Studio Audio & Devices Dock ───────────────────────────
@@ -969,10 +1046,11 @@ export class DeviceDockPopover {
     const inSet = new Set(info.inputs.map((i) => i.name));
     const outSet = new Set(info.outputs.map((o) => o.name));
     const names = [...new Set([...inSet, ...outSet])].sort((a, b) => a.localeCompare(b));
+    const portOffsets: HTMLInputElement[] = [];
 
     const devLbl = document.createElement("div");
     devLbl.className = "dd-sec-lbl";
-    devLbl.textContent = "midi ports (in / out)";
+    devLbl.textContent = "midi ports (in / out / offset ms)";
     body.append(devLbl);
 
     if (names.length === 0) {
@@ -1021,7 +1099,24 @@ export class DeviceDockPopover {
           return btn;
         };
 
-        row.append(mkPortToggle("in", inSet.has(name)), mkPortToggle("out", outSet.has(name)));
+        const offset = offsetField(
+          `Offset of ${name}`,
+          io.midiPortOffsets[name],
+          io.midiOffsetMs,
+          (ms) => {
+            const { [name]: _, ...others } = io.midiPortOffsets;
+            this.host.onUpdateIoPrefs({
+              midiPortOffsets: ms === undefined ? others : { ...others, [name]: ms },
+            });
+          },
+        );
+        offset.disabled = !outSet.has(name);
+        portOffsets.push(offset);
+        row.append(
+          mkPortToggle("in", inSet.has(name)),
+          mkPortToggle("out", outSet.has(name)),
+          offset,
+        );
         tbl.append(row);
       }
       body.append(tbl);
@@ -1032,53 +1127,50 @@ export class DeviceDockPopover {
     syncLbl.textContent = "midi clock sync (24 ppqn)";
     body.append(syncLbl);
 
-    const mkSyncRow = (
-      label: string,
-      ports: readonly MidiDeviceInfo[],
-      value: string,
-      onChange: (val: string) => void,
-    ) => {
-      const row = document.createElement("label");
-      row.className = "dd-sync-row";
-      const sp = document.createElement("span");
-      sp.className = "dd-sync-lbl";
-      sp.textContent = label;
-      const sel = document.createElement("select");
-      const noneOpt = document.createElement("option");
-      noneOpt.value = "";
-      noneOpt.textContent = "none";
-      sel.append(noneOpt);
-      const seen = new Set<string>();
-      for (const p of ports) {
-        if (seen.has(p.name)) continue;
-        seen.add(p.name);
-        const opt = document.createElement("option");
-        opt.value = p.name;
-        opt.textContent = p.name;
-        sel.append(opt);
-      }
-      if (value && !seen.has(value)) {
-        const stale = document.createElement("option");
-        stale.value = value;
-        stale.textContent = `${value} (offline)`;
-        sel.append(stale);
-      }
-      sel.value = value;
-      sel.addEventListener("change", () => onChange(sel.value));
-      row.append(sp, selectField(sel, "dd-sync-sel"));
-      return row;
-    };
-
-    body.append(
-      mkSyncRow("MIDI sync in", info.inputs, io.midiClockIn, (v) => {
-        this.host.onUpdateIoPrefs({ midiClockIn: v });
+    if (bridge !== null) {
+      const labelled = (label: string, field: HTMLElement) => {
+        const row = document.createElement("label");
+        row.className = "dd-sync-row";
+        const name = document.createElement("span");
+        name.className = "dd-sync-lbl";
+        name.textContent = label;
+        row.append(name, field);
+        return row;
+      };
+      const update = (patch: Partial<IoPrefs>) => {
+        this.host.onUpdateIoPrefs(patch);
         this.host.onRefreshMidiUi();
-      }),
-      mkSyncRow("MIDI sync out", info.outputs, io.midiClockOut, (v) => {
-        this.host.onUpdateIoPrefs({ midiClockOut: v });
-        this.host.onRefreshMidiUi();
-      }),
-    );
+      };
+      body.append(
+        labelled(
+          "clock in: its tempo leads the score",
+          clockField(
+            bridge,
+            "in",
+            "MIDI clock in",
+            (v) => update({ midiClockIn: v }),
+            "dd-sync-sel",
+          ),
+        ),
+        labelled(
+          "clock out",
+          clockField(
+            bridge,
+            "out",
+            "MIDI clock out",
+            (v) => update({ midiClockOut: v }),
+            "dd-sync-sel",
+          ),
+        ),
+        labelled(
+          "output offset in ms (- sends earlier)",
+          offsetField("MIDI output offset", io.midiOffsetMs, 0, (ms = 0) => {
+            this.host.onUpdateIoPrefs({ midiOffsetMs: ms });
+            for (const field of portOffsets) field.placeholder = String(ms);
+          }),
+        ),
+      );
+    }
 
     const foot = document.createElement("div");
     foot.className = "dd-inline-row";

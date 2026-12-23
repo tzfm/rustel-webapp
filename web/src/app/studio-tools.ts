@@ -34,11 +34,14 @@ import {
 } from "./complete.ts";
 import { CompletionMenu } from "./completion-menu.ts";
 import {
+  clockField,
   DeviceDockPopover,
   type DeviceDockTab,
   enumerateStudioDevices,
   type IoPrefs,
   loadIoPrefs,
+  offsetField,
+  releaseClocks,
   saveIoPrefs,
   WebcamManager,
 } from "./device-dock.ts";
@@ -436,7 +439,6 @@ export interface ToolsHost extends ExportHost, FindHost {
   onClearSamples(): void;
   onClearLogs(): void;
   onMidiClockCps(cps: number): void;
-  onMidiClockTransport(action: "start" | "stop"): void;
   isPlaying(): boolean;
   isPlayingActiveScene?(): boolean;
   sendFrame(build: (id: number) => ToFrame): void;
@@ -1661,13 +1663,16 @@ export class StudioTools {
       onSilent: (reason) => host.onLog(reason, true),
       onClockCps: (cps) => {
         host.onMidiClockCps(cps);
+        this.setDetachedCps(cps);
         host.sendFrame((id) => ({ type: "cps", id, cps }));
       },
-      onClockTransport: (action) => host.onMidiClockTransport(action),
     });
     this.midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+    this.midi.setOffsets(this.ioPrefs.midiOffsetMs, this.ioPrefs.midiPortOffsets);
     this.midi.setClockIn(this.ioPrefs.midiClockIn);
     this.midi.setClockOut(this.ioPrefs.midiClockOut);
+    this.midi.setScoreTempo(host.getCps());
+    this.onTransportChange(host.isPlaying(), host.getCps());
     if (this.ioPrefs.audioOutputId !== "") {
       host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
     }
@@ -1931,16 +1936,18 @@ export class StudioTools {
     const prevSink = this.ioPrefs.audioOutputId;
     const prevCam = this.ioPrefs.hydraWebcam;
     const prevCamDev = this.ioPrefs.webcamDeviceId;
-    Object.assign(this.ioPrefs, patch);
-    saveIoPrefs(this.ioPrefs);
-    const midi = this.midi;
-    if (patch.midiClockIn !== undefined) midi.setClockIn(this.ioPrefs.midiClockIn);
-    if (patch.midiClockOut !== undefined) {
-      midi.setClockOut(this.ioPrefs.midiClockOut);
+    const { ioPrefs: io, midi } = this;
+    Object.assign(io, patch);
+    releaseClocks(io);
+    saveIoPrefs(io);
+    midi.setOffsets(io.midiOffsetMs, io.midiPortOffsets);
+    if (io.midiClockIn !== midi.getClockIn()) midi.setClockIn(io.midiClockIn);
+    if (io.midiClockOut !== midi.getClockOut()) {
+      midi.setClockOut(io.midiClockOut);
       midi.setTransportClock(this.host.isPlaying(), this.host.getCps());
     }
     if (patch.midiInDisabled !== undefined || patch.midiOutDisabled !== undefined) {
-      midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+      midi.setDisabledPorts(io.midiInDisabled, io.midiOutDisabled);
     }
     if (patch.audioOutputId !== undefined && patch.audioOutputId !== prevSink) {
       const targetSink = this.ioPrefs.audioOutputId;
@@ -2883,7 +2890,13 @@ export class StudioTools {
     }
   }
 
-  setDetachedCps(cps: number): void {
+  /** Takes the tempo that a new score sets. */
+  onScoreTempo(cps: number): void {
+    this.setDetachedCps(cps);
+    this.midi.setScoreTempo(cps);
+  }
+
+  private setDetachedCps(cps: number): void {
     for (let i = 0; i < this.detachedVisuals.length; i += 1) {
       this.detachedVisuals[i].engine.setCps(cps);
     }
@@ -4848,17 +4861,14 @@ export class StudioTools {
       return;
     }
 
-    const outLabel = document.createElement("label");
-    outLabel.className = "slider-chip";
-    const span = document.createElement("span");
-    span.textContent = "default out";
     const sel = document.createElement("select");
-    if (info.outputs.length === 0) {
+    const outputs = info.outputs.filter((out) => bridge.isOutputEnabled(out.name));
+    if (outputs.length === 0) {
       const opt = document.createElement("option");
       opt.textContent = "no midi outputs";
       sel.append(opt);
     } else {
-      for (const out of info.outputs) {
+      for (const out of outputs) {
         const opt = document.createElement("option");
         opt.value = out.id;
         opt.textContent = out.name;
@@ -4867,36 +4877,14 @@ export class StudioTools {
       }
       sel.addEventListener("change", () => this.midi.setSelectedOutput(sel.value));
     }
-    outLabel.append(span, selectField(sel));
 
-    const mkClockSel = (
-      lbl: string,
-      ports: readonly MidiDeviceInfo[],
-      cur: string,
-      onChange: (v: string) => void,
-    ) => {
-      const wrap = document.createElement("label");
-      wrap.className = "slider-chip";
-      const sp = document.createElement("span");
-      sp.textContent = lbl;
-      const s = document.createElement("select");
-      const noneOpt = document.createElement("option");
-      noneOpt.value = "";
-      noneOpt.textContent = "none";
-      s.append(noneOpt);
-      const seen = new Set<string>();
-      for (const p of ports) {
-        if (seen.has(p.name)) continue;
-        seen.add(p.name);
-        const o = document.createElement("option");
-        o.value = p.name;
-        o.textContent = p.name;
-        s.append(o);
-      }
-      s.value = cur;
-      s.addEventListener("change", () => onChange(s.value));
-      wrap.append(sp, selectField(s));
-      return wrap;
+    const chipOf = (label: string, field: HTMLElement) => {
+      const chip = document.createElement("label");
+      chip.className = "slider-chip";
+      const name = document.createElement("span");
+      name.textContent = label;
+      chip.append(name, field);
+      return chip;
     };
 
     const panicBtn = document.createElement("button");
@@ -4912,12 +4900,14 @@ export class StudioTools {
     dockBtn.addEventListener("click", () => this.deviceDock.open("midi"));
 
     row.append(
-      outLabel,
-      mkClockSel("sync in", info.inputs, this.ioPrefs.midiClockIn, (v) =>
-        this.updateIoPrefs({ midiClockIn: v }),
+      chipOf("default out", selectField(sel)),
+      chipOf(
+        "clock in",
+        clockField(bridge, "in", "MIDI clock in", (v) => this.updateIoPrefs({ midiClockIn: v })),
       ),
-      mkClockSel("sync out", info.outputs, this.ioPrefs.midiClockOut, (v) =>
-        this.updateIoPrefs({ midiClockOut: v }),
+      chipOf(
+        "clock out",
+        clockField(bridge, "out", "MIDI clock out", (v) => this.updateIoPrefs({ midiClockOut: v })),
       ),
       panicBtn,
       dockBtn,
@@ -5881,49 +5871,23 @@ export class StudioTools {
         midiCtrl,
       );
 
-      const mkMidiSyncSel = (
-        ports: readonly MidiDeviceInfo[],
-        cur: string,
-        aria: string,
-        onChange: (v: string) => void,
-      ) => {
-        const s = document.createElement("select");
-        s.setAttribute("aria-label", aria);
-        const noneOpt = document.createElement("option");
-        noneOpt.value = "";
-        noneOpt.textContent = "none";
-        s.append(noneOpt);
-        const seen = new Set<string>();
-        for (const p of ports) {
-          if (seen.has(p.name)) continue;
-          seen.add(p.name);
-          const o = document.createElement("option");
-          o.value = p.name;
-          o.textContent = p.name;
-          s.append(o);
-        }
-        if (cur && !seen.has(cur)) {
-          const st = document.createElement("option");
-          st.value = cur;
-          st.textContent = `${cur} (offline)`;
-          s.append(st);
-        }
-        s.value = cur;
-        s.addEventListener("change", () => onChange(s.value));
-        return selectField(s);
-      };
       addRow(
         "MIDI Clock Sync In",
-        "Follow external 24 PPQN MIDI Clock + Start/Stop transport",
-        mkMidiSyncSel(midiInfo.inputs, this.ioPrefs.midiClockIn, "MIDI Clock Sync In", (v) =>
-          this.updateIoPrefs({ midiClockIn: v }),
-        ),
+        "The tempo of an external MIDI clock leads the score",
+        clockField(this.midi, "in", "MIDI clock in", (v) => this.updateIoPrefs({ midiClockIn: v })),
       );
       addRow(
         "MIDI Clock Sync Out",
-        "Broadcast 24 PPQN MIDI Clock + Start/Stop to external hardware or DAW",
-        mkMidiSyncSel(midiInfo.outputs, this.ioPrefs.midiClockOut, "MIDI Clock Sync Out", (v) =>
+        "Send 24 pulses per beat, Start and Stop to external hardware or a DAW",
+        clockField(this.midi, "out", "MIDI clock out", (v) =>
           this.updateIoPrefs({ midiClockOut: v }),
+        ),
+      );
+      addRow(
+        "MIDI Output Offset",
+        "Milliseconds for .midi() and the clock out. A negative number sends earlier",
+        offsetField("MIDI output offset", this.ioPrefs.midiOffsetMs, 0, (ms = 0) =>
+          this.updateIoPrefs({ midiOffsetMs: ms }),
         ),
       );
 

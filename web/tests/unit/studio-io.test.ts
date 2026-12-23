@@ -251,6 +251,19 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       bridge.scheduleTraces(note, 0, 48_000);
       assert.equal(sent.length, 2);
       bridge.dispose();
+
+      // A clock port of an earlier visit opens the ports with the first play.
+      const clocked = new MidiBridge({ onStateChange() {}, onInput() {} });
+      clocked.setClockOut("Synth");
+      clocked.setTransportClock(false, 0.5);
+      assert.equal(asked, 1);
+      sent.length = 0;
+      clocked.setTransportClock(true, 0.5);
+      await settled();
+      assert.equal(asked, 2);
+      assert.deepEqual(sent.slice(0, 2), [[0xfa], [0xf8]]);
+      clocked.dispose();
+      assert.deepEqual(sent.pop(), [0xfc]);
     } finally {
       if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
       else delete (globalThis as { navigator?: unknown }).navigator;
@@ -296,29 +309,29 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
 
   test("MidiBridge gates per-port input/output and tracks 24 PPQN MIDI clock sync", async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-    const sentOut: { port: string; data: number[] }[] = [];
+    const sentOut: { port: string; data: number[]; at: number }[] = [];
     const moves: [string, number][] = [];
     const clockCps: number[] = [];
-    const clockTrans: string[] = [];
+    const silent: string[] = [];
 
     const mockInput = {
       id: "in-1",
       name: "KeyStep",
       onmidimessage: null as ((ev: MIDIMessageEvent) => void) | null,
     };
-    const mockOutput = {
-      id: "out-1",
-      name: "KeyStep",
-      send(data: Uint8Array) {
-        sentOut.push({ port: "KeyStep", data: [...data] });
+    const output = (port: string) => ({
+      id: port,
+      name: port,
+      send(data: Uint8Array, at: number) {
+        sentOut.push({ port, data: [...data], at });
       },
-    };
+    });
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
       value: {
         requestMIDIAccess: async () => ({
           inputs: new Map([["in-1", mockInput]]),
-          outputs: new Map([["out-1", mockOutput]]),
+          outputs: new Map(["KeyStep", "Digitakt"].map((port) => [port, output(port)])),
           onstatechange: null,
         }),
       },
@@ -330,9 +343,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         onClockCps(cps) {
           clockCps.push(cps);
         },
-        onClockTransport(a) {
-          clockTrans.push(a);
-        },
+        onSilent: (reason) => silent.push(reason),
       });
       // A score that reads MIDI opens the ports, and it gets the controls that moved before it.
       await bridge.greet("note('c3').midi()");
@@ -356,52 +367,67 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       } as unknown as MIDIMessageEvent);
       assert.deepEqual(moves, [], "a MIDI input which is off gives no control");
 
-      // MIDI Clock Sync In (24 PPQN -> 120 BPM = 0.5 cps -> ~20.833 ms per clock pulse)
+      // The clock in takes the tempo of a port: 48 pulses per second are 0.5 cps.
+      assert.deepEqual(bridge.clockPorts("in"), [], "a port which is off carries no clock");
+      assert.equal(bridge.toggleInput("KeyStep"), true);
+      assert.deepEqual(bridge.clockPorts("in"), ["KeyStep"]);
       bridge.setClockIn("KeyStep");
-      mockInput.onmidimessage?.({
-        data: new Uint8Array([0xfa]),
-        timeStamp: 200,
-      } as unknown as MIDIMessageEvent);
-      let ts = 200;
-      for (let i = 0; i < 20; i += 1) {
-        ts += 1000 / 48; // 120 BPM = 48 pulses/sec = 0.5 cps
+      const hear = (status: number, timeStamp: number) =>
         mockInput.onmidimessage?.({
-          data: new Uint8Array([0xf8]),
-          timeStamp: ts,
+          data: new Uint8Array([status]),
+          timeStamp,
         } as unknown as MIDIMessageEvent);
-      }
-      mockInput.onmidimessage?.({
-        data: new Uint8Array([0xfc]),
-        timeStamp: ts + 20,
-      } as unknown as MIDIMessageEvent);
-      assert.deepEqual(clockTrans, ["start", "stop"]);
-      assert.ok(
-        clockCps.length > 0 && Math.abs(clockCps[clockCps.length - 1] - 0.5) < 0.02,
-        `expected ~0.5 cps from 120 BPM MIDI clock, got ${JSON.stringify(clockCps)}`,
-      );
+      hear(0xfa, 200);
+      for (let pulse = 1; pulse <= 20; pulse += 1) hear(0xf8, 200 + (pulse * 1000) / 48);
+      assert.deepEqual(clockCps.splice(0), [0.5]);
+      bridge.setScoreTempo(2);
+      hear(0xfc, 640);
+      assert.deepEqual(clockCps, [0.5, 2], "the clock leads until its Stop");
 
-      // MIDI Clock Sync Out sends 0xFA on start, 0xF8 pulses, and 0xFC on stop
+      // The clock out sends a Start, its pulses and a Stop, each at the offset of the port.
       bridge.setClockOut("KeyStep");
-      bridge.setTransportClock(true, 0.5);
-      bridge.setTransportClock(false, 0.5);
-      assert.ok(
-        sentOut.some((m) => m.data[0] === 0xfa),
-        "expected MIDI Start (0xFA)",
-      );
-      assert.ok(
-        sentOut.some((m) => m.data[0] === 0xf8),
-        "expected MIDI Timing Clock (0xF8)",
-      );
-      assert.ok(
-        sentOut.some((m) => m.data[0] === 0xfc),
-        "expected MIDI Stop (0xFC)",
-      );
+      for (const offset of [0, 400, -400]) {
+        bridge.setOffsets(offset, {});
+        const start = performance.now();
+        bridge.setTransportClock(true, 0.5);
+        bridge.setTransportClock(false, 0.5);
+        const sent = sentOut.splice(0);
+        const first = sent.findIndex(({ data }) => data[0] === 0xfa);
+        const last = sent.findIndex(({ data }) => data[0] === 0xfc);
+        assert.deepEqual([first, last], [0, sent.length - 1], "Start first, Stop last");
+        assert.ok(sent[0].at >= start + Math.max(0, offset), "a Start waits for its offset");
+        assert.ok(sent[last].at >= sent[0].at, "a Stop never comes before its Start");
+        const pulses = sent.slice(1, -1).map(({ at }) => at - start);
+        if (offset > 0) assert.equal(pulses.length, 0, "no pulse is due yet");
+        else assert.ok(Math.abs(pulses[0] - offset) < 50, `first pulse at ${pulses[0]}`);
+      }
 
-      // Output port gating blocks scheduled traces
-      sentOut.length = 0;
+      // A note plays earlier or later by the offset of its port, or by the one of all ports.
+      const note: TraceEvent[] = [{ f: 48_000, d: 4800, g: 1, m: { ch: 1, n: [60, 102] } }];
+      for (const [all, own, expected] of [
+        [30, {}, 1030],
+        [30, { KeyStep: -200 }, 800],
+        [-2000, {}, 0],
+      ] as const) {
+        bridge.setOffsets(all, own);
+        const start = performance.now();
+        bridge.scheduleTraces(note, 0, 48_000);
+        const [on, off] = sentOut.splice(0).map(({ at }) => at - start);
+        assert.ok(Math.abs(on - expected) < 50, `the note starts at ${on}`);
+        assert.ok(Math.abs(off - on - 99) < 1e-6, "the note keeps its length");
+      }
+
+      // A port which is off plays nothing, and no other port plays its notes.
+      const portsOf = (p: string) => {
+        bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102], p } }], 0, 48_000);
+        return sentOut.splice(0).map(({ port }) => port);
+      };
+      assert.deepEqual(portsOf("keystep"), ["KeyStep", "KeyStep"]);
       assert.equal(bridge.toggleOutput("KeyStep"), false);
-      bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102] } }], 0, 48_000);
-      assert.equal(sentOut.length, 0, "disabled MIDI output port must suppress notes");
+      assert.deepEqual([portsOf("keystep"), portsOf("0"), portsOf("keystep")], [[], [], []]);
+      const off = "KeyStep is not enabled for MIDI out. Switch it on in the devices panel.";
+      assert.deepEqual(silent, [off, off], "each name is told once");
+      assert.deepEqual(portsOf("no such port"), ["Digitakt", "Digitakt"]);
       bridge.dispose();
     } finally {
       if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
@@ -566,12 +592,17 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         audioOutputId: "dev-out-1",
         midiClockIn: "KeyStep",
         midiClockOut: "Digitakt",
+        midiOutDisabled: ["Digitakt"],
+        midiOffsetMs: -7,
+        midiPortOffsets: { Digitakt: 900, KeyStep: "2" as unknown as number },
         midiInDisabled: ["BrokenPort"],
       });
       const loaded = loadIoPrefs();
       assert.equal(loaded.audioOutputId, "dev-out-1");
       assert.equal(loaded.midiClockIn, "KeyStep");
-      assert.equal(loaded.midiClockOut, "Digitakt");
+      assert.equal(loaded.midiClockOut, "", "a port which is off carries no clock");
+      assert.equal(loaded.midiOffsetMs, -7);
+      assert.deepEqual(loaded.midiPortOffsets, { Digitakt: 500 });
       assert.deepEqual(loaded.midiInDisabled, ["BrokenPort"]);
     } finally {
       if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);

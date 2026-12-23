@@ -1185,6 +1185,17 @@
   padding: 2px 6px;
 }
 
+.dd-offset {
+  flex: 0 0 auto;
+  width: 8ch;
+  font-size: 11px;
+  text-align: right;
+}
+
+.dd-offset:disabled {
+  opacity: 0.4;
+}
+
 .tui-select {
   position: relative;
   display: inline-flex;
