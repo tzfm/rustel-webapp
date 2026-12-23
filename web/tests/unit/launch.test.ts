@@ -69,6 +69,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
     hold: (name: string, text = "lpf(500)", rewind = false) =>
       held.hold(scene(name), text, send, rewind),
     keep: (name: string) => held.keep(scene(name), "lpf(500)", send),
+    repeat: () => held.repeat(intro, send),
     refuse(text: string) {
       refusal = text;
     },
@@ -131,6 +132,21 @@ test("an update goes out at once when no line holds it", () => {
   const unknown = studio("4" as unknown as 4);
   unknown.hold("intro");
   assert.deepEqual(unknown.sent, [{}]);
+});
+
+test("a new setup plays on the next line, and an update that waits takes it there", async () => {
+  const { sent, texts, hold, play, repeat } = studio(1);
+  await repeat();
+  assert.equal(sent.length, 0);
+  play(0.3);
+  assert.equal(sent[0].line, 1);
+  await repeat();
+  play(1);
+  assert.equal(sent[1]?.line, 2, "the first one ran before the second setup");
+  await hold("intro");
+  assert.equal(repeat(), false);
+  play(1);
+  assert.deepEqual([texts.length, texts[2], sent[2].line], [3, "lpf(500)", 3]);
 });
 
 test("an update lets lines pass until its sounds are here", async () => {

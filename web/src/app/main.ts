@@ -359,6 +359,11 @@ function syncEngineFramePlacement(): void {
 let nextId = 1;
 const waiting = new Map<number, (reply: FromFrame) => void>();
 
+async function post(message: ToFrame, transfer?: Transferable[]): Promise<void> {
+  await loaded;
+  frame.contentWindow?.postMessage(message, ENGINE_ORIGIN, transfer);
+}
+
 function ask(
   build: (id: number) => ToFrame,
   transfer?: Transferable[],
@@ -376,22 +381,16 @@ function ask(
       clearTimeout(timer);
       resolve(reply);
     });
-    loaded.then(() => {
-      const payload = build(id);
-      if (transfer !== undefined) {
-        frame.contentWindow?.postMessage(payload, ENGINE_ORIGIN, transfer);
-      } else {
-        frame.contentWindow?.postMessage(payload, ENGINE_ORIGIN);
-      }
-    });
+    void post(build(id), transfer);
   });
 }
 
 function sendFireAndForget(build: (id: number) => ToFrame): void {
-  if (broken.get() !== null) return;
-  const id = nextId++;
-  void loaded.then(() => frame.contentWindow?.postMessage(build(id), ENGINE_ORIGIN));
+  if (broken.get() === null) void post(build(nextId++));
 }
+
+const sendSlider = (sliderId: string, value: number): void =>
+  sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
 
 const LIMIT_CHARS = ["clean", "punch", "warm", "hard"];
 function getMix(): Mix {
@@ -627,9 +626,7 @@ function showEvaluation(): void {
     if (sceneId === primarySceneId) editor?.setMiniLocations(starts);
   }
   syncEditorWidgets(sceneId === primarySceneId);
-  inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, (sliderId, value) =>
-    sendFireAndForget((id) => ({ type: "slider", id, sliderId, value })),
-  );
+  inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, sendSlider);
 }
 
 function ensureTools(): Promise<StudioTools> {
@@ -653,7 +650,7 @@ function ensureTools(): Promise<StudioTools> {
         scene: () => sceneById(primarySceneId),
         text: () => editor?.text(),
         onLiveValue(sliderId, value) {
-          sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
+          sendSlider(sliderId, value);
           toolsInstance?.onPerfSlider(sliderId, value);
         },
         onRewriteLiteral(from, to, formatted, coalesceKey) {
@@ -695,7 +692,7 @@ function ensureTools(): Promise<StudioTools> {
           getText: () => activeEditor()?.text() ?? "",
           getScore: wrappedText,
           getMix,
-          describeFailure: (reply) => describe(failureOf(reply)),
+          describeFailure,
           getCaret: () => activeEditor()?.caret() ?? 0,
           getCps: () => currentCps.get(),
           getSceneCount: () => set.scenes.length,
@@ -743,17 +740,7 @@ function ensureTools(): Promise<StudioTools> {
           },
           onInsertItem(item: InsertPayload, keepFocus: boolean) {
             const ed = activeEditor();
-            if (ed !== undefined && toolsMod !== null) {
-              toolsMod.applySmartInsert(ed, ed.caret(), item, keepFocus);
-            }
-          },
-          async onFetchSampleCatalog() {
-            try {
-              const reply = await ask((id) => ({ type: "getSampleCatalog", id }));
-              return reply.type === "sampleCatalog" ? reply.items : [];
-            } catch {
-              return [];
-            }
+            if (ed) mod.applySmartInsert(ed, ed.caret(), item, keepFocus);
           },
           getPlaying: () => nowPlaying,
           onPreview(code, isHydra) {
@@ -813,7 +800,7 @@ function ensureTools(): Promise<StudioTools> {
               primarySceneId !== playingSceneId ||
               !inlineSlidersInstance?.setById(sliderId, value, true)
             ) {
-              sendFireAndForget((id) => ({ type: "slider", id, sliderId, value }));
+              sendSlider(sliderId, value);
             }
           },
           onRenameScene(name) {
@@ -949,6 +936,9 @@ async function initWorkstation(): Promise<void> {
     onPlay: sendScore,
     onStop: stopScore,
     onToast: showToast,
+    onLog: appendLog,
+    describeFailure,
+    playAgain,
     getSidePanel: () => toolsInstance?.getSidePanel() ?? "closed",
     getBottomPanel: () => toolsInstance?.getBottomPanel() ?? "closed",
     onActivateScene: (id) => switchScene(id, true),
@@ -956,7 +946,7 @@ async function initWorkstation(): Promise<void> {
     onNewScene: createScene,
     onRenameScene: (id) => {
       switchScene(id);
-      void openSheet("rename");
+      handleAction("scene:rename");
     },
     onToggleSide: setSide,
     onToggleBottom: setBottom,
@@ -1034,7 +1024,7 @@ const openSheet = (sheet: SheetId, focusField?: "theme" | "samples"): Promise<vo
 const setSceneText = (s: SceneItem, text: string): boolean => {
   const was = s.text !== s.savedText;
   s.text = text;
-  if (prefs.autoSave) s.savedText = text;
+  if (prefs.autoSave && !s.setup) s.savedText = text;
   setDirty = true;
   return was !== (s.text !== s.savedText);
 };
@@ -1044,15 +1034,8 @@ const saveSet = (): void => {
 };
 
 function renderSceneTabs(structural = false): void {
-  const cur = activeScene();
-  const dirty = cur.text !== cur.savedText;
-  const lg = cur.lang && cur.lang !== "strudel" ? ` [${cur.lang}]` : "";
-  hudScene.textContent = `${cur.id < 0 ? "replay" : set.setName} ▸ ${cur.name}${lg}${dirty ? " ●" : ""}`;
-  hudScene.classList.toggle("is-dirty", dirty);
-  if (workstationInstance !== null) {
-    if (structural) workstationInstance.syncScenes();
-    else workstationInstance.refreshLabels();
-  }
+  if (structural) workstationInstance?.syncScenes();
+  else workstationInstance?.refreshLabels();
 }
 
 function applyEditorPrefs(ed: Editor): void {
@@ -1409,6 +1392,8 @@ function showTempo(cps: number): void {
   forViz((v) => v.setCps(cps));
 }
 
+const describeFailure = (reply: FromFrame): string => describe(failureOf(reply));
+
 function handleDone(reply: FromFrame, evaluatedText?: string): number {
   if (reply.type !== "done") throw failureOf(reply);
   if (reply.cps !== undefined) {
@@ -1439,6 +1424,7 @@ function clearStaleHash(): void {
 }
 
 function syncShareHash(delayMs?: number): void {
+  if (activeScene().setup) return;
   const seq = ++hashSyncSeq;
   const text = wrappedText();
   void loadToolsMod().then((m) => {
@@ -1457,7 +1443,7 @@ function scheduleAutoEval(ownerId: number): void {
   if (inlineSlidersInstance?.isRewriting() || !prefs.autoEvaluate || phase.get() !== "playing") {
     return;
   }
-  if (playingSceneId === null) playingSceneId = ownerId;
+  if (playingSceneId === null && !activeScene().setup) playingSceneId = ownerId;
   if (ownerId !== playingSceneId) return;
   clearAutoEval();
   autoEvalTimer = setTimeout(() => {
@@ -1472,14 +1458,17 @@ function scheduleAutoEval(ownerId: number): void {
   }, prefs.typingPauseMs);
 }
 
+/** A score waits for its sounds, but a replay does not. */
+const firstTurn = (sceneId: number): Turn => ({
+  sounds: sceneId < 0 || prefs.loadMode === "async" ? undefined : "wait",
+});
+
 async function runScore(
   type: "set" | "play",
   text: string,
   targetId = activeId,
   flash = true,
-  { sounds, line, unit, reached }: Turn = {
-    sounds: targetId < 0 || prefs.loadMode === "async" ? undefined : "wait",
-  },
+  { sounds, line, unit, reached } = firstTurn(targetId),
 ): Promise<number> {
   clearAutoEval();
   previewScore = previewHydra = null;
@@ -1490,6 +1479,11 @@ async function runScore(
   cur.text = editorForScene(cur.id)?.text() ?? text;
   const lang = workstationInstance?.languageOf(cur, text) ?? cur.lang;
   const code = wrapScoreLanguage(text, lang);
+  const setup = workstationInstance?.prebakes.before();
+  if (setup) {
+    await setup;
+    if (stopSeq !== myStop) throw new Error("superseded");
+  }
   const reply = await ask((id) => ({ type, id, text: code, line, unit, sounds }));
   // Another set can have taken the id in the meantime.
   const idNow = () => (sceneById(cur.id) === cur ? cur.id : -1);
@@ -1567,6 +1561,43 @@ function launch(
   return toolsInstance && scene ? toolsInstance.launch.hold(scene, text, send, rewind) : send(text);
 }
 
+/** Plays the score of now again with a new setup, on its launch line. An update that waits takes
+ * the setup with it. */
+async function playAgain(): Promise<void> {
+  if (phase.get() !== "playing") return;
+  const scene = sceneById(playingSceneId ?? -1);
+  const sent = toolsInstance && scene ? toolsInstance.launch.repeat(scene, again) : again("");
+  if (sent === false) showToast("setup applied - the waiting update takes it");
+  await sent;
+}
+
+const again = (_: string, turn?: Turn): Promise<void> => show(sendAgain(turn));
+
+async function sendAgain(turn?: Turn): Promise<void> {
+  if (!nowPlaying) return;
+  const { name, lang } = nowPlaying;
+  const sceneId = playingSceneId ?? -1;
+  const { sounds, line, unit, reached } = turn ?? firstTurn(sceneId);
+  const seq = evalSeq;
+  const text = inlineSlidersInstance?.playingText() ?? nowPlaying.text;
+  const code = wrapScoreLanguage(text, lang);
+  const reply = await ask((id) => ({ type: "set", id, text: code, line, unit, sounds }));
+  if (reply.type === "waits") {
+    const scene = sceneById(sceneId);
+    if (scene && sounds !== "load") toolsInstance?.launch.keep(scene, "", again);
+    return;
+  }
+  if (reply.type !== "done") {
+    const { message } = failureOf(reply);
+    throw new Error(message === "superseded" ? message : `${name}: ${describeFailure(reply)}`);
+  }
+  if (seq !== evalSeq) return;
+  unshown = [reply, text, sceneId];
+  showEvaluation();
+  await reached;
+  if (seq === evalSeq) handleDone(reply, text);
+}
+
 /** Asks for a tap when a start finds the audio blocked. */
 function armUnlockBanner(): void {
   clearTimeout(bannerTimer);
@@ -1597,9 +1628,7 @@ async function stop(): Promise<void> {
     pendingTraces.length = 0;
     highlightTracker?.clear();
     forViz((v) => v.clear());
-    toolsInstance?.clearDetachedVisuals();
     editor?.setHighlights([]);
-    toolsInstance?.midiPanic();
     toolsInstance?.onPerfStop();
     lastDotClass = "";
     lastTempoText = formatTempoText(currentCps.get(), 0);
@@ -1659,11 +1688,14 @@ const sendScore = (rewind = false, targetId = activeId): Promise<unknown> | unde
 };
 
 function sendText(rewind: boolean, targetId: number): Promise<unknown> | undefined {
-  if (toolsInstance?.replayer.playerPlays(targetId < 0)) return;
   if (phase.get() === "broken") {
     broken.set(null);
     phase.set("ready");
   }
+  const text = textOf(targetId);
+  const setup = workstationInstance?.applySetup(targetId);
+  if (setup) return show(setup, text, targetId);
+  if (toolsInstance?.replayer.playerPlays(targetId < 0)) return;
   if (phase.get() === "playing" && audioState.get() !== "running") {
     showUnlockBanner = true;
     syncEngineFramePlacement();
@@ -1672,7 +1704,7 @@ function sendText(rewind: boolean, targetId: number): Promise<unknown> | undefin
     phase.get() === "playing" && !(rewind || sceneById(targetId)?.rewind) && latest.get()?.playing;
   return launch(
     targetId,
-    textOf(targetId),
+    text,
     (text, turn) =>
       show(runScore(joins ? "set" : "play", text, targetId, true, turn), text, targetId),
     !joins,
@@ -1691,16 +1723,6 @@ const textOf = (id: number): string => editorForScene(id)?.text() ?? sceneById(i
 const activeText = (): string => textOf(activeId);
 const wrappedText = (): string => wrapScoreLanguage(activeText(), activeScene().lang);
 
-async function copyShareLink(asMarkdown = false): Promise<void> {
-  showToast(
-    await loadToolsMod()
-      .then((m) =>
-        m.shareScore(wrappedText(), workstationInstance?.titleOf(activeScene()) ?? "", asMarkdown),
-      )
-      .catch(() => "Could not build share URL"),
-  );
-}
-
 async function ingestFiles(files: FileList, samplesOnly = false): Promise<void> {
   // The picker clears its live list as soon as the change handler returns.
   const picked = [...files];
@@ -1709,8 +1731,8 @@ async function ingestFiles(files: FileList, samplesOnly = false): Promise<void> 
     askFrame: ask,
     sanitizeSet: sanitizeStoredSet,
     onCreateScene: createScene,
-    onLoadSet(clean, closed) {
-      if (!workstationInstance?.keepSet(clean, closed)) return;
+    onLoadSet(clean, file) {
+      if (!workstationInstance?.keepSet(clean, file)) return;
       clearAutoEval();
       clearStaleHash();
       if (playingSceneId !== null && playingSceneId >= 0) playingSceneId = -1;
@@ -1852,8 +1874,6 @@ const ACTIONS: Record<string, () => void> = {
   "file:import-midi": () => pickMidi.click(),
   "file:import-samples": () => pickSamples.click(),
   "file:import-set": () => pickSet.click(),
-  "file:share": () => void copyShareLink(false),
-  "file:share-md": () => void copyShareLink(true),
   "file:clear-samples": clearSampleCache,
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
@@ -1873,7 +1893,7 @@ const ACTIONS: Record<string, () => void> = {
   "scene:save": () => {
     const cur = activeScene();
     return afterFormat(cur.id, () => {
-      cur.text = cur.savedText = editorForScene(cur.id)?.text() ?? cur.text;
+      cur.text = cur.savedText = textOf(cur.id);
       workstationInstance?.syncMetadata(cur, workstationInstance.languageOf(cur, cur.text));
       saveSet();
       renderSceneTabs();
@@ -1962,7 +1982,7 @@ for (const [node, fn] of [
   [warnBadge, () => void setBottom("log")],
   [hudStats, () => void setBottom("memory")],
   [audioChip, withTools((t) => t.toggleDeviceDock("audio-out"))],
-  [hudScene, () => void openSheet("rename")],
+  [hudScene, () => handleAction("scene:rename")],
   [midiChip, withTools((t) => t.toggleDeviceDock("midi"))],
   [problemsChip, () => void setBottom("problems")],
   [orbitStrip, () => void setBottom("mixer")],

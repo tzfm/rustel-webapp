@@ -5,6 +5,7 @@ import { attachSplitter } from "../../src/app/layout/resize.ts";
 import {
   activateTab,
   addTabToLeaf,
+  allTabs,
   closeLeaf,
   createInitialTree,
   evenSplits,
@@ -142,6 +143,15 @@ describe("binary split-tree layout model", () => {
     const other = reconcileScenes(tree, [7, 8], 7);
     assert.equal(home(other, 7), home(tree, 1));
     assert.equal(findTab(other, "panel:visuals")?.leaf.activeTabId, "panel:visuals");
+  });
+
+  test("a new scene stays in front of the tabs that come after it", () => {
+    const tree = reconcileScenes(createInitialTree([1, 2], 1), [1, 2, -9], -9);
+    const next = reconcileScenes(tree, [1, 2, 3, -9, -8], 3);
+    assert.deepEqual(
+      allTabs(next).map((tab) => tab.id),
+      ["scene:1", "scene:2", "scene:3", "scene:-9", "scene:-8"],
+    );
   });
 
   // Pane 1 on the left, and 2 over 3 on the right.

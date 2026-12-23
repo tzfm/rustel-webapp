@@ -12,7 +12,6 @@ import type {
   FromFrame,
   RawLintDiag,
   SampleCacheStats,
-  SampleCatalogEntry,
   SampleSourceConfig,
   SampleSourceReport,
   SampleStatusEvent,
@@ -118,17 +117,13 @@ import type {
   ThemeId,
   UserPrefs,
 } from "./share.ts";
+import { shareScore } from "./share-link.ts";
 import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 import type { Workstation } from "./workstation.ts";
 
 export { hydrateSamples, ingestFilesIntoStudio, ingestSamples } from "./ingest.ts";
-export {
-  applyScoreHash,
-  cancelScoreUrlSync,
-  shareScore,
-  syncScoreUrl,
-} from "./share-link.ts";
+export { applyScoreHash, cancelScoreUrlSync, syncScoreUrl } from "./share-link.ts";
 export type {
   AuditionReq,
   BrowserTab,
@@ -163,6 +158,20 @@ export {
   StudioMenuBar,
   textEdits,
   VisualEngine,
+};
+
+/** The actions of the command line that a replay or a prebake can refuse. */
+const COMMAND_ACTIONS: Record<string, string> = {
+  w: "scene:save",
+  write: "scene:save",
+  wq: "scene:save",
+  x: "scene:save",
+  xit: "scene:save",
+  export: "transport:export-wav",
+  wav: "transport:export-wav",
+  share: "file:share",
+  bpm: "tempo",
+  cps: "tempo",
 };
 
 /** Limits for the offline samples, by their name in `:offline`. */
@@ -459,7 +468,6 @@ export interface ToolsHost extends ExportHost, FindHost {
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
   onInsertSnippet(snippet: string): void;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
-  onFetchSampleCatalog(): Promise<SampleCatalogEntry[]>;
   onPreview(code: string | null, isHydra?: boolean): void;
   onMixerChange(master: number, orbits: number[], muted: boolean[], solo: number): void;
   onUploadFiles(files: FileList): void;
@@ -2201,7 +2209,10 @@ export class StudioTools {
     this.perfRecorder.recordLane(action, lane, value);
   }
 
+  /** Clears what the tools show and send of a score that stops. */
   onPerfStop(): void {
+    for (const { engine } of this.detachedVisuals) engine.clear();
+    this.midiPanic();
     this.clearExamplePreview();
     this.perfRecorder.recordStop();
     this.syncKnobs();
@@ -2320,12 +2331,20 @@ export class StudioTools {
     return `viz · ${short[m] ?? m}`;
   }
 
-  /** Saves the score with the focus, or the whole set, to a file. */
+  /** Copies a link to the score with the focus, or saves it or the whole set to a file. */
   run(action: string): void {
-    const file = this.host.workstation()?.fileOf(action);
+    const { host } = this;
+    if (action === "file:share" || action === "file:share-md") {
+      const title = host.workstation()?.titleOf(host.activeScene()) ?? "";
+      void shareScore(host.getScore(), title, action === "file:share-md").then((note) =>
+        host.onToast(note),
+      );
+      return;
+    }
+    const file = host.workstation()?.fileOf(action);
     if (!file) return;
     downloadBlob(file.name, file.text, file.mime);
-    this.host.onToast(file.note);
+    host.onToast(file.note);
   }
 
   getSidePanel(): SidePanelId {
@@ -2429,6 +2448,9 @@ export class StudioTools {
   runExCommand(cmd: string): string | null {
     const { host } = this;
     const [verb, arg] = cmd.split(/\s+/);
+    const act = Object.hasOwn(COMMAND_ACTIONS, verb) ? COMMAND_ACTIONS[verb] : "";
+    const refusal = host.workstation()?.refusalOf(act);
+    if (refusal) return refusal;
     if ((verb === "bpm" || verb === "cps") && arg && Number(arg) > 0) {
       const cps = verb === "bpm" ? Number(arg) / 240 : Number(arg);
       const lit = verb === "bpm" ? cps.toFixed(4) : String(cps);
@@ -2468,8 +2490,6 @@ export class StudioTools {
       return `offline samples ${arg}`;
     }
     if (/^(?:w|write|wq|x|xit)$/.test(cmd)) {
-      const refusal = host.workstation()?.saveRefusal();
-      if (refusal) return refusal;
       const scene = host.activeScene();
       const closes = verb !== "w" && verb !== "write";
       const close = () => {
@@ -3061,12 +3081,6 @@ export class StudioTools {
     }
   }
 
-  clearDetachedVisuals(): void {
-    for (let i = 0; i < this.detachedVisuals.length; i += 1) {
-      this.detachedVisuals[i].engine.clear();
-    }
-  }
-
   getBrowserTab(): BrowserTab {
     return this.browser.getTab();
   }
@@ -3364,24 +3378,25 @@ export class StudioTools {
     };
   }
 
-  onSoundsUpdated(): void {
+  async onSoundsUpdated(): Promise<void> {
     this.samplesTabRefresh?.();
     const request = ++this.catalogRequest;
-    void this.host.onFetchSampleCatalog().then((entries) => {
-      if (!entries.length || request !== this.catalogRequest) return;
-      this.library = new SoundLibrary(entries);
-      this.browser.setSounds(this.library.entries);
-      if (this.intelCatalog) {
-        const lint = this.soundLint();
-        Object.assign(this.intelCatalog.lint, lint);
-        Object.assign(this.intelCatalog.complete, {
-          library: this.library,
-          sounds: this.library.entries,
-          banks: lint.bankList,
-        });
-        this.onCatalogReady?.(this.intelCatalog);
-      }
+    const reply = await this.host
+      .askFrame((id) => ({ type: "getSampleCatalog", id }))
+      .catch(() => null);
+    if (reply?.type !== "sampleCatalog" || !reply.items.length) return;
+    if (request !== this.catalogRequest) return;
+    this.library = new SoundLibrary(reply.items);
+    this.browser.setSounds(this.library.entries);
+    if (!this.intelCatalog) return;
+    const lint = this.soundLint();
+    Object.assign(this.intelCatalog.lint, lint);
+    Object.assign(this.intelCatalog.complete, {
+      library: this.library,
+      sounds: this.library.entries,
+      banks: lint.bankList,
     });
+    this.onCatalogReady?.(this.intelCatalog);
   }
 
   onSoundNews(news: SoundNews): void {
@@ -5786,6 +5801,20 @@ export class StudioTools {
           (v) => this.host.onUpdatePrefs({ loadMode: v }),
         ),
       );
+      for (const [scope, label, hint] of [
+        [0, "Global prebake", "Setup that runs before the scores of every set"],
+        [1, "Local prebake", "Setup that runs before the scores of this set"],
+      ] as const) {
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "tui-act";
+        open.textContent = this.host.workstation()?.prebakes.stateOf(scope) ?? "";
+        open.addEventListener("click", () => {
+          this.closeSheet();
+          this.host.workstation()?.openPrebake(scope);
+        });
+        addRow(label, hint, open);
+      }
       const format = () => ({ ...FORMAT_DEFAULTS, ...this.host.getPrefs().format });
       const setFormat = (patch: UserPrefs["format"]) =>
         this.host.onUpdatePrefs({ format: { ...this.host.getPrefs().format, ...patch } });

@@ -34,7 +34,7 @@ interface Held {
 }
 
 /** The prebakes that hold. They stay when the audio starts again. */
-export let prebakes: string[] = [];
+let prebakes: string[] = [];
 
 export interface Parts {
   e: WebAssembly.Module;
@@ -348,7 +348,7 @@ export async function openPair(parts: Parts): Promise<Opened> {
     const dead = active;
     end(dead, "The frame ended the Worker.");
     const blamed = inflight.size > 0;
-    const refused = [...inflight.keys()];
+    const refused = [...inflight];
     clearInflight();
     if (!blamed) lastGood = null;
     let next = await standbyReady();
@@ -379,8 +379,11 @@ export async function openPair(parts: Parts): Promise<Opened> {
     parts.onSb(reply.sb);
     const kept = plays && reply.type === "pd" && reply.playing;
     send({ type: "recovered", reason, kept, detectMs, promoteMs: performance.now() - decided });
-    for (const refusedId of refused) {
-      send({ type: "failed", id: refusedId, error: recoveryText(reason, kept) });
+    for (const [id, asked] of refused) {
+      // A prebake that ends the Worker gives no answer. The first new one gets the blame.
+      const at = asked.prebakes.findIndex((text, i) => text !== prebakes[i]);
+      const prebake = at < 0 ? undefined : at;
+      send({ type: "failed", id, error: recoveryText(reason, kept), prebake });
     }
     // This Worker looks for the sounds of no score that waits.
     send({ type: "soundsReady" });

@@ -101,7 +101,7 @@ export const dropClosed = (score: ClosedScore): boolean =>
 /** Keeps what a new set replaces: the scores of the last set, and the closed ones of the new one.
  * A score that the new set opens is not kept twice. */
 export function keepForSet(
-  last: readonly SceneItem[],
+  last: readonly ClosedScore[],
   next: readonly SceneItem[],
   closedInFile: unknown,
 ): boolean {

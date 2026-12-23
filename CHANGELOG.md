@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Write setup code that runs before your scores, as in the terminal Studio: Options > Global Prebake is for every set, and Options > Local Prebake is for one set. A score can use its helpers, methods, samples and banks. WAV exports run it too, and the file of a set holds the local one.
 - An update can wait for the next beat, the next cycle, or a line of two, four or eight cycles: Settings > Editor > Launch. The header counts the cycles to it. Before, each update played at once.
 - A score starts once the sounds of its first two cycles are here, and an update waits for its new sounds while the last score plays on. Settings > Editor > Load mode turns this off. The header tells which sounds load or fail, and a click on it opens the log. Before, a sound that came late was silent.
 - MIDI output has an offset from -500 to 500 ms, one for all ports and one for each port, in the Devices panel, which Ctrl+P now opens. An outside MIDI clock now sets only the tempo. Before, its Start and Stop also started and stopped the score.

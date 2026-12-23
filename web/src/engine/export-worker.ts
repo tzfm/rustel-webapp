@@ -113,7 +113,7 @@ async function render(message: ExportJob): Promise<void> {
   });
   const outcome = await evalFn(message.text, message.prebakes);
   if (!outcome.ok) {
-    fail(message.id, outcome.error, outcome.position);
+    fail(message.id, outcome.error, outcome.position, outcome.prebake);
     return;
   }
   message.rp?.forEach(tell);

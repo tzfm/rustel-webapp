@@ -37,6 +37,8 @@ export interface TabMeta {
   label: string;
   playing?: boolean;
   dirty?: boolean;
+  /** It runs before the scores. */
+  setup?: boolean;
   closable: boolean;
   title?: string;
 }
@@ -685,6 +687,7 @@ export class SplitDock {
       if (tab.kind === "panel") tabEl.classList.add("is-panel-tab");
       if (meta.playing) tabEl.classList.add("is-playing");
       if (meta.dirty) tabEl.classList.add("is-dirty");
+      if (meta.setup) tabEl.classList.add("is-setup");
       tabEl.dataset.tabId = tab.id;
       tabEl.dataset.idx = String(idx);
       tabEl.setAttribute("role", "tab");

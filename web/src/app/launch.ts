@@ -127,6 +127,15 @@ export class Launch {
     return task;
   }
 
+  /** Sends the score that plays once more, just before the next line. False when an update waits,
+   * which plays soon in its place. */
+  repeat(scene: Scene, send: Send): Promise<unknown> | undefined | false {
+    this.tick();
+    // One that is on its way to its line can come before a new setup.
+    this.sent = null;
+    return this.queue.length === 0 && this.hold(scene, "", send);
+  }
+
   /** Sends a score when its sounds are here, in place of one that waits. */
   keep(scene: Scene, text: string, send: Send): void {
     this.after = this.host.evaluations();

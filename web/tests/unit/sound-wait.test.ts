@@ -139,3 +139,25 @@ test("a score that waits tells its log lines, and an update lists the sounds of 
     await end();
   }
 });
+
+test("a score that waits keeps the prebakes that ran before it", async () => {
+  const { post, next, end } = await open();
+  try {
+    const prebakes = [
+      'samples({ kick: "a.wav" }); let uses = 0; globalThis.used = () => (uses += 1)',
+    ];
+    const start = { type: "play", text: 'used(); s("kick")', prebakes } as const;
+    post({ ...start, id: 1, sounds: "wait" });
+    assert.equal((await next("waits")).ss.length, 1);
+    post({ type: "listed", id: 1 });
+    assert.deepEqual((await next("sq")).items, [["kick", 0]]);
+    post({ type: "ss", sound: "kick", variant: 0, state: "failed" });
+    await next("soundsReady");
+    post({ ...start, id: 2, sounds: "came" });
+    await next("done");
+    post({ type: "set", id: 3, text: "throw new Error(used())", prebakes });
+    assert.equal((await next("failed")).error, "3");
+  } finally {
+    await end();
+  }
+});

@@ -243,7 +243,14 @@ export type ToFrame =
     }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
-  | { type: "exportWav"; id: number; text: string; length: ExportLength; mix: Mix }
+  | {
+      type: "exportWav";
+      id: number;
+      text: string;
+      prebakes: string[];
+      length: ExportLength;
+      mix: Mix;
+    }
   | { type: "importMidi"; id: number; bytes: ArrayBuffer }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }

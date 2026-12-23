@@ -467,10 +467,15 @@ export function reconcileScenes(
   const requested = targetLeafId !== undefined ? findLeaf(next, targetLeafId) : null;
   const targetLeaf = requested ?? paneForScenes(next, validSceneIds);
   // Insert missing valid scenes before pruning invalid ones so a sole-tab leaf stays replaceable.
-  for (const sid of validSceneIds) {
+  for (const [order, sid] of validSceneIds.entries()) {
     if (!presentScenes.has(sid)) {
       presentScenes.add(sid);
-      next = addTabToLeaf(next, targetLeaf.id, sceneTab(sid));
+      const tabs = findLeaf(next, targetLeaf.id)?.tabs ?? [];
+      // The tabs of later scenes stay behind it at the end of the strip.
+      const before = tabs.findLastIndex(
+        ({ sceneId = -1 }) => validSceneIds.indexOf(sceneId) < order,
+      );
+      next = addTabToLeaf(next, targetLeaf.id, sceneTab(sid), before + 1);
     }
   }
   for (const tab of allTabs(next)) {

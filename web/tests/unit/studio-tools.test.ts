@@ -359,6 +359,7 @@ test("the export command keeps its length as typed and the limiter of the mixer"
       sent.push(build(1));
       return { type: "failed", id: 1, error: "no such sound" };
     },
+    workstation: () => null,
     activeScene: () => ({ name: "demo" }),
     getScore: () => 's("bd")',
     getMix: () => ({ master: 1, orbits: [], limitFlags: 4, limitCeiling: -1 }),

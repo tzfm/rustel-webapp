@@ -81,7 +81,7 @@ import {
 } from "./bridge.ts";
 import type { EngineNews } from "./engine-host.ts";
 import type { BankGraph } from "./live-bank.ts";
-import { BOOT_NONCE, engineUrl, type Opened, openPair, prebakes, spawnWorker } from "./pair.ts";
+import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
 import type { SampleSpec } from "./score/names.ts";
@@ -630,13 +630,15 @@ function writeMix(mx: Int32Array, mix: Mix): void {
 
 async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Promise<void> {
   if (startedReady !== undefined && !ready) await startedReady.catch(noop);
-  const { id, text, length } = message;
+  const { id, text, prebakes, length } = message;
   const [{ renderWav }, e, d, t] = await Promise.all([
     import("./export.ts"),
     ...WASMS.map(getMod),
   ] as const);
   let sj = getLoadedScalesJson();
-  if (sj === null && scoreNeedsNamedScales(text)) sj = await loadScalesJson().catch(() => null);
+  if (sj === null && scoreNeedsNamedScales([text, ...prebakes].join("\n"))) {
+    sj = await loadScalesJson().catch(() => null);
+  }
   const sr = startedCtx?.sampleRate ?? 48_000;
   const mx = new Int32Array(MX_LIMIT_CEILING + 1);
   writeMix(mx, message.mix);
