@@ -4,8 +4,10 @@ import { answers } from "../../src/app/set-panel.ts";
 import {
   closedScores,
   dropClosed,
+  freeName,
   keepClosed,
   keepForSet,
+  linkName,
   nameRefusal,
   setScores,
 } from "../../src/app/set-scores.ts";
@@ -56,6 +58,30 @@ test("a scene has a name of its own, which a file can have too", () => {
   for (const name of ["", "../../bad/name:test*", "a.b", "tab\tname", "a".repeat(41)]) {
     assert.match(nameRefusal(name, others), /is not a scene name - use up to 40 letters/, name);
   }
+});
+
+test("a score that comes into the set gets the next free name", () => {
+  const others = ["Demo", "demo 2", "x 9", "a".repeat(40), "7", "y 9999999"].map((name, at) =>
+    scene(at, name, ""),
+  );
+  for (const [name, free] of [
+    ["scene 1", "scene 1"],
+    ["demo", "demo 3"],
+    ["demo 2", "demo 3"],
+    ["x 9", "x 10"],
+    ["a".repeat(40), `${"a".repeat(38)} 2`],
+    ["7", "7 2"],
+    ["y 9999999", "y 9999999 2"],
+  ]) {
+    assert.equal(freeName(name, others), free);
+  }
+});
+
+test("the score of a link takes no name of another score, but the one of its closed twin", () => {
+  keepClosed([scene(1, "night", "// @title night")]);
+  assert.equal(linkName("// @title night", undefined, "shared", []), "night");
+  assert.equal(linkName("// @title night\n", undefined, "shared", []), "night 2");
+  assert.equal(linkName("s", undefined, "shared", [scene(2, "shared", "")]), "shared 2");
 });
 
 test("without room the closed scores stay as they are", () => {
