@@ -246,13 +246,6 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
       fn1?.();
       await new Promise((r) => origSetTimeout(r, 30));
       assert.equal(pushes.length, 0, "stale text must not overwrite URL hash");
-      // The hash takes as long as the machine needs to pack the score.
-      const pushed = async (count: number) => {
-        for (let i = 0; i < 200 && pushes.length < count; i += 1) {
-          await new Promise((r) => origSetTimeout(r, 10));
-        }
-        assert.equal(pushes.length, count);
-      };
 
       // Matching current text pushes exactly one compact #r= hash.
       syncScoreUrl(cur, () => cur);
