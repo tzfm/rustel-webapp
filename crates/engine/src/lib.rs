@@ -601,6 +601,9 @@ impl Engine {
             {
                 continue;
             }
+            if let Some(reason) = outlet::unsent(&event.value) {
+                self.tell(frame, "voice notice", &reason);
+            }
             match outlet::of(&event.value) {
                 Outlet::Voice => {}
                 Outlet::Midi => continue,
@@ -608,9 +611,6 @@ impl Engine {
                     self.refuse(frame, reason);
                     continue;
                 }
-            }
-            if let Some(reason) = outlet::unsent(&event.value) {
-                self.tell(frame, "voice notice", reason);
             }
             let (voice, notices) = with_diagnostic_policy(false, || {
                 audio_event(
@@ -1607,6 +1607,12 @@ mod tests {
             event(&[("s", text("sine")), ("gain", Value::F64(f64::NAN))]),
             event(&[("s", text("sawtooth")), ("n", Value::F64(4.0))]),
             event(&[("s", text("in"))]),
+            event(&[
+                ("note", Value::F64(60.0)),
+                ("midiport", text("out")),
+                ("ccn", Value::F64(200.0)),
+                ("ccv", Value::F64(1.0)),
+            ]),
         ]);
         assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
         engine_play(0.0);
@@ -1624,6 +1630,7 @@ mod tests {
             "gain must be a finite number",
             "[voice notice] partials() and the n of a synth",
             "plays only in native rustel: the web app gives a score no audio input",
+            "ccn 200 is not a controller number from 0 to 127",
         ] {
             assert_eq!(logs.matches(reason).count(), 1, "{reason}: {logs}");
         }

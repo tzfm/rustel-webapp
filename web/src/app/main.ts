@@ -1071,14 +1071,15 @@ function syncEditorWidgets(showForScene = primarySceneId === playingSceneId): vo
   if (showForScene) inlineVizInstance?.paintBlockWidgets(editor.blockCanvas);
 }
 
-const clearErr = (): void => {
-  errorText.set("");
-  errorPos.set(null);
-};
+/** Shows an error of the engine, or clears it. */
+function setError(text = "", place: Position | null = null): void {
+  errorText.set(text);
+  errorPos.set(place);
+}
 
 function loadSceneIntoEditor(scene: SceneItem, keepHighlights = false): void {
   primarySceneId = scene.id;
-  clearErr();
+  setError();
   editor = workstationInstance?.stageEditor(scene) ?? editor;
   editor?.clearMark();
   editor?.setText(scene.text);
@@ -1391,7 +1392,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       }
       recovered.set(data);
       const msg = recoveryText(data.reason, data.kept);
-      errorText.set(msg);
+      setError(msg);
       appendLog(msg, true);
       break;
     }
@@ -1400,7 +1401,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       showUnlockBanner = false;
       broken.set(data.error);
       phase.set("broken");
-      errorText.set(data.error);
+      setError(data.error);
       syncEngineFramePlacement();
       for (const answer of waiting.values()) answer(data);
       waiting.clear();
@@ -1608,8 +1609,7 @@ function show<T>(task: Promise<T>, sent?: string, targetId = activeId, auto = fa
   task.then(
     () => {
       if (seq !== statusSeq) return;
-      errorText.set("");
-      errorPos.set(null);
+      setError();
       editorForScene(targetId)?.clearMark();
     },
     async (error: Refusal) => {
@@ -1619,9 +1619,8 @@ function show<T>(task: Promise<T>, sent?: string, targetId = activeId, auto = fa
         if (editorForScene(targetId)?.text() !== sent) return;
       }
       if (seq !== statusSeq || error.message === "superseded") return;
-      errorText.set(describe(error));
       const { position } = error;
-      errorPos.set(position ?? null);
+      setError(describe(error), position);
       const ed = editorForScene(targetId);
       if (ed !== undefined && position !== undefined && ed.text() === sent) {
         ed.mark(position.line, position.column);
@@ -1900,7 +1899,7 @@ function handleAction(action: string, menu?: boolean): void {
   else if (action.startsWith("lang:")) {
     const lang = action.slice(5) as ScoreLanguage;
     workstationInstance?.setLanguage(activeScene(), lang);
-    clearErr();
+    setError();
     saveSet();
     renderSceneTabs();
     syncShareHash(0);
@@ -2140,7 +2139,7 @@ document.addEventListener("visibilitychange", () => {
 });
 const bootFallback = setTimeout(() => appRoot.classList.remove("is-booting"), 1500);
 editorReady.catch((error: Error) => {
-  errorText.set(`The editor does not load. ${error.message}`);
+  setError(`The editor does not load. ${error.message}`);
   appRoot.classList.remove("is-booting");
 });
 

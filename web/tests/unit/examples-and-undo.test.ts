@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { resolveHoverTarget } from "../../src/app/complete.ts";
 import {
   composeExamplePreview,
   computePreviewProgress,
@@ -11,8 +12,53 @@ import {
   stripTempoLines,
   tokenizeExampleCode,
 } from "../../src/app/example-helpers.ts";
-import { convertRawLintDiags, paintDiagnosticSquiggles } from "../../src/app/lint.ts";
+import {
+  convertRawLintDiags,
+  type LintDiagnostic,
+  paintDiagnosticSquiggles,
+} from "../../src/app/lint.ts";
 import { wrapScoreLanguage } from "../../src/app/share.ts";
+import { lintAndSyncChip } from "../../src/app/studio-tools.ts";
+
+/** The height of each wavy line that the diagnostics draw under a text. */
+function underlines(src: string, diags: readonly LintDiagnostic[]): number[] {
+  const heights: number[] = [];
+  const lines = src.split("\n");
+  const starts = lines.map((_, at) => lines.slice(0, at).join("\n").length + Math.min(at, 1));
+  const ctx = {
+    save() {},
+    restore() {},
+    beginPath() {},
+    stroke() {},
+    moveTo(_x: number, y: number) {
+      heights.push(y);
+    },
+    lineTo() {},
+    lineWidth: 1,
+    strokeStyle: "",
+  } as unknown as CanvasRenderingContext2D;
+  paintDiagnosticSquiggles(
+    {
+      ctx,
+      width: 400,
+      height: 200,
+      gutterW: 20,
+      ox: 20,
+      oy: 0,
+      padX: 8,
+      padY: 6,
+      charW: 8,
+      lineH: 20,
+      lineCount: lines.length,
+      lineStart: (ln) => starts[ln],
+      lineText: (ln) => lines[ln],
+      lineForOffset: (off) => starts.findLastIndex((start) => off >= start),
+      visualCol: (_ln, col) => col,
+    },
+    diags,
+  );
+  return heights;
+}
 
 describe("Rustel Studio example preview & non-destructive insert helpers", () => {
   it("layers example preview on top of a bare playing score without changing tempo", () => {
@@ -163,43 +209,25 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     assert.equal(diags[0].from, 0);
     assert.equal(diags[0].to, src.length);
 
-    // Multi-line diagnostic should stroke wavy underlines on BOTH lines
-    const moveYs: number[] = [];
-    const lines = src.split("\n");
-    const starts = [0, lines[0].length + 1];
-    const ctx = {
-      save() {},
-      restore() {},
-      beginPath() {},
-      stroke() {},
-      moveTo(_x: number, y: number) {
-        moveYs.push(y);
-      },
-      lineTo() {},
-      lineWidth: 1,
-      strokeStyle: "",
-    } as unknown as CanvasRenderingContext2D;
-    paintDiagnosticSquiggles(
-      {
-        ctx,
-        width: 400,
-        height: 200,
-        gutterW: 20,
-        ox: 0,
-        oy: 0,
-        padX: 8,
-        padY: 6,
-        charW: 8,
-        lineH: 20,
-        lineCount: lines.length,
-        lineStart: (ln) => starts[ln],
-        lineText: (ln) => lines[ln],
-        lineForOffset: (off) => (off >= starts[1] ? 1 : 0),
-        visualCol: (_ln, col) => col,
-      },
-      diags,
+    const heights = underlines(src, diags);
+    assert.equal(heights.length, 2, "expected wavy underline on both lines of multi-line error");
+    assert.ok(heights[1] > heights[0], "second line underline is below first line");
+  });
+
+  it("marks an engine error only when the engine knows its place", () => {
+    const src = '// a comment\n$: note("c3").control(74, 0.4)';
+    const lint = (place: { line: number; column: number } | null) =>
+      lintAndSyncChip(src, null, "control expects an array", place, {} as HTMLElement).diags;
+    const hover = (diags: LintDiagnostic[]) => resolveHoverTarget(src, 0, 0, 0, 0, diags, null).tip;
+
+    assert.equal(underlines(src, lint({ line: 1, column: 1 })).length, 1);
+    assert.equal(hover(lint({ line: 1, column: 1 }))?.message, "control expects an array");
+
+    assert.deepEqual(
+      lint(null).map((d) => d.message),
+      ["control expects an array"],
     );
-    assert.equal(moveYs.length, 2, "expected wavy underline on both lines of multi-line error");
-    assert.ok(moveYs[1] > moveYs[0], "second line underline is below first line");
+    assert.deepEqual(underlines(src, lint(null)), []);
+    assert.equal(hover(lint(null)), null);
   });
 });

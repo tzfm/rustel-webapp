@@ -1,4 +1,5 @@
-use rustel_core::Value;
+use rustel_core::{OrderedMap, Value};
+use rustel_midi::{DEFAULT_CHANNEL, DEFAULT_GAIN, DEFAULT_VELOCITY};
 use rustel_scheduler::{Event, ScheduleTraceEvent};
 
 use crate::frames::onset_frame_at;
@@ -11,13 +12,33 @@ pub enum MidiPort<'a> {
     Int(i64),
 }
 
+/// The MIDI output of an event. Each number is a MIDI data byte.
 pub struct MidiData<'a> {
     pub port: Option<MidiPort<'a>>,
     pub channel: u8,
-    pub note: Option<f32>,
-    pub velocity: f32,
-    pub ccn: Option<u8>,
-    pub ccv: Option<f32>,
+    /// The note number and its velocity.
+    pub note: Option<(u8, u8)>,
+    /// The controller number and its value.
+    pub control: Option<(u8, u8)>,
+}
+
+/// A control as a number. The booleans of `velocity(brand)` are 0 and 1.
+fn number(map: &OrderedMap, name: &str) -> Option<f64> {
+    match map.get(name)? {
+        Value::F64(number) => Some(*number),
+        Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
+        _ => None,
+    }
+}
+
+/// Why the controller of an event sends no message.
+pub fn refused_controller(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    map.get("midiport").and(map.get("ccv"))?;
+    let ccn = number(map, "ccn")?;
+    rustel_midi::cc_number(ccn)
+        .is_none()
+        .then(|| rustel_midi::cc_number_refused(ccn))
 }
 
 pub fn extract_midi(value: &Value) -> Option<MidiData<'_>> {
@@ -30,40 +51,32 @@ pub fn extract_midi(value: &Value) -> Option<MidiData<'_>> {
         Value::F64(n) if n.is_finite() => Some(MidiPort::Int(*n as i64)),
         _ => None,
     };
-    let channel = map
-        .get("midichan")
-        .and_then(Value::as_f64)
-        .map_or(1, |n| (n.round() as i64).clamp(1, 16) as u8);
-    let velocity = map
-        .get("velocity")
-        .and_then(Value::as_f64)
-        .or_else(|| map.get("gain").and_then(Value::as_f64))
-        .map_or(0.8, |n| n.clamp(0.0, 1.0) as f32);
-    let note = map.get("note").and_then(|v| match v {
-        Value::F64(n) if n.is_finite() => Some(*n as f32),
-        Value::Str(s) => rustel_core::util::note_to_midi(s, 3).ok().map(|m| m as f32),
+    let channel = number(map, "midichan")
+        .filter(|channel| channel.is_finite())
+        .map_or(DEFAULT_CHANNEL, |channel| {
+            channel.round().clamp(1.0, 16.0) as u8
+        });
+    let note = match map.get("note") {
+        Some(Value::F64(note)) => Some(*note),
+        Some(Value::Str(name)) => rustel_core::util::note_to_midi(name, 3).ok(),
         _ => None,
-    });
-    let ccn = map
-        .get("ccn")
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
-        .map(|n| (n.round() as i64).clamp(0, 127) as u8);
-    let ccv = map
-        .get("ccv")
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
-        .map(|n| n.clamp(0.0, 1.0) as f32);
-    if note.is_none() && ccn.is_none() {
+    };
+    let velocity = number(map, "gain").unwrap_or(DEFAULT_GAIN)
+        * number(map, "velocity").unwrap_or(DEFAULT_VELOCITY);
+    let note = note
+        .and_then(rustel_midi::note_byte)
+        .map(|note| (note, rustel_midi::velocity_byte(velocity)));
+    let control = number(map, "ccn")
+        .and_then(rustel_midi::cc_number)
+        .zip(number(map, "ccv").map(rustel_midi::unit_byte));
+    if note.is_none() && control.is_none() {
         return None;
     }
     Some(MidiData {
         port,
         channel,
         note,
-        velocity,
-        ccn,
-        ccv,
+        control,
     })
 }
 
@@ -286,8 +299,6 @@ pub fn encode_turn_traces(
             if let Some(midi) = midi {
                 out.push_str(",\"m\":{\"ch\":");
                 push_u64(out, u64::from(midi.channel));
-                out.push_str(",\"v\":");
-                push_fixed(out, f64::from(midi.velocity), 1000, 3);
                 if let Some(port) = midi.port {
                     out.push_str(",\"p\":");
                     match port {
@@ -299,17 +310,16 @@ pub fn encode_turn_traces(
                         }
                     }
                 }
-                if let Some(note) = midi.note {
-                    out.push_str(",\"n\":");
-                    push_fixed(out, f64::from(note), 100, 2);
-                }
-                if let Some(ccn) = midi.ccn {
-                    out.push_str(",\"ccn\":");
-                    push_u64(out, u64::from(ccn));
-                }
-                if let Some(ccv) = midi.ccv {
-                    out.push_str(",\"ccv\":");
-                    push_fixed(out, f64::from(ccv), 10_000, 4);
+                for (name, bytes) in [("n", midi.note), ("cc", midi.control)] {
+                    if let Some((number, value)) = bytes {
+                        out.push_str(",\"");
+                        out.push_str(name);
+                        out.push_str("\":[");
+                        push_u64(out, u64::from(number));
+                        out.push(',');
+                        push_u64(out, u64::from(value));
+                        out.push(']');
+                    }
                 }
                 out.push('}');
             }
@@ -357,21 +367,25 @@ mod tests {
         str_map.insert("midichan".into(), Value::F64(3.0));
         str_map.insert("note".into(), Value::F64(60.0));
         str_map.insert("velocity".into(), Value::F64(0.75));
+        str_map.insert("ccn".into(), Value::F64(200.0));
+        str_map.insert("ccv".into(), Value::F64(1.0));
         let str_val = Value::Object(str_map);
         let midi = extract_midi(&str_val).expect("midi data");
         assert!(matches!(midi.port, Some(MidiPort::Str("IAC Bus 1"))));
         assert_eq!(midi.channel, 3);
-        assert_eq!(midi.note, Some(60.0));
+        assert_eq!(midi.note, Some((60, 95)));
+        assert_eq!(midi.control, None, "200 is no controller number");
+        assert!(refused_controller(&str_val).is_some());
 
         let mut int_map = OrderedMap::new();
         int_map.insert("midiport".into(), Value::F64(2.0));
         int_map.insert("ccn".into(), Value::F64(74.0));
-        int_map.insert("ccv".into(), Value::F64(0.5));
+        int_map.insert("ccv".into(), Value::F64(1.5));
         let int_val = Value::Object(int_map);
         let midi_int = extract_midi(&int_val).expect("numeric port midi data");
         assert!(matches!(midi_int.port, Some(MidiPort::Int(2))));
-        assert_eq!(midi_int.ccn, Some(74));
-        assert_eq!(midi_int.ccv, Some(0.5));
+        assert_eq!(midi_int.control, Some((74, 127)));
+        assert!(refused_controller(&int_val).is_none());
 
         assert!(extract_midi(&Value::Object(OrderedMap::new())).is_none());
     }

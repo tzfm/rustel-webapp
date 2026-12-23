@@ -1178,6 +1178,7 @@ export function resolveHoverTarget(
     let best: LintDiagnostic | null = null;
     for (let i = 0; i < diagnostics.length; i += 1) {
       const d = diagnostics[i];
+      if (d.line === 0) continue;
       const dTo = Math.max(d.to, d.from + 1);
       if (b >= d.from && a <= dTo) {
         if (!best || (d.severity === "error" && best.severity !== "error")) best = d;

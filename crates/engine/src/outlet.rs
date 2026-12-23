@@ -7,6 +7,8 @@
 //! (`crates/runtime/src/hap_json.rs`) and the probe of a replacement
 //! (`crates/runtime/src/session/evaluation.rs`).
 
+use std::borrow::Cow;
+
 use rustel_audio::{OnsetEvent, SynthSource};
 use rustel_core::{
     Hap, Pattern, QueryArcOutcome, State, TimeSpan, Value, take_query_callback_failure,
@@ -18,7 +20,7 @@ use rustel_voice::{
 };
 
 use crate::binding::host::HOST;
-use crate::trace::extract_midi;
+use crate::trace::{extract_midi, refused_controller};
 
 /// More events than this in one cycle are not checked. The scheduler plays
 /// the score in short slices, and reports the slice which is too heavy.
@@ -60,15 +62,15 @@ pub fn of(value: &Value) -> Outlet {
     }
 }
 
-/// Why the output an event asks for beside its voice gets no message.
-pub fn unsent(value: &Value) -> Option<&'static str> {
+/// Why an output that an event asks for gets no message, or not all of it.
+pub fn unsent(value: &Value) -> Option<Cow<'static, str>> {
     let asks = |name| value.get(name).is_some();
     if asks("oscport") {
-        Some("osc() sends only in native rustel: the web app opens no socket.")
+        Some("osc() sends only in native rustel: the web app opens no socket.".into())
     } else if asks("serialport") {
-        Some("serial() sends only in native rustel: the web app opens no serial port.")
+        Some("serial() sends only in native rustel: the web app opens no serial port.".into())
     } else {
-        None
+        refused_controller(value).map(Cow::Owned)
     }
 }
 

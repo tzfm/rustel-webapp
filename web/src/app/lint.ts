@@ -20,7 +20,8 @@ export type DiagnosticSeverity = "error" | "warning";
 export interface LintDiagnostic {
   severity: DiagnosticSeverity;
   message: string;
-  line: number; // 1-based
+  /** From 1, and 0 when the engine gives the error no place in the text. */
+  line: number;
   column: number; // 1-based
   from: number; // UTF-16 offset
   to: number; // UTF-16 offset
@@ -878,7 +879,7 @@ export function paintDiagnosticSquiggles(
     let started = false;
     for (let i = 0; i < diagnostics.length; i += 1) {
       const d = diagnostics[i];
-      if ((d.severity === "error") !== wantErr) continue;
+      if (d.line === 0 || (d.severity === "error") !== wantErr) continue;
       const firstLn = Math.max(0, Math.min(lineCount - 1, d.line - 1));
       for (let ln = firstLn; ln < lineCount; ln += 1) {
         const lineStart = m.lineStart(ln);
