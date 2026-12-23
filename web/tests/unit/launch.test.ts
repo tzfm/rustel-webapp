@@ -32,6 +32,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
   const loads: Turn[] = [];
   const texts: string[] = [];
   const actions: string[] = [];
+  const marked: string[] = [];
   const prefs = { launch, loadMode };
   let refusal: string | undefined;
   const held = new Launch(
@@ -47,6 +48,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
       playingScore: () => undefined,
       onEvaluate: async () => {},
       show: () => {},
+      rebind: (text) => marked.push(text),
       workstation: () => ({
         languageOf: () => "strudel",
         prebakes: { changed: false } as Prebakes,
@@ -82,6 +84,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
     loads,
     texts,
     actions,
+    marked,
     held,
     /** Presses play. `rewind` restarts the score. */
     hold: (name: string, text = "lpf(500)", rewind = false) =>
@@ -159,10 +162,11 @@ test("an update goes out at once when no line holds it", () => {
 });
 
 test("a pause in the typing sends no text without a new instruction", async () => {
-  const { intro, prefs, texts, loads, hold, type } = studio(0);
+  const { intro, prefs, texts, loads, marked, hold, type } = studio(0);
   await type("s('bd')\n");
   assert.deepEqual(texts, []);
   assert.equal(intro.savedText, "s('bd')\n");
+  assert.deepEqual(marked, ["s('bd')\n"], "the marks and the sliders follow the text");
   await type("s('bd').fast(2)");
   assert.deepEqual(texts, ["s('bd').fast(2)"]);
 

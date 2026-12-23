@@ -54,6 +54,8 @@ export interface LaunchHost {
   onEvaluate(read: () => undefined): Promise<void>;
   /** Shows how an evaluation of a scene ends. */
   show(task: Promise<void>, sent: string, sceneId: number): unknown;
+  /** Puts the marks, the sliders and the visuals of the last evaluation where `text` has them. */
+  rebind(text: string): void;
   workstation(): Pick<Workstation, "languageOf" | "prebakes" | "refreshLabels"> | null;
   askFrame: AskFrameFn;
   onAction(action: string): void;
@@ -168,6 +170,8 @@ export class Launch {
     }
     scene.savedText = text;
     host.workstation()?.refreshLabels();
+    // An edit can have broken a call or a note, and the next one mended it.
+    host.rebind(text);
     host.show(Promise.resolve(), text, scene.id);
   }
 

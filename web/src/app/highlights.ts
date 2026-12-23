@@ -4,7 +4,7 @@
 
 import type { TraceEvent } from "../protocol.ts";
 import type { HighlightSpan } from "./editor.ts";
-import type { TextEdit } from "./score-text.ts";
+import { textEdits } from "./score-text.ts";
 
 const MAX_HL_EVENTS = 4096;
 const MIN_HOLD_FRAMES = 2400; // ~50 ms at 48 kHz
@@ -229,16 +229,16 @@ export function findPlainStringStarts(
 }
 
 /** Converts transpiler byte ranges directly into UTF-16 opening-quote offsets for plain strings,
- * at their places after `edits` of the text. */
+ * at their places in the text of `now`. */
 export function findPlainStringsFromBytes(
   text: string,
   byteRanges: readonly [number, number][] | undefined,
-  edits: readonly TextEdit[] = [],
+  now = text,
 ): Set<number> | null {
   const ranges = convertByteRangesToUtf16(text, byteRanges);
   if (ranges === null) return null;
   let starts = findPlainStringStarts(text, ranges);
-  for (const { from, to, insertLen } of edits) {
+  for (const { from, to, insertLen } of textEdits(text, now)) {
     const kept = [...starts].filter((at) => at < from || at >= to);
     starts = new Set(kept.map((at) => (at < from ? at : at + insertLen - (to - from))));
   }
@@ -250,6 +250,8 @@ interface TrackedHighlight {
   d: number;
   g: number;
   c: string[] | null;
+  /** The byte ranges in the text of the last evaluation. A mark of the score before has none. */
+  locs?: readonly number[];
   /** Flat UTF-16 `[from0, to0, ...]` ranges, remapped live on user edits. */
   spans: number[];
 }
@@ -294,6 +296,7 @@ export class HighlightTracker {
     this.evalSource = evaluatedText;
     this.byteMap = buildByteToUtf16(evaluatedText);
     this.pendingEdits.length = 0;
+    for (const event of this.events) event.locs = undefined;
     if (this.earlyTraces.length > 0) {
       const buffered = this.earlyTraces;
       this.earlyTraces = [];
@@ -364,6 +367,47 @@ export class HighlightTracker {
     }
   }
 
+  /** Puts the marks where `text` has them. A note that was broken and mended has its mark again. */
+  rebind(text: string): void {
+    this.pendingEdits = textEdits(this.evalSource, text).map(({ from, to, insertLen }) => ({
+      from,
+      to,
+      delta: insertLen - (to - from),
+    }));
+    for (const event of this.events) {
+      if (event.locs !== undefined) event.spans = this.spansOf(event.locs);
+    }
+  }
+
+  /** Byte ranges of the evaluated text as ranges of the text of now, without the broken ones. */
+  private spansOf(locs: readonly number[]): number[] {
+    const map = this.byteMap;
+    const maxByte = map === null ? this.evalSource.length : map.length - 1;
+    const edits = this.pendingEdits;
+    const spans: number[] = [];
+    for (let j = 0; j + 1 < locs.length; j += 2) {
+      const bFrom = locs[j];
+      const bTo = locs[j + 1];
+      const cFrom = bFrom < 0 ? 0 : bFrom > maxByte ? maxByte : bFrom;
+      const cTo = bTo < 0 ? 0 : bTo > maxByte ? maxByte : bTo;
+      let u0 = map === null ? cFrom : map[cFrom];
+      let u1 = map === null ? cTo : map[cTo];
+      let valid = u1 > u0;
+      for (let e = 0; e < edits.length && valid; e += 1) {
+        const ed = edits[e];
+        if (u1 <= ed.from) continue;
+        if (u0 >= ed.to) {
+          u0 += ed.delta;
+          u1 += ed.delta;
+        } else {
+          valid = false;
+        }
+      }
+      if (valid && u1 > u0) spans.push(u0, u1);
+    }
+    return spans;
+  }
+
   private pruneExpired(nowFrame: number, decayFrames: number): void {
     let write = 0;
     let mono = true;
@@ -384,9 +428,6 @@ export class HighlightTracker {
   }
 
   push(batch: readonly TraceEvent[]): void {
-    const map = this.byteMap;
-    const maxByte = map === null ? this.evalSource.length : map.length - 1;
-    const edits = this.pendingEdits;
     for (let i = 0; i < batch.length; i += 1) {
       const ev = batch[i];
       if (ev.g < this.activeGen) continue;
@@ -400,27 +441,7 @@ export class HighlightTracker {
       }
       const locs = ev.x;
       if (locs === undefined || locs.length < 2) continue;
-      const spans: number[] = [];
-      for (let j = 0; j + 1 < locs.length; j += 2) {
-        const bFrom = locs[j];
-        const bTo = locs[j + 1];
-        const cFrom = bFrom < 0 ? 0 : bFrom > maxByte ? maxByte : bFrom;
-        const cTo = bTo < 0 ? 0 : bTo > maxByte ? maxByte : bTo;
-        let u0 = map === null ? cFrom : map[cFrom];
-        let u1 = map === null ? cTo : map[cTo];
-        let valid = u1 > u0;
-        for (let e = 0; e < edits.length && valid; e += 1) {
-          const ed = edits[e];
-          if (u1 <= ed.from) continue;
-          if (u0 >= ed.to) {
-            u0 += ed.delta;
-            u1 += ed.delta;
-          } else {
-            valid = false;
-          }
-        }
-        if (valid && u1 > u0) spans.push(u0, u1);
-      }
+      const spans = this.spansOf(locs);
       if (spans.length === 0) continue;
       if (this.events.length > this.head && ev.f < this.lastPushedFrame) {
         this.monotonic = false;
@@ -431,6 +452,7 @@ export class HighlightTracker {
         d: ev.d,
         g: ev.g,
         c: ev.c ? parseCssPalette(ev.c) : null,
+        locs,
         spans,
       });
     }

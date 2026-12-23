@@ -100,6 +100,24 @@ describe("HighlightTracker", () => {
     );
   });
 
+  test("gives a note that was broken and mended its mark again", () => {
+    const tracker = new HighlightTracker();
+    const score = 'note("c3 e3")';
+    const e3 = score.indexOf("e3");
+    const marks = (f: number) => tracker.active(f, 48_000).map((s) => [s.from, s.to]);
+    tracker.setGeneration(1, score);
+    tracker.push([{ f: 0, d: 4800, g: 1, x: [e3, e3 + 2] }]);
+    tracker.onEdit(e3 + 1, e3 + 2, 0);
+    tracker.onEdit(e3 + 1, e3 + 1, 1);
+    assert.deepEqual(marks(100), []);
+
+    tracker.rebind(`// new\n${score}`);
+    assert.deepEqual(marks(200), [[e3 + 7, e3 + 9]], "a mark that is on its way");
+    tracker.push([{ f: 9600, d: 4800, g: 1, x: [e3, e3 + 2] }]);
+    tracker.onEdit(0, 7, 0);
+    assert.deepEqual(marks(9700), [[e3, e3 + 2]], "and the next one, after one more edit");
+  });
+
   test("retains active playhead highlights across dense 5000-event bursts and out-of-order arrivals", () => {
     const tracker = new HighlightTracker();
     const score = 's("bd*16 hh*16 sd*16 cp*16")';

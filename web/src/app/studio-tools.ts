@@ -464,6 +464,8 @@ export interface ToolsHost extends ExportHost, FindHost {
   onEvaluate(read?: () => string | undefined): Promise<void>;
   /** Shows how an evaluation of a scene ends. */
   show(task: Promise<void>, sent: string, sceneId: number): unknown;
+  /** Puts the marks, the sliders and the visuals of the last evaluation where `text` has them. */
+  rebind(text: string): void;
   /** The text of the last evaluation, with the numbers that its sliders play now. */
   playingScore(): string | undefined;
   /** The sliders that play, when their score is the focused one. */

@@ -11,6 +11,7 @@ import type { EditorBlockWidget, OverlayMetrics } from "./editor.ts";
 import { buildByteToUtf16, colorWithAlpha } from "./highlights.ts";
 import { midiNoteName, PITCH_NAMES } from "./note-names.ts";
 import { drawPitchWheel, isSounding, readWheel } from "./pitch-wheel.ts";
+import { textEdits } from "./score-text.ts";
 import {
   buildSpecRowBounds,
   computeLogSpectrum,
@@ -304,6 +305,12 @@ function lineOfOffset(text: string, offset: number): number {
 export class InlineVizManager {
   private widgets: InlineWidgetEntry[] = [];
   private stageWidgets: InlineWidgetEntry[] = [];
+  /** What the last evaluation gave, at its places in its text. */
+  private evaluated: { text: string; inline: InlineWidgetEntry[]; stage: InlineWidgetEntry[] } = {
+    text: "",
+    inline: [],
+    stage: [],
+  };
   private events: TraceEvent[] = [];
   private eventsHead = 0;
   private eventsMonotonic = true;
@@ -458,10 +465,23 @@ export class InlineVizManager {
     this.canvasIo?.disconnect();
     this.canvasSizes = new WeakMap();
     this.offscreenCanvases = new WeakSet();
-    this.widgets = nextInline;
-    this.stageWidgets = nextStage;
+    this.evaluated = { text: sourceText, inline: nextInline, stage: nextStage };
+    this.rebind(sourceText);
+  }
+
+  /** Puts each widget of the last evaluation where `text` has it. */
+  rebind(text: string): void {
+    const { evaluated } = this;
+    let inline = evaluated.inline.map((w) => ({ ...w }));
+    let stage = evaluated.stage.map((w) => ({ ...w }));
+    for (const { from, to, insertLen, text: next } of textEdits(evaluated.text, text)) {
+      inline = this.remapList(inline, from, to, insertLen, next, true).kept;
+      stage = this.remapList(stage, from, to, insertLen, next, false).kept;
+    }
+    this.widgets = inline;
+    this.stageWidgets = stage;
     this.occupiedLines.clear();
-    for (let i = 0; i < nextInline.length; i += 1) this.occupiedLines.add(nextInline[i].line);
+    for (let i = 0; i < inline.length; i += 1) this.occupiedLines.add(inline[i].line);
     this.syncAudioMask();
   }
 

@@ -15,7 +15,6 @@ import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
 import { GamepadFeed } from "./gamepad.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
 import { PointerFeed } from "./pointer.ts";
-import { textEdits } from "./score-text.ts";
 import { playerFacingError } from "./share.ts";
 import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
 
@@ -303,11 +302,13 @@ function syncEditorWidgets(): void {
 function placeWidgets(widgets: WidgetInfo[], score: string): void {
   sliders?.setWidgets(widgets, score);
   inlineViz?.setWidgets(widgets, score);
-  for (const { from, to, insertLen, text } of textEdits(score, editor?.text() ?? score)) {
-    sliders?.onEdit(from, to, insertLen, text);
-    inlineViz?.onEdit(from, to, insertLen, text);
-  }
+  rebind(editor?.text() ?? score);
   renderTouchSliders(widgets);
+}
+
+/** Puts the marks, the sliders and the visuals of the last evaluation where `text` has them. */
+function rebind(text: string): void {
+  for (const it of [highlights, sliders, inlineViz]) it?.rebind(text);
 }
 
 function ensureWidgetsLoaded(): Promise<void> {
@@ -487,13 +488,8 @@ async function runEval(
       inlineViz?.setCps(reply.cps);
     }
     highlights.setGeneration(reply.generation, code);
-    const edits = textEdits(code, editor.text());
-    for (const { from, to, insertLen } of edits) highlights.onEdit(from, to, insertLen);
-    editor.setMiniLocations(
-      reply.miniLocations !== undefined
-        ? findPlainStringsFromBytes(code, reply.miniLocations, edits)
-        : null,
-    );
+    highlights.rebind(editor.text());
+    editor.setMiniLocations(findPlainStringsFromBytes(code, reply.miniLocations, editor.text()));
     if (reply.widgets !== undefined) {
       if (sliders !== null && inlineViz !== null) {
         placeWidgets(reply.widgets, code);

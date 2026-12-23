@@ -607,6 +607,13 @@ const provideCompletions: CompletionProvider = (text, caret, auto) => {
   return toolsInstance?.completions(text, caret, auto);
 };
 
+/** Puts the marks, the sliders and the visuals of the last evaluation where `text` has them. */
+function rebind(text: string, showForScene?: boolean): void {
+  for (const it of [highlightTracker, inlineVizInstance, inlineSlidersInstance]) it?.rebind(text);
+  syncEditorWidgets(showForScene);
+  syncVisualConfig();
+}
+
 /** Shows what the last evaluation gave, at its places in the text of now. */
 function showEvaluation(): void {
   if (!unshown || !toolsMod || !highlightTracker || !inlineVizInstance) return;
@@ -615,17 +622,13 @@ function showEvaluation(): void {
   inlineSlidersInstance?.setWidgets(widgets, text, sceneById(sceneId));
   inlineVizInstance.setWidgets(widgets, text);
   highlightTracker.setGeneration(generation, text, sceneId === playingSceneId);
-  const edits = toolsMod.textEdits(text, editorForScene(sceneId)?.text() ?? text);
-  for (const e of edits) {
-    highlightTracker.onEdit(e.from, e.to, e.insertLen);
-    inlineVizInstance.onEdit(e.from, e.to, e.insertLen, e.text);
-  }
-  const starts = toolsMod.findPlainStringsFromBytes(text, miniLocations, edits);
+  const now = editorForScene(sceneId)?.text() ?? text;
+  rebind(now, sceneId === primarySceneId);
+  const starts = toolsMod.findPlainStringsFromBytes(text, miniLocations, now);
   if (starts !== null) {
     sceneMiniLocations.set(sceneId, starts);
     if (sceneId === primarySceneId) editor?.setMiniLocations(starts);
   }
-  syncEditorWidgets(sceneId === primarySceneId);
   inlineSlidersInstance?.renderFallbackBar(slidersBar, widgets, sendSlider);
 }
 
@@ -744,6 +747,7 @@ function ensureTools(): Promise<StudioTools> {
           },
           getPlaying: () => nowPlaying,
           show,
+          rebind,
           onPreview(code, isHydra) {
             if (isHydra) {
               previewHydra = code;

@@ -538,7 +538,7 @@ export class InlineSliderManager {
   }
 
   /** Puts each slider of the last evaluation where `text` has it. */
-  private place(text: string): void {
+  rebind(text: string): void {
     this.entries = this.evaluated.entries.map((e) => ({ ...e }));
     this.text = this.evaluated.text;
     this.follow(text);
@@ -1159,7 +1159,7 @@ export class InlineSliderManager {
     }
     this.scene = scene;
     this.evaluated = { text: sourceText, entries: next };
-    this.place(sourceText);
+    this.rebind(sourceText);
     // A hand that moved a slider while the score was on its way still holds it.
     if (this.inEditor()) {
       for (const e of this.entries) if (heard.get(e.callFrom) === e.value) this.play(e);
@@ -1193,7 +1193,7 @@ export class InlineSliderManager {
     }
     if (history && newText !== undefined) {
       if (this.entries.length < this.evaluated.entries.length) {
-        this.place(newText);
+        this.rebind(newText);
         changed = true;
       }
       for (const e of this.entries) if (shown.get(e.id) !== e.value) this.play(e);
