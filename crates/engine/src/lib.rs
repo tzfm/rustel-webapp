@@ -106,6 +106,8 @@ struct Engine {
     pending: VecDeque<WireEvent>,
     pending_dirty: bool,
     hooks: binding::hooks::Hooks,
+    /// The generation with which the score took over. Its sliders bring newer ones.
+    score_generation: u64,
     audition_pending: VecDeque<WireEvent>,
     audition_epoch: u64,
     audition_onset_id: u64,
@@ -271,13 +273,16 @@ impl Engine {
         self.layout.error_len.set(0);
         self.told.clear();
         self.requery = Requery::default();
-        self.hooks.clear();
+        // The last score plays on until this one takes over. The host keeps the
+        // functions of that one, and of none before it.
+        self.hooks.keep_from(self.score_generation);
         self.pattern = pattern;
         self.catalog.reset_stretched_usage();
         if self.state.is_playing() {
             self.take_over(whole_frame(frame));
             inputs::retire_keys(self.takeover_cycle());
         }
+        self.score_generation = self.generation;
         i32::try_from(self.engine_generation()).unwrap_or(i32::MAX)
     }
 
@@ -738,12 +743,17 @@ impl Engine {
     }
 
     /// What a turn does for the functions of the score: the time `getTime()`
-    /// reads, the functions which are due, and the lines for the log.
+    /// reads, and the functions which are due.
     fn serve_score(&mut self, frame: u64) {
         let now = frame as f64 / f64::from(self.sample_rate);
         binding::state::CYCLE.set(self.scheduler.cycle_at_time(now).max(0.0));
         let edge = onset_frame_edge(self.state.takeover_frame(), self.sample_rate);
         self.hooks.run(now, self.generation, edge);
+    }
+
+    /// Hands out the lines for the log. A score which waits to play and one
+    /// which the engine refused logged theirs too.
+    fn drain_log(&mut self, frame: u64) {
         let generation = self.engine_generation();
         for line in binding::state::take_log() {
             // An export prints nothing. Its log tells what the file lacks.
@@ -837,6 +847,7 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         pending: VecDeque::new(),
         pending_dirty: false,
         hooks: binding::hooks::Hooks::default(),
+        score_generation: 0,
         audition_pending: VecDeque::new(),
         audition_epoch: 1,
         audition_onset_id: 1 << 60,
@@ -949,24 +960,28 @@ pub extern "C" fn engine_check_score(handle: u32, cps: f64) -> i32 {
     refusal.map_or(0, |reason| engine.fail(&reason))
 }
 
-/// Lists the sounds of the first two cycles of a score, and tells how many have
-/// neither come nor failed. `restarts` is not 0 for a score which plays from its
-/// first cycle. A handle which names no pattern goes through the last list again:
-/// it asks the host for the sounds which are missing, and drops the others.
+/// Lists the sounds of the two cycles which a score plays first, from cycle
+/// `begin` on. Their wait can cost it that place, so the list has the two cycles
+/// from `step` cycles later on too. Tells how many have neither come nor failed.
+/// A negative `begin` is the cycle that plays now, and a `step` of 0 no place.
+/// A handle which names no pattern goes through the last list again: it asks the
+/// host for the sounds which are missing, and drops the others.
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_await_sounds(handle: u32, cps: f64, restarts: u32) -> u32 {
+pub extern "C" fn engine_await_sounds(handle: u32, cps: f64, begin: f64, step: f64) -> u32 {
     let Some(engine) = engine() else { return 0 };
     let catalog = &engine.catalog;
     if let Some(pattern) = binding::state::pattern(handle) {
         let now = engine.turned as f64 / f64::from(engine.sample_rate);
-        let begin = if restarts == 0 && engine.state.is_playing() {
+        let begin = if begin < 0.0 && engine.state.is_playing() {
             engine.scheduler.cycle_at_time(now)
         } else {
-            0.0
+            begin.max(0.0)
         };
+        let places = [begin, begin + step]
+            .map(|cycle| Fraction::from_f64(cycle).unwrap_or_else(|| Fraction::from(0)));
         engine.awaited = outlet::sounds_ahead(
             &pattern,
-            Fraction::from_f64(begin).unwrap_or_else(|| Fraction::from(0)),
+            if step > 0.0 { &places } else { &places[..1] },
             engine.sample_rate,
             if cps > 0.0 { cps } else { engine.cps },
             catalog,
@@ -1063,6 +1078,7 @@ pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
         engine.fill_into(frame_u64, &mut written, max_out);
         engine.serve_score(frame_u64);
     }
+    engine.drain_log(frame_u64);
     engine.publish();
     engine.refresh_position();
     written as u32
@@ -2102,10 +2118,10 @@ mod tests {
             len as u32
         };
         let handle = binding::state::keep(score);
-        let again = || engine_await_sounds(u32::MAX, 0.0, 0);
+        let again = || engine_await_sounds(u32::MAX, 0.0, 0.0, 0.0);
         let asked = || engine().unwrap().catalog.take_requests_json();
         engine_register_sample(named("hat"), 0, 4, 0.2, 0.0);
-        assert_eq!(engine_await_sounds(handle, 0.5, 1), 2);
+        assert_eq!(engine_await_sounds(handle, 0.5, 0.0, 0.0), 2);
         assert_eq!(asked(), "");
         // The packs of the score have another file for a sound that was here.
         engine_set_sample_state(named("hat"), 0, 0);

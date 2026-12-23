@@ -1484,6 +1484,8 @@ describe("SampleManager waveform preview", () => {
     await from("a.wav");
     assert.equal(await note(), "ready");
     await from("b.wav");
+    // The old file plays until the new one has come.
+    assert.equal(state, "ready");
     assert.equal(await note(), "ready");
     await mgr.setScoreSpecs([]);
     assert.equal(state, "absent");

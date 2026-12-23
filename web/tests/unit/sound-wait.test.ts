@@ -108,3 +108,25 @@ test("a start and an update wait until each sound has come or failed", async () 
     await end();
   }
 });
+
+test("a score that waits tells its log lines, and an update lists the sounds of its line", async () => {
+  const { post, next, end } = await open();
+  try {
+    post({ type: "play", id: 1, text: `console.log('hello'); s("kick")`, sounds: "wait" });
+    assert.equal((await next("traces")).events[0].log, "hello");
+    post({ type: "play", id: 2, text: 's("sine")', sounds: "wait" });
+    assert.equal((await next("done")).id, 2);
+    // It can come too late for its line, and then it plays from the next one on.
+    const text = 's("<sine!4 kick hat sine!2 snare cp sine!90>")';
+    post({ type: "set", id: 3, text, sounds: "load", line: 4, unit: 4 });
+    assert.equal((await next("waits")).id, 3);
+    post({ type: "listed", id: 3 });
+    const { items } = await next("sq");
+    assert.deepEqual(
+      items.map(([name]) => name),
+      ["kick", "hat", "snare", "cp"],
+    );
+  } finally {
+    await end();
+  }
+});

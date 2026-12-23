@@ -198,11 +198,10 @@ function turn(notifyGen = true): void {
     if (notifyGen) tellGeneration();
   }
 
-  if (!playing && count === 0) return;
-
   // Drain bounded visual/MIDI/log trace events for this turn.
   const events = turnTraces();
   if (events?.length) send({ type: "traces", events });
+  if (!playing && count === 0) return;
 
   // The answer to an evaluation names its packs, and it goes before the sounds they hold.
   if (!notifyGen) return;
@@ -260,7 +259,7 @@ function stopTurns(): void {
 /** Tells the page when the sounds of the score that waits are here. */
 function lookForSounds(): void {
   // No score has this handle, so the engine looks for the sounds of the last one.
-  awaiting = engine.engine_await_sounds(-1, 0, 0) > 0;
+  awaiting = engine.engine_await_sounds(-1, 0, 0, 0) > 0;
   if (awaiting) drainSampleRequests();
   else send({ type: "soundsReady" });
 }
@@ -269,7 +268,8 @@ async function evaluate(
   message: Extract<ToWorker, { type: "play" | "set" }>,
   before: number,
 ): Promise<void> {
-  const { sounds } = message;
+  // An update without a line comes late by the time of its wait, so the next cycles count too.
+  const { sounds, line = -1, unit = 2 } = message;
   const starts = message.type === "play";
   const reason = refusal();
   if (reason !== null) {
@@ -280,14 +280,14 @@ async function evaluate(
     fail(message.id, "The sound was stopped while the score ran.");
     return;
   }
-  if (message.line) engine.engine_launch_at(message.line);
+  if (line >= 0 && sounds !== "load") engine.engine_launch_at(line);
   const came = sounds === "came";
   let packs = "";
   // Another pack can bring another file for a sound that is here.
   const holds = (handle: number, { cps = 0, sampleSpecs, bankAliases }: Effects) => {
     packs = JSON.stringify([sampleSpecs, bankAliases]);
     if (came || !sounds) return false;
-    const missing = engine.engine_await_sounds(handle, cps, starts ? 1 : 0);
+    const missing = engine.engine_await_sounds(handle, cps, starts ? 0 : line, starts ? 0 : unit);
     return missing > 0 || packs !== listed || sounds === "load";
   };
   const outcome = await evaluator(message.text, undefined, holds);
@@ -335,6 +335,8 @@ async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
     return;
   }
   const outcome = await evaluator(message.text, message.tp);
+  // The Worker that plays logged the same lines.
+  engine.engine_forget_log();
   send({ type: "hl", id: message.id, error: outcome.ok ? undefined : outcome.error });
 }
 

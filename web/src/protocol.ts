@@ -178,8 +178,16 @@ export type SoundWait = "wait" | "load" | "came";
 
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
-  /** With `line`, the score that plays goes on until that cycle. */
-  | { type: "play" | "set"; id: number; text: string; line?: number; sounds?: SoundWait }
+  /** With `line`, the score that plays goes on until that cycle. The next lines come each `unit`
+   * cycles, and with `load` the sounds are the ones for this line and the next. */
+  | {
+      type: "play" | "set";
+      id: number;
+      text: string;
+      line?: number;
+      unit?: number;
+      sounds?: SoundWait;
+    }
   /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
   | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }

@@ -226,24 +226,26 @@ fn checked_voice(
     )
 }
 
-/// The sounds which a score plays in its first two cycles from `begin` on.
+/// The sounds which a score plays in the two cycles from each of `places` on.
 pub fn sounds_ahead(
     pattern: &Pattern,
-    begin: Fraction,
+    places: &[Fraction],
     sample_rate: u32,
     cps: f64,
     catalog: &SampleCatalog,
 ) -> Vec<Wanted> {
-    let window = State::new(TimeSpan::new(begin, begin + Fraction::from(2)));
-    let queried = with_callback_host(&HOST, || {
-        pattern.query_arc_outcome_with_budget(&window, CHECK_HAP_BUDGET)
-    });
-    // The check of the score and its playback tell of an error.
-    let _ = (take_query_contained_throw(), take_query_callback_failure());
     let samples = Awaited::new(catalog);
-    if let Ok(QueryArcOutcome::Haps(haps)) = queried {
-        for hap in haps.iter().filter(|hap| has_voice(hap)) {
-            let _ = checked_voice(hap, sample_rate, cps, &samples);
+    for &begin in places {
+        let window = State::new(TimeSpan::new(begin, begin + Fraction::from(2)));
+        let queried = with_callback_host(&HOST, || {
+            pattern.query_arc_outcome_with_budget(&window, CHECK_HAP_BUDGET)
+        });
+        // The check of the score and its playback tell of an error.
+        let _ = (take_query_contained_throw(), take_query_callback_failure());
+        if let Ok(QueryArcOutcome::Haps(haps)) = queried {
+            for hap in haps.iter().filter(|hap| has_voice(hap)) {
+                let _ = checked_voice(hap, sample_rate, cps, &samples);
+            }
         }
     }
     samples.into_list()

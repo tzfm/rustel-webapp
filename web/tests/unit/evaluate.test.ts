@@ -57,6 +57,7 @@ function stage(binding: Binding) {
     engine_set_traces(enabled: number): void;
     engine_set_score(handle: number, frame: number): number;
     engine_play(frame: number): void;
+    engine_launch_at(cycle: number): void;
     engine_turn(frame: number, freeRecords: number): number;
     engine_trace_ptr(): number;
     engine_trace_len(): number;
@@ -485,6 +486,33 @@ describe("a score which plays", () => {
     const thrown = await played("s('bd*4').onTriggerTime(() => { throw new Error('no lamp') })");
     assert.deepEqual(thrown.log, ["[query error] no lamp"]);
   });
+
+  test("calls the functions of a score until the line of the next one", async () => {
+    const { host, binding, transpiler } = await setup();
+    const { engine, turn } = stage(binding);
+    let frame = 0;
+    const setScore = (handle: number, at: number) => {
+      engine.engine_set_score(handle, at);
+      return null;
+    };
+    const player = { setCps: () => {}, setScore };
+    const evaluate = createEvaluator({ transpiler, host, player, frame: () => frame });
+    const log: string[] = [];
+    const playTo = (seconds: number) => {
+      for (; frame < seconds * 48_000; frame += 480) {
+        for (const trace of turn(frame).traces) if (trace.log) log.push(trace.log);
+      }
+    };
+    const score = (name: string) => `s("bd*8").onTrigger(() => console.log('${name}'))`;
+    await evaluate(score("old"));
+    engine.engine_play(0);
+    playTo(3.7);
+    // Cycle 2 starts at 4 seconds.
+    engine.engine_launch_at(2);
+    await evaluate(score("new"));
+    playTo(4.9);
+    assert.deepEqual(log, [...Array(16).fill("old"), ...Array(4).fill("new")]);
+  });
 });
 
 describe("the transpiler instance", () => {
@@ -572,11 +600,12 @@ describe("score callback and registered body reclamation", () => {
       const out = await evaluate(score);
       assert.equal(out.ok, true);
     }
+    // The last score and the one before it, which plays until the last one takes over.
     assert.ok(
-      binding.liveCallbacks() <= 4,
+      binding.liveCallbacks() <= 6,
       `expected bounded callbacks, got ${binding.liveCallbacks()}`,
     );
-    assert.ok(liveBodies() <= 2, `expected bounded bodies, got ${liveBodies()}`);
+    assert.ok(liveBodies() <= 4, `expected bounded bodies, got ${liveBodies()}`);
     assert.ok(queryLast(0, 2).count > 0);
   });
 
@@ -619,13 +648,14 @@ describe("score callback and registered body reclamation", () => {
     assert.equal(ok2.ok, true);
     assert.equal(queryLast(0, 2).count, count1);
 
-    // Score 3 overwrites 'plusSaved', releasing Score 1's closure generation.
+    // Score 3 overwrites 'plusSaved'. Score 4 takes over from it, so nothing uses Score 1 now.
     const ok3 = await evaluate(`
       register('plusSaved', (n, pat) => pat.fast(n));
       note("g3").plusSaved("<1 2>")
     `);
     assert.equal(ok3.ok, true);
     assert.equal(queryLast(0, 2).count, 3);
+    assert.equal((await evaluate(`note("b3").plusSaved("<1 2>")`)).ok, true);
     assert.ok(
       binding.liveCallbacks() <= 2,
       `expected reclaimed callbacks, got ${binding.liveCallbacks()}`,

@@ -44,6 +44,8 @@ const MAX_SOUND_BYTES = 64 * 1024 * 1024;
 const CHUNK_FLOATS = 16_384;
 /** Valid sample slot IDs in rustel-audio: 1..2047 (0 = bundled bd). */
 const MAX_SLOT_ID = 2047;
+/** The engine sends its notes up to 2 seconds early. They still play a file that another replaces. */
+const RETIRE_MS = 2500;
 /** The active and standby score workers each admit 64 stretch requests. */
 const MAX_OUTSTANDING_STRETCHES = 2 * 64;
 
@@ -206,6 +208,8 @@ interface ResidentEntry {
   ids: number[];
   bytes: number;
   t: number;
+  /** The file that a source names. */
+  url?: string;
   /** Set for a body derived by `timeStretch`. */
   stretch?: { ratio: number; begin: number; end: number };
 }
@@ -368,9 +372,11 @@ export class SampleManager {
       freeSlotIds.push(...ids);
     };
 
-    const dropResident = (key: string, previous: ResidentEntry): void => {
+    const dropResident = (key: string, previous: ResidentEntry, afterMs = 0): void => {
       residentBytes = Math.max(0, residentBytes - previous.bytes);
-      releaseSlotIds(previous.ids);
+      const myEpoch = epoch;
+      if (afterMs === 0) releaseSlotIds(previous.ids);
+      else setTimeout(() => myEpoch === epoch && releaseSlotIds(previous.ids), afterMs);
       resident.delete(key);
       readyMeta.delete(key);
       readyFonts.delete(key);
@@ -433,8 +439,8 @@ export class SampleManager {
         throw error;
       }
       const displaced = resident.get(key);
-      if (displaced !== undefined) dropResident(key, displaced);
-      resident.set(key, { key, sound, variant, ids, bytes, t: ++tick });
+      if (displaced !== undefined) dropResident(key, displaced, RETIRE_MS);
+      resident.set(key, { key, sound, variant, ids, bytes, t: ++tick, url: origins.get(key) });
       residentBytes += bytes;
       states.set(key, "ready");
       rests.delete(key);
@@ -457,7 +463,7 @@ export class SampleManager {
         return false;
       }
       states.set(key, "loading");
-      cb.notifyWorkersState(sound, variant, "loading");
+      if (!resident.has(key)) cb.notifyWorkersState(sound, variant, "loading");
       cb.onStatus(sound, variant, "loading");
       return true;
     };
@@ -481,7 +487,7 @@ export class SampleManager {
       }
     };
 
-    /** Drops each sound that has another file now. The next note asks for the new file. */
+    /** Each sound that has another file now plays the old one until the new one has come. */
     const followSources = (): void => {
       for (const [key, url] of origins) {
         const at = key.lastIndexOf(":");
@@ -490,11 +496,11 @@ export class SampleManager {
         const src = catalog.lookup(sound, variant);
         if (src === null || src[1] !== variant || src[2] === url || localRaw.has(key)) continue;
         discardStretches(sound, variant);
-        const loaded = resident.get(key);
-        if (loaded) dropResident(key, loaded);
         for (const m of [origins, loads, rests, waveforms]) m.delete(key);
         states.set(key, "absent");
-        cb.notifyWorkersState(sound, variant, "absent");
+        // The next note asks for a sound that has no file.
+        if (resident.has(key)) void ensureLoaded(sound, variant);
+        else cb.notifyWorkersState(sound, variant, "absent");
       }
     };
     catalog.followers.add(followSources);
@@ -504,14 +510,15 @@ export class SampleManager {
     };
 
     /** The engine forgets a sound while no source names it, and then asks for it again. */
-    const tellReady = (key: string): boolean => {
+    const tellReady = (key: string, url?: string): boolean => {
       const loaded = resident.get(key);
+      if (loaded === undefined || (url !== undefined && loaded.url !== url)) return false;
       const meta = readyMeta.get(key);
       const font = readyFonts.get(key);
-      if (loaded) loaded.t = ++tick;
+      loaded.t = ++tick;
       if (meta) cb.notifyWorkersReady(meta);
       if (font) cb.notifyWorkersFontReady(font);
-      return loaded !== undefined;
+      return true;
     };
 
     const decodeOne = async (raw: ArrayBuffer, sound = "") => {
@@ -684,7 +691,7 @@ export class SampleManager {
       if (localRaw.has(key)) return;
       origins.set(key, url);
       const current = () => !localRaw.has(key) && origins.get(key) === url;
-      if (tellReady(key) || !beginLoad(sound, variant, url)) return;
+      if (tellReady(key, url) || !beginLoad(sound, variant, url)) return;
       try {
         if (isFont) {
           const staged = await decodeFontUrl(url);
@@ -709,6 +716,8 @@ export class SampleManager {
         }
       } catch (error) {
         if (myEpoch !== epoch || !current()) return;
+        const old = resident.get(key);
+        if (old) dropResident(key, old);
         markFailed(sound, variant, key, errText(error));
         const rest = nextRest(rests.get(key));
         rests.set(key, rest);

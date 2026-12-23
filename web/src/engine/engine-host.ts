@@ -45,7 +45,7 @@ interface EngineExports {
   engine_scratch(bytes: number): number;
   engine_scratch_ptr(): number;
   engine_check_score(handle: number, cps: number): number;
-  engine_await_sounds(handle: number, cps: number, restarts: number): number;
+  engine_await_sounds(handle: number, cps: number, begin: number, step: number): number;
   engine_forget_log(): void;
   engine_set_score(handle: number, frame: number): number;
   engine_set_cps(cps: number, frame: number): void;

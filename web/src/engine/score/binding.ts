@@ -202,12 +202,13 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   let nextFnId = 0;
   const ids = new Map<ScoreFunction, number>();
   let currentGen = 0;
-  let committedGen = 0;
+  /** The last two scores that took over, with the older generations that they use. The first one
+   * plays until the line of the second. */
+  let committed: { gen: number; refs: Set<number> }[] = [];
   const liveGens = new Set<number>();
   const currentRefs = new Set<number>();
   const pinnedNames = new Map<string, number>();
   const pendingPins: string[] = [];
-  let committedRefs = new Set<number>();
   let poisoned = false;
   let crossings = 0;
   let firstThrow: string | undefined;
@@ -357,7 +358,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
 
   function reclaim(): void {
     for (const g of liveGens) {
-      if (g === committedGen || committedRefs.has(g) || isPinned(g)) continue;
+      if (committed.some(({ gen, refs }) => gen === g || refs.has(g)) || isPinned(g)) continue;
       for (const [id, entry] of functions) {
         if (entry.gen === g) {
           ids.delete(entry.fn);
@@ -463,8 +464,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     },
     endScore(commit) {
       if (commit) {
-        committedGen = currentGen;
-        committedRefs = new Set(currentRefs);
+        committed = [...committed.slice(-1), { gen: currentGen, refs: new Set(currentRefs) }];
         for (const name of pendingPins) pinnedNames.set(name, currentGen);
       }
       pendingPins.length = 0;
