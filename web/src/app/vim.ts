@@ -422,6 +422,16 @@ export class VimController {
     }
   }
 
+  /** Opens the prompt of `/` from any mode, for Find of the app. */
+  openSearch(): void {
+    this.sync();
+    this.interrupt();
+    if (this.state === "insert") this.escape();
+    this.prompt = { forward: true, text: "", count: 0, message: "" };
+    this.look();
+    this.onChange();
+  }
+
   /** Whether the edit to come belongs to the last undo step. An insert is one
    * step until the caret moves. */
   joins(start: number, end: number): boolean {

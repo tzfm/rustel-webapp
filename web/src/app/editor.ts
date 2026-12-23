@@ -1931,7 +1931,8 @@ export function createEditor(options: EditorOptions): Editor {
           return [sLn, eLn] as const;
         };
 
-        // Selection highlight rectangles (desktop custom layer; touch uses native ::selection)
+        // Selection highlight rectangles (desktop custom layer; touch uses native ::selection,
+        // which no browser paints while the find bar has the keyboard)
         if (hasSel) {
           if (cachedSelColor === "") readThemeColors();
           hlCtx.fillStyle = cachedSelColor;
@@ -1942,7 +1943,7 @@ export function createEditor(options: EditorOptions): Editor {
             0,
             Math.max(charW * 0.6, 5),
             false,
-            !touchNative,
+            !touchNative || !isFocused(),
           );
           // Subtle whole-word occurrence highlights across visible lines (like CodeMirror highlightSelectionMatches)
           const selLen = selEnd - selStart;

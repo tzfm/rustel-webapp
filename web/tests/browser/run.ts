@@ -592,6 +592,26 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await key("Escape");
   check("Escape closes the settings", focused() === input);
 
+  const find = { ctrlKey: true, shiftKey: true };
+  const found = () => input.value.slice(input.selectionStart, input.selectionEnd);
+  await key("Y", find);
+  check("Find opens the search of Vim", root.querySelector(".ed-vim-badge")?.textContent === "/");
+  await keys("2", "4", "\\", "d", "+", "Enter");
+  check("it goes to the match", input.value.startsWith("2400", input.selectionStart));
+  document.getElementById("vim-toggle")?.click();
+  input.setSelectionRange(0, 0);
+  await key("Y", find);
+  const pattern = document.querySelector(".find-input") as HTMLInputElement;
+  check("without Vim it opens an empty bar", focused() === pattern && pattern.value === "");
+  pattern.value = "1\\d{2}|2\\d{3}";
+  pattern.dispatchEvent(new Event("input", { bubbles: true }));
+  check("the bar takes a regular expression", await until(() => found() === "120"));
+  await key("Enter");
+  check("Enter goes to the next match", found() === "2400");
+  await key("Escape");
+  check("Escape closes the bar", focused() === input);
+  document.getElementById("vim-toggle")?.click();
+
   const whole = input.value;
   input.setSelectionRange(0, 0);
   await keys("x", "w");
