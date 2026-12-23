@@ -232,9 +232,9 @@ suite in headless Chrome.
   earlier score that are not in the current score are not preserved.
 - Sample memory in the renderer is capped at 64 MiB via LRU eviction, with a
   64 MiB local-sample limit and a 16 MiB download limit.
-- The renderer builds no new reverb response while the current score uses 18 MiB
-  of reverbs, and the orbit stays dry. The reverbs of `.FX(room())` stay in
-  memory until the page reloads.
+- The reverbs in the renderer take at most 128 MiB. A room that does not fit
+  stays dry. A room gives its memory back when the score leaves it and its tail
+  is over.
 - Offline WAV export runs in a short-lived sandboxed Worker. The file starts at
   the first cycle and holds up to 120 s. A longer one is refused. The log names
   each sound and note which the file does not hold.
