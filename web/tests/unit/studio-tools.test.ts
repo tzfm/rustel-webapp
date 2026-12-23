@@ -75,7 +75,7 @@ test("extractKnobsAtCaret finds chained numeric controls and slider() bounds", (
     "  .gain(slider(0.7, 0, 1.2, 0.05))",
   ].join("\n");
   const caret = score.indexOf("lpf(900)");
-  const knobs = extractKnobsAtCaret(score, caret, { reference: REFERENCE });
+  const knobs = extractKnobsAtCaret(score, caret, { names: { refByName: REFERENCE } });
   const labels = knobs.map((k) => k.label);
   assert.deepEqual(labels, ["lpf", "resonance", "room", "orbit", "slider"]);
   assert.equal(knobs[0].log, true);
@@ -118,7 +118,7 @@ const edited = (text: string, edit?: { from: number; to: number; insert: string 
 test("a number has a rail wherever it stands, and a count stays whole", () => {
   const score =
     'setcpm(26)\n$: gain(0.2, lpf(30000, chop(4, off(1/8, x => x.add(2.5), s("saw")))))';
-  const rails = extractAllKnobs(score, { reference: REFERENCE });
+  const rails = extractAllKnobs(score, { names: { refByName: REFERENCE } });
   assert.deepEqual(
     rails.map(({ label, value }) => [label, value]),
     [
@@ -137,7 +137,7 @@ test("a number has a rail wherever it stands, and a count stays whole", () => {
 
 test("the call at the caret offers its options, and an option goes back as it was", () => {
   const offered = (score: string, at: string) =>
-    extractKnobsAtCaret(score, score.indexOf(at) + 1, { reference: REFERENCE }).map(
+    extractKnobsAtCaret(score, score.indexOf(at) + 1, { names: { refByName: REFERENCE } }).map(
       ({ label, value, number }) => [label, value, number !== undefined],
     );
   const score = 's("bd").lpf({ cycles: 4 })._pianoroll({ playhead: slider(0.3) /* now */ })';

@@ -1,10 +1,9 @@
 // How far the rail of a number travels, as native Studio decides it. The reference comes first. A
 // number that it does not know travels a round guess around its value.
 
-import type { RefItem, RefOption } from "./browser.ts";
+import type { RefOption } from "./browser.ts";
+import type { Reference } from "./score-names.ts";
 
-/** The entries of the reference, by name and by synonym. */
-export type Reference = ReadonlyMap<string, RefItem>;
 export type Travel = [min: number, max: number, step: number];
 
 export const isTravel = (range: unknown): range is Travel =>

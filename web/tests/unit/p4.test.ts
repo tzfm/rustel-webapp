@@ -20,6 +20,7 @@ import {
   snapSliderValue,
 } from "../../src/app/inline-sliders.ts";
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
+import { extractAllKnobs } from "../../src/app/knob-rails.ts";
 import { attachSplitter } from "../../src/app/layout/resize.ts";
 import {
   type LintCatalog,
@@ -30,6 +31,7 @@ import {
 import { type MenuState, StudioMenuBar } from "../../src/app/menus.ts";
 import { MasterDockMeter } from "../../src/app/meter.ts";
 import { createEditorMinimap } from "../../src/app/minimap.ts";
+import { scoreNames } from "../../src/app/score-names.ts";
 import {
   buildSpecRowBounds,
   computeLogSpectrum,
@@ -614,7 +616,7 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(res.items[0].kind, "local");
 
     const callCode = 's("bd").lpf(1200)';
-    const docInside = lookupSignatureDoc(callCode, callCode.indexOf("1200"), refByName);
+    const docInside = lookupSignatureDoc(callCode, callCode.indexOf("1200"), { refByName });
     assert.ok(docInside?.startsWith("lpf(freq) — Low-pass filter"));
 
     // Top-K completion respects maxItems cap and exact ordering without dropping best matches
@@ -800,11 +802,20 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
 
     // 5. `resolveDocTarget` works on identifier AND inside nested/string/empty call arguments
     const nested = 'note("c3 e3").lpf(slider(800, 100, 10000))';
-    assert.equal(resolveDocTarget(nested, nested.indexOf("lpf") + 1, richMap)?.name, "lpf");
-    assert.equal(resolveDocTarget(nested, nested.indexOf("800") + 1, richMap)?.name, "slider");
-    assert.equal(resolveDocTarget(nested, nested.indexOf("c3") + 1, richMap)?.name, "note");
-    assert.equal(resolveDocTarget("note().lpf()", 11, richMap)?.name, "lpf");
-    assert.equal(resolveDocTarget("note().lp(400)", 11, richMap)?.name, "lpf");
+    assert.equal(
+      resolveDocTarget(nested, nested.indexOf("lpf") + 1, { refByName: richMap })?.name,
+      "lpf",
+    );
+    assert.equal(
+      resolveDocTarget(nested, nested.indexOf("800") + 1, { refByName: richMap })?.name,
+      "slider",
+    );
+    assert.equal(
+      resolveDocTarget(nested, nested.indexOf("c3") + 1, { refByName: richMap })?.name,
+      "note",
+    );
+    assert.equal(resolveDocTarget("note().lpf()", 11, { refByName: richMap })?.name, "lpf");
+    assert.equal(resolveDocTarget("note().lp(400)", 11, { refByName: richMap })?.name, "lpf");
 
     // 6. Automatic suggestions skip keywords, short top-level names and mid-word edits.
     assert.equal(computeCompletions('note("c3").', 11, richCat, 14, true), null);
@@ -1143,36 +1154,42 @@ describe("SampleManager waveform preview", () => {
       ],
     ]);
     assert.equal(
-      lookupSignatureDoc('s("saw").lpf(800)', 14, refMap),
+      lookupSignatureDoc('s("saw").lpf(800)', 14, { refByName: refMap }),
       "lpf(freq) — Low-pass filter cutoff in Hz.",
     );
 
     // Mouse hover over function name shows floating info tooltip; comment hover stays quiet
     const src = '// lpf comment\ns("saw").lpf(800)';
     const lpfAt = src.indexOf(".lpf") + 2;
-    const hoverHit = resolveHoverTarget(src, lpfAt, 0, 0, 0, [], refMap);
+    const hoverHit = resolveHoverTarget(src, lpfAt, 0, 0, 0, [], { refByName: refMap });
     assert.equal(hoverHit.tip?.severity, "info");
     assert.equal(hoverHit.tip?.badge, "lpf(freq)");
     assert.equal(hoverHit.tip?.message, "Low-pass filter cutoff in Hz.");
-    assert.equal(resolveHoverTarget(src, 4, 0, 0, 0, [], refMap).tip, null);
+    assert.equal(resolveHoverTarget(src, 4, 0, 0, 0, [], { refByName: refMap }).tip, null);
 
-    // Selecting a focused symbol treats it as hover and attaches docName; arbitrary args/multi-line do not spam tooltips
+    // Selecting a focused symbol treats it as hover and attaches its entry; arbitrary args/multi-line do not spam tooltips
     const selStart = src.indexOf(".lpf");
     const selEnd = src.indexOf("(800)");
-    const selHit = resolveHoverTarget(src, null, selEnd, selStart, selEnd, [], refMap);
+    const selHit = resolveHoverTarget(src, null, selEnd, selStart, selEnd, [], {
+      refByName: refMap,
+    });
     assert.equal(selHit.tip?.severity, "info");
     assert.equal(selHit.tip?.badge, "lpf(freq)");
-    assert.equal(selHit.tip?.docName, "lpf");
+    assert.equal(selHit.tip?.doc?.name, "lpf");
     assert.equal(selHit.tip?.offset, selStart);
-    assert.equal(hoverHit.tip?.docName, "lpf");
+    assert.equal(hoverHit.tip?.doc?.name, "lpf");
 
     // Selecting numeric argument `800` or multi-line text does NOT pop up an intrusive floating tooltip
     const argStart = src.indexOf("800");
     assert.equal(
-      resolveHoverTarget(src, null, argStart + 3, argStart, argStart + 3, [], refMap).tip,
+      resolveHoverTarget(src, null, argStart + 3, argStart, argStart + 3, [], { refByName: refMap })
+        .tip,
       null,
     );
-    assert.equal(resolveHoverTarget(src, null, src.length, 0, src.length, [], refMap).tip, null);
+    assert.equal(
+      resolveHoverTarget(src, null, src.length, 0, src.length, [], { refByName: refMap }).tip,
+      null,
+    );
 
     // Diagnostic overlapping selection wins over info doc tip
     const diagHit = resolveHoverTarget(
@@ -1192,10 +1209,63 @@ describe("SampleManager waveform preview", () => {
           source: "lint",
         },
       ],
-      refMap,
+      { refByName: refMap },
     );
     assert.equal(diagHit.tip?.severity, "warning");
     assert.equal(diagHit.tip?.message, "Cutoff out of range");
+  });
+
+  test("Hydra code reads the names of Hydra, and the other statements the ones of patterns", () => {
+    const hydra = (name: string, ...tags: string[]) => ({
+      name,
+      summary: `Hydra ${name}`,
+      tags: ["hydra", ...tags],
+    });
+    const pattern = ["osc", "color", "speed", "slider", "note"].map((name) => ({
+      name,
+      summary: `pattern ${name}`,
+    }));
+    const refs = [
+      ...pattern,
+      ...[hydra("osc"), hydra("speed"), hydra("color", "method"), hydra("kaleid", "method")],
+    ];
+    const names = scoreNames(refs);
+    const hint = (marked: string) => {
+      const [before = "", after = ""] = marked.split("|");
+      const text = `await initHydra()\n${before}${after}`;
+      return resolveDocTarget(text, text.length - after.length, names)?.summary;
+    };
+    for (const [marked, summary] of [
+      ["o|sc(8, 0.05).out()", "Hydra osc"],
+      ["osc(8)\n  .kaleid(4)\n  .col|or(1, 0, 0)", "Hydra color"],
+      ["const pic = osc(sli|der(8, 1, 20))", "pattern slider"],
+      ["osc(H(note(|))).out()", "pattern note"],
+      ["$: note(3).col|or('red')", "pattern color"],
+      ["osc(8).out(); note(3).o|sc()", "pattern osc"],
+      ["speed = o|sc", "Hydra osc"],
+      ["s|peed(2)", "pattern speed"],
+      ["note((3)\nosc(8).col|or(1)", "Hydra color"],
+    ])
+      assert.equal(hint(marked), summary, marked);
+
+    const catalog = { refs, ...names, sounds: [], banks: [], scales: [], chords: [] };
+    const offered = (text: string) =>
+      computeCompletions(text, text.length, catalog)?.items.map(({ detail }) => detail);
+    assert.deepEqual(offered("await initHydra()\nos"), ["Hydra osc"]);
+    assert.deepEqual(offered("await initHydra()\nosc(8).k"), ["Hydra kaleid"]);
+    assert.deepEqual(offered("await initHydra()\n$: note(3)\nos"), ["pattern osc"]);
+
+    const score = "initHydra()\nosc(8, 1).out()\n$: note(3).osc(9, 2)";
+    const labels = extractAllKnobs(score, {
+      names: scoreNames([
+        { name: "osc", summary: "", paramDocs: [{ name: "port" }] },
+        { ...hydra("osc"), paramDocs: [{ name: "frequency" }, { name: "sync" }] },
+      ]),
+    });
+    assert.deepEqual(
+      labels.map(({ label }) => label),
+      ["frequency", "sync", "note", "port", "#1"],
+    );
   });
 
   test("InlineVizManager caps full-canvas waterfall texture and backdrop DPR on HiDPI viewports", () => {

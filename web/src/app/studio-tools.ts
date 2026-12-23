@@ -86,6 +86,7 @@ import {
   loadSampleSources,
   saveSampleSources,
 } from "./sample-store.ts";
+import { type ScoreNames, scoreNames } from "./score-names.ts";
 import { maskCommentsAndStrings, skipQuotedEnd, textEdits } from "./score-text.ts";
 import { selectField } from "./select-field.ts";
 import { writeSession } from "./session-file.ts";
@@ -181,7 +182,7 @@ export function syncEditorHover(
   selStart: number,
   selEnd: number,
   diags: readonly LintDiagnostic[],
-  refByName: CompletionCatalog["refByName"] | null,
+  names: ScoreNames | null,
 ): void {
   if (isMobileTools()) {
     ed.setHoverTip(null);
@@ -196,7 +197,7 @@ export function syncEditorHover(
     selStart,
     hoverOffset === null && findOpen ? selStart : selEnd,
     diags,
-    refByName,
+    names,
   );
   ed.setHoverTip(tip);
   ed.setDocHint(docHint);
@@ -1584,7 +1585,7 @@ export class StudioTools {
     this.metrics = new MetricsHud();
     this.knobs = new KnobsPanel(host, {
       body: () => this.hostForSide("knobs"),
-      reference: () => this.intelCatalog?.complete.refByName,
+      names: () => this.intelCatalog?.complete,
       savePrefs: () => this.saveToolPrefs(),
       isMobile: isMobileTools,
     });
@@ -2485,19 +2486,9 @@ export class StudioTools {
         .then((r) => (r.ok ? (r.json() as Promise<Theory>) : ({} as Theory)))
         .catch(() => ({}) as Theory),
     ]).then(([refs, theory]) => {
-      const refByName = new Map<string, RefItem>();
-      const registerRef = (key: string, item: RefItem) => {
-        if (!refByName.has(key)) refByName.set(key, item);
-        const low = key.toLowerCase();
-        if (!refByName.has(low)) refByName.set(low, item);
-      };
       for (const r of refs) {
         if (!r.params && r.paramDocs && r.paramDocs.length > 0) {
           r.params = r.paramDocs.map((p) => p.name);
-        }
-        registerRef(r.name, r);
-        if (r.synonyms) {
-          for (const syn of r.synonyms) registerRef(syn, r);
         }
       }
       const scales = theory.scales ?? [];
@@ -2532,7 +2523,7 @@ export class StudioTools {
         },
         complete: {
           refs,
-          refByName,
+          ...scoreNames(refs),
           library: this.library,
           sounds: this.library.entries,
           banks: [...this.library.banks.values()],
@@ -2579,7 +2570,7 @@ export class StudioTools {
    * opens or re-targets the Docs detail view, and toggles closed when pressed again on the same doc. */
   async toggleDocsAt(text: string, caret: number): Promise<boolean> {
     const cat = await this.ensureIntelligenceCatalogAsync();
-    const target = resolveDocTarget(text, caret, cat.complete.refByName);
+    const target = resolveDocTarget(text, caret, cat.complete);
     const detached = this.detachedHosts.has("reference");
     const isDocsOpen =
       (this.sidePanel === "reference" || detached) && this.browser.getTab() === "docs";
@@ -2609,12 +2600,9 @@ export class StudioTools {
     return true;
   }
 
-  /** Opens the Docs detail view directly for `name` (never toggles closed if already open). */
-  async openDocByName(name: string): Promise<void> {
-    const cat = await this.ensureIntelligenceCatalogAsync();
-    const target =
-      cat.complete.refByName.get(name) ?? cat.complete.refByName.get(name.toLowerCase()) ?? null;
-    this.browser.openDoc(target, name);
+  /** Opens the full text of an entry in Docs (never toggles closed if already open). */
+  openDoc(doc: RefItem): void {
+    this.browser.openDoc(doc);
     if (this.detachedHosts.has("reference")) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
@@ -6640,7 +6628,7 @@ export function createEditorTip(host: {
     const [x, y] = host.placeFloat(tip.offset, estW, 36, true);
     tipBadge.textContent = badge;
     tipMsg.textContent = tip.message;
-    tipEl.title = tip.docName ? "Click to open docs" : "Click to view problems";
+    tipEl.title = tip.doc ? "Click to open docs" : "Click to view problems";
     tipEl.classList.toggle("ed-tip-warn", tip.severity === "warning");
     tipEl.classList.toggle("ed-tip-info", tip.severity === "info");
     tipStyle.cssText = `left:${x}px;top:${y}px`;

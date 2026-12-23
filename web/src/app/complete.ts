@@ -14,6 +14,7 @@ import type { EditorHoverTip } from "./editor.ts";
 import { writtenChord } from "./insert.ts";
 import type { LintDiagnostic } from "./lint.ts";
 import { readLastScaleName } from "./scale-name.ts";
+import { isMethod, namesAt, type Reference, type ScoreNames } from "./score-names.ts";
 import {
   appliedBanks,
   receiverPattern,
@@ -40,10 +41,9 @@ export interface CompletionResult {
   items: CompletionItem[];
 }
 
-export interface CompletionCatalog {
+export interface CompletionCatalog extends ScoreNames {
   library?: SoundLibrary;
   refs: readonly RefItem[];
-  refByName: ReadonlyMap<string, RefItem>;
   sounds: readonly SoundChoice[];
   banks: readonly string[];
   scales: readonly TheoryScale[];
@@ -651,6 +651,9 @@ function rankMusic<T>(
   return top;
 }
 
+const shortSummary = ({ summary }: RefItem): string =>
+  summary.length > 52 ? `${summary.slice(0, 51)}…` : summary;
+
 /** Computes context-aware fuzzy completions at `caret`. */
 export function computeCompletions(
   text: string,
@@ -874,6 +877,18 @@ export function computeCompletions(
       ? { label: name, insert: name, kind, detail }
       : { label: name, insert: `${name}()`, cursorBack: 1, kind, detail };
 
+  const names = namesAt(text, caret, catalog);
+  if (names !== catalog.refByName) {
+    const entries = [...new Set(names.values())].filter((ref) => isMethod(ref) === afterDot);
+    const itemFor = (ref: RefItem) =>
+      makeCodeItem(ref.name, "fn", shortSummary(ref), ref.valueOnly);
+    return finishTopK(
+      start,
+      caret,
+      rankMusic(entries, (ref) => ref.name, prefix, maxItems, itemFor),
+    );
+  }
+
   const seen = new Set<string>();
   const top: TopEntry[] = [];
 
@@ -898,13 +913,7 @@ export function computeCompletions(
       const s = 120 - i;
       if (!canEnterTopK(top, maxItems, s, name, true)) continue;
       const ref = catalog.refByName.get(name);
-      const detail = ref
-        ? ref.summary.length > 52
-          ? `${ref.summary.slice(0, 51)}…`
-          : ref.summary
-        : afterDot
-          ? "method"
-          : "function";
+      const detail = ref ? shortSummary(ref) : afterDot ? "method" : "function";
       insertTopK(top, maxItems, s, name, true, makeCodeItem(name, "fn", detail, ref?.valueOnly));
     }
     return finishTopK(start, caret, top);
@@ -947,13 +956,7 @@ export function computeCompletions(
       score += adjustment;
       if (!canEnterTopK(top, maxItems, score, name, true) || seen.has(name)) return;
       seen.add(name);
-      const detail = !ref
-        ? "score"
-        : alias
-          ? `alias of ${ref.name}`
-          : ref.summary.length > 52
-            ? `${ref.summary.slice(0, 51)}…`
-            : ref.summary;
+      const detail = !ref ? "score" : alias ? `alias of ${ref.name}` : shortSummary(ref);
       const item = makeCodeItem(name, ref ? "fn" : "local", detail, ref?.valueOnly);
       insertTopK(top, maxItems, score, name, true, item);
     };
@@ -983,7 +986,7 @@ export function computeCompletions(
   return finishTopK(start, caret, top);
 }
 
-function lookupRefEntry(name: string, refByName: ReadonlyMap<string, RefItem>): RefItem | null {
+function lookupRefEntry(name: string, refByName: Reference): RefItem | null {
   const direct = refByName.get(name);
   if (direct !== undefined && !isVocabRef(direct)) return direct;
   const low = name.toLowerCase();
@@ -994,14 +997,19 @@ function lookupRefEntry(name: string, refByName: ReadonlyMap<string, RefItem>): 
   return null;
 }
 
+/** The entry of the name that starts at `at`. Hydra code can call a function of the score, such as
+ * `slider`. After a dot it has methods of its own only. */
+function entryAt(text: string, at: number, name: string, names: ScoreNames): RefItem | null {
+  const own = namesAt(text, at, names);
+  const entry = lookupRefEntry(name, own);
+  if (entry !== null || own === names.refByName || /\.\s*$/.test(text.slice(0, at))) return entry;
+  return lookupRefEntry(name, names.refByName);
+}
+
 /** Resolves the RefItem for the function under `offset` OR the enclosing call `callee(...)`.
  * Matches Rustel Studio Ctrl+D: works directly on a callee/value AND anywhere inside call arguments. */
-export function resolveDocTarget(
-  text: string,
-  offset: number,
-  refByName: ReadonlyMap<string, RefItem>,
-): RefItem | null {
-  if (refByName.size === 0 || offset < 0 || offset > text.length) return null;
+export function resolveDocTarget(text: string, offset: number, names: ScoreNames): RefItem | null {
+  if (names.refByName.size === 0 || offset < 0 || offset > text.length) return null;
   const lexCtx = detectCaretContext(text, offset);
   if (lexCtx === "comment") return null;
 
@@ -1012,7 +1020,7 @@ export function resolveDocTarget(
     while (a > 0 && isWordCode(text.charCodeAt(a - 1))) a -= 1;
     while (b < text.length && isWordCode(text.charCodeAt(b))) b += 1;
     if (b > a && !isDigitCode(text.charCodeAt(a))) {
-      const hit = lookupRefEntry(text.slice(a, b), refByName);
+      const hit = entryAt(text, a, text.slice(a, b), names);
       if (hit !== null) return hit;
     }
   }
@@ -1020,7 +1028,7 @@ export function resolveDocTarget(
   // 2. Scan forward from 0..offset tracking strings/comments/parens to find all open enclosing calls.
   // Innermost known reference callee wins (handles nested calls like `.lpf(slider(800, ...))` and multiline chains).
   const limit = Math.min(offset, text.length);
-  const openCalls: string[] = [];
+  const openCalls: { name: string; at: number }[] = [];
   let quote = 0;
   for (let i = 0; i < limit; i += 1) {
     const ch = text.charCodeAt(i);
@@ -1056,18 +1064,17 @@ export function resolveDocTarget(
       while (end > 0 && isSpaceCode(text.charCodeAt(end - 1))) end -= 1;
       let start = end;
       while (start > 0 && isWordCode(text.charCodeAt(start - 1))) start -= 1;
-      openCalls.push(
-        end > start && !isDigitCode(text.charCodeAt(start)) ? text.slice(start, end) : "",
-      );
+      const isName = end > start && !isDigitCode(text.charCodeAt(start));
+      openCalls.push({ name: isName ? text.slice(start, end) : "", at: start });
     } else if (ch === 41) {
       if (openCalls.length > 0) openCalls.pop();
     }
   }
 
   for (let k = openCalls.length - 1; k >= 0; k -= 1) {
-    const callee = openCalls[k];
-    if (callee === "") continue;
-    const hit = lookupRefEntry(callee, refByName);
+    const { name, at } = openCalls[k];
+    if (name === "") continue;
+    const hit = entryAt(text, at, name, names);
     if (hit !== null) return hit;
   }
   return null;
@@ -1081,12 +1088,8 @@ function formatRefSignature(item: RefItem): string {
 }
 
 /** Looks up signature/doc text for the identifier at `offset` or its enclosing call. */
-export function lookupSignatureDoc(
-  text: string,
-  offset: number,
-  refByName: ReadonlyMap<string, RefItem>,
-): string | null {
-  const item = resolveDocTarget(text, offset, refByName);
+export function lookupSignatureDoc(text: string, offset: number, names: ScoreNames): string | null {
+  const item = resolveDocTarget(text, offset, names);
   if (item === null) return null;
   return `${formatRefSignature(item)} — ${item.summary}`;
 }
@@ -1128,7 +1131,7 @@ function isNonCodeAt(text: string, offset: number): boolean {
 function directWordDocAt(
   text: string,
   offset: number,
-  refByName: ReadonlyMap<string, RefItem>,
+  names: ScoreNames,
 ): { item: RefItem; start: number } | null {
   if (offset < 0 || offset > text.length) return null;
   let a = offset;
@@ -1136,7 +1139,7 @@ function directWordDocAt(
   while (a > 0 && isWordCode(text.charCodeAt(a - 1))) a -= 1;
   while (b < text.length && isWordCode(text.charCodeAt(b))) b += 1;
   if (b <= a || isDigitCode(text.charCodeAt(a)) || isNonCodeAt(text, a)) return null;
-  const hit = lookupRefEntry(text.slice(a, b), refByName);
+  const hit = entryAt(text, a, text.slice(a, b), names);
   return hit !== null ? { item: hit, start: a } : null;
 }
 
@@ -1144,7 +1147,7 @@ function selectedDocTarget(
   text: string,
   selStart: number,
   selEnd: number,
-  refByName: ReadonlyMap<string, RefItem>,
+  names: ScoreNames,
 ): { item: RefItem; start: number } | null {
   if (selEnd <= selStart) return null;
   const raw = text.slice(selStart, selEnd);
@@ -1157,7 +1160,7 @@ function selectedDocTarget(
   const clean = leadStrip.endsWith("()") ? leadStrip.slice(0, -2) : leadStrip;
   if (!/^[A-Za-z_$][\w$]*$/.test(clean)) return null;
   if (isNonCodeAt(text, selStart)) return null;
-  const direct = lookupRefEntry(clean, refByName);
+  const direct = entryAt(text, text.indexOf(clean, selStart), clean, names);
   return direct !== null ? { item: direct, start: selStart } : null;
 }
 
@@ -1169,7 +1172,7 @@ export function resolveHoverTarget(
   selStart: number,
   selEnd: number,
   diagnostics: readonly LintDiagnostic[],
-  refByName: ReadonlyMap<string, RefItem> | null,
+  names: ScoreNames | null,
 ): { tip: EditorHoverTip | null; docHint: string | null } {
   const diagAt = (a: number, b: number): LintDiagnostic | null => {
     let best: LintDiagnostic | null = null;
@@ -1191,8 +1194,8 @@ export function resolveHoverTarget(
         docHint: `${d.severity}: ${d.message}`,
       };
     }
-    if (refByName !== null) {
-      const hit = directWordDocAt(text, hoverOffset, refByName);
+    if (names !== null) {
+      const hit = directWordDocAt(text, hoverOffset, names);
       if (hit !== null) {
         const sig = formatRefSignature(hit.item);
         return {
@@ -1201,7 +1204,7 @@ export function resolveHoverTarget(
             badge: sig,
             message: hit.item.summary,
             severity: "info",
-            docName: hit.item.name,
+            doc: hit.item,
           },
           docHint: `${sig} — ${hit.item.summary}`,
         };
@@ -1222,8 +1225,8 @@ export function resolveHoverTarget(
         docHint: `${d.severity}: ${d.message}`,
       };
     }
-    if (refByName !== null) {
-      const hit = selectedDocTarget(text, selStart, selEnd, refByName);
+    if (names !== null) {
+      const hit = selectedDocTarget(text, selStart, selEnd, names);
       if (hit !== null) {
         const sig = formatRefSignature(hit.item);
         return {
@@ -1232,7 +1235,7 @@ export function resolveHoverTarget(
             badge: sig,
             message: hit.item.summary,
             severity: "info",
-            docName: hit.item.name,
+            doc: hit.item,
           },
           docHint: `${sig} — ${hit.item.summary}`,
         };
@@ -1242,6 +1245,6 @@ export function resolveHoverTarget(
 
   return {
     tip: null,
-    docHint: refByName !== null ? lookupSignatureDoc(text, caret, refByName) : null,
+    docHint: names !== null ? lookupSignatureDoc(text, caret, names) : null,
   };
 }
