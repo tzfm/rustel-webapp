@@ -153,8 +153,6 @@ pub static READS: LazyLock<Vec<(&'static str, Pattern)>> = LazyLock::new(|| {
     let mut reads = vec![
         ("nothing", rustel_core::combinators::nothing::<Pattern>()),
         ("silence", silence()),
-        ("mondo _", silence()),
-        ("mondo ~", silence()),
     ];
     reads.extend(rustel_core::signal::signals());
     reads.extend(rustel_core::signal::pointer_signals(Some(
@@ -177,6 +175,7 @@ const FALLBACKS: &[(&str, u32)] = &[
     ("superimpose", 2),
     ("bite", 3),
     ("dough", 1),
+    ("markcss", 2),
     ("withValue", 2),
     ("bind", 2),
     ("innerBind", 2),
@@ -198,14 +197,6 @@ const ALIASES: &[(&str, &str)] = &[
     ("s_extend", "extend"),
     ("s_contract", "contract"),
     ("steps", "pace"),
-    // The operators of Mondo. The space keeps them out of a score.
-    ("mondo *", "fast"),
-    ("mondo /", "slow"),
-    ("mondo !", "replicate"),
-    ("mondo @", "expand"),
-    ("mondo %", "pace"),
-    ("mondo ?", "degradeBy"),
-    ("mondo &", "bjork"),
 ];
 
 /// One row of the list.

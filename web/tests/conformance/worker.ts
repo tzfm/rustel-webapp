@@ -22,6 +22,7 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { parentPort, workerData } from "node:worker_threads";
+import { openLanguages } from "../../src/engine/score/languages.ts";
 import { requireLockdown } from "../../src/engine/score/lockdown.ts";
 import { type Hints, openScoreHost } from "../../src/engine/score/score.ts";
 import { createTranspiler, type Transpiler } from "../../src/engine/transpiler.ts";
@@ -88,7 +89,7 @@ function missingName(message: string, scope: object, proto: object): string | un
 async function run(job: Job): Promise<Outcome> {
   if (locked) requireLockdown(globalThis);
   const started = performance.now();
-  const host = await openScoreHost(module, getTranspiler);
+  const host = await openScoreHost(module, getTranspiler, undefined, async () => openLanguages);
   try {
     const pattern = await host.evaluate(job.body, job.awaits, job.hints);
     const result = host.binding.query(pattern, 0, QUERY_CYCLES);

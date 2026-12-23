@@ -1,33 +1,28 @@
-//! What the host needs for the languages inside a score: the words of Mondo,
-//! the operators and the lanes of Tidal, and the marks a pattern carries. The
-//! host holds the evaluators.
+//! What the host needs for the languages inside a score: what a pattern holds, the marks it
+//! carries, and the operators of Mondo and Tidal between two patterns. The host holds the
+//! evaluators: `web/src/engine/score/languages/`.
 //!
 //! These names have a space in them, so no score can call one by accident.
 //!
-//! Source: `install/mondo.rs` and `install/tidal.rs`.
+//! Source: `install/notation.rs`, `install/mondo.rs` and `install/tidal.rs`.
 
 use crate::binding::install::GLOBAL;
-use crate::binding::natives::{Call, Native, Phase, ValueNative, js_number, stepcat};
-use crate::binding::pick::choose_in;
-use crate::binding::reify::{registry, reify_bridged, reify_direct, value_of};
+use crate::binding::natives::{Call, Native, Phase, ValueNative, js_number};
+use crate::binding::reify::reify_direct;
 use crate::binding::rules::composer;
 use crate::binding::tape::Arg;
 use crate::binding::values::first_value;
 use rustel_core::compose::{Alignment, ComposeOp};
+use rustel_core::purity::SpanRead;
 use rustel_core::value::PatternValue;
-use rustel_core::{Pattern, Value, fastcat, pure, query_error_pattern, silence};
+use rustel_core::{Pattern, Value, fastcat, pure};
 use rustel_fraction::Fraction;
 
 /// The most numbers one `..` gives.
 const MAX_RANGE: f64 = 1024.0;
 
-/// A registered name as a method of `receiver`, with one argument.
-fn apply(name: &str, receiver: &Arg, value: &Arg) -> Result<Pattern, String> {
-    let registration = registry()
-        .get(name)
-        .ok_or_else(|| format!("{name} is not registered"))?;
-    Ok(registration.call(&[reify_bridged(value)?], reify_direct(receiver)?))
-}
+/// How many cycles of a pattern to search for its first event.
+const FIRST_CYCLES: i128 = 16;
 
 /// An argument as a whole number from 0.
 fn index(arg: &Arg) -> usize {
@@ -35,44 +30,83 @@ fn index(arg: &Arg) -> usize {
 }
 
 /// The numbers from `start` to `stop`, one after the other.
-fn range(start: &Value, stop: &Value) -> Result<Vec<Value>, &'static str> {
-    let (Some(start), Some(stop)) = (start.as_f64(), stop.as_f64()) else {
-        return Err("range ends must be finite numbers");
-    };
+fn range(start: f64, stop: f64) -> Option<Vec<Pattern>> {
     let steps = (stop - start).abs();
-    if !steps.is_finite() {
-        return Err("range ends must be finite numbers");
-    }
-    if steps >= MAX_RANGE {
-        return Err("range exceeds 1024 items");
-    }
     let step = if start <= stop { 1.0 } else { -1.0 };
-    Ok((0..=steps as usize)
-        .map(|at| Value::F64(start + at as f64 * step))
-        .collect())
+    // Also false for an end that is no number.
+    (steps < MAX_RANGE).then(|| {
+        (0..=steps as usize)
+            .map(|at| pure(Value::F64(start + at as f64 * step)))
+            .collect()
+    })
 }
 
 /// `0 .. 7`: the host passes the end first. The ends of the first cycle must
 /// be numbers. A later end which is none plays nothing.
 fn mondo_range(call: &Call) -> Result<Pattern, String> {
     let (stop, start) = (reify_direct(call.arg(0))?, reify_direct(call.arg(1))?);
-    let first = |pattern: &Pattern| pattern.query_arc(Fraction::ZERO, Fraction::ONE);
-    let (starts, stops) = (first(&start), first(&stop));
-    let ends = starts.iter().chain(&stops).map(|hap| (hap, hap));
-    for (from, to) in ends.chain(starts.first().zip(stops.first())) {
-        range(&from.value, &to.value).map_err(|reason| format!("mondo: {reason}"))?;
+    let first = |pattern: &Pattern, label: &str| {
+        let ends = pattern.query_arc(Fraction::ZERO, Fraction::ONE);
+        let numbers = ends.iter().map(|hap| hap.value.as_f64());
+        let numbers = numbers.map(|end| {
+            end.filter(|end| end.is_finite())
+                .ok_or_else(|| format!("mondo: range {label} must be a finite number"))
+        });
+        numbers.collect::<Result<Vec<_>, _>>()
+    };
+    let (starts, stops) = (first(&start, "start")?, first(&stop, "stop")?);
+    if let (Some(&from), Some(&to)) = (starts.first(), stops.first())
+        && range(from, to).is_none()
+    {
+        return Err("mondo: range exceeds 1024 items".into());
     }
     let nested = |pattern| Value::Pattern(Box::new(PatternValue::new(0, pattern)));
     Ok(start
         .fmap(move |start| {
-            let start = start.clone();
+            let start = start.as_f64();
             let numbers = move |stop: &Value| {
-                let numbers = range(&start, stop).unwrap_or_default();
-                nested(fastcat(numbers.into_iter().map(pure).collect()))
+                let ends = start.zip(stop.as_f64());
+                let numbers = ends.and_then(|(start, stop)| range(start, stop));
+                nested(fastcat(numbers.unwrap_or_default()))
             };
             nested(stop.fmap(numbers).mix_join())
         })
         .squeeze_join())
+}
+
+/// What a call gives in Mondo, with the place of its callee on each event: two
+/// numbers, or the pattern that holds the function.
+///
+/// A signal answers for the span that asks, and so does a random choice, as
+/// `(chooseIn bd sd)`. A call is asked cycle by cycle, so the choice holds for
+/// a cycle. Source: `result_of`.
+fn mondo_result(call: &Call) -> Result<Pattern, String> {
+    let mut pattern = reify_direct(call.arg(0))?;
+    if pattern.purity().span_read == SpanRead::Yes {
+        pattern = pattern.split_queries().with_steps_of(&pattern);
+    }
+    let places = match call.arg(1) {
+        Arg::Num(_) => vec![(index(call.arg(1)), index(call.arg(2)))],
+        Arg::Pattern(callee) => callee
+            .query_arc(Fraction::ZERO, Fraction::ONE)
+            .first()
+            .map_or_else(Vec::new, |hap| hap.context.to_vec()),
+        _ => return Ok(pattern),
+    };
+    Ok(pattern.with_added_context(places))
+}
+
+/// A string of Tidal as one text, marked at its place in the score. The text
+/// starts after the opening quote. Source: `text_at`.
+fn tidal_text(call: &Call) -> Result<Pattern, String> {
+    let pattern = reify_direct(call.arg(0))?;
+    Ok(match (call.arg(0), call.arg(1)) {
+        (Arg::Str(text), at @ Arg::Num(_)) => {
+            let start = index(at) + 1;
+            pattern.with_added_context(vec![(start, start + text.len())])
+        }
+        _ => pattern,
+    })
 }
 
 macro_rules! native {
@@ -98,30 +132,13 @@ pub const TABLE: &[Native] = &[
             index(call.arg(1)),
             index(call.arg(2))
         )]))),
-    native!("mondo nope", 0, |call| call
-        .args
-        .last()
-        .map_or_else(|| Ok(silence()), reify_direct)),
-    native!("mondo def", 0, |_| Ok(silence())),
-    native!("mondo -", 2, |call| apply(
-        "early",
-        call.arg(1),
-        call.arg(0)
-    )),
-    native!("mondo +", 2, |call| apply("late", call.arg(1), call.arg(0))),
-    native!("mondo curly", 0, stepcat),
-    native!("mondo square", 0, |call| Ok(
-        stepcat(call)?.with_steps(Some(Fraction::ONE))
-    )),
-    native!("mondo angle", 0, |call| Ok(rustel_core::combinators::pace(
-        &stepcat(call)?,
-        Fraction::ONE
-    ))),
-    native!("mondo or", 0, choose_in),
     native!("mondo :", 2, |call| Ok(
         reify_direct(call.arg(1))?.app_left_collect(reify_direct(call.arg(0))?)
     )),
     native!("mondo ..", 2, mondo_range),
+    native!("mondo result", 3, mondo_result),
+    native!("tidal op", 3, tidal_op),
+    native!("tidal text", 2, tidal_text),
 ];
 
 /// The place of a bar in an operator: `|+` takes the structure from the left,
@@ -142,97 +159,62 @@ fn bars(symbol: &str) -> (&str, Option<Alignment>) {
     }
 }
 
-/// `left <op> right` in a Tidal score, for every operator except those which
-/// call a function. Source: `eval_op`.
-fn tidal_op(args: &[Arg]) -> Result<Value, String> {
-    let [Arg::Str(symbol), left, right] = args else {
-        return Err("an operator has two sides".into());
+/// `left <op> right` in a Tidal score, for the operators that compose two
+/// patterns. The host has the other ones. Source: `eval_op`.
+fn tidal_op(call: &Call) -> Result<Pattern, String> {
+    let Arg::Str(symbol) = call.arg(0) else {
+        return Err("an operator is a text".into());
     };
-    let pattern =
-        |result: Result<Pattern, String>| result.map(|made| value_of(&Arg::Pattern(made)));
-    let truth = |answer: bool| Ok(Value::Bool(answer));
-    match symbol.as_str() {
-        // The time is on the left, as in TidalCycles.
-        "~>" => return pattern(apply("late", right, left)),
-        "<~" => return pattern(apply("early", right, left)),
-        "<$>" => {
-            return pattern(match left {
-                Arg::Func(function) => reify_direct(right)
-                    .map(|values| values.fmap_js(function.id as usize).outer_join()),
-                _ => Ok(query_error_pattern("func is not a function")),
-            });
-        }
-        "<" => return truth(js_number(left) < js_number(right)),
-        "<=" => return truth(js_number(left) <= js_number(right)),
-        ">=" => return truth(js_number(left) >= js_number(right)),
-        "&&" => return Ok(value_of(if left.truthy() { right } else { left })),
-        "||" => return Ok(value_of(if left.truthy() { left } else { right })),
-        ".." => {
-            return range(&value_of(left), &value_of(right))
-                .map(Value::list)
-                .map_err(|reason| format!("tidal: {reason}"));
-        }
-        ":" => {
-            let rest = match right {
-                Arg::List(items) => items.as_slice(),
-                other => std::slice::from_ref(other),
-            };
-            return Ok(Value::list(
-                std::iter::once(left).chain(rest).map(value_of).collect(),
-            ));
-        }
-        "++" => {
-            return match (left, right) {
-                (Arg::List(left), Arg::List(right)) => Ok(Value::list(
-                    left.iter().chain(right).map(value_of).collect(),
-                )),
-                (Arg::List(_), _) | (_, Arg::List(_)) => {
-                    Err("tidal: ++ cannot combine a list with a non-list".into())
-                }
-                _ => pattern(Ok(fastcat(vec![
-                    reify_bridged(left)?,
-                    reify_bridged(right)?,
-                ]))),
-            };
-        }
-        _ => {}
-    }
     let (core, alignment) = bars(symbol);
-    // `%` makes a ratio, so `1%8` is an eighth. With a bar it is the modulo.
-    let core = match core {
-        "%" if alignment.is_none() => "/",
-        core => core,
-    };
-    if let (None, Arg::Num(left), Arg::Num(right)) = (alignment, left, right) {
-        match core {
-            ">" => return truth(left > right),
-            "+" => return Ok(Value::F64(left + right)),
-            "-" => return Ok(Value::F64(left - right)),
-            "*" => return Ok(Value::F64(left * right)),
-            "/" => return Ok(Value::F64(left / right)),
-            "**" => return Ok(Value::F64(left.powf(*right))),
-            _ => {}
-        }
-    }
     let op = match core {
         ">" | "#" => ComposeOp::Set,
         "<" => ComposeOp::Keep,
         "+" => ComposeOp::Add,
         "-" => ComposeOp::Sub,
         "*" => ComposeOp::Mul,
-        "/" => ComposeOp::Div,
-        "%" => ComposeOp::Mod,
+        // `%` makes a ratio, so `1%8` is an eighth. With a bar it is the modulo.
+        "%" if alignment.is_some() => ComposeOp::Mod,
+        "/" | "%" => ComposeOp::Div,
         "**" => ComposeOp::Pow,
         _ => return Err(format!("tidal: unsupported operator {symbol}")),
     };
-    let right = Arg::Pattern(reify_direct(right)?);
-    pattern(composer(
+    let right = Arg::Pattern(reify_direct(call.arg(2))?);
+    composer(
         op.name(),
         op,
         alignment,
-        &reify_direct(left)?,
+        &reify_direct(call.arg(1))?,
         &[right],
-    ))
+    )
+}
+
+/// The value of the first event of a pattern, or `None` when the first cycles
+/// are empty. Source: `first_value`.
+pub(super) fn first_note(pattern: &Pattern) -> Option<Value> {
+    let mut cycles = (0..FIRST_CYCLES).map(Fraction::int);
+    cycles.find_map(|at| {
+        let events = pattern.query_arc(at, at + Fraction::ONE);
+        let event = events.into_iter().next()?;
+        Some(rustel_core::materialize_js_value(&event.value))
+    })
+}
+
+/// The first value of a pattern in a list, which is empty for no note.
+fn first(args: &[Arg]) -> Result<Value, String> {
+    let found = match args.first() {
+        Some(Arg::Pattern(pattern)) => first_note(pattern),
+        _ => None,
+    };
+    Ok(Value::list(found.into_iter().collect()))
+}
+
+/// The value of a pattern that never changes, in a list, which is empty for
+/// any other pattern. Source: `constant`.
+fn held(args: &[Arg]) -> Result<Value, String> {
+    match args.first() {
+        Some(Arg::Pattern(pattern)) if pattern.as_pure().is_some() => first(args),
+        _ => Ok(Value::list(Vec::new())),
+    }
 }
 
 /// The name of a lane: `p 2`, `p "2"` and `d2` are the same lane. Source:
@@ -264,7 +246,8 @@ macro_rules! value {
 }
 
 pub const VALUES: &[ValueNative] = &[
-    value!("tidal op", 3, tidal_op),
+    value!("host first", 1, first),
+    value!("host held", 1, held),
     value!("tidal lane", 1, tidal_lane),
 ];
 

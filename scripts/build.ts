@@ -19,7 +19,8 @@ import { dirname, join, relative, sep } from "node:path";
 import { build, transform } from "esbuild";
 
 import { writtenChord } from "../web/src/app/insert.ts";
-import { buildReferenceJson } from "./reference.ts";
+import { checkArguments } from "./arguments.ts";
+import { buildReferenceJson, readNativeTables } from "./reference.ts";
 import { sampleBanks } from "./sample-banks.ts";
 
 export const root = join(import.meta.dirname, "..");
@@ -288,6 +289,14 @@ export async function bundle(options: Options): Promise<void> {
     ),
     outdir: engine,
   });
+  // A worker cannot load a file, so the frame hands it the languages inside a score as a text.
+  await build({
+    ...common,
+    format: "iife",
+    globalName: "languages",
+    entryPoints: [join(root, "web/src/engine/score/languages.ts")],
+    outdir: engine,
+  });
 
   // Compact inter-tag HTML indentation outside `<pre>` while preserving exact DOM & default score text.
   copyFileSync(join(root, "web/app/embed.html"), join(app, "embed.html"));
@@ -341,7 +350,9 @@ export async function bundle(options: Options): Promise<void> {
     if (existsSync(gmFontsPath)) {
       copyFileSync(gmFontsPath, join(engine, "gm-fonts.json"));
     }
-    writeFileSync(join(app, "reference.json"), JSON.stringify(buildReferenceJson(root)));
+    const tables = readNativeTables(root);
+    checkArguments(root, tables);
+    writeFileSync(join(app, "reference.json"), JSON.stringify(buildReferenceJson(tables)));
     const theory = buildTheoryJson(coreDir);
     writeFileSync(join(app, "theory.json"), JSON.stringify(theory));
   }

@@ -28,6 +28,7 @@ import {
   writePosition,
 } from "./bridge.ts";
 import {
+  type Answer,
   bytesAt,
   type EngineNews,
   engBytes,
@@ -39,12 +40,11 @@ import {
   ensureTranspiler,
   errorOf,
   fail,
-  type LengthAnswer,
-  type LengthQuestion,
   makePlayer,
   openEngine,
   parseJsonBytes,
   post,
+  type Question,
   recBytes,
   recPtr,
   refusal,
@@ -52,7 +52,7 @@ import {
   secured,
   takeSampleReqs,
   tell,
-  tellLength,
+  told,
   turnTraces,
   writeScratchStr,
 } from "./engine-host.ts";
@@ -91,7 +91,7 @@ export type ToWorker =
   | { type: "auditionStop" }
   /** The lists of the packs are in, and with them those of the score of a `waits`. */
   | { type: "listed"; id: number }
-  | LengthAnswer
+  | Answer
   | EngineNews
   | (Extract<ToFrame, { type: "play" | "set" }> & { prebakes: string[] })
   | Extract<ToFrame, { type: "prebake" | "stop" | "midi" }>;
@@ -118,7 +118,7 @@ export type FromWorker =
   | { type: "sq"; items: SampleRequest[] }
   | { type: "si"; count: number }
   | { type: "waits"; id: number; ss: SampleSpec[]; ba?: unknown[] }
-  | LengthQuestion
+  | Question
   | Extract<FromFrame, { type: "soundsReady" | "failed" | "fatal" }>;
 
 // Captured at module load before lockdown removes globals.
@@ -472,8 +472,8 @@ let line: Promise<void> = Promise.resolve();
 
 addEventListener("message", (event: MessageEvent<ToWorker>) => {
   const message = event.data;
-  if (message.type === "len") {
-    tellLength(message);
+  if (message.type === "told") {
+    told(message);
     return;
   }
   if (message.type === "stop") {

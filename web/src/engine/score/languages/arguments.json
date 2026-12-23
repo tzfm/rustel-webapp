@@ -1,0 +1,253 @@
+[
+  { "names": "DX base hsl", "types": ["number | Pattern", "number | Pattern", "number | Pattern"] },
+  { "names": "FX", "types": ["...Pattern"] },
+  { "names": "K", "types": ["expression | function"] },
+  { "names": "_keyDown", "types": ["string | string[]"] },
+  {
+    "names": "accent acidenv ad ar chop colorparty contract cpm cps density dly drop ds early expand extend fast fastGap fastgap flood glide glitch grow humanize hurry ifit iter iterBack iterback late notearp pace pg ply pressBy repeatCycles replicate rhpf rlpf s_add s_contract s_expand s_extend s_sub s_taper scramble shrink shuffle slow sparsity steps striate strum take vstruct",
+    "types": ["number | Pattern"],
+    "takes": 1,
+    "patterns": true
+  },
+  {
+    "names": "acid brak ceil degrade fill floor fromBipolar inv invert keyDown log2 palindrome press ratio revv round sq toBipolar undegrade voicing",
+    "types": [],
+    "takes": 0,
+    "patterns": true
+  },
+  {
+    "names": "add binary binaryL brandBy col div irand irando loopAt loopat max min mul oneshot randL randm rescale roller roller2 run scrub sub zoomIn",
+    "types": ["number | Pattern"]
+  },
+  {
+    "names": "addEventListener asNumber berlin brand clearHydra close cosine cosine2 cyclesPer defragmentHaps discreteOnly dough firstCycleValues fit fontFamily fontSize getCps getCue getTime hush initTidal innerJoin isaw isaw2 isquare isquare2 itri itri2 join logValues mousex mousey nothing onsetsOnly open outerJoin per perCycle perlin perx rand rand2 registerSynthSounds removeEventListener resetJoin restartJoin saw saw2 showFirstCycle silence sine sine2 sliderValues sortHapsByPart splitQueries square square2 squeezeJoin stepJoin stripContext time tone tri tri2 wave webaudio webdirt",
+    "types": []
+  },
+  { "names": "addVoicings", "types": ["string", "Object", "string[]"] },
+  {
+    "names": "adsr",
+    "types": ["number | Pattern", "number | Pattern", "number | Pattern", "number | Pattern"],
+    "takes": 1,
+    "patterns": true
+  },
+  { "names": "aliasBank", "types": ["string | Object", "string | string[]"] },
+  { "names": "all arpWith constructor each log onTriggerTime ref", "types": ["function"] },
+  {
+    "names": "almostAlways almostNever always apply flux jux juxFlip juxflip never often rarely someCycles sometimes",
+    "types": ["function"],
+    "takes": 1,
+    "patterns": true
+  },
+  {
+    "names": "appBoth appLeft appRight cycleStruct cyclestruct gmod groupmod isobite keep mask maskAll over overin p reset resetAll restart restartAll set setCue struct structAll",
+    "types": ["Pattern"]
+  },
+  { "names": "appWhole", "types": ["Function", "Pattern"] },
+  {
+    "names": "applyN every firstOf lastOf",
+    "types": ["number", "function"],
+    "takes": 2,
+    "patterns": true
+  },
+  { "names": "arp", "types": ["number | string | Pattern"] },
+  {
+    "names": "arrange cat choose choose2 chooseCycles fastcat pm polymeter polyrhythm pr randcat s_alt s_cat s_polymeter s_tour s_zip seq seqPLoop sequence slowcat slowcatPrime stack stackCenter stackCentre stackLeft stackRepeat stackRight stepalt stepcat timeCat timecat tour wchoose wchooseCycles wrandcat zip",
+    "types": ["...any"]
+  },
+  { "names": "as", "types": ["string | string[]"], "takes": 1, "patterns": true },
+  {
+    "names": "asym binaryN binaryNL bite chebyshev cubic diode fold hard moveXY nsc sf sinefold soft",
+    "types": ["number | Pattern", "number | Pattern"]
+  },
+  {
+    "names": "beat compress degradeByWith fmtime focus loopAtCps loopatcps range range2 rangex zoom",
+    "types": ["number | Pattern", "number | Pattern"],
+    "takes": 2,
+    "patterns": true
+  },
+  {
+    "names": "bind filterHaps filterValues fmap innerBind outerBind polyBind setGainCurve signal squeezeBind stepBind withContext withHap withHapSpan withHapTime withHaps withQuerySpan withQuerySpanMaybe withQueryTime withState withValue",
+    "types": ["Function"]
+  },
+  { "names": "bindWhole", "types": ["Function", "Function"] },
+  { "names": "bjork csound scsynth", "types": ["string | Pattern"], "takes": 1, "patterns": true },
+  { "names": "bjorklund withLoc", "types": ["number", "number"] },
+  { "names": "blockArrange", "types": ["array", "array"] },
+  { "names": "bmod env lfo", "types": ["Object", "string | Pattern"] },
+  {
+    "names": "chooseInWith chooseWith inhabit inhabitmod pick pickOut pickReset pickRestart pickSqueeze pickmod pickmodOut pickmodReset pickmodRestart pickmodSqueeze squeeze",
+    "types": ["Pattern", "*"]
+  },
+  { "names": "chrd", "types": ["number | Pattern | array"] },
+  {
+    "names": "chunk chunkBack chunkback fastChunk fastchunk fluxBy fluxby inside juxBy juxFlipBy juxby juxflipby outside sb slowChunk slowchunk someCyclesBy sometimesBy",
+    "types": ["number | Pattern", "function"],
+    "takes": 2,
+    "patterns": true
+  },
+  {
+    "names": "chunkBackInto chunkInto chunkbackinto chunkinto plyForEach plyWith plyforeach plywith",
+    "types": ["number | Pattern", "function"]
+  },
+  {
+    "names": "compressSpan compressspan focusSpan focusspan zoomArc zoomarc",
+    "types": ["TimeSpan"]
+  },
+  { "names": "control tuning", "types": ["number[] | Pattern"], "takes": 1, "patterns": true },
+  {
+    "names": "createParam loadCSound loadCsound loadOrc loadSoundfont loadcsound setDefaultJoin useRNG websocket",
+    "types": ["string"]
+  },
+  { "names": "createParams", "types": ["...string"] },
+  { "names": "csoundm grab", "types": ["string | number | Pattern"], "takes": 1, "patterns": true },
+  {
+    "names": "cue",
+    "types": [
+      "Pattern (global form)",
+      "value | Pattern (method form)",
+      "function (method form, optional)"
+    ]
+  },
+  { "names": "defaultmidimap midimaps print setContext", "types": ["Object"] },
+  {
+    "names": "degradeBy fTrans fTranspose ftrans ftranspose linger seed seg segment swing undegradeBy withBase",
+    "types": ["number"],
+    "takes": 1,
+    "patterns": true
+  },
+  {
+    "names": "echo eish euclidLegatoRot euclidish stut",
+    "types": ["number", "number", "number"],
+    "takes": 3,
+    "patterns": true
+  },
+  {
+    "names": "echoWith echowith stutWith stutwith",
+    "types": ["number", "number", "function"],
+    "takes": 3,
+    "patterns": true
+  },
+  { "names": "edo", "types": ["edo"] },
+  { "names": "edoScale", "types": ["(string | number)[]"], "takes": 1, "patterns": true },
+  {
+    "names": "euclid euclidLegato rib ribbon swingBy",
+    "types": ["number", "number"],
+    "takes": 2,
+    "patterns": true
+  },
+  {
+    "names": "euclidRot euclidrot tgate trancegate",
+    "types": ["number | Pattern", "number | Pattern", "number | Pattern"],
+    "takes": 3,
+    "patterns": true
+  },
+  { "names": "filter filterWhen", "types": ["Function"], "takes": 1, "patterns": true },
+  { "names": "filtval", "types": ["string", "any", "function"], "takes": 3, "patterns": true },
+  { "names": "firstCycle", "types": ["boolean"] },
+  { "names": "gamepad gap setMaxPolyphony setcpm setcps", "types": ["number"] },
+  {
+    "names": "getDur getDuration mondi mondo mondolang sliderWithID tidal",
+    "types": ["string", "number"]
+  },
+  { "names": "getFreq getFrequency", "types": ["number | string | Hap"] },
+  { "names": "getFrequencyFromValue", "types": ["object", "number"] },
+  { "names": "getRandsAtTime", "types": ["number", "number", "number"] },
+  {
+    "names": "hsla",
+    "types": ["number | Pattern", "number | Pattern", "number | Pattern", "number | Pattern"]
+  },
+  { "names": "initHydra", "types": ["object"] },
+  { "names": "into", "types": ["Pattern", "function"] },
+  { "names": "isPattern", "types": ["*"] },
+  { "names": "layer superimpose", "types": ["...function"] },
+  { "names": "midi", "types": ["midiout | number", "object"], "takes": 1, "patterns": false },
+  { "names": "midikeys", "types": ["midiin | number", "pattern | number"] },
+  { "names": "midin", "types": ["midiin | number"] },
+  { "names": "morph", "types": ["number[] | Pattern", "number[] | Pattern", "number | Pattern"] },
+  {
+    "names": "mpan",
+    "types": ["array | number | Pattern", "number | Pattern"],
+    "takes": 2,
+    "patterns": true
+  },
+  {
+    "names": "mqtt",
+    "types": ["string", "string", "string", "string", "string", "number", "boolean"]
+  },
+  {
+    "names": "noisehat",
+    "types": ["number | Pattern", "Pattern", "any", "number | Pattern", "number | Pattern"]
+  },
+  { "names": "off", "types": ["Pattern | number", "function"], "takes": 2, "patterns": true },
+  { "names": "onSchedule onTrigger", "types": ["function", "boolean"] },
+  { "names": "oncue", "types": ["value | Pattern", "function"] },
+  { "names": "osc", "types": ["number"], "takes": 1, "patterns": false },
+  { "names": "parray removeUndefineds", "types": ["any[]"] },
+  { "names": "partials phases", "types": ["number[] | Pattern"] },
+  { "names": "pickF pickmodF", "types": ["Pattern", "Pattern", "function[] | object"] },
+  { "names": "pk", "types": ["Pattern", "number | Pattern"] },
+  { "names": "preload", "types": ["string | string[] | Pattern"] },
+  { "names": "pure", "types": ["string | number | boolean | Object"] },
+  { "names": "queryArc", "types": ["Fraction | number", "Fraction | number"] },
+  { "names": "register", "types": ["string | string[]", "function", "bool"] },
+  { "names": "rev", "types": [], "takes": 0, "patterns": false },
+  { "names": "robot", "types": ["string", "string"] },
+  { "names": "rootNotes", "types": ["octave"], "takes": 1, "patterns": true },
+  { "names": "samples", "types": ["Object | string", "string"] },
+  { "names": "sc theme", "types": ["string | Pattern"] },
+  { "names": "scale", "types": ["scale"], "takes": 1, "patterns": true },
+  {
+    "names": "scaleTrans scaleTranspose strans",
+    "types": ["offset"],
+    "takes": 1,
+    "patterns": true
+  },
+  {
+    "names": "sdbus",
+    "types": ["number | Pattern", "string | Pattern", "number | Pattern"],
+    "takes": 3,
+    "patterns": true
+  },
+  {
+    "names": "serial",
+    "types": ["number", "boolean", "boolean", "string"],
+    "takes": 4,
+    "patterns": false
+  },
+  { "names": "setDefaultVoicings", "types": ["string | Object"] },
+  { "names": "setScale", "types": ["scale | Pattern"] },
+  { "names": "slice", "types": ["number | number[] | Pattern", "pattern"] },
+  { "names": "slider", "types": ["number", "number", "number", "number"] },
+  { "names": "soundfont", "types": ["Object", "number | Pattern"] },
+  { "names": "speak", "types": ["string | Pattern", "number | string | Pattern"] },
+  { "names": "splice", "types": ["number | Pattern", "Pattern"] },
+  { "names": "stxt tag voicings", "types": ["string"], "takes": 1, "patterns": true },
+  { "names": "superdirt", "types": ["number", "number"], "takes": 2, "patterns": false },
+  { "names": "swap", "types": ["value", "value"], "takes": 2, "patterns": true },
+  {
+    "names": "sysex",
+    "types": ["number | Pattern", "number | Pattern"],
+    "takes": 1,
+    "patterns": true
+  },
+  { "names": "talkit", "types": ["string | Pattern", "Object"] },
+  { "names": "toMajorKey", "types": ["scale | string[]"] },
+  { "names": "track", "types": ["array", "number | array, then string", "array"] },
+  { "names": "trancearp", "types": ["array | Pattern", "number | Pattern", "number | Pattern"] },
+  { "names": "trans transpose", "types": ["string | number"], "takes": 1, "patterns": true },
+  { "names": "tune", "types": ["tuning | number[]"], "takes": 1, "patterns": true },
+  { "names": "up", "types": ["Pattern"], "takes": 1, "patterns": true },
+  { "names": "vst vsti", "types": ["string", "Object"] },
+  { "names": "when", "types": ["Pattern", "function"], "takes": 2, "patterns": true },
+  { "names": "whenKey", "types": ["string | string[]", "function"], "takes": 2, "patterns": true },
+  { "names": "within", "types": ["number", "number", "Function"], "takes": 3, "patterns": true },
+  { "names": "worklet", "types": ["string", "...Pattern | string | number"] },
+  {
+    "names": "xen",
+    "types": ["tuning | (number | string | Pattern)[]"],
+    "takes": 1,
+    "patterns": true
+  },
+  { "names": "xfade", "types": ["Pattern", "number | Pattern", "Pattern"] },
+  { "names": "zap", "types": ["number | Pattern", "number | Pattern", "string | number | Pattern"] }
+]

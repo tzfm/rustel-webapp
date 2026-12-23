@@ -207,7 +207,6 @@ describe("the pick family", () => {
     const base = scope.m("0", 0) as unknown as Pattern;
     assert.throws(() => base.pick(), { message: ".pick() expects 1 input but got 0." });
     assert.throws(() => base._pick(), { message: "Cannot convert undefined or null to object" });
-    assert.throws(() => scope.squeeze(), { message: ".squeeze() expects 2 inputs but got 0." });
     assert.throws(() => scope.squeeze(scope.m("0", 0), "xy"), {
       message: "xs.map is not a function",
     });
@@ -219,11 +218,26 @@ describe("the pick family", () => {
     const { scope, lines } = await open();
     const lookup = [scope.m("x", 0), scope.m("y", 0)] as never;
     const selector = scope.m("0 1", 0);
-    assert.equal(
-      lines(scope.pickRestart(lookup)(selector)),
-      lines(scope.pickRestart(lookup, selector)),
-    );
-    assert.equal(typeof scope.pickRestart(lookup), "function");
+    for (const name of ["pick", "pickRestart"]) {
+      assert.equal(
+        lines(scope[name](lookup)(selector)),
+        lines(scope[name](lookup, selector)),
+        name,
+      );
+      assert.equal(typeof scope[name](lookup), "function", name);
+    }
+    assert.equal(lines(scope.squeeze(selector)(lookup)), lines(scope.squeeze(selector, lookup)));
+  });
+
+  test("a free call with one pattern at its end acts on that pattern", async () => {
+    const { scope, lines } = await open();
+    const drum = () => scope.s("bd") as unknown as Pattern;
+    const given: [string, ...unknown[]][] = [["asym"], ["asym", 2], ["zap", 2], ["noisehat", 4]];
+    for (const [name, ...args] of [...given, ["superdirt"], ["superdirt", 57121]] as typeof given) {
+      assert.equal(lines(scope[name](...args, drum())), lines(drum()[name](...args)), name);
+    }
+    // A pattern of numbers is the argument, not the pattern to change.
+    assert.notEqual(lines(scope.asym(scope.m("2 3", 0))), "");
   });
 });
 

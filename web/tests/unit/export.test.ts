@@ -47,8 +47,8 @@ function exported(text: string, seconds: number, mx?: Int32Array): Promise<FromE
   return new Promise<FromExport>((resolve, reject) => {
     worker.on("error", reject);
     worker.on("message", (message: FromExport) => {
-      if (message.type === "len") {
-        setTimeout(() => post({ type: "len", length: message.n + 0.5 }), 5);
+      if (message.type === "ask") {
+        setTimeout(() => post({ type: "told", value: (message.sound?.[1] ?? 0) + 0.5 }), 5);
       } else if (message.type !== "on") resolve(message);
       else post({ type: "or", samples: [], fonts: [], stretches: [], variants: [] });
     });

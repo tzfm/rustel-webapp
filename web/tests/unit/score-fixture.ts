@@ -3,6 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import type { Binding } from "../../src/engine/score/binding.ts";
+import { openLanguages } from "../../src/engine/score/languages.ts";
 import type { LengthOf } from "../../src/engine/score/names.ts";
 import { compile, openScoreHost, type ScoreHost } from "../../src/engine/score/score.ts";
 import type { LanguageParser } from "../../src/engine/transpiler.ts";
@@ -35,7 +36,7 @@ export async function open(
   getParser?: () => LanguageParser,
   lengthOf?: LengthOf,
 ): Promise<Fixture> {
-  const host = await openScoreHost(await compiled, getParser, lengthOf);
+  const host = await openScoreHost(await compiled, getParser, lengthOf, async () => openLanguages);
   const binding = host.binding;
   const query = (pattern: unknown) => binding.query(pattern as never, 0, 2);
   return {

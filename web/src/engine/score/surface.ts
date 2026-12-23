@@ -61,7 +61,8 @@ function setLength(fn: ScoreFunction, name: string, length: number): void {
  * The free form of a registered combinator is curried: `fast(2)` waits for a
  * pattern. The function carries a tag with its name and the arguments so far,
  * so the module reads `every(2, fast(2))` as a reference with no callback.
- * `made` sees each function that waits, with its arguments so far.
+ * `made` sees each function that waits, with its arguments so far. `ends` tells whether an
+ * argument is the pattern, for a call which can leave out the ones before it.
  * Source: the curry text inside `install_combinator` (`surface/mod.rs`).
  */
 export function curry(
@@ -69,11 +70,12 @@ export function curry(
   arity: number,
   name: string | undefined,
   made?: (fn: ScoreFunction, collected: unknown[]) => void,
+  ends?: (last: unknown) => boolean,
 ): TaggedFunction {
   const make = (collected: unknown[]): TaggedFunction => {
     const fn: TaggedFunction = (...more) => {
       const args = collected.concat(more);
-      return args.length >= arity ? raw(...args) : make(args);
+      return args.length >= arity || ends?.(args.at(-1)) ? raw(...args) : make(args);
     };
     if (name !== undefined) fn.__rustel_combinator = { name, args: collected };
     made?.(fn, collected);
@@ -112,6 +114,13 @@ export function installSurface(binding: Binding): Surface {
     setProto(name, call);
   }
 
+  /** Whether a value is a pattern of controls, as `s("bd")` makes, and not of numbers. */
+  const holdsControls = (value: unknown): boolean =>
+    value instanceof binding.Pattern &&
+    ((scope["host first"] as ScoreFunction)(value) as unknown[]).every(
+      (v) => typeof v === "object",
+    );
+
   for (const row of rows) {
     const { name, index } = row;
     switch (row.kind) {
@@ -125,7 +134,9 @@ export function installSurface(binding: Binding): Surface {
           const raw = (...args: unknown[]) => binding.callCombinator(index, null, args, true);
           // A compatibility registration curries with no tag, so the function
           // passes as a callback and not as a reference.
-          scope[name] = curry(raw, row.arity, row.flags & PLAIN_CURRY ? undefined : name);
+          const tag = row.flags & PLAIN_CURRY ? undefined : name;
+          const ends = name === "superdirt" ? holdsControls : undefined;
+          scope[name] = curry(raw, row.arity, tag, undefined, ends);
         }
         break;
       }

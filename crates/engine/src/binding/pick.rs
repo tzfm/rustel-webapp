@@ -186,9 +186,6 @@ fn pick_global(call: &Call) -> Result<Pattern, String> {
 /// `squeeze(selector, lookup)`: the selector chooses by remainder and the
 /// chosen patterns squeeze into the selector events.
 fn squeeze_global(call: &Call) -> Result<Pattern, String> {
-    if call.args.is_empty() {
-        return Err(".squeeze() expects 2 inputs but got 0.".into());
-    }
     let selector = reify_bridged(call.arg(0))?;
     let lookup = squeeze_lookup_of(call.arg(1))?;
     Ok(pick(
@@ -449,8 +446,8 @@ pub const OTHERS: &[Native] = &[
         call, true
     )),
     native!("wrandcat", GLOBAL, 0, Early, |call| wchoose(call, true)),
-    native!("pick", GLOBAL, 2, Early, pick_global),
-    native!("squeeze", GLOBAL, 2, Early, squeeze_global),
+    native!("pick", GLOBAL | PLAIN_CURRY, 2, Early, pick_global),
+    native!("squeeze", GLOBAL | PLAIN_CURRY, 2, Early, squeeze_global),
     native!("pickF", METHOD, 2, Early, |call| pick_f_method(
         call,
         "pickF",

@@ -49,6 +49,8 @@ export interface ScoreNames {
   commit: () => void;
   /** Run Hydra's `update` and `afterUpdate` of the score that plays. */
   runHooks: () => void;
+  /** The lanes of the score. A `hush` starts another object. */
+  lanes: () => object;
 }
 
 /** The hooks of Hydra's render loop, in the order in which they run. */
@@ -480,5 +482,5 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
     };
   }
 
-  return { effects, reset, keep, prebake, finish, commit, runHooks };
+  return { effects, reset, keep, prebake, finish, commit, runHooks, lanes: () => lanes };
 }

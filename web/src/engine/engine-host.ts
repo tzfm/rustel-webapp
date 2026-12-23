@@ -9,8 +9,8 @@ import { CONTROL_WORDS, errText, POSITION_WORDS } from "./bridge.ts";
 import type { Player } from "./evaluate.ts";
 import type { ReadyFontMeta, ReadySampleMeta, ReadyStretchMeta, SampleRequest } from "./samples.ts";
 import { ALLOWED_GLOBALS, lockdown, requireLockdown } from "./score/lockdown.ts";
-import type { LengthOf, SampleSpec } from "./score/names.ts";
-import { openScoreHost, type ScoreHost } from "./score/score.ts";
+import type { LengthOf } from "./score/names.ts";
+import { type LoadLanguages, openScoreHost, type ScoreHost } from "./score/score.ts";
 import { createTranspiler, type Transpiler } from "./transpiler.ts";
 
 const PROBE = "data:text/javascript,export default 0";
@@ -40,15 +40,11 @@ export type EngineNews =
       value?: number;
     };
 
-/** A score asks the page for the length of a sound. */
-export type LengthQuestion = {
-  type: "len";
-  sound: string;
-  n: number;
-  ss: SampleSpec[];
-  ba: unknown[];
-};
-export type LengthAnswer = { type: "len"; length: number | string };
+/** What a score asks the page: the length of a sound, or without one the code of Mondo and Tidal.
+ * A Worker has no network. */
+export type Question = { type: "ask"; sound?: Parameters<LengthOf> };
+/** The answer to a `Question`. No value means that the code did not load. */
+export type Answer = { type: "told"; value?: number | string };
 
 interface EngineExports {
   memory: WebAssembly.Memory;
@@ -229,23 +225,33 @@ export const ensureTranspiler = (): Transpiler =>
   (transpilerInstance ??= createTranspiler(transpilerModule));
 
 let asked: Promise<unknown> = Promise.resolve();
-let onLength: ((length: number | string) => void) | undefined;
+let onAnswer: ((value: Answer["value"]) => void) | undefined;
 
 /** Asks the page, which answers one question at a time. */
-const lengthOf: LengthOf = (sound, n, ss, ba) => {
+function ask(sound?: Question["sound"]): Promise<Answer["value"]> {
   const answer = asked.then(
     () =>
-      new Promise<number | string>((resolve) => {
-        onLength = resolve;
-        post({ type: "len", sound, n, ss, ba } satisfies LengthQuestion);
+      new Promise<Answer["value"]>((resolve) => {
+        onAnswer = resolve;
+        post({ type: "ask", sound } satisfies Question);
       }),
   );
   asked = answer;
   return answer;
-};
+}
 
-/** Gives the score the length that it asked for. */
-export const tellLength = ({ length }: LengthAnswer): void => onLength?.(length);
+/** Gives the score what it asked for. */
+export const told = ({ value }: Answer): void => onAnswer?.(value);
+
+const lengthOf = ((...sound) => ask(sound)) as LengthOf;
+
+const loadLanguages: LoadLanguages = async () => {
+  const code = await ask();
+  if (code === undefined) {
+    throw new Error("Mondo and Tidal did not load. Check the connection and play the score again.");
+  }
+  return new Function(`${code}return languages`)().openLanguages;
+};
 
 /** Opens the score host with its engine, and finds the fields that the engine shares. */
 export async function openEngine(
@@ -253,7 +259,7 @@ export async function openEngine(
   sampleRate: number,
 ): Promise<void> {
   transpilerModule = t;
-  scoreHost = await openScoreHost(e, ensureTranspiler, lengthOf);
+  scoreHost = await openScoreHost(e, ensureTranspiler, lengthOf, loadLanguages);
   engine = scoreHost.binding.exports as unknown as EngineExports;
   const address = engine.engine_init(sampleRate);
   if (address === 0) {
