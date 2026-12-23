@@ -340,26 +340,18 @@ document.body.append(frame);
 
 function syncEngineFramePlacement(): void {
   const st = audioState.get();
-  const isPlaying = phase.get() === "playing";
   // Never reparent the iframe (HTML spec reloads cross-origin iframes on DOM move);
   // switch CSS positioning class only. Keep parked until frame.js has loaded its click handler.
-  // Tab skips the frame, unless the frame shows its button. A parked frame lets go of the
-  // keyboard, which a click on its button gave it.
-  frame.tabIndex = -1;
+  let place = "parked";
   if (!frameLoaded || st === "running") {
     showUnlockBanner = false;
     clearTimeout(bannerTimer);
-    frame.className = "engine-parked";
-    frame.blur();
-    return;
+  } else {
+    const blocked = phase.get() === "playing" && st === "interrupted";
+    place = showUnlockBanner || blocked ? "wake" : "cover";
   }
-  workstationInstance?.syncEngineOverlay();
-  if (showUnlockBanner || (isPlaying && st === "interrupted")) {
-    frame.className = "engine-wake";
-    frame.tabIndex = 0;
-    return;
-  }
-  frame.className = "engine-cover";
+  frame.className = `engine-${place}`;
+  workstationInstance?.placeFrame(frame, place);
 }
 
 let nextId = 1;
