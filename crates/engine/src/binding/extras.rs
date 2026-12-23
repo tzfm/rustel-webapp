@@ -1,13 +1,16 @@
 //! The compatibility registrations of the engine runtime: `loopAt`, `fit`,
-//! `slice`, `splice`, `scrub`, `plyWith`, `plyForEach`, `chunkInto`. They
-//! follow the calling rules of the registry names and join the same list.
-//! Source: `install/compat/patterns.rs`.
+//! `slice`, `splice`, `scrub`, `plyWith`, `plyForEach`, `chunkInto`, `hsl`,
+//! `zoomArc`. They follow the calling rules of the registry names and join the
+//! same list. Source: `install/compat/patterns.rs`.
 
+use crate::binding::reify::value_of;
+use crate::binding::tape::Arg;
+use rustel_core::compose::{Alignment, ComposeOp, compose};
 use rustel_core::ops::PatOps;
 use rustel_core::reference::ReferenceEntry;
 use rustel_core::register::{CombinatorFn, DeclaredIn, FunctionArgument, JoinKind, Registration};
 use rustel_core::value::FunctionRef;
-use rustel_core::{Pattern, Value, native_combinator};
+use rustel_core::{Pattern, TimeSpan, Value, native_combinator, pure, query_error_pattern};
 use rustel_fraction::Fraction;
 use std::sync::Arc;
 
@@ -50,11 +53,10 @@ impl Callable {
     }
 }
 
+/// A name which is a method and a free function.
 pub struct Extra {
     pub names: Vec<String>,
     pub callable: Callable,
-    /// A free function too. The others are methods only.
-    pub global: bool,
 }
 
 const BLANK: ReferenceEntry = ReferenceEntry {
@@ -86,6 +88,36 @@ fn function(args: &[Value], index: usize) -> Option<&FunctionRef> {
     args.get(index).and_then(Value::as_function)
 }
 
+/// The first argument as a span of time.
+fn span(args: &[Value]) -> Option<TimeSpan> {
+    let members = args.first()?.as_object()?;
+    let time = |name: &str| rustel_core::register::value_to_fraction(members.get(name)?);
+    Some(TimeSpan::new(time("begin")?, time("end")?))
+}
+
+/// The place of a pattern on a page: numbers composed with its controls.
+fn place(pat: &Pattern, op: ComposeOp, controls: &[(&str, f64)]) -> Pattern {
+    let controls = controls
+        .iter()
+        .map(|(name, number)| ((*name).to_owned(), Arg::Num(*number)))
+        .collect();
+    compose(
+        pat,
+        &pure(value_of(&Arg::Object(controls))),
+        op,
+        Alignment::In,
+    )
+}
+
+fn scale(pat: &Pattern, factor: f64) -> Pattern {
+    let controls = ["x", "y", "w", "h"].map(|name| (name, factor));
+    place(pat, ComposeOp::Mul, &controls)
+}
+
+fn shift(pat: &Pattern, x: f64, y: f64) -> Pattern {
+    place(pat, ComposeOp::Add, &[("x", x), ("y", y)])
+}
+
 fn registration(
     names: &[&str],
     arity: usize,
@@ -110,15 +142,51 @@ fn registration(
 }
 
 pub fn registrations() -> Vec<Extra> {
-    let registered = |names: &[&str], arity, takes_function, func, global| Extra {
+    let registered = |names: &[&str], arity, takes_function, func| Extra {
         names: names.iter().map(|name| (*name).to_owned()).collect(),
         callable: Callable::Registered(Box::new(registration(names, arity, takes_function, func))),
-        global,
     };
     let body = |name: &str, arity, body: Body| Extra {
         names: vec![name.to_owned()],
         callable: Callable::Body { arity, body },
-        global: true,
+    };
+    // A name with a span of time, and its spelling in lower case.
+    let spanned = |name: &'static str, run: fn(&Pattern, TimeSpan) -> Pattern| {
+        registered(
+            &[name, &name.to_lowercase()],
+            2,
+            false,
+            CombinatorFn::Dynamic(Arc::new(move |args, pat| match span(args) {
+                Some(span) => run(&pat, span),
+                None => query_error_pattern(format!("{name} expects a TimeSpan")),
+            })),
+        )
+    };
+    // `hsl(h, s, l)` and `hsla(h, s, l, a)`: the color of a pattern, each part
+    // from 0 to 1.
+    let color = |name: &'static str, arity: usize| {
+        registered(
+            &[name],
+            arity,
+            false,
+            CombinatorFn::Dynamic(Arc::new(move |args, pat| {
+                let part = |index, scale| number(args, index) * scale + 0.0;
+                let mut css = format!(
+                    "{name}({}turn,{}%,{}%",
+                    part(0, 1.0),
+                    part(1, 100.0),
+                    part(2, 100.0)
+                );
+                if arity == 5 {
+                    css.push_str(&format!(",{}", part(3, 1.0)));
+                }
+                css.push(')');
+                rustel_core::controls::default_control_registry()
+                    .get("color")
+                    .expect("the color control")
+                    .apply(&pat, Some(pure(Value::Str(css.into()))))
+            })),
+        )
     };
     vec![
         registered(
@@ -128,7 +196,6 @@ pub fn registrations() -> Vec<Extra> {
             native_combinator!(|args, pat| {
                 rustel_core::combinators::ply_with(&pat, fraction(args, 0), function(args, 1))
             }),
-            false,
         ),
         registered(
             &["plyForEach", "plyforeach"],
@@ -137,7 +204,6 @@ pub fn registrations() -> Vec<Extra> {
             native_combinator!(|args, pat| {
                 rustel_core::combinators::ply_for_each(&pat, fraction(args, 0), function(args, 1))
             }),
-            false,
         ),
         body(
             "slice",
@@ -154,14 +220,12 @@ pub fn registrations() -> Vec<Extra> {
             2,
             false,
             native_combinator!(|args, pat| pat.loop_at(fraction(args, 0))),
-            true,
         ),
         registered(
             &["fit"],
             1,
             false,
             native_combinator!(|_args, pat| pat.fit()),
-            true,
         ),
         body(
             "scrub",
@@ -200,7 +264,6 @@ pub fn registrations() -> Vec<Extra> {
             CombinatorFn::Dynamic(Arc::new(|args, pat| {
                 rustel_core::chunk_into(pat, number(args, 0), function(args, 1))
             })),
-            true,
         ),
         registered(
             &["chunkBackInto", "chunkbackinto"],
@@ -209,7 +272,35 @@ pub fn registrations() -> Vec<Extra> {
             CombinatorFn::Dynamic(Arc::new(|args, pat| {
                 rustel_core::chunk_back_into(pat, number(args, 0), function(args, 1))
             })),
-            true,
+        ),
+        color("hsl", 4),
+        color("hsla", 5),
+        spanned("compressSpan", Pattern::compress_span),
+        spanned("focusSpan", Pattern::focus_span),
+        spanned("zoomArc", Pattern::zoom_arc),
+        registered(
+            &["rescale"],
+            2,
+            false,
+            CombinatorFn::Dynamic(Arc::new(|args, pat| scale(&pat, number(args, 0)))),
+        ),
+        registered(
+            &["moveXY"],
+            3,
+            false,
+            CombinatorFn::Dynamic(Arc::new(|args, pat| {
+                shift(&pat, number(args, 0), number(args, 1))
+            })),
+        ),
+        registered(
+            &["zoomIn"],
+            2,
+            false,
+            CombinatorFn::Dynamic(Arc::new(|args, pat| {
+                let factor = number(args, 0);
+                let offset = (1.0 - factor) / 2.0;
+                shift(&scale(&pat, factor), offset, offset)
+            })),
         ),
     ]
 }

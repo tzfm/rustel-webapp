@@ -14,11 +14,11 @@ use rustel_audio::reverb::{
 };
 use rustel_audio::tripwire::{self, TripwireAlloc, Violations};
 use rustel_audio::{
-    DecodedSample, LiveFlipAtomics, LiveScalarBackend, Ring, SAMPLE_BANK_CAPACITY, SampleId,
+    DecodedSample, FxStage, LiveFlipAtomics, LiveScalarBackend, Ring, SAMPLE_BANK_CAPACITY,
+    SampleId,
 };
 use rustel_web_wire::{
-    CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, REVERB_NEED_WORDS, WireEvent, canonical_event,
-    unpack,
+    CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, WireEvent, canonical_event, unpack,
 };
 
 #[global_allocator]
@@ -55,7 +55,8 @@ const DEFAULT_REVERB_PARAMS: ReverbParams = ReverbParams {
     lp_end_hz: 1_000.0,
     ir: None,
 };
-const FX_REVERB_ORBIT: u32 = u32::MAX;
+/// A peak which nobody hears.
+const SILENCE: f32 = 0.000_001;
 const MIN_SAMPLE_RATE: u32 = 8_000;
 const MAX_SAMPLE_RATE: u32 = 384_000;
 const AUDITION_VISUAL_SLOT: usize = 63;
@@ -326,6 +327,29 @@ struct CachedReverb {
     last_gen: u64,
 }
 
+/// The last events which fed a reverb.
+#[derive(Clone, Copy, Default)]
+struct ReverbUse {
+    generation: u64,
+    /// The frame at which their voices and the tail have ended.
+    rung_out: u64,
+}
+
+impl ReverbUse {
+    fn note(&mut self, generation: u64, rung_out: u64) {
+        self.generation = generation;
+        self.rung_out = self.rung_out.max(rung_out);
+    }
+}
+
+/// A reverb of the `.FX()` stages. Each voice takes it from the backend and
+/// gives it back.
+struct FxReverb {
+    params: ReverbParams,
+    bytes: usize,
+    last: ReverbUse,
+}
+
 struct Dsp {
     live: LiveScalarBackend,
     ring: Ring,
@@ -338,6 +362,10 @@ struct Dsp {
     always_stopped: AtomicBool,
     audition_not_stopped: AtomicBool,
     was_stopped: bool,
+    /// Frames of silence in a row, while a stop lets the sound ring out.
+    quiet_frames: u32,
+    /// Whether an event since the last stop has an echo.
+    echoes: bool,
     audition_active: bool,
     audition_until_frame: u64,
     audition_gain: Option<f32>,
@@ -366,17 +394,19 @@ struct Dsp {
     smooth_master_gain: f32,
     visual_mask: [u32; 2],
     last_visual_mask: u64,
-    reverb_need: [u32; REVERB_NEED_WORDS],
-    pending_fx_reverb: Option<ReverbParams>,
+    /// Not zero when `dsp_service_reverb` has work. The worklet reads it after each render.
+    reverb_need: u32,
+    reverb_wanted: [Option<ReverbParams>; MAX_ORBITS],
+    fx_reverb_wanted: Option<(ReverbParams, ReverbUse)>,
+    reverb_use: [ReverbUse; MAX_ORBITS],
     staging: Option<StagingSample>,
     sample_bytes: usize,
     default_reverb: Option<ReverbResponse>,
     reverb_cache: Vec<CachedReverb>,
     uncached_reverb_bytes: [usize; MAX_ORBITS],
     orbit_reverb_state_bytes: [usize; MAX_ORBITS],
-    fx_reverb_installed: Vec<ReverbParams>,
+    fx_reverbs: Vec<FxReverb>,
     fx_reverb_declined: Vec<ReverbParams>,
-    fx_reverb_bytes: usize,
     layout: DspLayout,
     baseline: Violations,
 }
@@ -435,28 +465,17 @@ fn reverb_params_of(event: &WireEvent) -> Option<(usize, ReverbParams)> {
     ))
 }
 
-fn fx_reverb_params_of(
-    event: &WireEvent,
-    installed: &[ReverbParams],
-    declined: &[ReverbParams],
-) -> Option<ReverbParams> {
-    for stage in event.controls.fx_stages.iter().flatten() {
-        let Some(rc) = stage.room else { continue };
-        if !rc.wet.is_finite() || rc.wet <= 0.0 {
-            continue;
-        }
-        let params = sanitize_reverb_params(
+fn fx_reverb_params_of(stage: &FxStage<()>) -> Option<ReverbParams> {
+    let rc = stage.room?;
+    (rc.wet.is_finite() && rc.wet > 0.0).then(|| {
+        sanitize_reverb_params(
             rc.size_secs,
             rc.fade_secs,
             rc.lp_start_hz,
             rc.lp_end_hz,
             None,
-        );
-        if !installed.contains(&params) && !declined.contains(&params) {
-            return Some(params);
-        }
-    }
-    None
+        )
+    })
 }
 
 fn estimate_reverb_response_bytes(sample_rate: u32, size_secs: f32) -> usize {
@@ -478,47 +497,128 @@ impl Dsp {
             .store(self.control_value(6), Ordering::Release);
         self.generation
             .store(self.control_value(0), Ordering::Release);
-        self.stopped.store(self.control[8] != 0, Ordering::Release);
     }
 
-    fn write_reverb_need(&mut self, orbit: u32, params: ReverbParams) {
-        self.reverb_need[0] = 1;
-        self.reverb_need[1] = orbit;
-        self.reverb_need[2] = params.size_secs.to_bits();
-        self.reverb_need[3] = params.fade_secs.to_bits();
-        self.reverb_need[4] = params.lp_start_hz.to_bits();
-        self.reverb_need[5] = params.lp_end_hz.to_bits();
-        if let Some(ir) = params.ir {
-            self.reverb_need[6] = 1;
-            self.reverb_need[7] = ir.sample.0;
-            self.reverb_need[8] = ir.speed.to_bits();
-            self.reverb_need[9] = ir.begin.to_bits();
-        } else {
-            self.reverb_need[6] = 0;
-            self.reverb_need[7] = 0;
-            self.reverb_need[8] = 0;
-            self.reverb_need[9] = 0;
-        }
+    /// Whether the transport is at a stop. The stop word is 0 in play and 1 at
+    /// a stop. At 2 the voices and the effects ring out, and the stop comes
+    /// when nothing has sounded for longer than an echo can take.
+    fn is_stopped(&self) -> bool {
+        let rate = self.live.sample_rate();
+        let wait = rate / 4 + if self.echoes { rate } else { 0 };
+        self.control[8] == 1 || (self.control[8] == 2 && self.quiet_frames > wait)
     }
 
     fn note_reverb_need(&mut self, event: &WireEvent) {
-        if self.reverb_need[0] == 0
-            && let Some((orbit, params)) = reverb_params_of(event)
-            && self.live.orbit_reverb_params(orbit) != Some(params)
-        {
-            self.write_reverb_need(orbit as u32, params);
+        let rung_out = self.rung_out(event);
+        if let Some((orbit, params)) = reverb_params_of(event) {
+            self.reverb_use[orbit].note(event.generation, rung_out);
+            let installed = self.live.orbit_reverb_params(orbit) == Some(params);
+            self.reverb_wanted[orbit] = (!installed).then_some(params);
+            self.reverb_need |= u32::from(!installed);
         }
-        if self.pending_fx_reverb.is_none()
-            && self.fx_reverb_installed.len() < MAX_FX_REVERB_RESPONSES
-            && let Some(fx_params) =
-                fx_reverb_params_of(event, &self.fx_reverb_installed, &self.fx_reverb_declined)
-        {
-            if self.reverb_need[0] == 0 {
-                self.write_reverb_need(FX_REVERB_ORBIT, fx_params);
-            } else {
-                self.pending_fx_reverb = Some(fx_params);
+        let stages = event.controls.fx_stages.iter().flatten();
+        for params in stages.filter_map(fx_reverb_params_of) {
+            if let Some(reverb) = self.fx_reverbs.iter_mut().find(|r| r.params == params) {
+                reverb.last.note(event.generation, rung_out);
+            } else if self.fx_reverb_wanted.is_none() && !self.fx_reverb_declined.contains(&params)
+            {
+                let mut first = ReverbUse::default();
+                first.note(event.generation, rung_out);
+                self.fx_reverb_wanted = Some((params, first));
+                self.reverb_need = 1;
             }
         }
+    }
+
+    /// The frame at which the voice of an event and the tail behind it have ended.
+    fn rung_out(&self, event: &WireEvent) -> u64 {
+        let rate = self.live.sample_rate();
+        let after = |frame: u64, secs: f32| frame.saturating_add((secs * rate as f32) as u64);
+        let body = event.wavetable.map(|wavetable| wavetable.table);
+        let voice_end = body
+            .or(event.sample.map(|sample| sample.sample))
+            .and_then(|id| event.sample_end_frame(self.live.sample(id)?, rate))
+            .map_or_else(
+                || {
+                    let secs = event.duration_secs + event.controls.envelope.release_secs;
+                    after(event.target_frame, secs)
+                },
+                |(_, end)| end,
+            );
+        after(voice_end, MAX_REVERB_SECONDS)
+    }
+
+    /// Whether nobody feeds or hears a reverb any more: the current score has
+    /// not used it, and its tail has ended.
+    fn is_over(&self, last: ReverbUse) -> bool {
+        last.generation < self.generation.load(Ordering::Relaxed)
+            && last.rung_out < self.last_live_end_frame
+    }
+
+    fn reverb_is_over(&self, orbit: usize) -> bool {
+        self.orbit_reverb_state_bytes[orbit] != 0 && self.is_over(self.reverb_use[orbit])
+    }
+
+    fn fx_reverb_is_over(&self) -> bool {
+        self.fx_reverbs
+            .iter()
+            .any(|reverb| self.is_over(reverb.last))
+    }
+
+    /// Whether the budget has place for one more response, on `orbit`. The
+    /// reverbs which the score of this orbit has replaced or left give way to
+    /// it, so an edit sounds the same as a new start of the score.
+    fn make_place_for_reverb(&mut self, orbit: usize) -> bool {
+        if self.active_reverb_bytes(Some(orbit)) >= MAX_REVERB_TOTAL_BYTES {
+            let generation = self.reverb_use[orbit].generation;
+            for other in 0..MAX_ORBITS {
+                if self.reverb_use[other].generation < generation
+                    || self.reverb_wanted[other].is_some()
+                {
+                    self.clear_orbit_reverb(other);
+                }
+            }
+            self.free_fx_reverbs_before(generation);
+            self.evict_unused_reverbs(generation, 0);
+        }
+        self.active_reverb_bytes(Some(orbit)) < MAX_REVERB_TOTAL_BYTES
+    }
+
+    fn clear_orbit_reverb(&mut self, orbit: usize) {
+        drop(self.live.clear_reverb(orbit));
+        self.uncached_reverb_bytes[orbit] = 0;
+        self.orbit_reverb_state_bytes[orbit] = 0;
+    }
+
+    fn clear_reverbs(&mut self) {
+        for orbit in 0..MAX_ORBITS {
+            self.clear_orbit_reverb(orbit);
+        }
+        self.reverb_cache.clear();
+        self.reverb_wanted = [None; MAX_ORBITS];
+        self.reverb_use = [ReverbUse::default(); MAX_ORBITS];
+        self.fx_reverb_wanted = None;
+        self.free_fx_reverbs_before(u64::MAX);
+        self.fx_reverb_declined.clear();
+    }
+
+    /// Frees the reverbs of the stages which no event of `generation` or later
+    /// has used. A voice that sounds keeps its reverb.
+    fn free_fx_reverbs_before(&mut self, generation: u64) {
+        for idle in self.live.take_idle_fx_reverbs() {
+            let params = idle.params();
+            let at = self.fx_reverbs.iter().position(|r| r.params == params);
+            match at {
+                Some(at) if self.fx_reverbs[at].last.generation < generation => {
+                    self.fx_reverbs.swap_remove(at);
+                }
+                _ => drop(self.live.install_fx_reverb(idle)),
+            }
+        }
+    }
+
+    fn fx_reverb_bytes(&self) -> usize {
+        self.fx_reverbs.iter().map(|reverb| reverb.bytes).sum()
     }
 
     fn evict_unused_reverbs(&mut self, current_gen: u64, reserve_bytes: usize) {
@@ -591,7 +691,7 @@ impl Dsp {
             .saturating_add(used_cached)
             .saturating_add(used_uncached)
             .saturating_add(used_state)
-            .saturating_add(self.fx_reverb_bytes)
+            .saturating_add(self.fx_reverb_bytes())
     }
 
     fn prepare_and_install_reverb(&mut self, orbit: usize, params: ReverbParams) -> bool {
@@ -611,12 +711,7 @@ impl Dsp {
             .as_ref()
             .is_some_and(|r| r.params() == params)
         {
-            if self.active_reverb_bytes(Some(orbit)) >= MAX_REVERB_TOTAL_BYTES {
-                return false;
-            }
-            drop(self.live.clear_reverb(orbit));
-            self.uncached_reverb_bytes[orbit] = 0;
-            self.orbit_reverb_state_bytes[orbit] = 0;
+            self.clear_orbit_reverb(orbit);
             if let Some(default_resp) = self.default_reverb.as_ref() {
                 let reverb = Box::new(default_resp.reverb());
                 self.orbit_reverb_state_bytes[orbit] = reverb.state_bytes();
@@ -633,9 +728,7 @@ impl Dsp {
             let mut existing = self.reverb_cache.remove(at);
             // Release the displaced orbit reverb FIRST so dlmalloc reuses its freed
             // history buffers in place for `existing.response.reverb()`.
-            drop(self.live.clear_reverb(orbit));
-            self.uncached_reverb_bytes[orbit] = 0;
-            self.orbit_reverb_state_bytes[orbit] = 0;
+            self.clear_orbit_reverb(orbit);
             let reverb = Box::new(existing.response.reverb());
             self.orbit_reverb_state_bytes[orbit] = reverb.state_bytes();
             existing.last_gen = cur_gen;
@@ -649,14 +742,12 @@ impl Dsp {
         {
             return false;
         }
-        if self.active_reverb_bytes(Some(orbit)) >= MAX_REVERB_TOTAL_BYTES {
+        if !self.make_place_for_reverb(orbit) {
             return false;
         }
         // Release the displaced orbit reverb and evict stale/over-budget unused spectra
         // BEFORE generating the replacement IR so wasm's allocator reuses freed pages.
-        drop(self.live.clear_reverb(orbit));
-        self.uncached_reverb_bytes[orbit] = 0;
-        self.orbit_reverb_state_bytes[orbit] = 0;
+        self.clear_orbit_reverb(orbit);
         let rate = self.live.sample_rate();
         let est_bytes = estimate_reverb_response_bytes(rate, params.size_secs);
         self.evict_unused_reverbs(cur_gen, est_bytes);
@@ -702,41 +793,38 @@ impl Dsp {
         self.fx_reverb_declined.push(params);
     }
 
-    fn prepare_and_install_fx_reverb(&mut self, params: ReverbParams) -> bool {
-        let params = ReverbParams { ir: None, ..params };
-        if let Some(pos) = self.fx_reverb_installed.iter().position(|p| *p == params) {
-            let entry = self.fx_reverb_installed.remove(pos);
-            self.fx_reverb_installed.push(entry);
-            return true;
-        }
-        if self.fx_reverb_declined.contains(&params) {
-            return false;
-        }
+    fn fx_reverbs_are_full(&self, more_bytes: usize) -> bool {
+        self.fx_reverbs.len() >= MAX_FX_REVERB_RESPONSES
+            || self.active_reverb_bytes(None).saturating_add(more_bytes) > MAX_REVERB_TOTAL_BYTES
+    }
+
+    /// Builds the reverb which a stage asks for. When there is no place, the
+    /// ones which the score has replaced or left give way to it.
+    fn prepare_and_install_fx_reverb(&mut self, params: ReverbParams, last: ReverbUse) -> bool {
         let cur_gen = self.generation.load(Ordering::Relaxed);
         let rate = self.live.sample_rate();
         let est_bytes = estimate_reverb_response_bytes(rate, params.size_secs);
         self.evict_unused_reverbs(cur_gen, est_bytes);
-        if self.fx_reverb_installed.len() >= MAX_FX_REVERB_RESPONSES
-            || self.active_reverb_bytes(None).saturating_add(est_bytes) > MAX_REVERB_TOTAL_BYTES
-        {
-            self.record_declined_fx_reverb(params);
-            return false;
+        if self.fx_reverbs_are_full(est_bytes) {
+            self.free_fx_reverbs_before(last.generation);
         }
-        let dispatch = self.live.dispatch();
-        let reverb = OrbitReverb::generate_streaming_with_dispatch(rate, params, dispatch);
-        let approx_bytes = reverb.approx_bytes();
-        if self.active_reverb_bytes(None).saturating_add(approx_bytes) > MAX_REVERB_TOTAL_BYTES {
-            self.record_declined_fx_reverb(params);
-            return false;
+        if !self.fx_reverbs_are_full(est_bytes) {
+            let dispatch = self.live.dispatch();
+            let reverb = OrbitReverb::generate_streaming_with_dispatch(rate, params, dispatch);
+            let bytes = reverb.approx_bytes();
+            if !self.fx_reverbs_are_full(bytes)
+                && self.live.install_fx_reverb(Box::new(reverb)).is_none()
+            {
+                self.fx_reverbs.push(FxReverb {
+                    params,
+                    bytes,
+                    last,
+                });
+                return true;
+            }
         }
-        if self.live.install_fx_reverb(Box::new(reverb)).is_none() {
-            self.fx_reverb_bytes = self.fx_reverb_bytes.saturating_add(approx_bytes);
-            self.fx_reverb_installed.push(params);
-            true
-        } else {
-            self.record_declined_fx_reverb(params);
-            false
-        }
+        self.record_declined_fx_reverb(params);
+        false
     }
 }
 
@@ -983,6 +1071,8 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         always_stopped: AtomicBool::new(true),
         audition_not_stopped: AtomicBool::new(false),
         was_stopped: false,
+        quiet_frames: 0,
+        echoes: false,
         audition_active: false,
         audition_until_frame: 0,
         audition_gain: None,
@@ -1011,17 +1101,18 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         smooth_master_gain: 1.0,
         visual_mask: [0; 2],
         last_visual_mask: 0,
-        reverb_need: [0; REVERB_NEED_WORDS],
-        pending_fx_reverb: None,
+        reverb_need: 0,
+        reverb_wanted: [None; MAX_ORBITS],
+        fx_reverb_wanted: None,
+        reverb_use: [ReverbUse::default(); MAX_ORBITS],
         staging: None,
         sample_bytes: 0,
         default_reverb,
         reverb_cache: Vec::new(),
         uncached_reverb_bytes: [0; MAX_ORBITS],
         orbit_reverb_state_bytes: [0; MAX_ORBITS],
-        fx_reverb_installed: Vec::new(),
+        fx_reverbs: Vec::new(),
         fx_reverb_declined: Vec::new(),
-        fx_reverb_bytes: 0,
         layout: DspLayout {
             record_bytes: size_of::<WireEvent>(),
             inbox: ptr::null_mut(),
@@ -1051,7 +1142,7 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
     state.layout.orbit_gains = state.orbit_gains.as_mut_ptr();
     state.layout.master_gain = &raw mut state.master_gain;
     state.layout.visual_mask = state.visual_mask.as_mut_ptr();
-    state.layout.reverb_need = state.reverb_need.as_ptr();
+    state.layout.reverb_need = &raw const state.reverb_need;
     state.layout.out_l = state.out_l.as_ptr();
     state.layout.out_r = state.out_r.as_ptr();
     state.layout.meters = state.meters.as_ptr();
@@ -1068,7 +1159,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
     if !frame.is_finite() || frame < 0.0 {
         return 0;
     }
-    let is_stopped = dsp.control[8] != 0;
+    let is_stopped = dsp.is_stopped();
     let stop_edge = is_stopped && !dsp.was_stopped;
     // Transport Stop rising edge silences both score and any active browser audition.
     if stop_edge {
@@ -1076,6 +1167,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
         dsp.audition_until_frame = 0;
     }
     dsp.was_stopped = is_stopped;
+    dsp.stopped.store(is_stopped, Ordering::Release);
     // Ultra-fast idle path once stopped ramp has drained and no new records or audition voices are active.
     if dsp.silent_stopped && is_stopped && records == 0 && !dsp.audition_active {
         return 0;
@@ -1152,15 +1244,17 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             }
             continue;
         }
-        if is_stopped {
+        if dsp.control[8] != 0 {
             continue;
         }
         dsp.note_reverb_need(&event);
+        let mut stages = event.controls.fx_stages.iter().flatten();
+        dsp.echoes |= event.controls.delay.is_some() || stages.any(|stage| stage.delay.is_some());
         if !dsp.ring.push(unpack(event)) {
             count(&mut dsp.telemetry[RING_REFUSED], 1);
         }
     }
-    tripwire::audio_scope(|| {
+    let accepted = tripwire::audio_scope(|| {
         let base_mask = u64::from(dsp.visual_mask[0]) | (u64::from(dsp.visual_mask[1]) << 32);
         let mask = if dsp.audition_active {
             base_mask | AUDITION_VISUAL_BIT
@@ -1211,6 +1305,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             dsp.smooth_limiter_makeup = 1.0;
             dsp.meters = [0.0, 0.0, -120.0, 0.0, 0.0];
             dsp.silent_stopped = true;
+            dsp.echoes = false;
             let telemetry = &mut dsp.telemetry;
             count(&mut telemetry[ACCEPTED], report.accepted);
             count(&mut telemetry[STALE], report.stale);
@@ -1300,6 +1395,12 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             0.0
         };
         let peak = peak_l.max(peak_r);
+        let quiet = dsp.control[8] == 2 && peak <= SILENCE;
+        dsp.quiet_frames = if quiet {
+            dsp.quiet_frames.saturating_add(QUANTUM as u32)
+        } else {
+            0
+        };
         let lufs = dsp.kweight.process_block(&dsp.out, peak);
         dsp.meters = [peak_l, peak_r, lufs, audition_peak, limit_gr];
         let raw_orbits = dsp.live.take_orbit_peaks();
@@ -1315,7 +1416,14 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
         telemetry[ROLE_CONFLICTS] = dsp.ring.role_conflicts.load(Ordering::Relaxed) as u32;
         telemetry[GENERATION] = dsp.live.generation() as u32;
         report.accepted as u32
-    })
+    });
+    if dsp.silent_stopped
+        || dsp.fx_reverb_is_over()
+        || (0..MAX_ORBITS).any(|orbit| dsp.reverb_is_over(orbit))
+    {
+        dsp.reverb_need = 1;
+    }
+    accepted
 }
 
 /// Configures the master safety limiter in-place with zero allocations.
@@ -1365,57 +1473,42 @@ pub extern "C" fn dsp_set_limiter(flags: u32, ceiling_db: f32) {
     }
 }
 
-/// Services pending orbit and `.FX()` stage reverb requests outside `audio_scope`. Returns 1 if installed.
+/// Gives back the memory of the reverbs which are over, and builds one which an
+/// event needs, outside `audio_scope`. One build for each call keeps a quantum
+/// short: the events come some quanta before their onset. Returns 1 if installed.
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_service_reverb() -> u32 {
     let Some(dsp) = dsp() else { return 0 };
-    let mut installed = false;
-    if dsp.reverb_need[0] != 0 {
-        dsp.reverb_need[0] = 0;
-        let target = dsp.reverb_need[1];
-        let ir = if dsp.reverb_need[6] != 0 {
-            Some(IrParams {
-                sample: SampleId(dsp.reverb_need[7]),
-                speed: f32::from_bits(dsp.reverb_need[8]),
-                begin: f32::from_bits(dsp.reverb_need[9]),
-            })
-        } else {
-            None
-        };
-        let params = sanitize_reverb_params(
-            f32::from_bits(dsp.reverb_need[2]),
-            f32::from_bits(dsp.reverb_need[3]),
-            f32::from_bits(dsp.reverb_need[4]),
-            f32::from_bits(dsp.reverb_need[5]),
-            ir,
-        );
-        installed = if target == FX_REVERB_ORBIT {
-            dsp.prepare_and_install_fx_reverb(params)
-        } else {
-            let orbit = (target as usize).min(MAX_ORBITS - 1);
-            dsp.prepare_and_install_reverb(orbit, params)
-        };
+    dsp.reverb_need = 0;
+    if dsp.silent_stopped {
+        dsp.clear_reverbs();
+        return 0;
     }
-    if let Some(fx_params) = dsp.pending_fx_reverb.take() {
-        installed |= dsp.prepare_and_install_fx_reverb(fx_params);
-    }
-    u32::from(installed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn dsp_clear_reverbs() -> u32 {
-    let Some(dsp) = dsp() else { return 0 };
     for orbit in 0..MAX_ORBITS {
-        drop(dsp.live.clear_reverb(orbit));
-        dsp.uncached_reverb_bytes[orbit] = 0;
-        dsp.orbit_reverb_state_bytes[orbit] = 0;
+        if dsp.reverb_is_over(orbit) {
+            dsp.clear_orbit_reverb(orbit);
+            dsp.evict_unused_reverbs(dsp.generation.load(Ordering::Relaxed), 0);
+            dsp.fx_reverb_declined.clear();
+        }
     }
-    dsp.reverb_cache.clear();
-    dsp.pending_fx_reverb = None;
-    // LiveScalarBackend exposes no FX reverb clear API yet, so keep installed counts accurate
-    // and clear only declined fingerprints to allow retries once orbit memory drops.
-    dsp.fx_reverb_declined.clear();
-    0
+    if dsp.fx_reverb_is_over() {
+        dsp.free_fx_reverbs_before(dsp.generation.load(Ordering::Relaxed));
+        dsp.fx_reverb_declined.clear();
+    }
+    let wanted = dsp
+        .reverb_wanted
+        .iter_mut()
+        .enumerate()
+        .find_map(|(orbit, wanted)| Some((orbit, wanted.take()?)));
+    let installed = if let Some((orbit, params)) = wanted {
+        dsp.reverb_need = 1;
+        dsp.prepare_and_install_reverb(orbit, params)
+    } else if let Some((params, last)) = dsp.fx_reverb_wanted.take() {
+        dsp.prepare_and_install_fx_reverb(params, last)
+    } else {
+        false
+    };
+    u32::from(installed)
 }
 
 #[unsafe(no_mangle)]
@@ -1437,7 +1530,7 @@ pub extern "C" fn dsp_reverb_bytes() -> u32 {
         .saturating_add(cached)
         .saturating_add(uncached)
         .saturating_add(state)
-        .saturating_add(dsp.fx_reverb_bytes) as u32
+        .saturating_add(dsp.fx_reverb_bytes()) as u32
 }
 
 /// Allocates a staging buffer for sample `id` outside `audio_scope`.
@@ -1991,6 +2084,143 @@ mod tests {
         );
     }
 
+    /// Renders as the worklet does, from `first`, and gives the last peak.
+    fn render_with_rooms(layout: &DspLayout, first: u64, quanta: u64, events: &[WireEvent]) -> f32 {
+        let inbox = ptr::NonNull::new(layout.inbox).expect("inbox allocated");
+        let need = ptr::NonNull::new(layout.reverb_need.cast_mut()).expect("need allocated");
+        let meters = ptr::NonNull::new(layout.meters.cast_mut()).expect("meters allocated");
+        for (index, event) in events.iter().enumerate() {
+            unsafe { inbox.cast::<WireEvent>().add(index).write(*event) };
+        }
+        for quantum in first..first + quanta {
+            let records = if quantum == first { events.len() } else { 0 };
+            dsp_render((quantum * QUANTUM as u64) as f64, records as u32);
+            if unsafe { need.read() } != 0 {
+                dsp_service_reverb();
+            }
+        }
+        unsafe { meters.read() }
+    }
+
+    /// Writes a cell of the control block, as the page does.
+    fn set_control(layout: &DspLayout, cell: usize, value: u32) {
+        let control = ptr::NonNull::new(layout.control).expect("control allocated");
+        unsafe { control.add(cell).write(value) };
+    }
+
+    /// The generation, the orbit, the size of the room, and the first quantum.
+    type RoomNote = fn(u64, u8, f32, u64) -> WireEvent;
+
+    /// A short note with a room, ten quanta after the quantum `first`.
+    fn room_note(generation: u64, orbit: u8, size_secs: f32, first: u64) -> WireEvent {
+        let mut event = canonical_event();
+        event.generation = generation;
+        event.target_frame = (first + 10) * QUANTUM as u64;
+        event.duration_secs = 0.05;
+        event.sample = None;
+        event.controls.orbit = orbit;
+        event.controls.delay = None;
+        if let Some(room) = &mut event.controls.reverb {
+            room.size_secs = size_secs;
+        }
+        event
+    }
+
+    /// A stage of `.FX()` with a room and no other effect.
+    fn stage_with(room: rustel_audio::ReverbControls) -> FxStage<()> {
+        FxStage {
+            kabel: None,
+            stretch: None,
+            transient: None,
+            gain: 1.0,
+            filters: rustel_audio::FilterControls::default(),
+            vowel: None,
+            coarse: None,
+            crush: None,
+            shape: None,
+            distort: None,
+            tremolo: None,
+            compressor: None,
+            pan_x: None,
+            phaser: None,
+            delay: None,
+            dry: 1.0,
+            room: Some(room),
+        }
+    }
+
+    /// The same note with its room in a stage of `.FX()`.
+    fn stage_note(generation: u64, orbit: u8, size_secs: f32, first: u64) -> WireEvent {
+        let mut event = room_note(generation, orbit, size_secs, first);
+        event.controls.fx_stages[0] = event.controls.reverb.take().map(stage_with);
+        event
+    }
+
+    #[test]
+    fn a_room_gives_its_memory_back_after_its_tail_and_at_a_stop() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (note, rings) in [(room_note as RoomNote, true), (stage_note, false)] {
+            let layout = unsafe { dsp_init(8_000, 8).as_ref() }.expect("the renderer starts");
+            set_control(layout, 0, 1);
+            render_with_rooms(layout, 0, 20, &[note(1, 3, 1.5, 0)]);
+            assert!(dsp_reverb_bytes() > 0, "the note has its room");
+
+            // A score with no room takes over.
+            set_control(layout, 0, 2);
+            let tail = render_with_rooms(layout, 20, 30, &[]);
+            assert_eq!(tail > 0.0, rings, "only an orbit rings out");
+            assert!(dsp_reverb_bytes() > 0);
+            render_with_rooms(layout, 50, 700, &[]);
+            assert_eq!(dsp_reverb_bytes(), 0, "the tail is over");
+
+            render_with_rooms(layout, 750, 20, &[note(2, 3, 1.5, 750)]);
+            assert!(dsp_reverb_bytes() > 0);
+            set_control(layout, 8, 1);
+            render_with_rooms(layout, 770, 5, &[]);
+            assert_eq!(dsp_reverb_bytes(), 0, "a stop leaves no room");
+        }
+    }
+
+    #[test]
+    fn a_stop_can_let_the_sound_ring_out() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { dsp_init(8_000, 8).as_ref() }.expect("the renderer starts");
+        set_control(layout, 0, 1);
+        render_with_rooms(layout, 0, 20, &[room_note(1, 3, 1.5, 0)]);
+        set_control(layout, 8, 2);
+        // A note which arrives now is after the stop.
+        let tail = render_with_rooms(layout, 20, 30, &[room_note(1, 3, 1.5, 20)]);
+        assert!(
+            tail > 0.0 && dsp_is_idle_stopped() == 0,
+            "the room rings on"
+        );
+        assert_eq!(unsafe { *layout.telemetry.add(ACCEPTED) }, 1);
+        render_with_rooms(layout, 50, 150, &[]);
+        assert_eq!(dsp_is_idle_stopped(), 1, "the room is quiet");
+    }
+
+    #[test]
+    fn each_orbit_has_the_room_of_the_current_score() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let sizes = || -> Vec<f32> {
+            let live = &dsp().expect("dsp live").live;
+            let room = |orbit| Some(live.orbit_reverb_params(orbit)?.size_secs);
+            (0..MAX_ORBITS).filter_map(room).collect()
+        };
+        // The rooms are there before the onsets of the notes, which come in one batch.
+        let score = |generation, size, first| {
+            [1, 2, 3].map(|orbit| room_note(generation, orbit, size, first))
+        };
+        set_control(layout, 0, 1);
+        render_with_rooms(layout, 0, 10, &score(1, 6.0, 0));
+        assert_eq!(sizes(), [6.0; 3]);
+        // The rooms of the first score fill the budget. An edit replaces them.
+        set_control(layout, 0, 2);
+        render_with_rooms(layout, 10, 10, &score(2, 5.0, 10));
+        assert_eq!(sizes(), [5.0; 3]);
+    }
+
     #[test]
     fn fx_stage_reverb_installs_once_and_renders_tail_with_zero_allocs() {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2010,32 +2240,14 @@ mod tests {
         ev.synth = None;
         ev.controls.reverb = None;
         ev.controls.delay = None;
-        ev.controls.fx_stages[0] = Some(rustel_audio::FxStage {
-            kabel: None,
-            stretch: None,
-            transient: None,
-            gain: 1.0,
-            filters: rustel_audio::FilterControls::default(),
-            vowel: None,
-            coarse: None,
-            crush: None,
-            shape: None,
-            distort: None,
-            tremolo: None,
-            compressor: None,
-            pan_x: None,
-            phaser: None,
-            delay: None,
-            dry: 1.0,
-            room: Some(rustel_audio::ReverbControls {
-                wet: 0.8,
-                size_secs: 1.5,
-                fade_secs: 0.05,
-                lp_start_hz: 15_000.0,
-                lp_end_hz: 1_000.0,
-                ir: None,
-            }),
-        });
+        ev.controls.fx_stages[0] = Some(stage_with(rustel_audio::ReverbControls {
+            wet: 0.8,
+            size_secs: 1.5,
+            fade_secs: 0.05,
+            lp_start_hz: 15_000.0,
+            lp_end_hz: 1_000.0,
+            ir: None,
+        }));
         ev.controls.envelope.attack_secs = 0.001;
         ev.controls.envelope.decay_secs = 0.03;
         ev.controls.envelope.sustain = 0.0;
@@ -2183,7 +2395,7 @@ mod tests {
             b2 > b1 && b2 < b1 * 2,
             "second orbit shares pre-warmed spectra (b1={b1}, b2={b2})"
         );
-        dsp_clear_reverbs();
+        dsp.clear_reverbs();
         assert_eq!(dsp_reverb_bytes(), 0);
         assert!(dsp.default_reverb.is_some());
         assert_eq!(dsp_allocations(), 0);
@@ -2215,7 +2427,7 @@ mod tests {
     }
 
     #[test]
-    fn fx_reverb_tracks_declined_separately_and_allows_retry_after_clear() {
+    fn stage_rooms_wait_for_place_and_give_way_to_the_next_score() {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
         let d = dsp().expect("dsp live");
@@ -2228,23 +2440,22 @@ mod tests {
             lp_end_hz: 1_000.0,
             ir: None,
         };
-        assert!(!d.prepare_and_install_fx_reverb(room));
-        assert!(d.fx_reverb_installed.is_empty());
-        assert_eq!(d.fx_reverb_declined.len(), 1);
-        // Repeat request stays declined without polluting installed slots.
-        assert!(!d.prepare_and_install_fx_reverb(room));
-        assert!(d.fx_reverb_installed.is_empty());
+        let score = |generation| ReverbUse {
+            generation,
+            rung_out: 0,
+        };
+        assert!(!d.prepare_and_install_fx_reverb(room, score(1)));
+        assert!(d.fx_reverb_declined.contains(&room));
 
-        dsp_clear_reverbs();
+        d.clear_reverbs();
         assert!(d.fx_reverb_declined.is_empty());
-        // Five distinct small FX reverbs install once budget headroom returns.
-        for i in 0..5u32 {
-            let p = ReverbParams {
-                size_secs: 0.2 + (i as f32) * 0.05,
-                ..room
-            };
-            assert!(d.prepare_and_install_fx_reverb(p), "fx reverb {i} failed");
+        for i in 0..MAX_FX_REVERB_RESPONSES {
+            let size_secs = 0.2 + i as f32 * 0.01;
+            let one = ReverbParams { size_secs, ..room };
+            assert!(d.prepare_and_install_fx_reverb(one, score(1)), "room {i}");
         }
-        assert_eq!(d.fx_reverb_installed.len(), 5);
+        assert!(!d.prepare_and_install_fx_reverb(room, score(1)));
+        assert!(d.prepare_and_install_fx_reverb(room, score(2)));
+        assert_eq!(d.fx_reverbs.len(), 1);
     }
 }

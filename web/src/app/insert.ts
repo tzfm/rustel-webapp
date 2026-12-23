@@ -24,6 +24,12 @@ interface StringContext {
   callName: string;
 }
 
+/**
+ * Chord symbols of the list that a score spells in another way. Mini-notation
+ * has no `+`, and the default voicings have no `mM7`.
+ */
+const WRITTEN_CHORD: Record<string, string> = { "+": "aug", mM7: "m^7", M: "" };
+
 /** Finds whether `offset` sits inside a string literal and identifies the enclosing call name. */
 function findStringContext(doc: string, offset: number): StringContext | null {
   const n = doc.length;
@@ -159,7 +165,7 @@ export function computeSmartInsertion(
 
   if (item.kind === "chord") {
     const root = item.root ?? "C";
-    const sym = item.name === "M" ? root : `${root}${item.name}`;
+    const sym = root + (WRITTEN_CHORD[item.name] ?? item.name);
     if (ctx !== null && ctx.callName === "chord") {
       return insertTokenInString(doc, offset, sym);
     }

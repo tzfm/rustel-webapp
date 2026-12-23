@@ -5,11 +5,27 @@
 // scrubbable timeline bar above the editor, and imports/exports `.rustel-session.json`.
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
-import { listKey } from "./panel-keys.ts";
+import { focusBack, listKey } from "./panel-keys.ts";
 import { formatRecDuration } from "./recorder.ts";
+import type { ScoreLanguage } from "./share.ts";
+
+/** A score as an update read it: the name of its scene, its text and its language. */
+export interface PlayedScore {
+  name: string;
+  text: string;
+  lang?: ScoreLanguage;
+}
 
 export type PerfCue =
-  | { tMs: number; kind: "eval"; scene: string; text: string; rewind?: boolean }
+  | {
+      tMs: number;
+      kind: "eval";
+      scene: string;
+      text: string;
+      /** Left out for Strudel. */
+      lang?: ScoreLanguage;
+      rewind?: boolean;
+    }
   | { tMs: number; kind: "slider"; sliderId: string; value: number }
   | {
       tMs: number;
@@ -93,6 +109,7 @@ function sanitizeCues(rawCues: readonly unknown[]): PerfCue[] {
         kind: "eval",
         scene: typeof c.scene === "string" ? c.scene : "scene",
         text: c.text,
+        ...(c.lang === "mondo" || c.lang === "tidal" ? { lang: c.lang } : {}),
         ...(c.rewind === true ? { rewind: true } : {}),
       });
     } else if (
@@ -200,6 +217,19 @@ export function parseImportedTape(raw: string, fallbackName = "imported-set"): P
   };
 }
 
+const evalCue = (
+  tMs: number,
+  { name, text, lang }: PlayedScore,
+  rewind: boolean,
+): Extract<PerfCue, { kind: "eval" }> => ({
+  tMs,
+  kind: "eval",
+  scene: name,
+  text,
+  ...(lang && lang !== "strudel" ? { lang } : {}),
+  ...(rewind ? { rewind: true } : {}),
+});
+
 export class PerformanceRecorder {
   private tapes: PerformanceTape[] = loadStoredTapes();
   private active = false;
@@ -224,20 +254,15 @@ export class PerformanceRecorder {
     return this.tapes;
   }
 
-  start(initialScene: string, initialText: string, isPlaying: boolean): void {
+  /** Starts a tape. It begins with the score that plays, if there is one. */
+  start(playing: PlayedScore | null): void {
     this.active = true;
     this.startedAt = Date.now();
     this.cues = [];
     this.lastSliderMs.clear();
     this.lastMixerMs = 0;
-    if (isPlaying && initialText.trim() !== "") {
-      this.cues.push({
-        tMs: 0,
-        kind: "eval",
-        scene: initialScene,
-        text: initialText,
-        rewind: true,
-      });
+    if (playing !== null && playing.text.trim() !== "") {
+      this.cues.push(evalCue(0, playing, true));
     }
   }
 
@@ -245,12 +270,19 @@ export class PerformanceRecorder {
     return Math.max(0, Date.now() - this.startedAt);
   }
 
-  recordEval(scene: string, text: string, rewind?: boolean): void {
+  recordEval(score: PlayedScore, rewind = false): void {
     if (!this.active || this.cues.length >= MAX_CUES_PER_TAPE) return;
-    const tMs = this.elapsed();
+    const cue = evalCue(this.elapsed(), score, rewind);
     const prev = this.cues[this.cues.length - 1];
-    if (prev && prev.kind === "eval" && prev.text === text && tMs - prev.tMs < 150) return;
-    this.cues.push({ tMs, kind: "eval", scene, text, ...(rewind ? { rewind: true } : {}) });
+    if (
+      prev?.kind === "eval" &&
+      prev.text === cue.text &&
+      prev.lang === cue.lang &&
+      cue.tMs - prev.tMs < 150
+    ) {
+      return;
+    }
+    this.cues.push(cue);
   }
 
   recordSlider(sliderId: string, value: number): void {
@@ -340,6 +372,11 @@ export class PerformanceRecorder {
     return tape;
   }
 
+  /** Stores the tapes as they are now. */
+  store(): void {
+    saveStoredTapes(this.tapes);
+  }
+
   addImported(tape: PerformanceTape): PerformanceTape {
     this.tapes.unshift(tape);
     if (this.tapes.length > MAX_STORED_TAPES) this.tapes.pop();
@@ -356,22 +393,65 @@ export class PerformanceRecorder {
   }
 }
 
-// ── Performance Replay Timeline Controller (mounted above #editor) ───────────
+// ── Performance Replay Timeline Controller (mounted above the score) ─────────
+
+type EvalCue = Extract<PerfCue, { kind: "eval" }>;
+type MixerCue = Extract<PerfCue, { kind: "mixer" }>;
+
+/** The mixer and the lanes of a moment. */
+export interface Desk {
+  /** Without `master`, the level that the player has set. */
+  mixer: Omit<MixerCue, "tMs" | "kind" | "master"> & { master?: number };
+  lanes: { muted: ReadonlySet<number>; solo: number };
+}
 
 export interface ReplayHost {
-  onApplyEval(text: string, rewind?: boolean): void;
-  onApplySlider(sliderId: string, value: number): void;
-  onApplyMixer(master: number, orbits: number[], muted: boolean[], solo: number): void;
-  onApplyLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
-  onApplyStop(): void;
+  /** Shows a save in the tab of the replay. With `front`, the tab opens or comes to the front. */
+  onShow(tape: PerformanceTape, score: PlayedScore, front: boolean): void;
+  /** What the tab shows, with the edits of the player. Null without a tab. */
+  getText(): string | null;
+  /** Plays what the tab shows. */
+  onPlay(rewind: boolean): Promise<unknown>;
+  onStop(): void;
+  onSlider(sliderId: string, value: number): void;
+  getDesk(): Desk;
+  onMixer(mixer: Desk["mixer"]): void;
+  onLanes(lanes: Desk["lanes"]): void;
+  /** Closes the tab. */
+  onClose(): void;
   onDownloadTape(tape: PerformanceTape): void;
   onToast(msg: string): void;
 }
 
+const playedScore = ({ scene, text, lang }: EvalCue): PlayedScore => ({ name: scene, text, lang });
+
+/** The desk after a move of the performer. */
+function moved(desk: Desk, cue: PerfCue): Desk {
+  if (cue.kind === "mixer") return { ...desk, mixer: cue };
+  if (cue.kind !== "lane") return desk;
+  const { action, lane = -1, value } = cue;
+  if (action === "clear") return { ...desk, lanes: { muted: new Set(), solo: -1 } };
+  if (action === "solo") return { ...desk, lanes: { ...desk.lanes, solo: lane } };
+  const muted = new Set(desk.lanes.muted);
+  if (value === 0) muted.delete(lane);
+  else muted.add(lane);
+  return { ...desk, lanes: { ...desk.lanes, muted } };
+}
+
+/** Plays a tape in a tab of its own. From its start on, the mixer and the lanes are the ones of the
+ * performance. The player gets them back at a pause, a stop, a close or a play of another score. */
 export class PerformanceReplayer {
   private readonly host: ReplayHost;
   private tape: PerformanceTape | null = null;
   private playing = false;
+  /** The desk of the player, while the replay has its own. */
+  private own: Desk | null = null;
+  private desk: Desk | null = null;
+  /** False before the first save, and after a stop. */
+  private sounds = false;
+  /** Counts the saves. A slider move waits for its save, and does not go to a later one. */
+  private save = 0;
+  private saved: Promise<unknown> = Promise.resolve();
   private posMs = 0;
   private startedWallMs = 0;
   private nextCueIdx = 0;
@@ -388,124 +468,151 @@ export class PerformanceReplayer {
     this.host = host;
   }
 
-  isOpen(): boolean {
-    return this.tape !== null;
-  }
-
-  isPlaying(): boolean {
-    return this.playing;
+  rename(name: string): void {
+    if (this.tape !== null) this.tape.name = name;
+    this.syncUi();
   }
 
   open(tape: PerformanceTape, autoStart = true): void {
-    this.stopTimers();
+    this.close();
     this.tape = tape;
-    this.playing = false;
     this.posMs = 0;
-    this.nextCueIdx = 0;
     this.ensureBar();
     if (this.barEl !== null) this.barEl.hidden = false;
     this.syncUi();
     if (autoStart) this.play();
   }
 
+  /** Closes the tape. What it plays plays on. */
   close(): void {
     if (this.tape === null) return;
-    this.stop(true);
+    this.release();
     this.tape = null;
-    if (this.barEl !== null) this.barEl.hidden = true;
+    this.host.onClose();
+    if (this.barEl === null) return;
+    const held = this.barEl.contains(document.activeElement);
+    this.barEl.hidden = true;
+    if (held) focusBack(null);
   }
 
+  /** Plays on from the position, with the edits of the player in the tab. */
   play(): void {
-    if (this.tape === null || this.playing) return;
-    const resuming = this.posMs < this.tape.durationMs && (this.posMs > 0 || this.nextCueIdx > 0);
-    if (this.posMs >= this.tape.durationMs) {
-      this.posMs = 0;
-      this.nextCueIdx = 0;
-    }
+    const { tape } = this;
+    if (tape === null || this.playing) return;
+    const ended = this.posMs >= tape.durationMs;
+    if (ended) this.posMs = 0;
     this.playing = true;
-    if (resuming) this.applyStateAt(this.posMs, true);
-    this.startedWallMs = Date.now() - this.posMs;
-    this.scheduleNextCue();
-    clearInterval(this.tickTimer);
-    this.tickTimer = setInterval(() => this.onTick(), 80);
-    this.syncUi();
+    this.start(ended ? null : this.host.getText());
   }
 
   pause(): void {
     if (!this.playing) return;
-    this.posMs = Math.min(this.tape?.durationMs ?? 0, Date.now() - this.startedWallMs);
+    this.host.onStop();
+    this.release();
+  }
+
+  /** Ends the run where it is, and gives the mixer and the lanes back. */
+  release(): void {
+    if (this.playing) this.posMs = this.now();
     this.playing = false;
     this.stopTimers();
-    this.host.onApplyStop();
+    this.save += 1;
+    if (this.own !== null) this.setDesk(this.own);
+    this.own = this.desk = null;
     this.syncUi();
   }
 
-  stop(silence = true): void {
-    // A replay at its end still plays its last state.
-    const sounding = this.playing || (this.tape !== null && this.posMs >= this.tape.durationMs);
-    this.playing = false;
-    this.posMs = 0;
-    this.nextCueIdx = 0;
-    this.stopTimers();
-    if (silence && sounding) this.host.onApplyStop();
-    this.syncUi();
+  /** Changes what differs. A mixer that the tape does not touch keeps the moves of the player. */
+  private setDesk(desk: Desk): void {
+    if (desk.mixer !== (this.desk ?? this.own)?.mixer) this.host.onMixer(desk.mixer);
+    this.host.onLanes(desk.lanes);
+    this.desk = desk;
   }
 
-  private applyStateAt(targetMs: number, applyPlayback: boolean): void {
-    const tape = this.tape;
-    if (tape === null) return;
-    const clamped = Math.max(0, Math.min(tape.durationMs, Math.round(targetMs)));
-    this.posMs = clamped;
-
-    // Reconstruct latest score, mixer, and lane state up to clamped timestamp.
-    let lastEval: Extract<PerfCue, { kind: "eval" }> | null = null;
-    let lastMixer: Extract<PerfCue, { kind: "mixer" }> | null = null;
-    let stoppedAtEnd = false;
-    const lanes: Extract<PerfCue, { kind: "lane" }>[] = [];
-    let idx = 0;
-    while (idx < tape.cues.length && tape.cues[idx].tMs <= clamped) {
-      const c = tape.cues[idx];
-      if (c.kind === "eval") {
-        lastEval = c;
-        stoppedAtEnd = false;
-      } else if (c.kind === "mixer") {
-        lastMixer = c;
-      } else if (c.kind === "lane") {
-        if (c.action === "clear") lanes.length = 0;
-        else lanes.push(c);
-      } else if (c.kind === "stop") {
-        stoppedAtEnd = true;
-      }
-      idx += 1;
+  /** The player plays a score. One of another tab ends the run. The one of the replay starts a
+   * paused tape. True when it does. */
+  playerPlays(ownTab: boolean): boolean {
+    if (!ownTab) this.release();
+    else if (this.own !== null) this.sounds = true;
+    else if (this.tape !== null) {
+      this.play();
+      return true;
     }
-    this.nextCueIdx = idx;
-
-    if (lastMixer) {
-      this.host.onApplyMixer(lastMixer.master, lastMixer.orbits, lastMixer.muted, lastMixer.solo);
-    }
-    this.host.onApplyLane("clear");
-    for (const l of lanes) this.host.onApplyLane(l.action, l.lane, l.value);
-    if (applyPlayback) {
-      if (stoppedAtEnd) {
-        this.host.onApplyStop();
-      } else if (lastEval) {
-        this.host.onApplyEval(lastEval.text, true);
-      }
-    }
+    return false;
   }
 
   seek(targetMs: number): void {
-    if (this.tape === null || !Number.isFinite(targetMs)) return;
-    const wasPlaying = this.playing;
-    this.stopTimers();
-    this.applyStateAt(targetMs, wasPlaying);
-
-    if (wasPlaying) {
-      this.startedWallMs = Date.now() - this.posMs;
-      this.scheduleNextCue();
-      this.tickTimer = setInterval(() => this.onTick(), 80);
+    const { tape } = this;
+    if (tape === null || !Number.isFinite(targetMs)) return;
+    this.posMs = Math.max(0, Math.min(tape.durationMs, Math.round(targetMs)));
+    if (this.playing) {
+      this.start(null);
+      return;
     }
+    const saves = tape.cues.filter((cue) => cue.kind === "eval");
+    const shown = saves.findLast((cue) => cue.tMs <= this.posMs) ?? saves[0];
+    if (shown) this.host.onShow(tape, playedScore(shown), true);
     this.syncUi();
+  }
+
+  private now(): number {
+    return Math.min(this.tape?.durationMs ?? 0, Date.now() - this.startedWallMs);
+  }
+
+  /** Plays from the position: the save there, and the moves since. Before the first save it is
+   * silent. `text` is that save as the player edited it. */
+  private start(text: string | null): void {
+    const { tape, host } = this;
+    if (tape === null) return;
+    this.stopTimers();
+    this.own ??= host.getDesk();
+    let desk: Desk = { mixer: this.own.mixer, lanes: { muted: new Set(), solo: -1 } };
+    this.sounds = false;
+    let shown: EvalCue | undefined;
+    const sliders = new Map<string, number>();
+    const next = tape.cues.findIndex((cue) => cue.tMs > this.posMs);
+    this.nextCueIdx = next < 0 ? tape.cues.length : next;
+    for (const cue of tape.cues.slice(0, this.nextCueIdx)) {
+      if (cue.kind === "eval") {
+        shown = cue;
+        sliders.clear();
+        this.sounds = true;
+      } else if (cue.kind === "stop") this.sounds = false;
+      else if (cue.kind === "slider") sliders.set(cue.sliderId, cue.value);
+      else desk = moved(desk, cue);
+    }
+    shown ??= tape.cues.find((cue) => cue.kind === "eval");
+    if (shown !== undefined) {
+      const edited = text !== null && text !== shown.text;
+      if (edited) {
+        // The edit has the slider moves in it.
+        sliders.clear();
+        this.sounds = true;
+      }
+      host.onShow(tape, playedScore(edited ? { ...shown, text } : shown), true);
+    }
+    this.setDesk(desk);
+    if (this.sounds) this.playSave(true);
+    else host.onStop();
+    for (const [sliderId, value] of sliders) this.moveSlider(sliderId, value);
+
+    this.startedWallMs = Date.now() - this.posMs;
+    this.scheduleNextCue();
+    this.tickTimer = setInterval(() => this.onTick(), 80);
+    this.syncUi();
+  }
+
+  private playSave(rewind: boolean): void {
+    this.sounds = true;
+    this.save += 1;
+    this.saved = this.host.onPlay(rewind).catch(() => {});
+  }
+
+  private moveSlider(sliderId: string, value: number): void {
+    const { save } = this;
+    void this.saved.then(() => {
+      if (save === this.save) this.host.onSlider(sliderId, value);
+    });
   }
 
   private stopTimers(): void {
@@ -526,7 +633,7 @@ export class PerformanceReplayer {
       const delay = cue.tMs - nowPos;
       if (delay <= 8) {
         this.nextCueIdx += 1;
-        this.dispatchCue(cue);
+        this.dispatchCue(tape, cue);
       } else {
         this.cueTimer = setTimeout(() => this.scheduleNextCue(), Math.min(delay, 2000));
         return;
@@ -534,27 +641,32 @@ export class PerformanceReplayer {
     }
   }
 
-  private dispatchCue(cue: PerfCue): void {
-    if (cue.kind === "eval") this.host.onApplyEval(cue.text, cue.rewind);
-    else if (cue.kind === "slider") this.host.onApplySlider(cue.sliderId, cue.value);
-    else if (cue.kind === "mixer") {
-      this.host.onApplyMixer(cue.master, cue.orbits, cue.muted, cue.solo);
-    } else if (cue.kind === "lane") {
-      this.host.onApplyLane(cue.action, cue.lane, cue.value);
+  private dispatchCue(tape: PerformanceTape, cue: PerfCue): void {
+    if (cue.kind === "eval") {
+      this.host.onShow(tape, playedScore(cue), false);
+      this.playSave(cue.rewind === true);
+    } else if (cue.kind === "slider") {
+      this.moveSlider(cue.sliderId, cue.value);
     } else if (cue.kind === "stop") {
-      this.host.onApplyStop();
+      this.sounds = false;
+      this.host.onStop();
+    } else if (this.desk !== null) {
+      this.setDesk(moved(this.desk, cue));
     }
   }
 
   private onTick(): void {
     const tape = this.tape;
     if (!this.playing || tape === null) return;
-    this.posMs = Math.min(tape.durationMs, Date.now() - this.startedWallMs);
+    this.posMs = this.now();
     if (this.posMs >= tape.durationMs) {
+      // A cue at the very end is still to come.
+      this.scheduleNextCue();
       this.playing = false;
       this.stopTimers();
-      // The final state plays until you stop or close the replay.
-      this.host.onToast(`Finished replaying "${tape.name}". The last state plays on.`);
+      this.host.onToast(
+        `Finished replaying "${tape.name}"${this.sounds ? ". The last state plays on." : ""}`,
+      );
     }
     this.syncUi();
   }
@@ -570,23 +682,34 @@ export class PerformanceReplayer {
     bar.setAttribute("aria-label", "Live performance replay timeline");
     bar.hidden = true;
 
+    /** Runs a control. The tab of the replay can open under it, and the control keeps the keyboard. */
+    const run = (act: () => void): void => {
+      const held = document.activeElement;
+      act();
+      if (held instanceof HTMLElement && bar.contains(held)) held.focus();
+    };
+
     const playBtn = document.createElement("button");
     playBtn.type = "button";
     playBtn.className = "dd-mini-btn";
-    playBtn.addEventListener("click", () => {
-      if (this.playing) this.pause();
-      else this.play();
-    });
+    playBtn.addEventListener("click", () =>
+      run(() => {
+        if (this.playing) this.pause();
+        else this.play();
+      }),
+    );
 
     const restartBtn = document.createElement("button");
     restartBtn.type = "button";
     restartBtn.className = "dd-mini-btn";
     restartBtn.textContent = "↺";
     restartBtn.title = "Restart performance replay";
-    restartBtn.addEventListener("click", () => {
-      this.seek(0);
-      if (!this.playing) this.play();
-    });
+    restartBtn.addEventListener("click", () =>
+      run(() => {
+        this.seek(0);
+        this.play();
+      }),
+    );
 
     const title = document.createElement("span");
     title.className = "replay-title";
@@ -605,11 +728,11 @@ export class PerformanceReplayer {
       if (this.tape === null || e.ctrlKey || e.altKey || e.metaKey) return;
       const key = listKey(e);
       const step = e.shiftKey ? 5000 : 1000;
-      const at = this.posMs;
-      if (key === "ArrowLeft") this.seek(Math.max(0, at - step));
-      else if (key === "ArrowRight") this.seek(Math.min(this.tape.durationMs, at + step));
-      else if (key === "Home") this.seek(0);
-      else if (key === "End") this.seek(this.tape.durationMs);
+      const go = (ms: number): void => run(() => this.seek(ms));
+      if (key === "ArrowLeft") go(this.posMs - step);
+      else if (key === "ArrowRight") go(this.posMs + step);
+      else if (key === "Home") go(0);
+      else if (key === "End") go(this.tape.durationMs);
       else if (key === "Enter" || key === " ") playBtn.click();
       else return;
       e.preventDefault();

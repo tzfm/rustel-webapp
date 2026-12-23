@@ -71,7 +71,6 @@ const STAGE_MASK = STAGE_SLOTS - 1;
 const PEAK_WINDOW = 32;
 const MODULE_TELEMETRY_WORDS = 8;
 const MODULE_CONTROL_WORDS = CONTROL_WORDS + 1;
-const REVERB_NEED_WORDS = 10;
 
 export type ToWorklet =
   | { type: "c"; bytes: Uint8Array }
@@ -160,7 +159,7 @@ function createRenderer(
     vOrbitGainsI32 = new Int32Array(b, f[6], MAX_ORBITS);
     vMasterGainI32 = new Int32Array(b, f[7], 1);
     vVisualMask = new Uint32Array(b, f[8], 2);
-    vReverbNeed = new Uint32Array(b, f[9], REVERB_NEED_WORDS);
+    vReverbNeed = new Uint32Array(b, f[9], 1);
     vOutL = new Float32Array(b, f[10], QUANTUM);
     vOutR = new Float32Array(b, f[11], QUANTUM);
     vMeters = new Float32Array(b, f[12], 5);
@@ -392,7 +391,7 @@ function createRenderer(
     const stopped = Atomics.load(words, STOP);
     vControl[CONTROL_WORDS] = stopped;
     // Keep auditions in the ring until the stop ramp finishes.
-    if (stopped !== 0 && prevStopped === 0) stopping = true;
+    if (stopped === 1 && prevStopped !== 1) stopping = true;
     prevStopped = stopped;
     if (stopping) stopping = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
     const inboxWordBase = inboxBase >>> 2;
@@ -462,6 +461,7 @@ function createRenderer(
       dsp.dsp_is_idle_stopped() !== 0;
     if (idleStopped) {
       dspLoad = 0;
+      Atomics.compareExchange(words, STOP, 2, 1);
     } else {
       const t0 = hasPerfClock ? performance.now() : Date.now();
       dsp.dsp_render(quanta * QUANTUM, records);

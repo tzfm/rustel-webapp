@@ -11,7 +11,9 @@ import {
 } from "../protocol.ts";
 import { createEditor, type Editor } from "./editor.ts";
 import type { InlineSliderManager, InlineVizManager } from "./embed-widgets.ts";
+import { GamepadFeed } from "./gamepad.ts";
 import { findPlainStringsFromBytes, HighlightTracker } from "./highlights.ts";
+import { PointerFeed } from "./pointer.ts";
 import { playerFacingError } from "./share.ts";
 import { decodeScoreHash, encodeScoreZHash } from "./share-codec.ts";
 
@@ -401,6 +403,8 @@ function scheduleResize(): void {
 let evalSeq = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let lastGoodCode = "";
+const pointer = new PointerFeed();
+const gamepad = new GamepadFeed();
 
 function clearAutoEval(): void {
   clearTimeout(autoEvalTimer);
@@ -565,6 +569,8 @@ addEventListener("message", (event: MessageEvent) => {
         }
         if (playing && !document.hidden) {
           const { frame: f, sampleRate: sr, audioTap, slotTaps } = data;
+          pointer.sync(data.generation, () => lastGoodCode, sendEngine);
+          gamepad.sync(data.generation, () => lastGoodCode, sendEngine);
           inlineViz?.updateFrame(f, sr, audioTap, slotTaps);
           if (inlineViz?.hasStageWidgets()) inlineViz.paintStage(vizCanvas);
           if (editor !== null) {
@@ -705,9 +711,9 @@ async function boot(): Promise<void> {
     label: "Rustel score",
     onPlay: () => void runEval(false),
     onStop: () => void stopPlayback(),
-    onStepSlider: (dir, fine) => {
+    onStepSlider: (dir) => {
       if (sliders === null || editor === null) return false;
-      return sliders.stepAtCaret(editor.caret(), dir, fine);
+      return sliders.stepAtCaret(editor.caret(), dir);
     },
     onChange: (nextText) => {
       updateOpenLink(nextText);
@@ -717,11 +723,11 @@ async function boot(): Promise<void> {
         autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
       }
     },
-    onEdit: (from, to, insertLen) => {
+    onEdit: (from, to, insertLen, history) => {
       const nextText = ed.text();
       highlights.onEdit(from, to, insertLen);
       let widgetsChanged = false;
-      if (sliders?.onEdit(from, to, insertLen, nextText)) {
+      if (sliders?.onEdit(from, to, insertLen, nextText, history)) {
         widgetsChanged = true;
       } else if (sliders === null && HAS_WIDGET_RE.test(nextText)) {
         void ensureWidgetsLoaded();

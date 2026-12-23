@@ -12,6 +12,7 @@
 
 import {
   BUNDLED_STRETCH_VARIANT,
+  type ExportLength,
   type FromFrame,
   type Position,
   type ToFrame,
@@ -66,6 +67,7 @@ const TURN_MS = 10;
 const READ_TRIES = 100;
 const PROBE = "data:text/javascript,export default 0";
 const NO_POLICY = "Worker has no content security policy.";
+const MAX_EXPORT_SECS = 120;
 
 type WorkerPhase = "uninit" | "standby" | "active" | "dead";
 
@@ -99,7 +101,6 @@ export type ToWorker =
       lane?: number;
       value?: number;
     }
-  | { type: "midiCc"; channel: number; cc: number; value: number }
   | { type: "cps"; cps: number }
   | {
       type: "audition";
@@ -119,7 +120,7 @@ export type ToWorker =
       d: WebAssembly.Module;
       t: WebAssembly.Module;
       text: string;
-      sec: number;
+      length: ExportLength;
       sr: number;
       sj?: string | null;
       mx?: Int32Array;
@@ -133,13 +134,13 @@ export type ToWorker =
       stretchModule?: WebAssembly.Module;
       variants: [string, number][];
     }
-  | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
+  | Extract<ToFrame, { type: "play" | "set" | "stop" | "midi" }>;
 
 export type FromWorker =
   | { type: "ly"; rb: number; cn: Uint8Array }
   | { type: "ry" }
   | { type: "hl"; id: number; error?: string }
-  | { type: "pd"; id: number; playing: boolean }
+  | { type: "pd"; id: number; playing: boolean; sb: SliderBindings }
   | {
       type: "done";
       id: number;
@@ -157,7 +158,7 @@ export type FromWorker =
   | { type: "sq"; items: SampleRequest[] }
   | { type: "on"; ss: SampleSpec[]; ba?: unknown[]; items: SampleRequest[] }
   | { type: "si"; count: number }
-  | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
 
 interface EngineExports {
@@ -165,9 +166,11 @@ interface EngineExports {
   engine_init(sampleRate: number): number;
   engine_scratch(bytes: number): number;
   engine_scratch_ptr(): number;
+  engine_check_score(handle: number, cps: number): number;
   engine_set_score(handle: number, frame: number): number;
   engine_set_cps(cps: number, frame: number): void;
-  engine_play(frame: number): void;
+  engine_cycle_frame(cycle: number): number;
+  engine_play(frame: number): number;
   engine_stop(): void;
   engine_turn(frame: number, freeRecords: number): number;
   engine_canonical_event(): number;
@@ -225,12 +228,12 @@ interface EngineExports {
   engine_clear_samples(): void;
   engine_take_sample_requests(): number;
   engine_set_slider(nameLen: number, value: number, frame: number): bigint;
+  engine_midi(namesLen: number, move: number, frame: number): void;
   engine_slider_bindings(): number;
   engine_set_lane_mute(lane: number, muted: number): void;
   engine_set_lane_solo(lane: number): void;
   engine_set_lane_transpose(lane: number, semitones: number): void;
   engine_clear_lane_controls(): void;
-  engine_set_midi_cc(channel: number, cc: number, value: number): void;
   engine_audition(
     soundLen: number,
     notesLen: number,
@@ -361,9 +364,11 @@ function engineError(): string {
   return decoder.decode(bytesAt(errPtr, length));
 }
 
-const makePlayer = (eng: EngineExports, onErr: () => string): Player => ({
+const errorOf = (code: number): string | null => (code >= 0 ? null : engineError());
+
+const makePlayer = (eng: EngineExports): Player => ({
   setCps: (cps, frame) => eng.engine_set_cps(cps, frame),
-  setScore: (handle, frame) => (eng.engine_set_score(handle, frame) >= 0 ? null : onErr()),
+  setScore: (handle, frame) => errorOf(eng.engine_set_score(handle, frame)),
 });
 
 const ensureTranspiler = (): Transpiler =>
@@ -390,7 +395,10 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
   evaluator = createEvaluator({
     transpiler: ensureTranspiler,
     host: scoreHost,
-    player: makePlayer(engine, engineError),
+    player: {
+      ...makePlayer(engine),
+      check: (handle, cps = 0) => errorOf(engine.engine_check_score(handle, cps)),
+    },
     frame: () => audioFrame(bridge),
   });
   // Active Worker instantiates transpiler immediately; standby instantiates lazily on promotion.
@@ -440,12 +448,15 @@ function turn(notifyGen = true): void {
   if (!playing && count === 0) return;
 
   // Drain bounded visual/MIDI/log trace events for this turn.
-  const events = parseJsonBytes<TraceEvent[]>(engine.engine_trace_len(), engine.engine_trace_ptr());
-  if (events !== null && events.length > 0) send({ type: "traces", events });
+  const events = turnTraces();
+  if (events?.length) send({ type: "traces", events });
 
-  // Drain missing sample requests for the frame sample manager.
-  drainSampleRequests();
+  // The answer to an evaluation names its packs, and it goes before the sounds they hold.
+  if (notifyGen) drainSampleRequests();
 }
+
+const turnTraces = () =>
+  parseJsonBytes<TraceEvent[]>(engine.engine_trace_len(), engine.engine_trace_ptr());
 
 const takeSampleReqs = () => parseJsonBytes<SampleRequest[]>(engine.engine_take_sample_requests());
 
@@ -574,7 +585,12 @@ function promote(message: Extract<ToWorker, { type: "pr" }>): void {
   ensureTranspiler();
   startTurns();
   turn(false);
-  send({ type: "pd", id: message.id, playing: words[P_PLAYING] !== 0 });
+  send({
+    type: "pd",
+    id: message.id,
+    playing: words[P_PLAYING] !== 0,
+    sb: readSliderBindings(),
+  });
 }
 
 /** Sandboxed faster-than-real-time offline WAV renderer using fresh engine + dsp instances. */
@@ -586,7 +602,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     return;
   }
   const sr = Math.min(96000, Math.max(8000, message.sr | 0 || 48000));
-  const duration = Math.min(120, Math.max(0.5, +message.sec || 8));
+  const { length } = message;
   const tp = createTranspiler(message.t);
   const host = await openScoreHost(message.e, () => tp);
   engine = host.binding.exports as unknown as EngineExports;
@@ -597,6 +613,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   engine.engine_set_horizon(Math.max(0.04, (512 / sr) * 2.5));
   if (message.sj) engine.engine_install_scales(writeScratchStr(message.sj));
   const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
+  errPtr = ef[2];
+  errLenPtr = engAddr + 12;
   const engRecords = ef[4];
   const recordBytes = ef[5];
   ctrlPtr = ef[7];
@@ -606,7 +624,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   const evalFn = createEvaluator({
     transpiler: tp,
     host,
-    player: makePlayer(engine, () => "score rejected"),
+    player: makePlayer(engine),
     frame: () => 0,
   });
   const outcome = await evalFn(message.text);
@@ -621,10 +639,6 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   if (dspAddr === 0) throw new Error("dsp init failed");
   const df = new Uint32Array(dsp.memory.buffer, dspAddr, 10);
   const [, dspInbox, dspControl, dspOutput, , , dspOrbitGains, dspMasterGain, , dspReverbNeed] = df;
-
-  const totalFrames = Math.ceil(duration * sr);
-  const totalSamples = totalFrames * 2;
-  const totalQuanta = Math.ceil(totalFrames / 128);
 
   let nextSlot = 1;
   const installPcm = (sampleRate: number, channels: number, pcm: Float32Array): number => {
@@ -701,15 +715,33 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   if (outcome.sampleSpecs.length > 0 || outcome.bankAliases?.length) {
     await fetchAndApply(outcome.sampleSpecs, [], outcome.bankAliases);
   }
+  // Cycle 0 comes after a lead, in which the reverb gets ready. The file starts at cycle 0.
+  let first = 0;
+  let frames = 0;
+  const maxFrames = MAX_EXPORT_SECS * sr;
+  const measure = () => {
+    frames =
+      "cycles" in length
+        ? engine.engine_cycle_frame(length.cycles) - first
+        : Math.round(length.seconds * sr);
+  };
   for (let pass = 0; pass < 8; pass += 1) {
     const needed: SampleRequest[] = [];
-    engine.engine_play(0);
-    for (let f = 0; f < totalFrames; f += 512) {
+    first = engine.engine_play(0);
+    measure();
+    for (let f = 0; f < first + Math.min(frames, maxFrames); f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
       const reqs = takeSampleReqs();
       if (reqs) needed.push(...reqs);
+      // A score can set its tempo as it plays, which moves the end.
+      measure();
     }
     engine.engine_stop();
+    if (frames > maxFrames) {
+      const secs = Math.ceil(frames / sr);
+      fail(message.id, `An export holds up to ${MAX_EXPORT_SECS} s, and this one takes ${secs} s.`);
+      return;
+    }
     if (!needed.length) break;
     // A source arrives in one pass and its stretch is asked for in the next,
     // so keep turning while a pass installs anything new.
@@ -725,6 +757,9 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     dsp.dsp_set_limiter(mx[MX_LIMIT_FLAGS] >>> 0, bitsFloat(mx[MX_LIMIT_CEILING]));
   }
   engine.engine_play(0);
+  const lead = first * 2;
+  const totalSamples = frames * 2;
+  const refused: string[] = [];
   const dataBytes = totalSamples * 2;
   const wav = new ArrayBuffer(44 + dataBytes);
   new Uint32Array(wav, 0, 11).set([
@@ -762,12 +797,13 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   syncDsp();
 
   let more = false;
-  for (let q = 0; q < totalQuanta; q += 1) {
+  for (let q = 0; q * 256 < lead + totalSamples; q += 1) {
     const frame = q * 128;
     let count = 0;
     if ((q & 3) === 0 || more) {
       count = engine.engine_turn(frame, 64);
       more = count === 64;
+      for (const { log } of turnTraces() ?? []) refused.push(log as string);
       ensureEngineViews();
       ctrlDst.set(engCtrlView, 0);
       ctrlDst[CONTROL_WORDS] = 0;
@@ -776,19 +812,19 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
       }
     }
     dsp.dsp_render(frame, count);
-    if (revNeed[0] !== 0) {
+    while (revNeed[0] !== 0) {
       dsp.dsp_service_reverb();
       syncDsp();
     }
-    const base = q * 256;
+    const base = q * 256 - lead;
     const end = Math.min(256, totalSamples - base);
-    for (let i = 0; i < end; i += 1) {
+    for (let i = Math.max(0, -base); i < end; i += 1) {
       const s = mixView[i];
       pcm16[base + i] = (s < -1 ? -1 : s > 1 ? 1 : s) * 32767;
     }
   }
 
-  send({ type: "wavReady", id: message.id, bytes: wav }, [wav]);
+  send({ type: "wavReady", id: message.id, bytes: wav, refused }, [wav]);
 }
 
 function retryAudition(sound: string): void {
@@ -814,12 +850,13 @@ function runFast(message: ToWorker): boolean {
       engine.engine_audition_stop(audioFrame(bridge));
       turn();
     }
-  } else if (message.type === "sl") {
-    engine.engine_set_slider(
-      writeScratchStr(message.sliderId),
-      message.value,
-      phase === "active" ? audioFrame(bridge) : 0,
-    );
+  } else if (message.type === "sl" || message.type === "midi") {
+    const frame = phase === "active" ? audioFrame(bridge) : 0;
+    if (message.type === "sl") {
+      engine.engine_set_slider(writeScratchStr(message.sliderId), message.value, frame);
+    } else {
+      engine.engine_midi(writeScratchStr(message.names), message.move, frame);
+    }
     if (phase === "active" && generation() !== lastGen) turn();
   } else {
     return false;
@@ -938,9 +975,6 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
       if (phase === "active" && generation() !== lastGen) turn();
       break;
     }
-    case "midiCc":
-      engine.engine_set_midi_cc(message.channel, message.cc, message.value);
-      break;
     case "cps":
       if (message.cps > 0) {
         engine.engine_set_cps(message.cps, phase === "active" ? audioFrame(bridge) : 0);

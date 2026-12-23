@@ -112,7 +112,7 @@ export interface EditorReport {
   autoEvalRefusalAndRecovery: boolean;
   autoEvalNoTabHijack: boolean;
   autoEvalSplitPaneTargetsPlaying: boolean;
-  closePlayingSceneStopsAndClearsHash: boolean;
+  closedPlayingScenePlaysOn: boolean;
   autoEvalOffCancelsPending: boolean;
   cmdSEvalsAndSaves: boolean;
 }
@@ -169,6 +169,14 @@ export interface Recovery {
   late?: number;
 }
 
+/** What the export sheet shows, and the file that comes out of it. */
+interface SheetExport {
+  limiter: string;
+  problem: string;
+  seconds?: number;
+  onset?: number;
+}
+
 /** The numbers of one run. scripts/browser-test.ts checks them. */
 export interface Result {
   error?: string;
@@ -215,6 +223,8 @@ export interface Result {
   /** A `timeStretch` score in an exported WAV: the stretched body sounds. */
   timeStretch?: boolean;
   timeStretchShort?: boolean;
+  /** An exported WAV has the lane that was solo last. */
+  lastSoloExported?: boolean;
   /** A live `timeStretch` score sounds: the worker rendered and installed it. */
   timeStretchLive?: boolean;
   /** The peak of the same local sample played live without a stretch. */
@@ -223,6 +233,9 @@ export interface Result {
   largeLocalSample?: boolean;
   /** The same take is stretched whole, as an 86 s horn would be. */
   largeLocalStretch?: boolean;
+  /** One cycle of a third of a second, and one of 200 s, exported through the sheet. */
+  shortCycle?: SheetExport;
+  longCycle?: SheetExport;
 }
 
 const PLAY_MS = 2000;
@@ -539,6 +552,26 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("l turns a knob", input.value !== value);
   await key("r");
   check("r puts it back", input.value === value);
+  const score = (lpf: number, cycles: string) =>
+    `s("sawtooth").lpf(slider(${lpf}, 120, 2400, 20))._pianoroll({ ${cycles}})`;
+  input.value = score(420, "cycles: 4 ");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(200);
+  await bench.play();
+  const live = () => document.querySelector(".knob-range.is-live") !== null;
+  check("a slider is live as soon as the score plays", await until(live));
+  await key("l");
+  check("l moves a slider by its step", input.value === score(440, "cycles: 4 "));
+  await keys("j", "Delete");
+  check("Delete takes an option out", input.value === score(440, ""));
+  await key("l");
+  check("l puts it back", input.value === score(440, "cycles: 4 "));
+  await key("Enter");
+  (focused() as HTMLInputElement).value = "12";
+  await key("Enter");
+  check("a typed number can go past the range", input.value === score(440, "cycles: 12 "));
+  await bench.stop();
+  check("a slider is not live after a stop", await until(() => !live()));
   await key("Escape");
   await key("F10", { shiftKey: true });
   check("Shift+F10 goes to the panel", on(".knob-range"));
@@ -765,7 +798,7 @@ function engineOrigin(): string {
 let sampleRequestId = 0;
 
 function requestSample(
-  message: Extract<ToFrame, { type: "exportWav" | "uploadSample" }>,
+  message: Extract<ToFrame, { type: "exportWav" | "uploadSample" | "lane" }>,
 ): Promise<FromFrame> {
   const target = (document.getElementById("engine") as HTMLIFrameElement).contentWindow;
   const origin = engineOrigin();
@@ -799,12 +832,52 @@ async function exportTestWav(text: string, seconds: number): Promise<ArrayBuffer
     type: "exportWav",
     id: --sampleRequestId,
     text,
-    seconds,
-    limiter: false,
+    length: { seconds },
+    mix: { master: 1, orbits: new Array(16).fill(1), limitFlags: 0, limitCeiling: -1 },
   });
   if (reply.type !== "wavReady" || !reply.bytes)
     throw new Error("The engine did not return a WAV.");
   return reply.bytes;
+}
+
+/** Exports one cycle of the open score through the sheet, from the keyboard. */
+async function exportOneCycle(): Promise<SheetExport> {
+  let file: Blob | undefined;
+  const { createObjectURL } = URL;
+  URL.createObjectURL = (object) => {
+    if (object instanceof Blob) file = object;
+    return createObjectURL.call(URL, object);
+  };
+  const stopDownload = (event: Event): void => {
+    if (event.target instanceof HTMLAnchorElement) event.preventDefault();
+  };
+  addEventListener("click", stopDownload, true);
+  const key = (key: string, on: EventTarget, more?: KeyboardEventInit) =>
+    on.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more }),
+    );
+  const part = <T extends Element>(selector: string) =>
+    document.querySelector<T>(`.sheet-form ${selector}`);
+  try {
+    key("X", window, { ctrlKey: true, shiftKey: true });
+    for (let i = 0; i < 100 && part("select") === null; i += 1) await sleep(20);
+    const limiter = part("[data-export-limiter]")?.textContent ?? "";
+    const length = part<HTMLInputElement>("[type=number]") as HTMLInputElement;
+    length.value = "1";
+    (part("select") as HTMLSelectElement).value = "c";
+    key("Enter", length);
+    const said = () => part("[role=alert]")?.textContent ?? "";
+    for (let i = 0; i < 500 && !file && !said(); i += 1) await sleep(20);
+    const problem = said();
+    key("Escape", window);
+    if (file === undefined) return { limiter, problem };
+    const wav = await file.arrayBuffer();
+    const { frames, rate } = wavPcm(wav);
+    return { limiter, problem, seconds: frames / rate, onset: wavOnset(wav) };
+  } finally {
+    URL.createObjectURL = createObjectURL;
+    removeEventListener("click", stopDownload, true);
+  }
 }
 
 interface Report {
@@ -1337,7 +1410,7 @@ async function scores(result: Result): Promise<void> {
     tabsAfterSplit.some((t) => t.startsWith("▶ ") && t.includes("demo")) &&
     !tabsAfterSplit.some((t) => t.startsWith("▶ ") && t.includes("scene"));
 
-  // 6. Play Scene 2 via Cmd+S, then close Scene 2 -> stops playback and clears stale URL hash.
+  // 6. Play Scene 2 via Cmd+S, then close Scene 2 -> it plays on, and the stale URL hash is cleared.
   for (const t of document.querySelectorAll<HTMLElement>(".pane-tab")) {
     if (t.textContent?.includes("scene")) t.click();
   }
@@ -1353,9 +1426,10 @@ async function scores(result: Result): Promise<void> {
     }
   }
   await sleep(300);
-  const closePlayingSceneStopsAndClearsHash =
+  const closedPlayingScenePlaysOn =
     scene2Played &&
-    document.getElementById("state-word")?.textContent === "STOPPED" &&
+    document.getElementById("state-word")?.textContent === "PLAYING" &&
+    tempoText().includes("0.95 cps") &&
     location.hash === "";
 
   // 7. Turning Auto-evaluate OFF cancels any pending typing-pause timer.
@@ -1388,6 +1462,7 @@ async function scores(result: Result): Promise<void> {
   // in the second second; the stretched take still sounds there, at 1 kHz.
   let timeStretch = false;
   let timeStretchShort = false;
+  let lastSoloExported = false;
   let timeStretchLive = false;
   let timeStretchPlainPeak = 0;
   try {
@@ -1414,6 +1489,12 @@ async function scores(result: Result): Promise<void> {
       wavRms(short, onset + 0.025, onset + 0.045) > 0.05 &&
       wavRms(short, onset + 0.06, onset + 0.1) < 0.01 &&
       Math.abs(wavHz(short, onset + 0.01, onset + 0.04) - 1000) < 80;
+    for (const lane of [1, 0, 1]) {
+      await requestSample({ type: "lane", id: --sampleRequestId, action: "solo", lane });
+    }
+    const solo = await exportTestWav('$: s("stretchtest").gain(0)\n$: s("stretchtest")', 1);
+    lastSoloExported = wavRms(solo, 0, 1) > 0.05;
+    await requestSample({ type: "lane", id: --sampleRequestId, action: "clear" });
     // The same score on the live engine: a silent voice would mean the worker
     // never rendered the derived body.
     await bench.play('setcps(1)\ns("stretchtest")');
@@ -1467,6 +1548,12 @@ async function scores(result: Result): Promise<void> {
     largeLocalStretch = false;
   }
 
+  // The scores before this one played at another tempo.
+  setEd('setcpm(180)\nnote("c3").s("sawtooth")');
+  result.shortCycle = await exportOneCycle();
+  setEd('setcpm(0.3)\nnote("c3").s("sawtooth")');
+  result.longCycle = await exportOneCycle();
+
   const content = getComputedStyle(root.querySelector(".ed-code") as Element);
   result.editor = {
     initial,
@@ -1518,12 +1605,13 @@ async function scores(result: Result): Promise<void> {
     autoEvalRefusalAndRecovery,
     autoEvalNoTabHijack,
     autoEvalSplitPaneTargetsPlaying,
-    closePlayingSceneStopsAndClearsHash,
+    closedPlayingScenePlaysOn,
     autoEvalOffCancelsPending,
     cmdSEvalsAndSaves,
   };
   result.timeStretch = timeStretch;
   result.timeStretchShort = timeStretchShort;
+  result.lastSoloExported = lastSoloExported;
   result.timeStretchLive = timeStretchLive;
   result.timeStretchPlainPeak = timeStretchPlainPeak;
   result.largeLocalSample = largeLocalSample;

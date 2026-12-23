@@ -225,8 +225,16 @@ describe("the output methods", () => {
       name: "TypeError",
       message: "loadCSound() runs only in native rustel: the web app has no Csound.",
     });
-    assert.throws(() => base.vst("x"), { message: /^vst\(\) runs only in native rustel/ });
     assert.throws(() => scope.websocket("ws://127.0.0.1:8080"), { message: /opens no socket/ });
+    // A control is a method and a free function. Mondo and Tidal call the free function.
+    for (const name of ["csound", "csoundm", "scsynth", "vst", "vsti", "speak"]) {
+      const message = new RegExp(`^${name}\\(\\) runs only in native rustel`);
+      assert.throws(() => base[name]("x"), { message });
+      assert.throws(() => scope[name]("x"), { message });
+    }
+    for (const name of ["scd", "supercollider", "loadSuperCollider"]) {
+      assert.throws(() => scope[name]("x"), { message: /has no SuperCollider/ });
+    }
   });
 
   test("superdirt reads a default for each port left out", async () => {
@@ -237,6 +245,26 @@ describe("the output methods", () => {
     assert.throws(() => base().superdirt(1, 2, 3), {
       message: ".superdirt() accepts at most oscPort and busPort",
     });
+  });
+
+  test("a named distortion takes its volume as the second argument", async () => {
+    const { scope, lines } = await open();
+    const base = () => scope.n(scope.m("0 1", 0)) as unknown as Pattern;
+    const volume = scope.m("0.001 0.5", 0);
+    for (const name of "soft hard cubic diode asym fold sinefold chebyshev".split(" ")) {
+      assert.equal(lines(base()[name](5, volume)), lines(base()[name](5).distortvol(volume)));
+    }
+  });
+
+  test("a MIDI channel which does not exist is refused", async () => {
+    const { scope } = await open();
+    const cc = (await scope.midin(0)) as unknown as (cc: number, channel?: number) => Pattern;
+    for (const channel of [17, 0, -1, 1.5]) {
+      assert.throws(() => cc(74, channel), {
+        message: `cc() reads MIDI channels 1 to 16, got ${channel}; leave the channel out to read any channel`,
+      });
+    }
+    for (const channel of [undefined, 1, 16]) assert.ok(cc(74, channel));
   });
 });
 

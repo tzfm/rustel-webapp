@@ -12,7 +12,7 @@ import type { RefItem, TheoryChord, TheoryScale } from "./browser.ts";
 import { editDistance } from "./edit-distance.ts";
 import type { EditorHoverTip } from "./editor.ts";
 import type { LintDiagnostic } from "./lint.ts";
-
+import { readLastScaleName } from "./scale-name.ts";
 import {
   appliedBanks,
   receiverPattern,
@@ -113,7 +113,8 @@ const DOT_DEFAULTS: readonly string[] = [
   "_pianoroll",
   "_spectrum",
 ];
-const REG_RE = /\bregister\s*\(\s*["'`]([a-zA-Z_$][\w$]*)["'`]/g;
+const REG_RE = /\bregister\s*\(\s*(\[[^\]]*\]|["'`][\w$]+["'`])/g;
+const REG_NAME_RE = /["'`]([a-zA-Z_$][\w$]*)["'`]/g;
 const DECL_RE = /\b(?:const|let|var|function)\s+([a-zA-Z_$][\w$]*)/g;
 const ROOT_RE = /^([A-Ga-g][#b]?)(.*)$/;
 
@@ -543,7 +544,8 @@ let cachedLocalResult: { reg: string[]; decl: string[]; all: string[] } = {
   all: [],
 };
 
-/** Extracts score-local `register('name', ...)` and un-commented `const/let/function` definitions. */
+/** Extracts score-local `register('name', ...)`, `register(['name', 'synonym'], ...)` and
+ * un-commented `const/let/function` definitions. */
 function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: string[] } {
   if (text === cachedLocalText) return cachedLocalResult;
   const clean =
@@ -552,11 +554,8 @@ function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: 
       : text;
   const regSeen = new Set<string>();
   if (clean.includes("register")) {
-    REG_RE.lastIndex = 0;
-    let m = REG_RE.exec(clean);
-    while (m !== null) {
-      regSeen.add(m[1]);
-      m = REG_RE.exec(clean);
+    for (const call of clean.matchAll(REG_RE)) {
+      for (const name of call[1].matchAll(REG_NAME_RE)) regSeen.add(name[1]);
     }
   }
   const declSeen = new Set<string>();
@@ -668,7 +667,7 @@ export function computeCompletions(
     const before = text.slice(Math.max(0, caret - 48), caret);
     autoCode =
       /(?:^|[^0-9.])\._?[A-Za-z$][\w$]*$/.test(before) ||
-      /(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`](?:[^"'`]*[A-Za-z0-9_#+: -])?$/.test(
+      /(?:^|[^\w$])(?:s|sound|bank|scale|chord|color|colour)\s*\(\s*["'`](?:(?:\\.|[^"'`\\])*[A-Za-z0-9_#+: -])?$/.test(
         before,
       ) ||
       /(?:^|[^0-9A-Za-z_$.])[A-Za-z_$][\w$]{2,}$/.test(before);
@@ -710,53 +709,28 @@ export function computeCompletions(
       return finishTopK(from, caret, top);
     };
     if (strCtx.role === "scale") {
-      // Preserve tonic prefix (e.g. "e2:" or "C#:") and allow multi-word scale names like "minor pentatonic".
-      let atomStart = raw.length;
-      while (atomStart > 0) {
-        const cc = raw.charCodeAt(atomStart - 1);
-        if (
-          cc === 60 ||
-          cc === 62 ||
-          cc === 91 ||
-          cc === 93 ||
-          cc === 40 ||
-          cc === 41 ||
-          cc === 44
-        ) {
-          break;
-        }
-        atomStart -= 1;
-      }
-      while (atomStart < raw.length && isSpaceCode(raw.charCodeAt(atomStart))) atomStart += 1;
-      const token = raw.slice(atomStart);
-      if (/[*/!@?%]/.test(token)) return null;
-      const colon = token.indexOf(":");
-      const tonicPrefix = colon >= 0 ? token.slice(0, colon + 1) : "";
-      const scaleQuery = (colon >= 0 ? token.slice(colon + 1) : token)
-        .replaceAll(":", " ")
-        .toLowerCase();
-      const replaceFrom = strCtx.strStart + atomStart + tonicPrefix.length;
-
-      const openQuote = text[strCtx.strStart - 1];
+      const plain = text[strCtx.strStart - 1] === "'";
+      const { root, name, from } = readLastScaleName(raw, plain);
+      if (/[*/!@?%]/.test(name)) return null;
       const top = rankMusic(
         catalog.scales,
         (sc) => sc.name,
-        scaleQuery,
+        name,
         maxItems,
         (sc) => {
           const label = sc.name.replaceAll(" ", ":");
           return {
             label,
-            insert: openQuote === "'" ? label.replaceAll("'", "\\'") : label,
+            insert: plain ? label.replaceAll("'", "\\'") : label,
             kind: "scale",
             detail: sc.aliases?.length ? sc.aliases.join(", ") : `${sc.semis.length} notes`,
-            preview: { kind: "scale", root: tonicPrefix.slice(0, -1), semis: sc.semis },
+            preview: { kind: "scale", root, semis: sc.semis },
           };
         },
         false,
-        !needsQuotes && openQuote !== "'" ? (sc) => sc.name.includes("'") : undefined,
+        !needsQuotes && !plain ? (sc) => sc.name.includes("'") : undefined,
       );
-      return finish(replaceFrom, top);
+      return finish(strCtx.strStart + from, top);
     }
 
     if (strCtx.role === "chord") {

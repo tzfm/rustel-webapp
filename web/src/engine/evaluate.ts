@@ -12,6 +12,8 @@ import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
 const FUNCTION_LINES = 2;
 
 export interface Player {
+  /** Why the score may not play. A score which gets a reason changes no tempo and no sound. */
+  check?(handle: number, cps?: number): string | null;
   setCps(cps: number, frame: number): void;
   setScore(handle: number, frame: number): string | null;
 }
@@ -184,9 +186,19 @@ export function createEvaluator(
         transpiled.awaits,
         transpiled.registrations,
       );
+      // A callback which did not run yet can read a name that nothing defines.
+      const unknown = transpiled.reads.find(([name]) => !host.defines(name));
+      if (unknown !== undefined) {
+        host.binding.endScore(false);
+        return refused(`${unknown[0]} is not defined`, placeOfByte(text, unknown[1]));
+      }
       const { cps, sampleSpecs, bankAliases, preload } = host.names.effects;
-      if (cps !== undefined) player.setCps(cps, frame());
-      const failure = player.setScore(host.binding.handleOf(pattern), frame());
+      const handle = host.binding.handleOf(pattern);
+      let failure = player.check?.(handle, cps) ?? null;
+      if (failure === null) {
+        if (cps !== undefined) player.setCps(cps, frame());
+        failure = player.setScore(handle, frame());
+      }
       host.binding.endScore(failure === null);
       if (failure !== null) return refused(failure);
       return {

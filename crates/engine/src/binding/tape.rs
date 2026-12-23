@@ -326,6 +326,21 @@ impl Arg {
     }
 }
 
+impl StateArg {
+    /// The engine state: the span and the controls.
+    pub fn to_state(&self) -> State {
+        let mut state = State::new(self.span);
+        if let Arg::Object(controls) = &self.controls {
+            for (key, value) in controls {
+                state
+                    .controls
+                    .insert(key.clone(), crate::binding::reify::value_of(value));
+            }
+        }
+        state
+    }
+}
+
 impl HapArg {
     /// The engine hap: the span of its source in the context, and the side
     /// channels the engine reads back (`edoSize`, `logLine`).

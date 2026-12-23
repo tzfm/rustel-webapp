@@ -5,7 +5,7 @@ use std::hash::BuildHasherDefault;
 
 use rustel_audio::time_stretch::{Region, settled_ratio, settled_region};
 use rustel_audio::{BUNDLED_BD_SAMPLE_ID, SampleId};
-use rustel_voice::{SampleLookup, SampleResolution};
+use rustel_voice::{BusNames, SampleLookup, SampleResolution, native_synth_yields_to_sample};
 
 use crate::binding::tape::Fnv;
 
@@ -174,6 +174,7 @@ pub struct SampleCatalog {
     seen_requests: RefCell<Vec<(String, u32)>>,
     stretched: RefCell<FnvMap<StretchKey, CachedStretch>>,
     stretch_requests: RefCell<Vec<StretchKey>>,
+    bus_names: BusNames,
 }
 
 impl SampleCatalog {
@@ -578,17 +579,23 @@ impl SampleCatalog {
     }
 }
 
-impl SampleLookup for SampleCatalog {
-    fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
+impl SampleCatalog {
+    /// The resolution of a name, and the body to ask the host for.
+    fn look<'a>(
+        &'a self,
+        sound: &'a str,
+        index: f64,
+        midi: f64,
+    ) -> (SampleResolution, Option<(&'a str, u32)>) {
         let raw_index = raw_variant_index(index);
         if let Some(name) = self.stored_name(sound)
             && let Some(entry) = self.sounds.get(name)
         {
             let Some((variant, base_transpose)) = select_variant(entry, index, midi) else {
-                return SampleResolution::Failed;
+                return (SampleResolution::Failed, None);
             };
             if let Some(state) = entry.variants.get(&variant) {
-                return match state {
+                let resolution = match state {
                     SlotState::Ready(meta) => SampleResolution::Found {
                         id: meta.id,
                         transpose: base_transpose + meta.transpose,
@@ -598,44 +605,85 @@ impl SampleLookup for SampleCatalog {
                         soundfont: meta.soundfont,
                     },
                     SlotState::ReadyFont(zones) => {
-                        let Some(zone) = zones
+                        let zone = zones
                             .iter()
-                            .find(|zone| zone.key_lo <= midi && zone.key_hi + 1.0 >= midi)
-                        else {
-                            return SampleResolution::Failed;
-                        };
-                        SampleResolution::Found {
+                            .find(|zone| zone.key_lo <= midi && zone.key_hi + 1.0 >= midi);
+                        zone.map_or(SampleResolution::Failed, |zone| SampleResolution::Found {
                             id: zone.id,
                             transpose: (100.0 * midi - zone.base_detune) / 100.0,
                             duration_secs: zone.duration_secs,
                             loop_secs: zone.loop_secs,
                             envelope_peak: 0.3,
                             soundfont: true,
-                        }
+                        })
                     }
                     SlotState::Loading => SampleResolution::Loading,
                     SlotState::Failed => SampleResolution::Failed,
                 };
+                return (resolution, None);
             }
             if entry.variant_count > 0 {
-                self.note_missing(name, variant);
-                return SampleResolution::Loading;
+                return (SampleResolution::Loading, Some((name, variant)));
             }
         }
         if sound == "bd" && raw_index == 0 {
-            return SampleResolution::Found {
-                id: BUNDLED_BD_SAMPLE_ID,
-                transpose: midi - 36.0,
-                duration_secs: 0.3,
-                loop_secs: None,
-                envelope_peak: 1.0,
-                soundfont: false,
-            };
+            return (bundled_bd(midi, 0.3), None);
         }
-        if !rustel_voice::native_synth_yields_to_sample(sound) {
-            self.note_missing(sound, raw_index);
+        let wanted = !native_synth_yields_to_sample(sound);
+        (
+            SampleResolution::Unknown,
+            wanted.then_some((sound, raw_index)),
+        )
+    }
+}
+
+fn bundled_bd(midi: f64, duration_secs: f64) -> SampleResolution {
+    SampleResolution::Found {
+        id: BUNDLED_BD_SAMPLE_ID,
+        transpose: midi - 36.0,
+        duration_secs,
+        loop_secs: None,
+        envelope_peak: 1.0,
+        soundfont: false,
+    }
+}
+
+/// The catalog as the check of a new score reads it. The check asks the host
+/// for no sound. A sound which has not arrived answers with a stand-in, so a
+/// slice is checked before its sound loads. A soundfont has no stand-in: it
+/// plays whole, and the check of a slice does not concern it.
+pub struct Expected<'a>(pub &'a SampleCatalog);
+
+impl SampleLookup for Expected<'_> {
+    fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
+        match self.0.look(sound, index, midi) {
+            // No sound takes the place of this synth.
+            (SampleResolution::Unknown, None) => SampleResolution::Unknown,
+            (SampleResolution::Loading | SampleResolution::Unknown, _)
+                if !sound.starts_with("gm_") =>
+            {
+                bundled_bd(midi, 1.0)
+            }
+            (resolution, _) => resolution,
         }
-        SampleResolution::Unknown
+    }
+
+    fn time_stretch(&self, _: &str, _: f64, _: f64, _: Region, _: f64) -> SampleResolution {
+        SampleResolution::Loading
+    }
+
+    fn bus_names(&self) -> Option<&BusNames> {
+        self.0.bus_names()
+    }
+}
+
+impl SampleLookup for SampleCatalog {
+    fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
+        let (resolution, wanted) = self.look(sound, index, midi);
+        if let Some((name, variant)) = wanted {
+            self.note_missing(name, variant);
+        }
+        resolution
     }
 
     fn time_stretch(
@@ -686,6 +734,10 @@ impl SampleLookup for SampleCatalog {
             return self.ask_stretch(key);
         }
         SampleResolution::Unknown
+    }
+
+    fn bus_names(&self) -> Option<&BusNames> {
+        Some(&self.bus_names)
     }
 
     fn note_range(&self, sound: &str, index: f64) -> Option<(f64, f64)> {

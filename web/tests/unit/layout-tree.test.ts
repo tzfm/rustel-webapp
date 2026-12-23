@@ -14,6 +14,7 @@ import {
   leafToward,
   listLeaves,
   moveTab,
+  paneForScenes,
   panelTab,
   reconcileScenes,
   removeTab,
@@ -128,6 +129,19 @@ describe("binary split-tree layout model", () => {
     const activated = activateTab(withPanel, "g1", "scene:1");
     assert.equal(activated.type, "leaf");
     assert.equal(activated.activeTabId, "scene:1");
+  });
+
+  test("a new scene opens in the pane with the score, not over a panel", () => {
+    // The visuals come first in the tree, and had the last click.
+    const tree = moveTab(createInitialTree([1, 2], 1), panelTab("visuals"), "g1", "left");
+    const visuals = findTab(tree, "panel:visuals")?.leaf.id ?? "";
+    const home = (next: LayoutNode, scene: number) => findTab(next, `scene:${scene}`)?.leaf.id;
+    const pane = paneForScenes(tree, [1, 2, 3], [visuals]).id;
+    assert.equal(home(reconcileScenes(tree, [1, 2, 3], 3, pane), 3), home(tree, 1));
+    // The scenes of another set, and the score of a link, go there too.
+    const other = reconcileScenes(tree, [7, 8], 7);
+    assert.equal(home(other, 7), home(tree, 1));
+    assert.equal(findTab(other, "panel:visuals")?.leaf.activeTabId, "panel:visuals");
   });
 
   // Pane 1 on the left, and 2 over 3 on the right.

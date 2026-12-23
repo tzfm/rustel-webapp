@@ -1,14 +1,13 @@
 // Lazy-loaded studio tools bundle (0 first-load bytes):
 // - Docked right columns: Knobs (caret param rails), Score Outline, Reference & Sounds (incl. 128 GM)
 // - Docked bottom bands: 16-orbit Mixer Desk, Memory Breakdown, Examples, Web MIDI, Log
-// - Inline Find bar (text + regex), Piano Mode (playable keyboard synth), SMF (.mid) importer
+// - Inline Find bar (text + regex), Piano Mode (playable keyboard synth)
 // - Centered TUI modal sheets: Keyboard Reference, Export WAV, Rename Scene, About
 //
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
 import { dropOffline } from "../offline-reset.ts";
 import type {
-  FromFrame,
   RawLintDiag,
   SampleCacheStats,
   SampleCatalogEntry,
@@ -54,15 +53,20 @@ import {
   stackedExample,
   tokenizeExampleCode,
 } from "./example-helpers.ts";
+import { downloadBlob, type ExportHost, exportCommand, exportForm } from "./export-wav.ts";
+import { GamepadFeed } from "./gamepad.ts";
 import {
   findPlainStringsFromBytes,
   HighlightTracker,
   refreshHighlightTheme,
 } from "./highlights.ts";
 import type { HydraEngine, HydraPresetId } from "./hydra.ts";
+import { type AskFrameFn, uploadAndPersistSample } from "./ingest.ts";
 import { InlineSliderManager } from "./inline-sliders.ts";
 import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
+import { isTravel, type Travel } from "./knob-ranges.ts";
+import { KnobsPanel, type KnobsScope } from "./knobs.ts";
 import {
   convertRawLintDiags,
   type LintCatalog,
@@ -73,46 +77,43 @@ import {
 import { type MenuState, StudioMenuBar } from "./menus.ts";
 import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
-import {
-  arrowNames,
-  focusBack,
-  keepFocus,
-  listKey,
-  useVimLists,
-  wirePanelKeys,
-} from "./panel-keys.ts";
+import { focusBack, keepFocus, listKey, useVimLists, wirePanelKeys } from "./panel-keys.ts";
+import { PointerFeed } from "./pointer.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
 import {
-  cleanBankName,
   deleteLocalSampleBank,
   formatBytes,
-  loadAllLocalSamples,
   loadSampleSources,
-  planLocalAudioUploads,
-  saveLocalSample,
   saveSampleSources,
 } from "./sample-store.ts";
+import { maskCommentsAndStrings, skipQuotedEnd, textEdits } from "./score-text.ts";
 import { selectField } from "./select-field.ts";
 import {
   PerformanceRecorder,
   PerformanceReplayer,
   type PerformanceTape,
+  type PlayedScore,
   parseImportedTape,
 } from "./session-tape.ts";
 import type {
   EvalAnim,
   LimiterCharacter,
-  SceneItem,
   ScoreLanguage,
   SpectrumStyle,
-  StoredSet,
   ThemeId,
   UserPrefs,
 } from "./share.ts";
-import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
+import type { Workstation } from "./workstation.ts";
 
+export { hydrateSamples, ingestFilesIntoStudio, ingestSamples } from "./ingest.ts";
+export {
+  applyScoreHash,
+  cancelScoreUrlSync,
+  shareScore,
+  syncScoreUrl,
+} from "./share-link.ts";
 export type {
   AuditionReq,
   BrowserTab,
@@ -132,8 +133,7 @@ export {
   computeCompletions,
   computeSmartInsertion,
   createEditorMinimap,
-  decodeScoreHash,
-  encodeScoreHash,
+  downloadBlob,
   findPlainStringsFromBytes,
   HighlightTracker,
   InlineSliderManager,
@@ -146,6 +146,7 @@ export {
   resolveDocTarget,
   resolveHoverTarget,
   StudioMenuBar,
+  textEdits,
   VisualEngine,
 };
 
@@ -296,7 +297,11 @@ export function lintAndSyncChip(
       diags.sort((a, b) => a.from - b.from || (a.severity === "error" ? -1 : 1));
     }
   }
-  if (err !== "") {
+  // The engine refuses a score for a reason that the linter can have found too.
+  const isListed = diags.some(
+    (d) => err === d.message || err === `${d.line}:${d.column} · ${d.message}`,
+  );
+  if (err !== "" && !isListed) {
     const line = pos?.line ?? 1;
     const col = pos?.column ?? 1;
     let at = 0;
@@ -389,15 +394,16 @@ export type BottomPanelId =
   | "log";
 export type SheetId = "help" | "export" | "rename" | "clear" | "settings" | "about";
 
-export interface ToolsHost {
-  singleDock(): boolean;
+export interface ToolsHost extends ExportHost {
+  /** The panes, the lanes and the tabs. Null until they are there. */
+  workstation(): Workstation | null;
   getText(): string;
-  playingText(): string;
+  /** The score of the last update, with the code that plays it in any language. */
+  getPlaying(): (PlayedScore & { code: string }) | null;
   getCaret(): number;
   getCps(): number;
   getSceneCount(): number;
   getSceneBytes(): number;
-  getActiveSceneName(): string;
   getTelemetry(): Telemetry | null;
   getLogs(): readonly string[];
   getMixerState(): {
@@ -409,15 +415,14 @@ export interface ToolsHost {
   };
   getPrefs(): UserPrefs;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
-  onReplaceSlice(
-    from: number,
-    to: number,
-    insert: string,
-    liveEval: boolean,
-    coalesceKey?: string,
-  ): void;
-  onSliderLive?(from: number, to: number, value: number, fine?: boolean): boolean;
-  hasLiveSlider?(from: number, to: number): boolean;
+  onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
+  /** Evaluates the focused score when it is the one that plays. `read` can give another text of
+   * it, once no other evaluation is on its way. */
+  onEvaluate(read?: () => string | undefined): void;
+  /** The text of the last evaluation, with the numbers that its sliders play now. */
+  playingScore(): string | undefined;
+  /** The sliders that play, when their score is the focused one. */
+  liveSliders(): InlineSliderManager | null;
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
   onInsertSnippet(snippet: string): void;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
@@ -432,26 +437,12 @@ export interface ToolsHost {
   isPlaying(): boolean;
   isPlayingActiveScene?(): boolean;
   sendFrame(build: (id: number) => ToFrame): void;
-  askFrame(
-    build: (id: number) => ToFrame,
-    transfer?: Transferable[],
-    timeoutMs?: number,
-  ): Promise<FromFrame>;
   setRecChunkSink(fn: ((pcm: Float32Array, sr: number) => void) | null): void;
-  onToast(msg: string): void;
-  onLog(line: string, warn?: boolean): void;
   onSetWebcamVideo(video: HTMLVideoElement | null): void;
-  getLaneState(): {
-    lanes: readonly { index: number; line: number; codeMuted: boolean }[];
-    muted: ReadonlySet<number>;
-    solo: number;
-  };
-  onToggleLaneMute(lane: number): void;
-  onToggleLaneSolo(lane: number): void;
-  onReplayEval(text: string, rewind?: boolean): void;
+  /** Plays the scene of a replay. */
+  onReplayPlay(rewind: boolean, sceneId: number): Promise<unknown> | undefined;
   onReplayStop(): void;
-  onReplayLane(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
-  onExportWav(seconds: number, filename: string, limiter: boolean): void;
+  onReplaySlider(sliderId: string, value: number): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
   onAction(action: string): void;
@@ -460,305 +451,7 @@ export interface ToolsHost {
   onFocusEditor(): void;
 }
 
-// Program number (0..127) -> closest gm_* name
-const GM_PROGRAM_MAP: readonly string[] = [
-  "gm_piano",
-  "gm_piano",
-  "gm_piano",
-  "gm_piano",
-  "gm_epiano1",
-  "gm_epiano2",
-  "gm_harpsichord",
-  "gm_clavinet",
-  "gm_celesta",
-  "gm_glockenspiel",
-  "gm_music_box",
-  "gm_vibraphone",
-  "gm_marimba",
-  "gm_xylophone",
-  "gm_tubular_bells",
-  "gm_dulcimer",
-  "gm_drawbar_organ",
-  "gm_percussive_organ",
-  "gm_rock_organ",
-  "gm_church_organ",
-  "gm_reed_organ",
-  "gm_accordion",
-  "gm_harmonica",
-  "gm_bandoneon",
-  "gm_acoustic_guitar_nylon",
-  "gm_acoustic_guitar_steel",
-  "gm_electric_guitar_jazz",
-  "gm_electric_guitar_clean",
-  "gm_electric_guitar_muted",
-  "gm_overdriven_guitar",
-  "gm_distortion_guitar",
-  "gm_guitar_harmonics",
-  "gm_acoustic_bass",
-  "gm_electric_bass_finger",
-  "gm_electric_bass_pick",
-  "gm_fretless_bass",
-  "gm_slap_bass_1",
-  "gm_slap_bass_2",
-  "gm_synth_bass_1",
-  "gm_synth_bass_2",
-  "gm_violin",
-  "gm_viola",
-  "gm_cello",
-  "gm_contrabass",
-  "gm_tremolo_strings",
-  "gm_pizzicato_strings",
-  "gm_orchestral_harp",
-  "gm_timpani",
-  "gm_string_ensemble_1",
-  "gm_string_ensemble_2",
-  "gm_synth_strings_1",
-  "gm_synth_strings_2",
-  "gm_choir_aahs",
-  "gm_voice_oohs",
-  "gm_synth_choir",
-  "gm_orchestra_hit",
-  "gm_trumpet",
-  "gm_trombone",
-  "gm_tuba",
-  "gm_muted_trumpet",
-  "gm_french_horn",
-  "gm_brass_section",
-  "gm_synth_brass_1",
-  "gm_synth_brass_2",
-  "gm_soprano_sax",
-  "gm_alto_sax",
-  "gm_tenor_sax",
-  "gm_baritone_sax",
-  "gm_oboe",
-  "gm_english_horn",
-  "gm_bassoon",
-  "gm_clarinet",
-  "gm_piccolo",
-  "gm_flute",
-  "gm_recorder",
-  "gm_pan_flute",
-  "gm_blown_bottle",
-  "gm_shakuhachi",
-  "gm_whistle",
-  "gm_ocarina",
-  "gm_lead_1_square",
-  "gm_lead_2_sawtooth",
-  "gm_lead_3_calliope",
-  "gm_lead_4_chiff",
-  "gm_lead_5_charang",
-  "gm_lead_6_voice",
-  "gm_lead_7_fifths",
-  "gm_lead_8_bass_lead",
-  "gm_pad_new_age",
-  "gm_pad_warm",
-  "gm_pad_poly",
-  "gm_pad_choir",
-  "gm_pad_bowed",
-  "gm_pad_metallic",
-  "gm_pad_halo",
-  "gm_pad_sweep",
-  "gm_fx_rain",
-  "gm_fx_soundtrack",
-  "gm_fx_crystal",
-  "gm_fx_atmosphere",
-  "gm_fx_brightness",
-  "gm_fx_goblins",
-  "gm_fx_echoes",
-  "gm_fx_sci_fi",
-  "gm_sitar",
-  "gm_banjo",
-  "gm_shamisen",
-  "gm_koto",
-  "gm_kalimba",
-  "gm_bagpipe",
-  "gm_fiddle",
-  "gm_shanai",
-  "gm_tinkle_bell",
-  "gm_agogo",
-  "gm_steel_drums",
-  "gm_woodblock",
-  "gm_taiko_drum",
-  "gm_melodic_tom",
-  "gm_synth_drum",
-  "gm_reverse_cymbal",
-  "gm_guitar_fret_noise",
-  "gm_breath_noise",
-  "gm_seashore",
-  "gm_bird_tweet",
-  "gm_telephone",
-  "gm_helicopter",
-  "gm_applause",
-  "gm_gunshot",
-];
-
-// ── Knobs Parser ─────────────────────────────────────────────────────────────
-
-interface KnobSpec {
-  min: number;
-  max: number;
-  step: number;
-  log?: boolean;
-}
-
-const KNOWN_KNOBS: Record<string, KnobSpec> = {
-  lpf: { min: 40, max: 16000, step: 1, log: true },
-  lp: { min: 40, max: 16000, step: 1, log: true },
-  cutoff: { min: 40, max: 16000, step: 1, log: true },
-  hpf: { min: 20, max: 12000, step: 1, log: true },
-  hp: { min: 20, max: 12000, step: 1, log: true },
-  bpf: { min: 40, max: 12000, step: 1, log: true },
-  bp: { min: 40, max: 12000, step: 1, log: true },
-  roomlp: { min: 200, max: 16000, step: 1, log: true },
-  roomdim: { min: 200, max: 16000, step: 1, log: true },
-  roomfade: { min: 0.1, max: 10, step: 0.1 },
-  resonance: { min: 0, max: 20, step: 0.1 },
-  lpq: { min: 0, max: 20, step: 0.1 },
-  hpq: { min: 0, max: 20, step: 0.1 },
-  bpq: { min: 0, max: 20, step: 0.1 },
-  lpenv: { min: -8, max: 8, step: 0.1 },
-  lpa: { min: 0, max: 2, step: 0.01 },
-  lpd: { min: 0, max: 2, step: 0.01 },
-  lps: { min: 0, max: 1, step: 0.01 },
-  lpr: { min: 0, max: 2, step: 0.01 },
-  gain: { min: 0, max: 1.5, step: 0.01 },
-  postgain: { min: 0, max: 1.5, step: 0.01 },
-  pg: { min: 0, max: 1.5, step: 0.01 },
-  velocity: { min: 0, max: 1, step: 0.01 },
-  pan: { min: 0, max: 1, step: 0.01 },
-  clip: { min: 0.05, max: 4, step: 0.05 },
-  legato: { min: 0.05, max: 4, step: 0.05 },
-  room: { min: 0, max: 1, step: 0.01 },
-  sz: { min: 0, max: 1, step: 0.01 },
-  roomsize: { min: 0, max: 1, step: 0.01 },
-  delay: { min: 0, max: 1, step: 0.01 },
-  delaytime: { min: 0.01, max: 1, step: 0.01 },
-  delayfeedback: { min: 0, max: 0.95, step: 0.01 },
-  attack: { min: 0, max: 2, step: 0.01 },
-  att: { min: 0, max: 2, step: 0.01 },
-  decay: { min: 0, max: 2, step: 0.01 },
-  dec: { min: 0, max: 2, step: 0.01 },
-  sustain: { min: 0, max: 1, step: 0.01 },
-  sus: { min: 0, max: 1, step: 0.01 },
-  release: { min: 0, max: 3, step: 0.01 },
-  rel: { min: 0, max: 3, step: 0.01 },
-  degradeBy: { min: 0, max: 1, step: 0.01 },
-  duckatt: { min: 0.01, max: 1, step: 0.01 },
-  duckattack: { min: 0.01, max: 1, step: 0.01 },
-  duckdepth: { min: 0, max: 1, step: 0.01 },
-  duckorbit: { min: 0, max: 15, step: 1 },
-  orbit: { min: 0, max: 15, step: 1 },
-  o: { min: 0, max: 15, step: 1 },
-  fast: { min: 0.25, max: 8, step: 0.25 },
-  slow: { min: 0.25, max: 16, step: 0.25 },
-  speed: { min: -2, max: 4, step: 0.05 },
-  pw: { min: 0.05, max: 0.95, step: 0.01 },
-  detune: { min: -50, max: 50, step: 1 },
-  unison: { min: 1, max: 9, step: 1 },
-  spread: { min: 0, max: 1, step: 0.01 },
-  phaser: { min: 0, max: 8, step: 0.1 },
-  tremolo: { min: 0, max: 16, step: 0.1 },
-  djf: { min: 0, max: 1, step: 0.01 },
-  crush: { min: 1, max: 16, step: 0.25 },
-  coarse: { min: 1, max: 32, step: 1 },
-  shape: { min: 0, max: 1, step: 0.01 },
-  sinefold: { min: 0, max: 8, step: 0.1 },
-  distort: { min: 0, max: 10, step: 0.1 },
-  drive: { min: 0, max: 10, step: 0.1 },
-  diode: { min: 0, max: 1, step: 0.01 },
-  fm: { min: 0, max: 16, step: 0.1 },
-  fmi: { min: 0, max: 16, step: 0.1 },
-  fmh: { min: 0.25, max: 12, step: 0.25 },
-  vib: { min: 0, max: 16, step: 0.1 },
-  vibmod: { min: 0, max: 2, step: 0.02 },
-  seg: { min: 1, max: 32, step: 1 },
-  segment: { min: 1, max: 32, step: 1 },
-  setcps: { min: 0.1, max: 3, step: 0.01 },
-  setcpm: { min: 20, max: 240, step: 1 },
-};
-
-export interface ParsedKnob {
-  label: string;
-  context?: string;
-  line: number;
-  from: number;
-  to: number;
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  log: boolean;
-}
-
-function maskSpan(src: string, from: number, to: number): string {
-  let nl = src.indexOf("\n", from);
-  if (nl < 0 || nl >= to) return " ".repeat(to - from);
-  let out = "";
-  let cur = from;
-  while (nl >= 0 && nl < to) {
-    if (nl > cur) out += " ".repeat(nl - cur);
-    out += "\n";
-    cur = nl + 1;
-    nl = src.indexOf("\n", cur);
-  }
-  if (cur < to) out += " ".repeat(to - cur);
-  return out;
-}
-
-const MASK_SCAN_RE = /\/\/|\/\*|["'`]/g;
 const ORBIT_SCAN_RE = /\/\/|\/\*|["'`]|\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
-
-function skipQuotedEnd(src: string, open: number, quote: string): number {
-  const len = src.length;
-  const multiline = quote === "`";
-  let p = open + 1;
-  while (p < len) {
-    const ch = src[p];
-    if (ch === "\\") {
-      p += 2;
-      continue;
-    }
-    if (!multiline && (ch === "\n" || ch === "\r")) return p;
-    if (ch === quote) return p + 1;
-    p += 1;
-  }
-  return len;
-}
-
-/** Replaces comments and string literals with spaces (keeping newlines) to preserve exact UTF-16 indices. */
-function maskCommentsAndStrings(src: string): string {
-  const len = src.length;
-  MASK_SCAN_RE.lastIndex = 0;
-  let m = MASK_SCAN_RE.exec(src);
-  if (m === null) return src;
-  const chunks: string[] = [];
-  let segStart = 0;
-  while (m !== null) {
-    const at = m.index;
-    const tok = m[0];
-    let end: number;
-    if (tok === "//") {
-      const nl = src.indexOf("\n", at + 2);
-      end = nl < 0 ? len : nl;
-      if (at > segStart) chunks.push(src.slice(segStart, at));
-      chunks.push(" ".repeat(end - at));
-    } else if (tok === "/*") {
-      const close = src.indexOf("*/", at + 2);
-      end = close < 0 ? len : close + 2;
-      if (at > segStart) chunks.push(src.slice(segStart, at));
-      chunks.push(maskSpan(src, at, end));
-    } else {
-      end = skipQuotedEnd(src, at, tok);
-      if (at > segStart) chunks.push(src.slice(segStart, at));
-      chunks.push(maskSpan(src, at, end));
-    }
-    segStart = end;
-    MASK_SCAN_RE.lastIndex = end;
-    m = MASK_SCAN_RE.exec(src);
-  }
-  if (segStart < len) chunks.push(src.slice(segStart));
-  return chunks.join("");
-}
 
 /** Scans `.orbit(n)` / `.o(n)` literals (0..15) outside comments and strings into a 16-bit mask with zero allocations. */
 export function scanTextOrbitMask(src: string): number {
@@ -792,148 +485,8 @@ export function scanTextOrbitMask(src: string): number {
   return mask;
 }
 
-const KNOB_CALL_RE = /\b([a-zA-Z_$][\w$]*)\s*\(\s*([^()"'`]+?)\s*\)/g;
-const SLIDER_NUM_RE = /-?(?:\d+\.?\d*|\.\d+)/g;
-const SLIDER_CTX_RE = /\b([a-zA-Z_$][\w$]*)\s*\(\s*$/;
-const NUM_ONLY_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
 const OUTLINE_CHAIN_RE =
   /\.(s|sound|bank|lpf|hpf|room|delay|orbit|gain|fast|slow|scale|voicing)\s*\(/g;
-
-function statementRangeAt(text: string, caret: number): [number, number] {
-  const clamped = Math.max(0, Math.min(caret, text.length));
-  let start = clamped;
-  while (start > 0) {
-    if (text[start - 1] === "\n" && (start < 2 || text[start - 2] === "\n")) break;
-    start -= 1;
-  }
-  let end = clamped;
-  while (end < text.length) {
-    if (text[end] === "\n" && (end + 1 >= text.length || text[end + 1] === "\n")) break;
-    end += 1;
-  }
-  return [start, end];
-}
-
-function extractKnobsInRange(text: string, rangeStart: number, rangeEnd: number): ParsedKnob[] {
-  const maskedAll = maskCommentsAndStrings(text);
-  const masked =
-    rangeStart === 0 && rangeEnd === text.length
-      ? maskedAll
-      : maskedAll.slice(rangeStart, rangeEnd);
-  const out: ParsedKnob[] = [];
-  let lineOff = 0;
-  let lineNum = 1;
-  const lineAt = (target: number): number => {
-    const lim = target < text.length ? target : text.length;
-    while (lineOff < lim) {
-      const nl = text.indexOf("\n", lineOff);
-      if (nl < 0 || nl >= lim) {
-        lineOff = lim;
-        break;
-      }
-      lineNum += 1;
-      lineOff = nl + 1;
-    }
-    return lineNum;
-  };
-  KNOB_CALL_RE.lastIndex = 0;
-  for (let m = KNOB_CALL_RE.exec(masked); m !== null; m = KNOB_CALL_RE.exec(masked)) {
-    const name = m[1];
-    const argStr = m[2];
-    const matchIdx = m.index;
-    const parenIdx = masked.indexOf("(", matchIdx + name.length);
-    if (parenIdx < 0) continue;
-
-    // Handle slider(value, min?, max?, step?)
-    if (name === "slider") {
-      SLIDER_NUM_RE.lastIndex = 0;
-      const nums: RegExpExecArray[] = [];
-      for (let nm = SLIDER_NUM_RE.exec(argStr); nm !== null; nm = SLIDER_NUM_RE.exec(argStr)) {
-        nums.push(nm);
-        if (nums.length >= 4) break;
-      }
-      if (nums.length >= 1) {
-        const val = Number(nums[0][0]);
-        if (!Number.isFinite(val)) continue;
-        const min = nums[1] ? Number(nums[1][0]) : 0;
-        const max = nums[2] ? Number(nums[2][0]) : nums[1] ? 1 : Math.max(1, val * 2);
-        const span = Math.abs(max - min) || 1;
-        const step = nums[3] ? Number(nums[3][0]) : span / 100;
-        const innerOffset = masked.indexOf(argStr, parenIdx + 1);
-        const litStart = rangeStart + innerOffset + nums[0].index;
-        // Check enclosing call name, e.g. `.lpf(slider(...))` -> context "lpf"
-        const before = masked.slice(Math.max(0, matchIdx - 28), matchIdx);
-        const ctxMatch = SLIDER_CTX_RE.exec(before);
-        const context = ctxMatch?.[1];
-        out.push({
-          label: "slider",
-          context,
-          line: lineAt(litStart),
-          from: litStart,
-          to: litStart + nums[0][0].length,
-          value: val,
-          min: Math.min(min, max),
-          max: Math.max(min, max),
-          step: step > 0 ? step : 0.01,
-          log: false,
-        });
-      }
-      continue;
-    }
-
-    const numMatch = NUM_ONLY_RE.exec(argStr.trim());
-    if (!numMatch) continue;
-    const val = Number(numMatch[0]);
-    if (!Number.isFinite(val)) continue;
-    const argPos = masked.indexOf(numMatch[0], parenIdx + 1);
-    const known = KNOWN_KNOBS[name];
-    let min = known?.min ?? (val < 0 ? val * 2 : 0);
-    let max = known?.max ?? (val === 0 ? 1 : Math.abs(val) * 2.5);
-    if (val < min) min = val;
-    if (val > max) max = val;
-    const step = known?.step ?? (max - min >= 20 ? 1 : 0.01);
-    const from = rangeStart + argPos;
-    out.push({
-      label: name,
-      line: lineAt(from),
-      from,
-      to: from + numMatch[0].length,
-      value: val,
-      min,
-      max,
-      step,
-      log: known?.log ?? false,
-    });
-  }
-  return out;
-}
-
-export function extractKnobsAtCaret(text: string, caret: number): ParsedKnob[] {
-  const [stmtStart, stmtEnd] = statementRangeAt(text, caret);
-  return extractKnobsInRange(text, stmtStart, stmtEnd);
-}
-
-export function extractAllKnobs(text: string): ParsedKnob[] {
-  return extractKnobsInRange(text, 0, text.length);
-}
-
-function formatKnobNumber(value: number, step: number): string {
-  if (!Number.isFinite(value)) return "0";
-  let decimals = 2;
-  if (step > 0 && Number.isFinite(step)) {
-    if (step >= 1 && Math.abs(step - Math.round(step)) < 1e-9) {
-      decimals = 0;
-    } else {
-      const s = step.toPrecision(6).replace(/0+$/, "");
-      const dot = s.indexOf(".");
-      decimals = dot >= 0 ? Math.min(4, s.length - dot - 1) : 0;
-    }
-  }
-  const fixed = value.toFixed(decimals);
-  if (decimals === 0) return fixed === "-0" ? "0" : fixed;
-  const trimmed = fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
-  return trimmed === "-0" ? "0" : trimmed;
-}
 
 // ── Outline Parser ───────────────────────────────────────────────────────────
 
@@ -1086,232 +639,6 @@ export function extractOutline(text: string): OutlineRow[] {
   return rows;
 }
 
-// ── Standard MIDI File (.mid) Importer ───────────────────────────────────────
-
-const NOTE_NAMES = ["c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"];
-const DRUM_MAP: Record<number, string> = {
-  35: "bd",
-  36: "bd",
-  37: "rim",
-  38: "sd",
-  39: "cp",
-  40: "sd",
-  41: "lt",
-  42: "hh",
-  43: "lt",
-  44: "hh",
-  45: "mt",
-  46: "oh",
-  47: "mt",
-  48: "ht",
-  49: "cr",
-  50: "ht",
-  51: "rd",
-  52: "cr",
-  53: "rd",
-  54: "sh",
-  55: "cr",
-  56: "cb",
-  57: "cr",
-  59: "rd",
-  70: "sh",
-};
-
-function midiNoteName(n: number): string {
-  const oct = Math.floor(n / 12) - 1;
-  return `${NOTE_NAMES[((n % 12) + 12) % 12]}${oct}`;
-}
-
-export function importMidiBytes(buffer: ArrayBuffer, filename: string): string {
-  const view = new DataView(buffer);
-  const bytes = new Uint8Array(buffer);
-  if (bytes.length < 14 || view.getUint32(0, false) !== 0x4d546864) {
-    throw new Error("Not a valid Standard MIDI File (missing MThd header).");
-  }
-  const format = view.getUint16(8, false);
-  const tracks = view.getUint16(10, false);
-  const division = view.getUint16(12, false);
-  const ppq = division & 0x8000 ? 480 : Math.max(1, division);
-
-  let tempoUs = 500_000; // 120 bpm default
-  const programs = new Map<number, number>();
-  interface MidiNote {
-    ch: number;
-    note: number;
-    start: number;
-    end: number;
-  }
-  const notes: MidiNote[] = [];
-  let maxTick = 0;
-
-  let pos = 8 + view.getUint32(4, false);
-  for (let t = 0; t < tracks && pos + 8 <= bytes.length; t += 1) {
-    const tag = view.getUint32(pos, false);
-    const len = view.getUint32(pos + 4, false);
-    pos += 8;
-    const endPos = Math.min(bytes.length, pos + len);
-    if (tag !== 0x4d54726b) {
-      pos = endPos;
-      continue;
-    }
-    let tick = 0;
-    let running = 0;
-    const active = new Map<number, number>();
-
-    const readVlq = () => {
-      let val = 0;
-      for (let i = 0; i < 4 && pos < endPos; i += 1) {
-        const b = bytes[pos++];
-        val = val * 128 + (b & 0x7f);
-        if ((b & 0x80) === 0) return val;
-      }
-      return -1;
-    };
-
-    while (pos < endPos) {
-      const delta = readVlq();
-      if (delta < 0 || pos >= endPos) break;
-      tick += delta;
-      let status = bytes[pos];
-      if (status & 0x80) {
-        pos += 1;
-        if (status < 0xf0) running = status;
-      } else {
-        status = running;
-      }
-
-      if (status === 0xff) {
-        const metaType = bytes[pos++] ?? 0;
-        const metaLen = readVlq();
-        if (metaLen < 0) break;
-        if (metaType === 0x51 && metaLen === 3 && pos + 3 <= endPos) {
-          tempoUs = (bytes[pos] << 16) | (bytes[pos + 1] << 8) | bytes[pos + 2];
-        }
-        pos = Math.min(endPos, pos + metaLen);
-        continue;
-      }
-      if (status === 0xf0 || status === 0xf7) {
-        const sysLen = readVlq();
-        if (sysLen < 0) break;
-        pos = Math.min(endPos, pos + sysLen);
-        continue;
-      }
-
-      const hi = status & 0xf0;
-      const ch = status & 0x0f;
-      if (hi === 0xc0) {
-        const prog = bytes[pos++] ?? 0;
-        if (!programs.has(ch)) programs.set(ch, prog);
-      } else if (hi === 0xd0) {
-        pos += 1;
-      } else if (hi === 0x80 || hi === 0x90) {
-        const note = bytes[pos++] ?? 0;
-        const vel = bytes[pos++] ?? 0;
-        const key = (ch << 8) | note;
-        if (hi === 0x90 && vel > 0) {
-          if (active.has(key)) {
-            notes.push({ ch, note, start: active.get(key) as number, end: tick });
-          }
-          active.set(key, tick);
-        } else if (active.has(key)) {
-          notes.push({
-            ch,
-            note,
-            start: active.get(key) as number,
-            end: Math.max(tick, (active.get(key) as number) + 1),
-          });
-          active.delete(key);
-        }
-        if (tick > maxTick) maxTick = tick;
-      } else {
-        pos += 2;
-      }
-    }
-    for (const [key, start] of active) {
-      notes.push({
-        ch: key >> 8,
-        note: key & 0xff,
-        start,
-        end: Math.max(maxTick, start + ppq / 4),
-      });
-    }
-    pos = endPos;
-  }
-
-  if (notes.length === 0) {
-    throw new Error(`No notes found in ${filename}.`);
-  }
-
-  const bpm = Math.max(20, Math.min(300, 60_000_000 / Math.max(1, tempoUs)));
-  const cpm = bpm / 4;
-  const stepsPerBar = 16;
-  const barTicks = ppq * 4;
-  const stepTicks = barTicks / stepsPerBar;
-  const totalBars = Math.max(1, Math.min(128, Math.ceil(maxTick / barTicks)));
-  const totalSteps = totalBars * stepsPerBar;
-
-  const byChannel = new Map<number, MidiNote[]>();
-  for (const n of notes) {
-    const list = byChannel.get(n.ch) ?? [];
-    list.push(n);
-    byChannel.set(n.ch, list);
-  }
-
-  const out: string[] = [
-    `// MIDI import: ${filename}, format ${format}, ${ppq} ppq, ${Math.round(bpm)} bpm, 4/4, ${totalBars} bars`,
-    `setcpm(${cpm.toFixed(4)})`,
-    "",
-  ];
-
-  const channels = [...byChannel.keys()].sort((a, b) => a - b);
-  for (const ch of channels) {
-    const chNotes = byChannel.get(ch) ?? [];
-    const buckets = new Map<number, string[]>();
-    const durs = new Map<number, number>();
-    for (const n of chNotes) {
-      const step = Math.floor(n.start / stepTicks);
-      if (step < 0 || step >= totalSteps) continue;
-      const durSteps = Math.max(1, Math.round((n.end - n.start) / stepTicks));
-      const token = ch === 9 ? (DRUM_MAP[n.note] ?? "perc") : midiNoteName(n.note);
-      const list = buckets.get(step) ?? [];
-      if (!list.includes(token)) list.push(token);
-      buckets.set(step, list);
-      durs.set(step, Math.max(durs.get(step) ?? 1, durSteps));
-    }
-
-    const tokens: string[] = [];
-    let step = 0;
-    while (step < totalSteps) {
-      const hit = buckets.get(step);
-      if (!hit) {
-        let restEnd = step + 1;
-        while (restEnd < totalSteps && !buckets.has(restEnd)) restEnd += 1;
-        const len = restEnd - step;
-        tokens.push(len === 1 ? "~" : `~@${len}`);
-        step = restEnd;
-        continue;
-      }
-      let nextHit = step + 1;
-      while (nextHit < totalSteps && !buckets.has(nextHit)) nextHit += 1;
-      const maxSpan = nextHit - step;
-      const dur = ch === 9 ? 1 : Math.min(durs.get(step) ?? 1, maxSpan);
-      const atom = hit.length === 1 ? hit[0] : `[${hit.join(",")}]`;
-      tokens.push(dur === 1 ? atom : `${atom}@${dur}`);
-      step += dur;
-    }
-
-    const pat = tokens.join(" ");
-    if (ch === 9) {
-      out.push(`ch10: s("${pat}").slow(${totalBars})`);
-    } else {
-      const prog = programs.get(ch) ?? 0;
-      const gm = GM_PROGRAM_MAP[prog] ?? "gm_piano";
-      out.push(`ch${ch + 1}: note("${pat}").s("${gm}").slow(${totalBars})`);
-    }
-  }
-  return out.join("\n");
-}
-
 // ── Ableton Live / Rustel Studio Computer-Keyboard Piano Mode ────────────────
 // Matches crates/studio/src/piano.rs & app/piano_mode.rs:
 // - 15-semitone Ableton layout: A W S E D F T G Y H U J K O L (C..D+1)
@@ -1319,6 +646,13 @@ export function importMidiBytes(buffer: ArrayBuffer, filename: string): string {
 // - C cycles oscillator tone (triangle -> square -> sine)
 // - True polyphonic Web Audio sustain while held + smooth release on exact keyup
 // - Never edits the score while open; retains last chord in footer for 60s on exit
+
+const NOTE_NAMES = ["c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"];
+
+function midiNoteName(n: number): string {
+  const oct = Math.floor(n / 12) - 1;
+  return `${NOTE_NAMES[((n % 12) + 12) % 12]}${oct}`;
+}
 
 const PIANO_SLOTS: readonly string[] = [
   "a",
@@ -1673,7 +1007,8 @@ const KEY_HELP: [string, string][] = [
   ["Browser: Space / Enter / Shift+Enter", "Play or stop / insert / insert and stay"],
   ["Browser: Tab / Shift+Tab", "Next / previous tab"],
   ["Browser: Alt+A / Alt+Up / Alt+Down", "Auto-play on or off / preview level"],
-  ["Knobs: Enter / r / f / Home / End", "Type a value / put it back / fine steps / the ends"],
+  ["Knobs: Enter / r / f / Home / End", "Value and range / put it back / fine steps / the ends"],
+  ["Knobs: Delete, or Left at the low end", "Take an option out of the score. Right puts it back"],
   ["Mixer: 0 / m / c / b", "Unity / mute / limiter character / limiter on or off"],
   ["Outline: Enter / m / s", "Go to the code / mute / solo"],
   ["Pane tab: Shift+Left / Alt+arrow", "Reorder / move to the pane on that side"],
@@ -2175,48 +1510,19 @@ export class StudioTools {
   } | null = null;
   private logListEl: HTMLElement | null = null;
   private diagnostics: readonly LintDiagnostic[] = [];
-  private knobsCursorTimer: ReturnType<typeof setTimeout> | undefined;
-  private knobsEvalTimer: ReturnType<typeof setTimeout> | undefined;
   private finishingPerf = false;
   private examplesPromise: Promise<ExampleEntry[]> | null = null;
   private samplesTabRefresh: (() => void) | null = null;
   private editorChangeTimer: ReturnType<typeof setTimeout> | undefined;
   private lastEditorChangeMs = 0;
-  private lastKnobSig = "";
   private lastProblemsSig = "";
-  private knobPool: {
-    body: HTMLElement;
-    layoutSig: string;
-    states: (ParsedKnob & { initial: number; formatted: string })[];
-    rows: {
-      nameBtn: HTMLButtonElement;
-      valEl: HTMLButtonElement;
-      range: HTMLInputElement;
-      displayBase: string;
-      showLine: boolean;
-      toRatio: (v: number) => number;
-    }[];
-  } | null = null;
   private lastOutlineText = "";
-  private knobsFineLock = false;
-  private knobsFineHeld = false;
-  private fineIndicatorEl: HTMLButtonElement | null = null;
-  private knobsScope: "cursor" | "all" = "cursor";
-  private knobEditing = false;
-  private knobSelfMutating = false;
   private intelCatalog: { lint: LintCatalog; complete: CompletionCatalog } | null = null;
   private onCatalogReady?: (cat: { lint: LintCatalog; complete: CompletionCatalog }) => void;
   private intelPromise: Promise<{ lint: LintCatalog; complete: CompletionCatalog }> | null = null;
   private sinkSeq = 0;
   private previousSheetFocus: HTMLElement | null = null;
   private sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
-  private readonly onWinKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === "Shift" || e.key === "Alt") this.setFineHeld(true);
-  };
-  private readonly onWinKeyUp = (e: KeyboardEvent): void => {
-    if (e.key === "Shift" || e.key === "Alt") this.setFineHeld(e.shiftKey || e.altKey);
-  };
-  private readonly onWinBlur = (): void => this.setFineHeld(false);
 
   // Find bar state
   private findOpen = false;
@@ -2228,10 +1534,13 @@ export class StudioTools {
   private findIdx = 0;
   private settingsTab = "appearance";
 
+  private readonly knobs: KnobsPanel;
   private readonly piano: PianoSynth;
   private readonly browser: StudioBrowser;
   private readonly completionMenu = new CompletionMenu();
   private readonly metrics: MetricsHud;
+  private readonly pointer = new PointerFeed();
+  private readonly gamepad = new GamepadFeed();
   private ioPrefs: IoPrefs;
   private readonly midi: MidiBridge;
   private midiState: MidiState = "idle";
@@ -2239,7 +1548,7 @@ export class StudioTools {
   private midiInputs: MidiDeviceInfo[] = [];
   private readonly recorder: StudioRecorder;
   private readonly perfRecorder: PerformanceRecorder;
-  private readonly replayer: PerformanceReplayer;
+  readonly replayer: PerformanceReplayer;
   private readonly webcam: WebcamManager;
   private readonly deviceDock: DeviceDockPopover;
   private recBtnEl: HTMLButtonElement | null = null;
@@ -2270,6 +1579,12 @@ export class StudioTools {
     this.modalHost = modalHost;
     this.host = host;
     this.metrics = new MetricsHud();
+    this.knobs = new KnobsPanel(host, {
+      body: () => this.hostForSide("knobs"),
+      reference: () => this.intelCatalog?.complete.refByName,
+      savePrefs: () => this.saveToolPrefs(),
+      isMobile: isMobileTools,
+    });
     const sendAud = (req: AuditionReq) =>
       host.sendFrame((id) => ({ type: "audition", id, ...req }));
     const stopAud = () => host.sendFrame((id) => ({ type: "auditionStop", id }));
@@ -2330,8 +1645,8 @@ export class StudioTools {
         }
         this.onMidiUpdated();
       },
-      onCcInput: (channel, cc, value) =>
-        host.sendFrame((id) => ({ type: "midiCc", id, channel, cc, value })),
+      onInput: (names, move) => host.sendFrame((id) => ({ type: "midi", id, names, move })),
+      onSilent: (reason) => host.onLog(reason, true),
       onClockCps: (cps) => {
         host.onMidiClockCps(cps);
         host.sendFrame((id) => ({ type: "cps", id, cps }));
@@ -2371,13 +1686,31 @@ export class StudioTools {
 
     this.perfRecorder = new PerformanceRecorder();
     this.replayer = new PerformanceReplayer({
-      onApplyEval: (text, rewind) => host.onReplayEval(text, rewind),
-      onApplySlider: (sliderId, value) =>
-        host.sendFrame((id) => ({ type: "slider", id, sliderId, value })),
-      onApplyMixer: (master, orbits, muted, solo) =>
-        host.onMixerChange(master, orbits, muted, solo),
-      onApplyLane: (action, lane, value) => host.onReplayLane(action, lane, value),
-      onApplyStop: () => host.onReplayStop(),
+      onShow: ({ name }, { text, lang }, front) =>
+        host.workstation()?.showTape(name, text, lang, front),
+      getText: () => host.workstation()?.getTape()?.text ?? null,
+      onPlay: async (rewind) => {
+        const scene = host.workstation()?.getTape();
+        if (scene) await host.onReplayPlay(rewind, scene.id);
+      },
+      onStop: () => host.onReplayStop(),
+      onSlider: (sliderId, value) => host.onReplaySlider(sliderId, value),
+      getDesk: () => {
+        const { orbits, muted, solo } = host.getMixerState();
+        const lanes = host.workstation()?.getLaneState();
+        return {
+          mixer: { orbits: [...orbits], muted: [...muted], solo },
+          lanes: { muted: new Set(lanes?.muted), solo: lanes?.solo ?? -1 },
+        };
+      },
+      onMixer: ({ master, orbits, muted, solo }) => {
+        // The settings keep the level and the mute of the player.
+        const { masterGain, masterMuted } = host.getPrefs();
+        host.onMixerChange(master ?? masterGain, orbits, muted, solo);
+        host.onUpdatePrefs({ masterGain, masterMuted });
+      },
+      onLanes: ({ muted, solo }) => host.workstation()?.setLanes(muted, solo),
+      onClose: () => host.workstation()?.closeTape(),
       onDownloadTape: (tape) => this.downloadTape(tape),
       onToast: (msg) => host.onToast(msg),
     });
@@ -2419,7 +1752,7 @@ export class StudioTools {
       onToggleRecPerf: () => this.toggleRecPerf(),
       onToggleRecTake: () => this.toggleRecTake(),
       onToggleRecSample: () => this.toggleRecSample(),
-      onReplayTape: (tape) => this.replayer.open(tape, true),
+      onReplayTape: (tape) => this.openReplay(tape, true),
       onDownloadTape: (tape) => this.downloadTape(tape),
       onDeleteTape: (id) => {
         this.perfRecorder.deleteTape(id);
@@ -2445,9 +1778,13 @@ export class StudioTools {
           host.onToast("Hydra initCam() is already in this score");
           return;
         }
-        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n", false);
-        if (host.isPlaying()) host.onReplaceSlice(0, 0, "", true);
+        host.onReplaceSlice(0, 0, "await initHydra()\ns0.initCam()\nsrc(s0).out()\n");
+        if (host.isPlaying()) host.onEvaluate();
         host.onToast("Inserted Hydra webcam snippet at top of score");
+      },
+      onInsertGamepad: (at) => {
+        host.onInsertSnippet(`gamepad(${at})`);
+        host.onToast(`Inserted gamepad(${at})`);
       },
       onOpenMemory: () => this.setBottomPanel("memory"),
       onResetAudio: () => {
@@ -2467,17 +1804,16 @@ export class StudioTools {
 
     this.mountHeaderIndicators();
     this.syncAudioChip(host.getTelemetry());
+    this.greetMidi();
+  }
 
-    if (typeof window !== "undefined") {
-      window.addEventListener("keydown", this.onWinKeyDown);
-      window.addEventListener("keyup", this.onWinKeyUp);
-      window.addEventListener("blur", this.onWinBlur);
-    }
+  /** Tells the engine of the MIDI inputs: these tools, the score or the engine are new. */
+  greetMidi(): void {
+    void this.midi.greet(this.host.getPlaying()?.text ?? "");
   }
 
   destroy(): void {
-    clearTimeout(this.knobsCursorTimer);
-    clearTimeout(this.knobsEvalTimer);
+    this.knobs.destroy();
     clearTimeout(this.editorChangeTimer);
     clearInterval(this.recTickTimer);
     cancelAnimationFrame(this.exProgRaf);
@@ -2501,11 +1837,6 @@ export class StudioTools {
       v.hydra?.destroy();
     }
     this.detachedVisuals.length = 0;
-    if (typeof window !== "undefined") {
-      window.removeEventListener("keydown", this.onWinKeyDown);
-      window.removeEventListener("keyup", this.onWinKeyUp);
-      window.removeEventListener("blur", this.onWinBlur);
-    }
   }
 
   private mountHeaderIndicators(): void {
@@ -2672,11 +2003,11 @@ export class StudioTools {
       return;
     }
     this.replayer.close();
-    this.perfRecorder.start(
-      this.host.getActiveSceneName(),
-      this.host.getText(),
-      this.host.isPlaying(),
-    );
+    this.perfRecorder.start(this.host.isPlaying() ? this.host.getPlaying() : null);
+    // A replay starts with every lane on.
+    const { muted, solo } = this.host.workstation()?.getLaneState() ?? { muted: [], solo: -1 };
+    for (const lane of muted) this.perfRecorder.recordLane("mute", lane, 1);
+    if (solo >= 0) this.perfRecorder.recordLane("solo", solo);
     void this.recorder.startTake().catch(() => {});
     this.syncHeaderIndicators();
     this.deviceDock.refresh();
@@ -2709,6 +2040,13 @@ export class StudioTools {
     }
   }
 
+  /** A tape records what the player does, so none replays while another one is recorded. */
+  private openReplay(tape: PerformanceTape, autoStart: boolean): void {
+    if (this.perfRecorder.isRecording()) {
+      this.host.onToast("Stop live performance recording first (Ctrl+Shift+P)");
+    } else this.replayer.open(tape, autoStart);
+  }
+
   private downloadTape(tape: PerformanceTape): void {
     const payload = JSON.stringify({ version: 1, ...tape }, null, 2);
     downloadBlob(`${tape.name}.rustel-session.json`, payload, "application/json");
@@ -2733,7 +2071,7 @@ export class StudioTools {
               parseImportedTape(raw, f.name.replace(/\.json$/i, "")),
             );
             this.deviceDock.refresh();
-            this.replayer.open(tape, false);
+            this.openReplay(tape, false);
             this.host.onToast(`Imported performance "${tape.name}" (${tape.cues.length} cues)`);
           })
           .catch((e) =>
@@ -2746,9 +2084,11 @@ export class StudioTools {
     this.tapePickerEl.click();
   }
 
-  onPerfEval(scene: string, text: string, rewind?: boolean): void {
+  onPerfEval(score: PlayedScore, rewind: boolean): void {
+    this.greetMidi();
     this.clearExamplePreview();
-    this.perfRecorder.recordEval(scene, text, rewind);
+    this.perfRecorder.recordEval(score, rewind);
+    this.syncKnobs();
   }
 
   onPerfSlider(sliderId: string, value: number): void {
@@ -2771,6 +2111,7 @@ export class StudioTools {
   onPerfStop(): void {
     this.clearExamplePreview();
     this.perfRecorder.recordStop();
+    this.syncKnobs();
   }
 
   toggleRecTake(): void {
@@ -2830,13 +2171,17 @@ export class StudioTools {
       const raw = localStorage.getItem("rustel.tools.v1");
       if (!raw) return;
       const p = JSON.parse(raw) as Partial<{
-        knobsScope: "cursor" | "all";
+        knobsScope: KnobsScope;
         knobsFineLock: boolean;
+        knobsRanges: [string, Travel][];
         visualsTab: VisualMode | "slots";
         visualModes: Record<string, VisualMode | "slots">;
       }>;
-      if (p.knobsScope === "cursor" || p.knobsScope === "all") this.knobsScope = p.knobsScope;
-      if (typeof p.knobsFineLock === "boolean") this.knobsFineLock = p.knobsFineLock;
+      if (p.knobsScope === "cursor" || p.knobsScope === "all") this.knobs.scope = p.knobsScope;
+      if (typeof p.knobsFineLock === "boolean") this.knobs.fineLock = p.knobsFineLock;
+      for (const [name, range] of p.knobsRanges ?? []) {
+        if (isTravel(range)) this.knobs.ranges.set(name, range);
+      }
       if (typeof p.visualsTab === "string") this.visualsTab = p.visualsTab;
       if (p.visualModes && typeof p.visualModes === "object") {
         this.visualModes = { ...p.visualModes };
@@ -2851,8 +2196,9 @@ export class StudioTools {
       localStorage.setItem(
         "rustel.tools.v1",
         JSON.stringify({
-          knobsScope: this.knobsScope,
-          knobsFineLock: this.knobsFineLock,
+          knobsScope: this.knobs.scope,
+          knobsFineLock: this.knobs.fineLock,
+          knobsRanges: [...this.knobs.ranges],
           visualsTab: this.visualsTab,
           visualModes: this.visualModes,
         }),
@@ -2879,25 +2225,6 @@ export class StudioTools {
       hydra: "hydra",
     };
     return `viz · ${short[m] ?? m}`;
-  }
-
-  private setFineHeld(held: boolean): void {
-    if (this.knobsFineHeld === held) return;
-    this.knobsFineHeld = held;
-    this.syncFineIndicator();
-  }
-
-  private syncFineIndicator(): void {
-    const el = this.fineIndicatorEl;
-    if (!el) return;
-    const active = this.knobsFineLock || this.knobsFineHeld;
-    el.classList.toggle("is-active", active);
-    el.setAttribute("aria-pressed", String(this.knobsFineLock));
-    el.textContent = this.knobsFineLock
-      ? "FINE · locked"
-      : this.knobsFineHeld
-        ? "FINE · 0.1×"
-        : "hold Shift: fine";
   }
 
   getSidePanel(): SidePanelId {
@@ -3015,9 +2342,9 @@ export class StudioTools {
           else if (masked[end] === ")") depth -= 1;
           end += 1;
         }
-        host.onReplaceSlice(m.index, end, `setcps(${lit})`, false);
+        host.onReplaceSlice(m.index, end, `setcps(${lit})`);
       } else {
-        host.onReplaceSlice(0, 0, `setcps(${lit})\n`, false);
+        host.onReplaceSlice(0, 0, `setcps(${lit})\n`);
       }
       host.onAction("transport:play");
       return `${verb} ${arg}`;
@@ -3040,6 +2367,8 @@ export class StudioTools {
       return `offline samples ${arg}`;
     }
     if (/^(?:w|write|wq|x|xit)$/.test(cmd)) {
+      const refusal = host.workstation()?.saveRefusal();
+      if (refusal) return refusal;
       host.onAction("scene:save");
       const note = `saved "${host.getActiveSceneName()}"`;
       if (verb !== "w" && verb !== "write") host.onAction("scene:close");
@@ -3049,11 +2378,7 @@ export class StudioTools {
       host.onAction(arg === "md" || arg === "discord" ? "file:share-md" : "file:share");
       return "sharing...";
     }
-    if (verb === "export" || verb === "wav") {
-      const seconds = arg ? Math.max(1, Math.min(120, Number(arg) || 8)) : 8;
-      host.onExportWav(seconds, "rustel-export.wav", true);
-      return "exporting wav...";
-    }
+    if (verb === "export" || verb === "wav") return exportCommand(host, cmd.slice(verb.length));
     return null;
   }
 
@@ -3218,6 +2543,7 @@ export class StudioTools {
       };
       this.intelCatalog = catalog;
       this.browser.setCatalogData(refs, scales, chords);
+      this.syncKnobs();
       onReady?.(catalog);
 
       return catalog;
@@ -3273,13 +2599,10 @@ export class StudioTools {
     if (detached) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
-      if (this.host.singleDock()) this.setBottomPanel("closed");
+      if (this.host.workstation()?.singleDock()) this.setBottomPanel("closed");
       this.sidePanel = "reference";
       this.sideEl.hidden = false;
-      if (!this.detachedHosts.has("knobs")) {
-        this.knobPool = null;
-        this.knobEditing = false;
-      }
+      if (!this.detachedHosts.has("knobs")) this.knobs.release();
       if (!this.detachedHosts.has("outline")) this.outlineItems = [];
       this.renderSide();
     }
@@ -3296,13 +2619,10 @@ export class StudioTools {
     if (this.detachedHosts.has("reference")) {
       this.browser.mount(this.hostForSide("reference"));
     } else if (this.sidePanel !== "reference") {
-      if (this.host.singleDock()) this.setBottomPanel("closed");
+      if (this.host.workstation()?.singleDock()) this.setBottomPanel("closed");
       this.sidePanel = "reference";
       this.sideEl.hidden = false;
-      if (!this.detachedHosts.has("knobs")) {
-        this.knobPool = null;
-        this.knobEditing = false;
-      }
+      if (!this.detachedHosts.has("knobs")) this.knobs.release();
       if (!this.detachedHosts.has("outline")) this.outlineItems = [];
       this.renderSide();
     }
@@ -3512,14 +2832,13 @@ export class StudioTools {
     scroll.className = "pane-panel-scroll";
     container.replaceChildren(scroll);
     this.detachedHosts.set(panelId, scroll);
-    this.lastKnobSig = "";
-    this.knobPool = null;
+    this.knobs.reset();
     this.lastOutlineText = "";
     this.lastProblemsSig = "";
 
     switch (panelId) {
       case "knobs":
-        this.renderKnobs(true);
+        this.knobs.render(true);
         break;
       case "outline":
         this.renderOutline();
@@ -3555,7 +2874,7 @@ export class StudioTools {
       if (panelId === "memory" && this.bottomPanel !== "memory") this.memoryEls = null;
       if (panelId === "log" && this.bottomPanel !== "log") this.logListEl = null;
       if (panelId === "outline" && this.sidePanel !== "outline") this.outlineItems = [];
-      if (panelId === "knobs" && this.sidePanel !== "knobs") this.knobPool = null;
+      if (panelId === "knobs" && this.sidePanel !== "knobs") this.knobs.release();
       if (panelId === "problems" && this.bottomPanel !== "problems") this.lastProblemsSig = "";
       if (panelId === "examples" && this.bottomPanel !== "examples") {
         this.exPreviewBarEl = this.exListEl = null;
@@ -3679,13 +2998,13 @@ export class StudioTools {
   setSidePanel(id: SidePanelId, subTab?: "ref" | "sounds"): void {
     if (subTab === "sounds") this.browser.setTab("sounds");
     else if (subTab === "ref") this.browser.setTab("docs");
-    if (id !== "closed" && this.host.singleDock()) {
+    if (id !== "closed" && this.host.workstation()?.singleDock()) {
       this.setBottomPanel("closed");
     }
     this.sidePanel = id;
     this.sideEl.hidden = id === "closed";
     if (!this.detachedHosts.has("outline")) this.outlineItems = [];
-    if (!this.detachedHosts.has("knobs")) this.knobPool = null;
+    if (!this.detachedHosts.has("knobs")) this.knobs.release();
     if (id === "closed") return;
     this.renderSide();
   }
@@ -3720,7 +3039,7 @@ export class StudioTools {
   }
 
   setBottomPanel(id: BottomPanelId): void {
-    if (id !== "closed" && this.host.singleDock()) {
+    if (id !== "closed" && this.host.workstation()?.singleDock()) {
       this.setSidePanel("closed");
     }
     this.bottomPanel = id;
@@ -3740,9 +3059,14 @@ export class StudioTools {
     this.renderBottom();
   }
 
+  /** Brings the open Knobs panel to the score and to what plays. */
+  private syncKnobs(): void {
+    if (this.isPanelActive("knobs")) this.knobs.render(false);
+  }
+
   private syncEditorPanels(): void {
     this.lastEditorChangeMs = performance.now();
-    if (this.isPanelActive("knobs")) this.renderKnobs(false);
+    this.syncKnobs();
     if (this.isPanelActive("outline")) this.renderOutline();
     if (this.isPanelActive("mixer") && !this.mixerDragging) {
       const nextMask = this.computeActiveOrbitMask();
@@ -3776,12 +3100,7 @@ export class StudioTools {
   }
 
   onCursorChanged(): void {
-    if (this.isPanelActive("knobs")) {
-      clearTimeout(this.knobsCursorTimer);
-      this.knobsCursorTimer = setTimeout(() => {
-        if (this.isPanelActive("knobs")) this.renderKnobs(false);
-      }, 50);
-    }
+    if (this.isPanelActive("knobs")) this.knobs.onCaret(() => this.isPanelActive("knobs"));
     if (this.isPanelActive("outline")) {
       const caret = this.host.getCaret();
       for (let i = 0; i < this.outlineItems.length; i += 1) {
@@ -3804,6 +3123,11 @@ export class StudioTools {
   }
 
   onTelemetry(t: Telemetry, isPlaying = false): void {
+    if (isPlaying) {
+      const score = () => this.host.getPlaying()?.text ?? "";
+      this.pointer.sync(t.generation, score, this.host.sendFrame);
+      this.gamepad.sync(t.generation, score, this.host.sendFrame);
+    }
     this.completionMenu.onPeak(t.auditionPeak ?? 0);
     this.metrics.update(t, isPlaying);
     this.syncAudioChip(t);
@@ -3896,7 +3220,7 @@ export class StudioTools {
       const rg = asciiGauge(revMb, 24);
       setText(m.reverbGauge, rg.text);
       if (m.reverbGauge.className !== rg.cls) m.reverbGauge.className = rg.cls;
-      setText(m.reverbVal, `${revMb.toFixed(2)} / 24 MiB`);
+      setText(m.reverbVal, `${revMb.toFixed(2)} MiB`);
 
       const heap = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
         ?.usedJSHeapSize;
@@ -3990,12 +3314,11 @@ export class StudioTools {
   // ── Side Columns ───────────────────────────────────────────────────────────
 
   private renderSide(): void {
-    this.lastKnobSig = "";
     this.lastOutlineText = "";
     switch (this.sidePanel) {
       case "knobs":
         this.sideTitle.textContent = "knobs";
-        this.renderKnobs(true);
+        this.knobs.render(true);
         break;
       case "outline":
         this.sideTitle.textContent = "outline";
@@ -4006,470 +3329,6 @@ export class StudioTools {
         this.renderReferenceOrSounds();
         break;
     }
-  }
-
-  private renderKnobs(force: boolean): void {
-    keepFocus(this.hostForSide("knobs"), () => this.drawKnobs(force));
-  }
-
-  private drawKnobs(force: boolean): void {
-    if (force) this.knobEditing = false;
-    else if (this.knobEditing || this.knobSelfMutating) return;
-    const body = this.hostForSide("knobs");
-    const text = this.host.getText();
-    let knobs =
-      this.knobsScope === "all"
-        ? extractAllKnobs(text)
-        : extractKnobsAtCaret(text, this.host.getCaret());
-    let fellBackToAll = false;
-    if (knobs.length === 0 && this.knobsScope === "cursor") {
-      const all = extractAllKnobs(text);
-      if (all.length > 0) {
-        knobs = all;
-        fellBackToAll = true;
-      }
-    }
-    const computeSig = (
-      items: readonly { label: string; from: number; to: number; value: number }[],
-    ) =>
-      `${this.knobsScope}:${fellBackToAll ? "fb" : ""}|${items
-        .map((k) => `${k.label}@${k.from}:${k.to}=${k.value}`)
-        .join("|")}`;
-    const sig = computeSig(knobs);
-    if (!force && sig === this.lastKnobSig) return;
-    this.lastKnobSig = sig;
-
-    const RANGE_STEPS = 1000;
-    const liveFlags = new Array<boolean>(knobs.length);
-    let layoutSig = `${this.knobsScope}:${fellBackToAll ? "1" : "0"}:${knobs.length}`;
-    for (let i = 0; i < knobs.length; i += 1) {
-      const k = knobs[i];
-      const live = this.host.hasLiveSlider?.(k.from, k.to) ?? false;
-      liveFlags[i] = live;
-      layoutSig += `|${k.context ?? ""}:${k.label}:${k.min}:${k.max}:${k.step}:${k.log ? 1 : 0}:${live ? 1 : 0}`;
-    }
-
-    // Fast path: reconcile existing knob rows in-place when only values/offsets/lines changed
-    // (preserves scroll position, focus, and avoids rebuilding DOM during live slider drags).
-    if (
-      !force &&
-      this.knobPool !== null &&
-      this.knobPool.body === body &&
-      body.childElementCount > 0 &&
-      this.knobPool.layoutSig === layoutSig &&
-      this.knobPool.states.length === knobs.length
-    ) {
-      const pool = this.knobPool;
-      for (let i = 0; i < knobs.length; i += 1) {
-        const k = knobs[i];
-        const st = pool.states[i];
-        const row = pool.rows[i];
-        st.from = k.from;
-        st.to = k.to;
-        if (st.line !== k.line) {
-          st.line = k.line;
-          row.nameBtn.title = `Jump to line ${k.line}`;
-          if (row.showLine) row.nameBtn.textContent = `${row.displayBase} L${k.line}`;
-        }
-        if (st.value !== k.value) {
-          st.value = k.value;
-          const formatted = formatKnobNumber(k.value, k.step);
-          if (formatted !== st.formatted) {
-            st.formatted = formatted;
-            row.valEl.textContent = formatted;
-            row.range.setAttribute("aria-valuenow", formatted);
-          }
-          const nextPos = String(Math.round(row.toRatio(k.value) * RANGE_STEPS));
-          if (row.range.value !== nextPos) row.range.value = nextPos;
-        }
-      }
-      return;
-    }
-
-    this.knobPool = null;
-    body.replaceChildren();
-
-    const frag = document.createDocumentFragment();
-    const topBar = document.createElement("div");
-    topBar.className = "knob-bar";
-
-    const filterGroup = document.createElement("div");
-    filterGroup.className = "knob-seg";
-    for (const [mode, label, tip] of [
-      ["cursor", "at cursor", "Show parameters for the pattern under your cursor"],
-      ["all", "all", "Show all numeric parameters in the score"],
-    ] as const) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "knob-seg-btn";
-      btn.textContent = label;
-      btn.title = tip;
-      btn.setAttribute("aria-pressed", String(this.knobsScope === mode));
-      btn.addEventListener("click", () => {
-        if (this.knobsScope === mode) return;
-        this.knobsScope = mode;
-        this.saveToolPrefs();
-        this.renderKnobs(true);
-      });
-      filterGroup.append(btn);
-    }
-
-    const fineBtn = document.createElement("button");
-    fineBtn.type = "button";
-    fineBtn.className = "knob-fine-ind";
-    fineBtn.title =
-      "Hold Shift (or Alt) while moving a knob for 10× finer control · click or press f to lock";
-    this.fineIndicatorEl = fineBtn;
-    this.syncFineIndicator();
-    fineBtn.addEventListener("click", () => {
-      this.knobsFineLock = !this.knobsFineLock;
-      this.saveToolPrefs();
-      this.syncFineIndicator();
-    });
-    topBar.append(filterGroup, fineBtn);
-    frag.append(topBar);
-
-    if (fellBackToAll) {
-      const note = document.createElement("div");
-      note.className = "knob-note";
-      note.textContent = "cursor not on a control · showing all";
-      frag.append(note);
-    }
-
-    if (knobs.length === 0) {
-      const p = document.createElement("p");
-      p.className = "panel-muted";
-      p.textContent = "No numeric controls or sliders in this score yet.";
-      frag.append(p);
-      body.append(frag);
-      return;
-    }
-
-    const states = knobs.map((k) => ({
-      ...k,
-      initial: k.value,
-      formatted: formatKnobNumber(k.value, k.step),
-    }));
-    const poolRows: NonNullable<StudioTools["knobPool"]>["rows"] = [];
-    const labelCounts = new Map<string, number>();
-    for (const s of states) {
-      const base = s.context ? `${s.context} · ${s.label}` : s.label;
-      labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
-    }
-
-    for (let idx = 0; idx < states.length; idx += 1) {
-      const st = states[idx];
-      const card = document.createElement("div");
-      card.className = "knob-row";
-
-      const isLive = liveFlags[idx];
-      const head = document.createElement("div");
-      head.className = "knob-head";
-      const nameWrap = document.createElement("span");
-      nameWrap.className = "knob-name-wrap";
-
-      const displayBase = st.context ? `${st.context} · ${st.label}` : st.label;
-      const showLine =
-        (labelCounts.get(displayBase) ?? 0) > 1 || this.knobsScope === "all" || fellBackToAll;
-      const nameBtn = document.createElement("button");
-      nameBtn.type = "button";
-      nameBtn.className = "knob-name";
-      nameBtn.dataset.tabOnly = "";
-      nameBtn.title = `Jump to line ${st.line}`;
-      nameBtn.textContent = showLine ? `${displayBase} L${st.line}` : displayBase;
-      nameBtn.addEventListener("click", () => {
-        this.host.onJumpOffset(st.from, st.to);
-      });
-      nameWrap.append(nameBtn);
-      if (isLive) {
-        const badge = document.createElement("span");
-        badge.className = "knob-live";
-        badge.textContent = "live";
-        nameWrap.append(badge);
-      }
-
-      const valEl = document.createElement("button");
-      valEl.type = "button";
-      valEl.className = "knob-val";
-      valEl.dataset.tabOnly = "";
-      valEl.title = "Click to type exact value";
-      valEl.textContent = st.formatted;
-      head.append(nameWrap, valEl);
-
-      const useLog = st.log && st.min > 0 && st.max > st.min;
-      const logMin = useLog ? Math.log(st.min) : 0;
-      const logSpan = useLog ? Math.log(st.max) - logMin : 0;
-      const invLogSpan = useLog && logSpan > 0 ? 1 / logSpan : 0;
-      const linSpan = st.max - st.min;
-      const invLinSpan = linSpan > 0 ? 1 / linSpan : 0;
-
-      const toRatio = (v: number) => {
-        if (linSpan <= 0) return 0;
-        if (useLog) {
-          const r = (Math.log(Math.max(st.min, v)) - logMin) * invLogSpan;
-          return r < 0 ? 0 : r > 1 ? 1 : r;
-        }
-        const r = (v - st.min) * invLinSpan;
-        return r < 0 ? 0 : r > 1 ? 1 : r;
-      };
-
-      const fromRatio = (r: number, fine: boolean) => {
-        const c = r < 0 ? 0 : r > 1 ? 1 : r;
-        const raw = useLog ? Math.exp(logMin + c * logSpan) : st.min + c * linSpan;
-        const effStep = fine ? st.step * 0.1 : st.step;
-        return effStep > 0 ? Math.round(raw / effStep) * effStep : raw;
-      };
-
-      const range = document.createElement("input");
-      range.type = "range";
-      range.className = isLive ? "knob-range is-live" : "knob-range";
-      range.min = "0";
-      range.max = String(RANGE_STEPS);
-      range.step = "1";
-      range.value = String(Math.round(toRatio(st.value) * RANGE_STEPS));
-      range.setAttribute("aria-label", displayBase);
-      if (idx === 0) range.dataset.keys = "";
-      range.setAttribute("aria-valuemin", String(st.min));
-      range.setAttribute("aria-valuemax", String(st.max));
-      range.setAttribute("aria-valuenow", st.formatted);
-
-      const applyVal = (nextVal: number, fine = false, immediateEval = false) => {
-        const clamped = Math.max(st.min, Math.min(st.max, nextVal));
-        const formatted = formatKnobNumber(clamped, fine ? st.step * 0.1 : st.step);
-        if (formatted === st.formatted) return;
-        const parsed = Number(formatted);
-        const finalVal = Number.isFinite(parsed) ? parsed : clamped;
-        const currentText = this.host.getText();
-        if (currentText.slice(st.from, st.to) !== st.formatted) {
-          this.knobEditing = false;
-          this.renderKnobs(true);
-          return;
-        }
-        const prevFrom = st.from;
-        const prevTo = st.to;
-
-        this.knobSelfMutating = true;
-        let handledLive = false;
-        try {
-          // If backed by a live slider cell, push straight to lock-free DSP without re-eval!
-          if (this.host.onSliderLive?.(prevFrom, prevTo, finalVal, fine)) {
-            handledLive = true;
-          } else {
-            this.host.onReplaceSlice(prevFrom, prevTo, formatted, false, `knob:${idx}`);
-          }
-        } finally {
-          this.knobSelfMutating = false;
-        }
-
-        // Re-sync offsets from actual editor text so live-slider snapping never skews siblings.
-        let actualFormatted = formatted;
-        let actualVal = finalVal;
-        if (handledLive) {
-          const after = this.host.getText();
-          const refreshed =
-            this.knobsScope === "all"
-              ? extractAllKnobs(after)
-              : extractKnobsInRange(after, ...statementRangeAt(after, this.host.getCaret()));
-          if (refreshed.length === states.length) {
-            for (let j = 0; j < states.length; j += 1) {
-              states[j].from = refreshed[j].from;
-              states[j].to = refreshed[j].to;
-              states[j].value = refreshed[j].value;
-              states[j].formatted = after.slice(refreshed[j].from, refreshed[j].to);
-            }
-            actualFormatted = states[idx].formatted;
-            actualVal = states[idx].value;
-          } else {
-            this.renderKnobs(true);
-            return;
-          }
-        } else {
-          const delta = formatted.length - (prevTo - prevFrom);
-          st.to = prevFrom + formatted.length;
-          if (delta !== 0) {
-            for (let j = 0; j < states.length; j += 1) {
-              if (j !== idx && states[j].from >= prevTo) {
-                states[j].from += delta;
-                states[j].to += delta;
-              }
-            }
-          }
-          st.value = actualVal;
-          st.formatted = actualFormatted;
-        }
-        valEl.textContent = actualFormatted;
-        const nextPos = String(Math.round(toRatio(actualVal) * RANGE_STEPS));
-        if (range.value !== nextPos) range.value = nextPos;
-        range.setAttribute("aria-valuenow", actualFormatted);
-        this.lastKnobSig = computeSig(states);
-        if (handledLive) return;
-
-        clearTimeout(this.knobsEvalTimer);
-        if (immediateEval) {
-          this.host.onReplaceSlice(st.from, st.to, actualFormatted, true);
-        } else {
-          this.knobsEvalTimer = setTimeout(() => {
-            this.host.onReplaceSlice(st.from, st.to, actualFormatted, true);
-          }, 50);
-        }
-      };
-
-      const typeValue = (text?: string) => {
-        this.knobEditing = true;
-        const input = document.createElement("input");
-        input.type = "text";
-        input.inputMode = "decimal";
-        input.className = "knob-val-input";
-        input.setAttribute("aria-label", `Value of ${displayBase}`);
-        input.value = text ?? valEl.textContent ?? "";
-        valEl.replaceWith(input);
-        input.focus();
-        if (text === undefined) input.select();
-        let finished = false;
-        const commit = (apply: boolean) => {
-          if (finished) return;
-          finished = true;
-          this.knobEditing = false;
-          if (apply) {
-            const parsed = Number(input.value.trim());
-            if (Number.isFinite(parsed)) applyVal(parsed, true, true);
-          }
-          if (input.isConnected) input.replaceWith(valEl);
-        };
-        input.addEventListener("keydown", (ev) => {
-          if (ev.key !== "Enter" && ev.key !== "Escape") return;
-          ev.preventDefault();
-          commit(ev.key === "Enter");
-          (this.knobPool?.rows[idx]?.range ?? range).focus();
-        });
-        input.addEventListener("blur", () => commit(true), { once: true });
-      };
-      valEl.addEventListener("click", () => typeValue());
-
-      let dragShift = false;
-      let dragStartPos = 0;
-      let dragStartRatio = 0;
-      let dragFineMode = false;
-      let downX = 0;
-      let touchMoved = false;
-      let lastTapMs = 0;
-      let lastTapX = 0;
-
-      range.addEventListener("pointerdown", (e) => {
-        if (e.pointerType === "mouse" && e.button !== 0) return;
-        this.knobEditing = true;
-        dragShift = e.shiftKey || e.altKey;
-        dragFineMode = this.knobsFineLock || dragShift;
-        dragStartPos = Number(range.value);
-        dragStartRatio = toRatio(st.value);
-        downX = e.clientX;
-        touchMoved = false;
-        try {
-          range.setPointerCapture(e.pointerId);
-        } catch {}
-        window.addEventListener("blur", finishDrag, { once: true });
-      });
-      range.addEventListener("pointermove", (e) => {
-        if (!this.knobEditing) return;
-        if (Math.abs(e.clientX - downX) > 10) touchMoved = true;
-        const nextFine = this.knobsFineLock || e.shiftKey || e.altKey;
-        if (nextFine !== dragFineMode) {
-          dragFineMode = nextFine;
-          dragStartPos = Number(range.value);
-          dragStartRatio = toRatio(st.value);
-        }
-      });
-      const finishDrag = (e?: Event) => {
-        if (!this.knobEditing) return;
-        this.knobEditing = false;
-        if (
-          e &&
-          e.type === "pointerup" &&
-          (e as PointerEvent).pointerType !== "mouse" &&
-          !touchMoved
-        ) {
-          const pe = e as PointerEvent;
-          const now = pe.timeStamp || Date.now();
-          if (lastTapMs > 0 && now - lastTapMs <= 340 && Math.abs(pe.clientX - lastTapX) < 28) {
-            lastTapMs = 0;
-            applyVal(st.initial, false, true);
-            return;
-          }
-          lastTapMs = now;
-          lastTapX = pe.clientX;
-        } else if (touchMoved) {
-          lastTapMs = 0;
-        }
-      };
-      range.addEventListener("pointerup", finishDrag);
-      range.addEventListener("pointercancel", finishDrag);
-      range.addEventListener("lostpointercapture", finishDrag);
-      range.addEventListener("change", finishDrag);
-
-      range.addEventListener("input", () => {
-        const curPos = Number(range.value);
-        const fine = dragFineMode || this.knobsFineLock;
-        const ratio = fine
-          ? Math.max(
-              0,
-              Math.min(1, dragStartRatio + ((curPos - dragStartPos) / RANGE_STEPS) * 0.15),
-            )
-          : curPos / RANGE_STEPS;
-        applyVal(fromRatio(ratio, fine), fine, false);
-      });
-
-      range.addEventListener("dblclick", () => {
-        applyVal(st.initial, false, true);
-      });
-
-      /** Moves by a notch, and by a whole step where a notch is less than one. */
-      const nudge = (dir: number, fine: boolean) => {
-        const step = fine ? st.step * 0.1 : st.step;
-        const next = fromRatio(toRatio(st.value) + dir * (fine ? 0.005 : 0.04), fine);
-        applyVal((next - st.value) * dir < step / 2 ? st.value + dir * step : next, fine, false);
-      };
-
-      // Up and Down go to the next knob, as in the terminal Studio.
-      range.addEventListener("keydown", (e) => {
-        if (e.ctrlKey || e.metaKey) return;
-        const fine = this.knobsFineLock || e.shiftKey || e.altKey;
-        const key = listKey(e);
-        if (key === "ArrowRight") nudge(1, fine);
-        else if (key === "ArrowLeft") nudge(-1, fine);
-        else if (key === "Home") applyVal(st.min);
-        else if (key === "End") applyVal(st.max);
-        else if (key === "r" || key === "Backspace" || key === "Delete")
-          applyVal(st.initial, false, true);
-        else if (key === "f" || key === "F") fineBtn.click();
-        else if (key === "Enter") typeValue();
-        else if (/^[\d.-]$/.test(key)) typeValue(key);
-        else return;
-        e.preventDefault();
-      });
-
-      range.addEventListener(
-        "wheel",
-        (e) => {
-          e.preventDefault();
-          nudge(e.deltaY < 0 ? 1 : -1, this.knobsFineLock || e.shiftKey || e.altKey);
-        },
-        { passive: false },
-      );
-
-      card.append(head, range);
-      frag.append(card);
-      poolRows.push({ nameBtn, valEl, range, displayBase, showLine, toRatio });
-    }
-
-    const hint = document.createElement("div");
-    hint.className = "knob-hint";
-    const [move, left, right] = arrowNames();
-    hint.textContent = isMobileTools()
-      ? "drag · Shift/f fine · wheel · dbl-click reset · click value"
-      : `drag, wheel or ${left} ${right} · ${move} next · Shift/f fine · Enter or click value · r or dbl-click reset · Esc score`;
-    frag.append(hint);
-    body.append(frag);
-    this.knobPool = { body, layoutSig, states, rows: poolRows };
   }
 
   private renderOutline(): void {
@@ -4486,9 +3345,9 @@ export class StudioTools {
     this.lastOutlineText = text;
     const caret = this.host.getCaret();
     const rows = extractOutline(text);
-    const laneState = this.host.getLaneState();
+    const laneState = this.host.workstation()?.getLaneState();
     const laneByLine = new Map<number, number>();
-    for (const lane of laneState.lanes) {
+    for (const lane of laneState?.lanes ?? []) {
       if (!lane.codeMuted) laneByLine.set(lane.line, lane.index);
     }
 
@@ -4537,8 +3396,8 @@ export class StudioTools {
     ) => {
       msWrap.hidden = laneIdx < 0;
       if (laneIdx < 0) return;
-      const muted = laneState.muted.has(laneIdx);
-      const solo = laneState.solo === laneIdx;
+      const muted = laneState?.muted.has(laneIdx) ?? false;
+      const solo = laneState?.solo === laneIdx;
       mBtn.className = `lane-btn lane-m${muted ? " is-on" : ""}`;
       mBtn.setAttribute("aria-pressed", String(muted));
       sBtn.className = `lane-btn lane-s${solo ? " is-on" : ""}`;
@@ -4647,10 +3506,10 @@ export class StudioTools {
           this.host.onJumpOffset(item.offset);
         });
         mBtn.addEventListener("click", () => {
-          if (item.laneIdx >= 0) this.host.onToggleLaneMute(item.laneIdx);
+          if (item.laneIdx >= 0) this.host.workstation()?.toggleLaneMute(item.laneIdx);
         });
         sBtn.addEventListener("click", () => {
-          if (item.laneIdx >= 0) this.host.onToggleLaneSolo(item.laneIdx);
+          if (item.laneIdx >= 0) this.host.workstation()?.toggleLaneSolo(item.laneIdx);
         });
         this.outlineItems.push(item);
         frag.append(wrap);
@@ -5384,7 +4243,7 @@ export class StudioTools {
     const reverb = makeRow(
       "Convolution Reverbs",
       true,
-      "Cached FFT impulse-response spectra for active convolution reverbs (24 MiB cap).",
+      "Memory of the reverbs that sound now. Past 18 MiB, a further room stays dry.",
     );
     const js = makeRow("JS Heap", false, "Main-thread JavaScript heap (Chromium memory API).");
     const scenes = makeRow("Scenes in Memory", false, "Open scenes and total score text size.");
@@ -5621,7 +4480,7 @@ export class StudioTools {
         if (this.exPreviewKind === "hydra" && this.exPreviewId !== null) {
           this.host.onPreview(null, true);
         }
-        this.exPreviewBase = this.host.isPlaying() ? this.host.playingText() : null;
+        this.exPreviewBase = this.host.isPlaying() ? (this.host.getPlaying()?.code ?? null) : null;
       }
       const composite = composeExamplePreview(this.exPreviewBase, ex.code, ex.bpm);
       if (!composite) {
@@ -5650,8 +4509,8 @@ export class StudioTools {
       kind: ex.kind,
       bpm: ex.bpm,
     });
-    this.host.onReplaceSlice(res.from, res.to, res.insert, false);
-    if (wasPlaying) this.host.onReplaceSlice(0, 0, "", true);
+    this.host.onReplaceSlice(res.from, res.to, res.insert);
+    if (wasPlaying) this.host.onEvaluate();
     this.host.onToast(
       `Inserted "${ex.title}" (${ex.kind === "hydra" ? "hydra" : this.exAsStack ? "$: stack" : "$: lanes"})`,
     );
@@ -6089,7 +4948,7 @@ export class StudioTools {
       const p = document.createElement("p");
       p.className = "panel-muted";
       p.textContent =
-        "No MIDI controllers or ports detected. Connect one to use midin() or .midi().";
+        "No MIDI controllers or ports detected. Connect one to use midin(), midikeys() or .midi().";
       body.append(p);
       return;
     }
@@ -6541,98 +5400,7 @@ export class StudioTools {
       body.append(tbl);
     } else if (sheet === "export") {
       title.textContent = "export wav (offline render)";
-      const cps = this.host.getCps();
-      const form = document.createElement("div");
-      form.className = "sheet-form";
-
-      const modeRow = document.createElement("div");
-      modeRow.className = "panel-row";
-      const durInput = document.createElement("input");
-      durInput.type = "number";
-      durInput.className = "sheet-input";
-      durInput.min = "1";
-      durInput.max = "120";
-      durInput.value = "8";
-      const unitSel = document.createElement("select");
-      for (const [val, lbl] of [
-        ["sec", "seconds"],
-        ["cyc", `cycles (${(1 / Math.max(0.01, cps)).toFixed(2)}s each)`],
-      ]) {
-        const opt = document.createElement("option");
-        opt.value = val;
-        opt.textContent = lbl;
-        unitSel.append(opt);
-      }
-      modeRow.append(durInput, selectField(unitSel));
-
-      const presets = document.createElement("div");
-      presets.className = "chip-list";
-      for (const s of [4, 8, 16, 32]) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "chip";
-        b.textContent = `${s}s`;
-        b.addEventListener("click", () => {
-          unitSel.value = "sec";
-          durInput.value = String(s);
-        });
-        presets.append(b);
-      }
-
-      const nameInput = document.createElement("input");
-      nameInput.type = "text";
-      nameInput.className = "sheet-input";
-      nameInput.value = `${this.host.getActiveSceneName()}.wav`;
-
-      let includeLimiter = true;
-      const limRow = document.createElement("div");
-      limRow.className = "settings-row";
-      const limInfo = document.createElement("div");
-      limInfo.className = "settings-info";
-      const limLbl = document.createElement("div");
-      limLbl.className = "settings-lbl";
-      limLbl.textContent = "Include master limiter";
-      const limHint = document.createElement("div");
-      limHint.className = "settings-hint";
-      limHint.textContent =
-        "Apply brickwall safety limiter to exported WAV (turn off for raw headroom)";
-      limInfo.append(limLbl, limHint);
-      const limBtn = document.createElement("button");
-      limBtn.type = "button";
-      limBtn.className = "settings-toggle";
-      limBtn.dataset.exportLimiter = "1";
-      limBtn.setAttribute("aria-pressed", "true");
-      limBtn.textContent = "on";
-      limBtn.addEventListener("click", () => {
-        includeLimiter = !includeLimiter;
-        limBtn.setAttribute("aria-pressed", String(includeLimiter));
-        limBtn.textContent = includeLimiter ? "on" : "off";
-      });
-      limRow.append(limInfo, limBtn);
-
-      const goBtn = document.createElement("button");
-      goBtn.type = "button";
-      goBtn.className = "tui-act is-accent";
-      goBtn.textContent = "[render & download wav]";
-      goBtn.addEventListener("click", () => {
-        const raw = Math.max(1, Number(durInput.value) || 8);
-        const seconds =
-          unitSel.value === "cyc"
-            ? Math.min(120, Math.max(1, Math.round(raw / Math.max(0.01, cps))))
-            : Math.min(120, Math.max(1, Math.round(raw)));
-        const fname = `${(nameInput.value.trim() || "rustel-export.wav").replace(/\.wav$/i, "")}.wav`;
-        this.closeSheet();
-        this.host.onExportWav(seconds, fname, includeLimiter);
-      });
-
-      goBtn.dataset.keys = "";
-      form.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
-        e.preventDefault();
-        goBtn.click();
-      });
-      form.append(modeRow, presets, nameInput, limRow, goBtn);
-      body.append(form);
+      body.append(exportForm(this.host, () => this.closeSheet()));
     } else if (sheet === "rename") {
       title.textContent = "rename scene";
       const form = document.createElement("div");
@@ -6643,6 +5411,10 @@ export class StudioTools {
       inp.value = this.host.getActiveSceneName();
       const save = () => {
         const next = inp.value.trim();
+        if (next && this.host.workstation()?.onTape()) {
+          this.replayer.rename(next);
+          this.perfRecorder.store();
+        }
         if (next) this.host.onRenameScene(next);
         this.closeSheet();
       };
@@ -6695,7 +5467,7 @@ export class StudioTools {
       clearBtn.textContent = "[clear all]";
       clearBtn.addEventListener("click", () => {
         const textNow = this.host.getText();
-        if (textNow.length > 0) this.host.onReplaceSlice(0, textNow.length, "", false);
+        if (textNow.length > 0) this.host.onReplaceSlice(0, textNow.length, "");
         this.closeSheet();
         this.host.onToast(`Cleared "${sceneName}"`);
       });
@@ -6838,6 +5610,30 @@ export class StudioTools {
           grp.append(b);
         }
         return grp;
+      };
+
+      const makePercent = (key: "vizOpacity" | "editorOpacity", label: string): HTMLElement => {
+        const wrap = document.createElement("div");
+        wrap.className = "settings-range";
+        const range = document.createElement("input");
+        range.type = "range";
+        range.className = "knob-range";
+        range.max = "100";
+        range.step = "5";
+        range.value = String(this.host.getPrefs()[key]);
+        range.setAttribute("aria-label", label);
+        const shown = document.createElement("output");
+        const sync = () => {
+          shown.value = `${range.value}%`;
+          range.setAttribute("aria-valuetext", shown.value);
+        };
+        sync();
+        range.addEventListener("input", () => {
+          this.host.onUpdatePrefs({ [key]: Number(range.value) });
+          sync();
+        });
+        wrap.append(range, shown);
+        return wrap;
       };
 
       startTab("appearance", "Appearance");
@@ -6985,8 +5781,8 @@ export class StudioTools {
         ),
       );
       addRow(
-        "Sync scene name from @title",
-        "Rename scene tab from leading // @title metadata (like Rustel Studio)",
+        "Sync with score metadata",
+        "An update names the scene after its @title and reads the score in its @lang",
         makeToggle(
           () => this.host.getPrefs().syncNameFromTitle,
           (v) => this.host.onUpdatePrefs({ syncNameFromTitle: v }),
@@ -7084,6 +5880,24 @@ export class StudioTools {
         makeToggle(
           () => this.host.getPrefs().vizBackdrop,
           (v) => this.host.onUpdatePrefs({ vizBackdrop: v }),
+        ),
+      );
+      addRow(
+        "Visuals opacity",
+        "How strongly Hydra and other pictures behind the code appear. 0% hides them",
+        makePercent("vizOpacity", "Visuals opacity"),
+      );
+      addRow(
+        "Editor opacity",
+        "How solid the code area is over them. 100% hides them. Panels are always solid here",
+        makePercent("editorOpacity", "Editor opacity"),
+      );
+      addRow(
+        "Visuals in the score",
+        "Show _pianoroll(), _scope() and the like below their code",
+        makeToggle(
+          () => this.host.getPrefs().inlineViz,
+          (v) => this.host.onUpdatePrefs({ inlineViz: v }),
         ),
       );
 
@@ -7223,7 +6037,7 @@ export class StudioTools {
       }
       addRow(
         "MIDI Input & Output",
-        "Enable Web MIDI controllers, per-device In/Out routing, and midin()",
+        "Enable Web MIDI controllers, per-device In/Out routing, midin() and midikeys()",
         midiCtrl,
       );
 
@@ -7754,300 +6568,9 @@ export class StudioTools {
   }
 }
 
-let shareHashSeq = 0;
-let shareHashTimer: ReturnType<typeof setTimeout> | undefined;
-let lastHashText = "";
-let lastHashVal = "";
-
-function writeScoreHash(hash: string): void {
-  try {
-    history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
-    localStorage.setItem("rustel.selfHash", hash);
-  } catch {}
-}
-
-export function cancelScoreUrlSync(): void {
-  clearTimeout(shareHashTimer);
-  shareHashTimer = undefined;
-  shareHashSeq += 1;
-}
-
-export function syncScoreUrl(text: string, getCurrentText: () => string, delayMs = 1500): void {
-  cancelScoreUrlSync();
-  if (text.length > 24_000) return;
-  if (text === lastHashText && lastHashVal !== "" && location.hash === lastHashVal) return;
-  const seq = shareHashSeq;
-  const apply = () => {
-    if (seq !== shareHashSeq || getCurrentText() !== text) return;
-    const encoded =
-      text === lastHashText && lastHashVal !== ""
-        ? Promise.resolve(lastHashVal)
-        : encodeScoreHash(text);
-    void encoded
-      .then((hash) => {
-        if (seq !== shareHashSeq || getCurrentText() !== text) return;
-        lastHashText = text;
-        lastHashVal = hash;
-        if (hash.length <= 16_000 && location.hash !== hash) writeScoreHash(hash);
-      })
-      .catch(() => {});
-  };
-  if (delayMs <= 0) {
-    apply();
-    return;
-  }
-  shareHashTimer = setTimeout(() => {
-    shareHashTimer = undefined;
-    apply();
-  }, delayMs);
-}
-
-export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
-  try {
-    cancelScoreUrlSync();
-    const hash =
-      text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
-    lastHashText = text;
-    lastHashVal = hash;
-    const url = `${location.origin}${location.pathname}${location.search}${hash}`;
-    const payload = asMarkdown
-      ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
-      : url;
-    writeScoreHash(hash);
-    const copied = await copyTextReliable(payload);
-    return copied
-      ? asMarkdown
-        ? "Markdown link copied"
-        : "Share URL copied"
-      : "Share URL updated in address bar";
-  } catch {
-    return "Could not build share URL";
-  }
-}
-
-export async function copyTextReliable(payload: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(payload);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback when async user-activation expires.
-  }
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = payload;
-    ta.className = "sr-only";
-    ta.setAttribute("readonly", "");
-    document.body.append(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-export type AskFrameFn = (
-  build: (id: number) => ToFrame,
-  transfer?: Transferable[],
-  timeoutMs?: number,
-) => Promise<FromFrame>;
-
-export interface FileIngestHost {
-  askFrame: AskFrameFn;
-  sanitizeSet(raw: unknown): StoredSet | null;
-  onCreateScene(name: string, text: string, lang?: ScoreLanguage): void;
-  onLoadSet(set: StoredSet): void;
-  onSoundsUpdated(): void;
-  onLog(line: string): void;
-  onToast(text: string): void;
-  onError(text: string): void;
-}
-
-export async function ingestFilesIntoStudio(
-  files: Iterable<File>,
-  host: FileIngestHost,
-): Promise<void> {
-  const audioFiles: File[] = [];
-  for (const file of files) {
-    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "strudel" || ext === "mondo" || ext === "tidal" || ext === "js" || ext === "txt") {
-      try {
-        const text = (await file.text()).replace(/\r\n?/g, "\n");
-        const baseName = file.name.replace(/\.[^.]+$/, "") || "imported";
-        const lang: ScoreLanguage = ext === "mondo" || ext === "tidal" ? ext : "strudel";
-        host.onCreateScene(baseName, text, lang);
-        host.onToast(`Imported ${file.name}`);
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : String(err));
-      }
-      continue;
-    }
-    if (ext === "mid" || ext === "midi") {
-      try {
-        const bytes = await file.arrayBuffer();
-        const score = importMidiBytes(bytes, file.name);
-        const baseName = file.name.replace(/\.[^.]+$/, "") || "midi";
-        host.onCreateScene(baseName, score);
-        host.onLog(`Imported MIDI file "${file.name}" into scene "${baseName}".`);
-        host.onToast(`Imported MIDI: ${file.name}`);
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : String(err));
-      }
-      continue;
-    }
-    if (ext === "json") {
-      try {
-        const raw = JSON.parse(await file.text()) as unknown;
-        const clean = host.sanitizeSet(raw);
-        if (clean) {
-          for (const s of clean.scenes) {
-            s.text = s.text.replace(/\r\n?/g, "\n");
-            s.savedText = s.savedText.replace(/\r\n?/g, "\n");
-          }
-          host.onLoadSet(clean);
-        } else {
-          host.onError(`Set file "${file.name}" has no valid scenes.`);
-        }
-      } catch (err) {
-        host.onError(err instanceof Error ? err.message : `Invalid JSON in "${file.name}".`);
-      }
-      continue;
-    }
-    audioFiles.push(file);
-  }
-
-  const planned = planLocalAudioUploads(audioFiles);
-  const loadedBanks = new Set<string>();
-  for (const item of planned) {
-    try {
-      const bytes = await item.file.arrayBuffer();
-      await uploadAndPersistSample(host.askFrame, item.sound, item.variant, item.file.name, bytes);
-      host.onSoundsUpdated();
-      loadedBanks.add(item.sound);
-      if (planned.length <= 4) {
-        host.onLog(
-          `Loaded local sample "${item.sound}" from ${item.file.name}. Use s("${item.sound}").`,
-        );
-      }
-    } catch (error) {
-      host.onError(error instanceof Error ? error.message : String(error));
-    }
-  }
-  if (loadedBanks.size === 1 && planned.length === 1) {
-    const only = [...loadedBanks][0];
-    host.onToast(`Sample loaded: s("${only}")`);
-  } else if (loadedBanks.size > 0) {
-    const msg = `Loaded ${planned.length} audio files into ${loadedBanks.size} ${loadedBanks.size === 1 ? "bank" : "banks"}`;
-    host.onLog(msg);
-    host.onToast(msg);
-  }
-}
-
-export async function uploadAndPersistSample(
-  askFrame: AskFrameFn,
-  sound: string,
-  variant: number,
-  name: string,
-  bytes: ArrayBuffer,
-): Promise<string> {
-  const copy = bytes.slice(0);
-  const timeoutMs = Math.max(20_000, 20_000 + Math.ceil(bytes.byteLength / 1_048_576) * 2_000);
-  const reply = await askFrame(
-    (id) => ({ type: "uploadSample", id, sound, variant, name, bytes }),
-    [bytes],
-    timeoutMs,
-  );
-  if (reply.type !== "done") {
-    const detail =
-      reply.type === "failed" || reply.type === "fatal"
-        ? reply.error
-        : "The engine frame sent an unexpected answer.";
-    throw new Error(`Sample upload failed: ${detail}`);
-  }
-  const clean = cleanBankName(sound);
-  await persistLocalSample(clean, variant, name, copy);
-  return clean;
-}
-
-export async function hydrateSamples(
-  askFrame: AskFrameFn,
-  sendFrame: (build: (id: number) => ToFrame) => void,
-  onUpdated: () => void,
-): Promise<void> {
-  const sources = loadSampleSources();
-  if (sources.length > 0) {
-    sendFrame((id) => ({ type: "setSampleSources", id, sources }));
-  }
-  if (localStorage.getItem("rustel.hasLocalSamples") === "1") {
-    await restorePersistedSamples(askFrame, onUpdated);
-  }
-}
-
-export async function persistLocalSample(
-  sound: string,
-  variant: number,
-  name: string,
-  bytes: ArrayBuffer,
-): Promise<void> {
-  await saveLocalSample(sound, variant, name, bytes);
-  try {
-    localStorage.setItem("rustel.hasLocalSamples", "1");
-  } catch {}
-}
-
-export async function restorePersistedSamples(
-  askFrame: (build: (id: number) => ToFrame, transfer?: Transferable[]) => Promise<FromFrame>,
-  onRestored: (names: string[]) => void,
-): Promise<void> {
-  const rows = await loadAllLocalSamples();
-  if (rows.length === 0) return;
-  const items = rows.map((r) => ({ sound: r.sound, variant: r.variant, bytes: r.bytes.slice(0) }));
-  const transfer = items.map((i) => i.bytes);
-  await askFrame((id) => ({ type: "restoreLocalSamples", id, items }), transfer);
-  onRestored([...new Set(rows.map((r) => r.sound))]);
-}
-
 export function hasHydraCalls(text: string): boolean {
   const masked = maskCommentsAndStrings(text);
   return /\binit(?:Hydra|Cam)\s*\(|\.out\s*\(/.test(masked);
-}
-
-export function downloadBlob(filename: string, data: BlobPart, mime: string): void {
-  const blob = new Blob([data], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export async function runExportWav(
-  seconds: number,
-  filename: string,
-  text: string,
-  limiter: boolean,
-  askFrame: AskFrameFn,
-  onFail: (reply: FromFrame) => never,
-  onToast: (msg: string) => void,
-): Promise<void> {
-  onToast(`Rendering ${seconds}s WAV...`);
-  const reply = await askFrame(
-    (id) => ({ type: "exportWav", id, text, seconds, limiter }),
-    undefined,
-    55_000,
-  );
-  if (reply.type === "wavReady" && reply.bytes !== undefined) {
-    downloadBlob(filename, reply.bytes, "audio/wav");
-    onToast(`Exported ${filename} (${Math.round(reply.bytes.byteLength / 1024)} KB)`);
-  } else {
-    onFail(reply);
-  }
 }
 
 const TIP_CSS =
@@ -8132,37 +6655,4 @@ export function createEditorTip(host: {
     if (host.isCollapsed()) set(null);
   });
   return { set, contains: (node) => tipEl.contains(node) };
-}
-
-export async function applyScoreHash(
-  hash: string,
-  set: StoredSet,
-  fallbackText: string,
-  titleName: (text: string) => string | null,
-  syncName: (s: SceneItem) => boolean,
-  onInvalid: () => void,
-): Promise<boolean> {
-  const hashScore = await decodeScoreHash(hash).catch(() => null);
-  if (hashScore === null) {
-    if (/^#[rz]=/.test(hash)) onInvalid();
-    return false;
-  }
-  const cur = set.scenes.find((s) => s.id === set.activeId) ?? set.scenes[0];
-  const existing = cur.text === hashScore ? cur : set.scenes.find((s) => s.text === hashScore);
-  if (existing !== undefined) {
-    set.activeId = existing.id;
-  } else if (set.scenes.length === 1 && cur.text === fallbackText) {
-    cur.text = cur.savedText = hashScore;
-    syncName(cur);
-  } else {
-    const id = set.nextId++;
-    set.scenes.push({
-      id,
-      name: titleName(hashScore) ?? "shared",
-      text: hashScore,
-      savedText: hashScore,
-    });
-    set.activeId = id;
-  }
-  return true;
 }

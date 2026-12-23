@@ -4,6 +4,7 @@
 //! `cells` cells, runs, and returns a pattern handle. A failure returns
 //! `u32::MAX` and leaves the message for `bind_last_error`.
 
+use crate::binding::extensions;
 use crate::binding::host::HOST;
 use crate::binding::install::{self, COMBINATORS, CONTROLS, READS, SHORTCUTS};
 use crate::binding::natives::{self, Call};
@@ -12,6 +13,7 @@ use crate::binding::rules;
 use crate::binding::state::{
     ATOMS, LAST_ERROR, SCRATCH, TABLE, TAPE, TAPE_CELLS, fail, fill_scratch, keep, pattern,
 };
+use crate::binding::table::Table;
 use crate::binding::tape::{Arg, Cell, Writer, decode};
 use rustel_core::compose::{Alignment, ComposeOp};
 use rustel_core::{
@@ -147,17 +149,27 @@ fn read_args(cells: u32) -> Result<Vec<Arg>, String> {
     }
 }
 
-/// Run a call. The callback host is installed for the whole call, since a
-/// registered method applies a score function at once.
+/// Run a call with the arguments on the tape. The callback host is installed
+/// for the whole call, since a registered method applies a score function at
+/// once.
+fn hosted<T>(cells: u32, run: impl FnOnce(&[Arg]) -> Result<T, String>) -> Result<T, String> {
+    let args = read_args(cells)?;
+    let result = with_callback_host(&HOST, || run(&args));
+    // A score function which threw while a method applied the function at once
+    // is a throw of this call, as the engine runtime rethrows the error. Inside
+    // a callback the enclosing query takes the error. A call which fails takes
+    // it too, else the next call reports it.
+    let thrown = (crate::binding::state::DEPTH.get() == 0)
+        .then(rustel_core::take_query_error)
+        .flatten();
+    thrown.map_or(result, Err)
+}
+
 fn call(
     cells: u32,
     receiver: u32,
     run: impl FnOnce(Option<&Pattern>, &[Arg]) -> Result<Pattern, String>,
 ) -> u32 {
-    let args = match read_args(cells) {
-        Ok(args) => args,
-        Err(error) => return fail(error),
-    };
     let receiver = if receiver == NONE {
         None
     } else {
@@ -166,22 +178,7 @@ fn call(
             None => return fail("pattern handle is not live".into()),
         }
     };
-    let result = with_callback_host(&HOST, || run(receiver.as_ref(), &args));
-    match result {
-        Ok(result) => {
-            // A score function which threw while a method applied the function
-            // at once is a throw of this call, as the engine runtime
-            // rethrows the error. Inside a callback the enclosing query takes
-            // the error.
-            if crate::binding::state::DEPTH.get() == 0
-                && let Some(error) = rustel_core::take_query_error()
-            {
-                return fail(error);
-            }
-            keep(result)
-        }
-        Err(error) => fail(error),
-    }
+    hosted(cells, |args| run(receiver.as_ref(), args)).map_or_else(fail, keep)
 }
 
 /// A registered combinator. `free` is 0 for a method, 1 for the free form.
@@ -264,17 +261,16 @@ pub extern "C" fn bind_read(index: u32) -> u32 {
     }
 }
 
-/// A hand-written name.
+/// A hand-written name, or past those a name of the extensions.
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_call_native(index: u32, receiver: u32, cells: u32) -> u32 {
-    let Some(native) = natives::TABLE.get(index as usize) else {
-        return fail("unknown native".into());
-    };
-    call(cells, receiver, |receiver, args| {
-        (native.run)(&Call {
-            this: receiver,
-            args,
-        })
+    let index = index as usize;
+    call(cells, receiver, |this, args| {
+        let call = Call { this, args };
+        match natives::TABLE.get(index) {
+            Some(native) => (native.run)(&call),
+            None => extensions::call(index - natives::TABLE.len(), &call),
+        }
     })
 }
 
@@ -302,7 +298,7 @@ pub extern "C" fn bind_query(handle: u32, begin: i32, end: i32) -> u32 {
             Vec::new()
         }
         Err(limit) => {
-            QUERY.with_borrow_mut(|query| query.1 = format!("{limit:?}"));
+            QUERY.with_borrow_mut(|query| query.1 = limit.to_string());
             Vec::new()
         }
     };
@@ -367,17 +363,7 @@ pub extern "C" fn bind_echo(cells: u32) -> u32 {
         Ok(arg) => arg,
         Err(error) => return fail(error),
     };
-    TAPE.with_borrow_mut(|tape| {
-        ATOMS.with_borrow_mut(|atoms| {
-            TABLE.with_borrow_mut(|table| {
-                let mut writer = Writer::new(tape, atoms);
-                writer
-                    .arg(&arg, table)
-                    .map(|()| writer.cells() as u32)
-                    .unwrap_or_else(fail)
-            })
-        })
-    })
+    answered(|writer, table| writer.arg(&arg, table)).unwrap_or_else(fail)
 }
 
 /// A name which sets a setting and answers nothing. Returns 0, or
@@ -387,33 +373,39 @@ pub extern "C" fn bind_call_effect(index: u32, cells: u32) -> u32 {
     let Some(effect) = natives::EFFECTS.get(index as usize) else {
         return fail("unknown effect".into());
     };
-    match read_args(cells).and_then(|args| (effect.run)(&args)) {
-        Ok(()) => 0,
-        Err(error) => fail(error),
-    }
+    hosted(cells, effect.run).map_or_else(fail, |()| 0)
 }
 
 /// A name which answers a value. The value is on the tape after the call.
 /// Returns the cell count, or `u32::MAX` for a failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_call_value(index: u32, cells: u32) -> u32 {
-    let Some(value) = crate::binding::generators::VALUES.get(index as usize) else {
-        return fail("unknown value function".into());
-    };
-    let answer = read_args(cells).and_then(|args| (value.run)(&args));
-    match answer {
-        Ok(answer) => TAPE
-            .with_borrow_mut(|tape| {
-                ATOMS.with_borrow_mut(|atoms| {
-                    TABLE.with_borrow_mut(|table| {
-                        let mut writer = Writer::new(tape, atoms);
-                        writer.value(&answer, table).map(|()| writer.cells() as u32)
-                    })
-                })
+    let index = index as usize;
+    let answer = hosted(cells, |args| match natives::VALUES.get(index) {
+        Some(value) => (value.run)(args),
+        None => extensions::call_value(index - natives::VALUES.len(), args),
+    });
+    answer
+        .and_then(|answer| answered(|writer, table| writer.value(&answer, table)))
+        .unwrap_or_else(fail)
+}
+
+/// Write an answer on the tape. Returns the cell count.
+fn answered(
+    write: impl FnOnce(&mut Writer, &mut Table) -> Result<(), String>,
+) -> Result<u32, String> {
+    TAPE.with_borrow_mut(|tape| {
+        ATOMS.with_borrow_mut(|atoms| {
+            TABLE.with_borrow_mut(|table| {
+                let mut writer = Writer::new(tape, atoms);
+                let written = write(&mut writer, table);
+                if written.is_err() {
+                    writer.rollback(table);
+                }
+                written.map(|()| writer.cells() as u32)
             })
-            .unwrap_or_else(fail),
-        Err(error) => fail(error),
-    }
+        })
+    })
 }
 
 /// Start a score: the offsets of `timeline` and the default alignment go back
@@ -435,100 +427,6 @@ pub extern "C" fn bind_reclaim_gen(generation: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn bind_live_bodies() -> u32 {
     crate::binding::host::live_bodies()
-}
-
-/// Returns a pattern handle that reads a live MIDI CC value without crossing JS.
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_midi_cc(cc: i32, channel: i32) -> u32 {
-    keep(crate::sliders::midi_cc_pattern(cc, channel))
-}
-
-/// Attaches a source byte span to a pattern for editor highlighting (used by Mondo).
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_with_span(handle: u32, start: u32, end: u32) -> u32 {
-    let Some(pat) = pattern(handle) else {
-        return fail("pattern handle is not live".into());
-    };
-    keep(pat.with_added_context(vec![(start as usize, end as usize)]))
-}
-
-/// Tags a pattern with its 0-based score lane index for real-time mute/solo/transpose.
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_with_lane(handle: u32, lane: u32) -> u32 {
-    let Some(pat) = pattern(handle) else {
-        return fail("pattern handle is not live".into());
-    };
-    keep(pat.with_lane(lane))
-}
-
-/// Mondo `:` tail-collection operator (`pat.app_left_collect(friend)`).
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_mondo_tail(friend: u32, pat: u32) -> u32 {
-    let (Some(friend), Some(pat)) = (pattern(friend), pattern(pat)) else {
-        return fail("pattern handle is not live".into());
-    };
-    keep(pat.app_left_collect(friend))
-}
-
-/// Mondo `..` numeric range operator (`min .. max`, capped at 1024 items).
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_mondo_range(max_h: u32, min_h: u32) -> u32 {
-    use rustel_core::{Value, fastcat, pure, silence, value::PatternValue};
-    use rustel_fraction::Fraction;
-
-    const MAX_RANGE: usize = 1024;
-    let (Some(max_pat), Some(min_pat)) = (pattern(max_h), pattern(min_h)) else {
-        return fail("pattern handle is not live".into());
-    };
-    let (min_first, max_first) = with_callback_host(&HOST, || {
-        (
-            min_pat.query_arc(Fraction::ZERO, Fraction::ONE),
-            max_pat.query_arc(Fraction::ZERO, Fraction::ONE),
-        )
-    });
-    for (haps, label) in [(&min_first, "start"), (&max_first, "stop")] {
-        for hap in haps {
-            if !hap.value.as_f64().is_some_and(f64::is_finite) {
-                return fail(format!("mondo: range {label} must be a finite number"));
-            }
-        }
-    }
-    if let (Some(a), Some(b)) = (
-        min_first.first().and_then(|h| h.value.as_f64()),
-        max_first.first().and_then(|h| h.value.as_f64()),
-    ) {
-        let len = ((b - a).abs().floor() as usize).saturating_add(1);
-        if len > MAX_RANGE {
-            return fail("mondo: range exceeds 1024 items".into());
-        }
-    }
-    let pat_val = |p: Pattern| Value::Pattern(Box::new(PatternValue::new(0, p)));
-    let out = min_pat
-        .fmap(move |a| {
-            let a_num = a.as_f64();
-            let inner = max_pat
-                .fmap(move |b| {
-                    let (Some(start), Some(stop)) = (a_num, b.as_f64()) else {
-                        return pat_val(silence());
-                    };
-                    if !start.is_finite() || !stop.is_finite() {
-                        return pat_val(silence());
-                    }
-                    let len = ((stop - start).abs().floor() as usize).saturating_add(1);
-                    if len > MAX_RANGE {
-                        return pat_val(silence());
-                    }
-                    let dir = if start <= stop { 1.0 } else { -1.0 };
-                    let items = (0..len)
-                        .map(|i| pure(Value::F64(start + (i as f64) * dir)))
-                        .collect();
-                    pat_val(fastcat(items))
-                })
-                .mix_join();
-            pat_val(inner)
-        })
-        .squeeze_join();
-    keep(out)
 }
 
 /// A name the score registered. `flags` holds `PATTERNIFY` and
@@ -582,42 +480,22 @@ pub extern "C" fn bind_query_state(handle: u32, cells: u32) -> u32 {
     let Some(pattern) = pattern(handle) else {
         return fail("pattern handle is not live".into());
     };
-    let state = match read_args(cells) {
-        Ok(args) => match args.into_iter().next() {
-            Some(Arg::State(state)) => state,
-            _ => return fail("Pattern.query requires a State".into()),
-        },
-        Err(error) => return fail(error),
+    let state = match read_args(cells).as_deref() {
+        Ok([Arg::State(state), ..]) => state.to_state(),
+        Ok(_) => return fail("Pattern.query requires a State".into()),
+        Err(error) => return fail(error.clone()),
     };
-    let mut engine_state = State::new(state.span);
-    if let Arg::Object(controls) = &state.controls {
-        for (key, value) in controls {
-            engine_state
-                .controls
-                .insert(key.clone(), crate::binding::reify::value_of(value));
-        }
-    }
     let outcome = with_callback_host(&HOST, || {
-        pattern.query_arc_outcome_with_budget(&engine_state, DEFAULT_HAP_BUDGET)
+        pattern.query_arc_outcome_with_budget(&state, DEFAULT_HAP_BUDGET)
     });
     let haps = match outcome {
         Ok(QueryArcOutcome::Haps(haps)) => haps,
         Ok(QueryArcOutcome::Thrown(message)) => return fail(message),
-        Err(limit) => return fail(format!("{limit:?}")),
+        Err(limit) => return fail(limit.to_string()),
     };
-    TAPE.with_borrow_mut(|tape| {
-        ATOMS.with_borrow_mut(|atoms| {
-            TABLE.with_borrow_mut(|table| {
-                let mut writer = Writer::new(tape, atoms);
-                let res = writer
-                    .list(haps.len())
-                    .and_then(|()| haps.iter().try_for_each(|hap| writer.hap(hap, table)));
-                if res.is_err() {
-                    writer.rollback(table);
-                }
-                res.map(|()| writer.cells() as u32)
-            })
-        })
+    answered(|writer, table| {
+        writer.list(haps.len())?;
+        haps.iter().try_for_each(|hap| writer.hap(hap, table))
     })
     .unwrap_or_else(fail)
 }
@@ -628,10 +506,9 @@ mod tests {
     use crate::binding::tape::StateArg;
     use rustel_core::{Value, pure};
 
-    #[test]
-    fn bind_query_state_enforces_hap_budget() {
-        let huge = pure(Value::F64(60.0)).fast(Fraction::int(1_000_000_000));
-        let handle = keep(huge);
+    /// The haps of cycle 0, through the export the score calls.
+    fn query_cycle(pattern: Pattern) -> u32 {
+        let handle = keep(pattern);
         let state = Arg::List(vec![Arg::State(Box::new(StateArg {
             span: TimeSpan::new(Fraction::ZERO, Fraction::ONE),
             controls: Arg::Object(Vec::new()),
@@ -645,8 +522,21 @@ mod tests {
                 })
             })
         });
-        assert_eq!(bind_query_state(handle, cells), u32::MAX);
-        assert!(bind_last_error() > 0);
+        let answer = bind_query_state(handle, cells);
         bind_free(handle);
+        answer
+    }
+
+    #[test]
+    fn a_refused_query_gives_its_reason_and_spares_the_next_one() {
+        let healthy = pure(Value::F64(60.0));
+        let cells = query_cycle(healthy.clone());
+        assert_eq!(
+            query_cycle(healthy.fast(Fraction::int(1_000_000_000))),
+            u32::MAX
+        );
+        let reason = LAST_ERROR.with_borrow(Clone::clone);
+        assert!(reason.contains("This is a resource limit"), "{reason}");
+        assert_eq!(query_cycle(healthy), cells);
     }
 }

@@ -14,6 +14,7 @@ import {
 import { audioCacheLimit, audioCacheStats, clearAudioCache, fetchAudio } from "./audio-cache.ts";
 import { errText } from "./bridge.ts";
 import {
+  BLOCKED_URL,
   createSampleCatalog,
   decoder,
   isAllowedSampleUrl,
@@ -22,6 +23,7 @@ import {
 } from "./sample-catalog.ts";
 
 export { setAudioCacheLimit } from "./audio-cache.ts";
+export { liveBank, quietBank } from "./live-bank.ts";
 export {
   createSampleCatalog,
   decoder,
@@ -170,6 +172,8 @@ export interface SampleManagerCallbacks {
   ): Promise<boolean> | boolean | undefined;
   evictFromWorklet(id: number): void;
   clearWorkletSamples(): void;
+  /** Ends the jobs of an audio graph that goes away. */
+  close?(): void;
   notifyWorkersVariantsBatch(entries: [string, number][]): void;
   notifyWorkersReady(meta: ReadySampleMeta): void;
   notifyWorkersFontReady(meta: ReadyFontMeta): void;
@@ -309,6 +313,7 @@ export class SampleManager {
   clearCache: () => Promise<void>;
   cacheStats: () => Promise<SampleCacheStats>;
   clearAll: () => void;
+  close: () => void;
 
   constructor(
     cb: SampleManagerCallbacks,
@@ -316,6 +321,7 @@ export class SampleManager {
   ) {
     this.catalog = catalog;
     const { resolveSource } = catalog;
+    this.close = () => cb.close?.();
     this.registerSpecs = catalog.registerSpecs;
     this.setScoreSpecs = catalog.setScoreSpecs;
     this.setGlobalSources = catalog.setGlobalSources;
@@ -438,7 +444,7 @@ export class SampleManager {
         return null;
       }
       if (!isAllowedSampleUrl(url)) {
-        markFailed(sound, variant, key, "blocked URL");
+        markFailed(sound, variant, key, BLOCKED_URL);
         return null;
       }
       states.set(key, "loading");
@@ -643,7 +649,7 @@ export class SampleManager {
       const src = await resolveSource(sound, rawVariant);
       if (myEpoch !== epoch || localRaw.has(localKey)) return;
       if (src === null) {
-        cb.notifyWorkersState(sound, rawVariant, "failed");
+        markFailed(sound, rawVariant, localKey, catalog.unknownReason());
         return;
       }
       const [isFont, variant, url] = src;

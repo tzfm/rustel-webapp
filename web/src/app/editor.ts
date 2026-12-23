@@ -72,11 +72,12 @@ export interface EditorOptions {
   onPlay(rewind?: boolean): void;
   onStop(): void;
   onChange?(text: string): void;
-  onEdit?(from: number, to: number, insertLen: number): void;
+  /** `history` marks an undo or a redo. */
+  onEdit?(from: number, to: number, insertLen: number, history: boolean): void;
   onCursor?(line: number, col: number, offset: number, selStart: number, selEnd: number): void;
   onHover?(offset: number | null): void;
   onTipClick?(tip: EditorHoverTip): void;
-  onStepSlider?(dir: 1 | -1, fine: boolean): boolean;
+  onStepSlider?(dir: 1 | -1): boolean;
   onVimStatus?(enabled: boolean, mode: string): void;
   onCommand?(cmd: string): string | null;
   /** Runs an action of the app, as the menus name it. */
@@ -138,6 +139,8 @@ export interface OverlayMetrics {
 }
 
 export interface Editor {
+  /** The part of the editor that scrolls. */
+  readonly page: HTMLElement;
   text(): string;
   setText(text: string): void;
   caret(): number;
@@ -237,7 +240,7 @@ const SHEET_CSS =
   ".ed-gutters .ed-active-line{color:var(--editor-fg);font-weight:600}" +
   ".ed-line.ed-active-line{background:var(--editor-active-line,rgba(255,255,255,.035))}" +
   ".ed-gutters .ed-err-line{color:var(--editor-error);font-weight:700}" +
-  ".ed-stage{position:relative;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}" +
+  ".ed-stage{position:relative;overflow:clip;flex:1 0 auto;min-width:max-content;padding:6px 10px 26px;cursor:text}" +
   ".ed-wrap .ed-stage{flex:1 1 0;min-width:0}" +
   ".ed-hl{z-index:1}" +
   "@keyframes ed-blink{0%,49%{opacity:1}50%,to{opacity:0}}" +
@@ -758,7 +761,13 @@ export function createEditor(options: EditorOptions): Editor {
     plainStringStarts = shifted;
   }
 
-  function finishEdit(from: number, to: number, insertLen: number, scroll = true): void {
+  function finishEdit(
+    from: number,
+    to: number,
+    insertLen: number,
+    scroll = true,
+    history = false,
+  ): void {
     clearHover();
     rememberSel();
     vim?.edited(from, to, insertLen);
@@ -767,7 +776,7 @@ export function createEditor(options: EditorOptions): Editor {
       shiftPlainStringStarts(from, to, insertLen);
       shiftInlineWidgetOffsets(from, to, insertLen);
       syncDOM();
-      options.onEdit?.(from, to, insertLen);
+      options.onEdit?.(from, to, insertLen, history);
     } else {
       syncDOM();
     }
@@ -791,7 +800,7 @@ export function createEditor(options: EditorOptions): Editor {
       nextEnd -= 1;
     }
     if (forceFinish || prevEnd !== start || nextEnd !== start) {
-      finishEdit(start, prevEnd, nextEnd - start);
+      finishEdit(start, prevEnd, nextEnd - start, true, forceFinish);
     }
   }
 
@@ -1331,7 +1340,7 @@ export function createEditor(options: EditorOptions): Editor {
     const { lineH } = measureMetrics();
     const top = lineTopOf(ln);
     const vh = cachedScrollerH > 0 ? cachedScrollerH : scroller.clientHeight;
-    setScrollTop(Math.max(0, top - vh / 2 + lineH / 2));
+    setScrollTop(top - vh / 2 + lineH / 2);
   }
 
   function syncScrollCache(): void {
@@ -1461,9 +1470,9 @@ export function createEditor(options: EditorOptions): Editor {
     const viewH = cachedScrollerH;
     const bottomPad = 24;
     if (viewH > 0) {
-      if (top < cachedScrollTop + 2) setScrollTop(Math.max(0, top - 4));
+      if (top < cachedScrollTop + 2) setScrollTop(top - 4);
       else if (bottom > cachedScrollTop + viewH - bottomPad) {
-        setScrollTop(Math.max(0, bottom - viewH + bottomPad + 4));
+        setScrollTop(bottom - viewH + bottomPad + 4);
       }
     }
     if (wordWrap) {
@@ -2418,7 +2427,7 @@ export function createEditor(options: EditorOptions): Editor {
     }
     if (alt && !mod && (key === "ArrowUp" || key === "ArrowDown")) {
       const dir = key === "ArrowUp" ? 1 : -1;
-      if (options.onStepSlider?.(dir, shift)) {
+      if (options.onStepSlider?.(dir)) {
         event.preventDefault();
         return;
       }
@@ -2805,6 +2814,7 @@ export function createEditor(options: EditorOptions): Editor {
   syncDOM();
 
   return {
+    page: scroller,
     text: () => docText,
     setText(rawText) {
       const text = normNl(rawText);

@@ -2,14 +2,16 @@
 //! row, so the names and their order come from the engine registries and not
 //! from a list kept in the host.
 //!
-//! Order: the early natives, the extension combinators, the pattern-module
-//! combinators, the controls, the controls-module combinators, the composer
-//! matrix, the late natives, the reads. A later row replaces an earlier row of
-//! the same name. This is the order of `install_semantic_bindings` and
-//! `pattern_bindings::install` (`install.rs`, `install/pattern_bindings.rs`).
+//! Order: the early natives, the extension callables, the extension
+//! combinators, the pattern-module combinators, the controls, the
+//! controls-module combinators, the composer matrix, the late natives, the
+//! reads. A later row replaces an earlier row of the same name. This is the
+//! order of `install_semantic_bindings` and `pattern_bindings::install`
+//! (`install.rs`, `install/pattern_bindings.rs`).
 //! A pattern-module combinator comes before the controls, so a control such as
 //! `density` shadows the alias of `fast`.
 
+use crate::binding::extensions;
 use crate::binding::extras::{self, Callable};
 use crate::binding::natives::{self, Phase};
 use crate::binding::reify::registry;
@@ -36,18 +38,20 @@ pub const NATIVE: u32 = 6;
 pub const FALLBACK: u32 = 7;
 /// A global which sets a setting and answers nothing.
 pub const EFFECT: u32 = 8;
-/// A global which answers a value and not a pattern.
+/// A name which answers a value and not a pattern. The method hands its
+/// pattern over as the first argument.
 pub const VALUE: u32 = 9;
 
 /// Row flags.
 pub const TAKES_FUNCTION: u32 = 1;
 pub const METHOD: u32 = 2;
 pub const GLOBAL: u32 = 4;
-/// The name belongs to an extension of the engine. A score registers the name anew.
-pub const EXTENSION: u32 = 16;
 /// The free form is a curry with no tag, as the engine runtime installs
 /// the compatibility registrations.
 pub const PLAIN_CURRY: u32 = 8;
+/// The free form waits for its pattern: with no pattern as first argument the
+/// call answers the function itself, as in `all(pianoroll({ labels: 1 }))`.
+pub const WAITS: u32 = 16;
 
 static REGISTRY_LEN: LazyLock<usize> = LazyLock::new(|| registry().names().len());
 static EXTRAS: LazyLock<Vec<extras::Extra>> = LazyLock::new(extras::registrations);
@@ -143,9 +147,13 @@ pub static READS: LazyLock<Vec<(&'static str, Pattern)>> = LazyLock::new(|| {
     let mut reads = vec![
         ("nothing", rustel_core::combinators::nothing::<Pattern>()),
         ("silence", silence()),
+        ("mondo _", silence()),
+        ("mondo ~", silence()),
     ];
     reads.extend(rustel_core::signal::signals());
-    reads.extend(rustel_core::signal::pointer_signals(None));
+    reads.extend(rustel_core::signal::pointer_signals(Some(
+        &crate::sliders::POINTER,
+    )));
     // `span_signal` (`install/native_surface/controls.rs`).
     for name in ["cyclesPer", "per", "perCycle", "perx"] {
         reads.push((name, span_signal(name)));
@@ -154,20 +162,21 @@ pub static READS: LazyLock<Vec<(&'static str, Pattern)>> = LazyLock::new(|| {
 });
 
 /// The methods which also exist as globals when no global of the name is
-/// there. Source: `install_method_fallback` calls (`install/compat/patterns.rs`).
+/// there, with every composer operation. Source: the `install_method_fallback`
+/// calls (`install/compat/patterns.rs`, `install/compat/strudel_surface.rs`).
 const FALLBACKS: &[(&str, u32)] = &[
     ("mask", 2),
     ("struct", 2),
     ("superimpose", 2),
     ("bite", 3),
-    ("set", 2),
-    ("keep", 2),
-    ("keepif", 2),
     ("withValue", 2),
-    ("add", 2),
-    ("sub", 2),
-    ("mul", 2),
-    ("div", 2),
+    ("bind", 2),
+    ("innerBind", 2),
+    ("outerBind", 2),
+    ("squeezeBind", 2),
+    ("polyBind", 2),
+    ("stepBind", 2),
+    ("timeline", 2),
 ];
 
 /// Names which copy a combinator, global and method. The engine runtime
@@ -181,6 +190,14 @@ const ALIASES: &[(&str, &str)] = &[
     ("s_extend", "extend"),
     ("s_contract", "contract"),
     ("steps", "pace"),
+    // The operators of Mondo. The space keeps them out of a score.
+    ("mondo *", "fast"),
+    ("mondo /", "slow"),
+    ("mondo !", "replicate"),
+    ("mondo @", "expand"),
+    ("mondo %", "pace"),
+    ("mondo ?", "degradeBy"),
+    ("mondo &", "bjork"),
 ];
 
 /// One row of the list.
@@ -213,16 +230,11 @@ fn combinators(rows: &mut Vec<Row>, wanted: impl Fn(DeclaredIn) -> bool) {
         } else {
             0
         };
-        let extension = if registration.declared_in.is_extension() {
-            EXTENSION
-        } else {
-            0
-        };
         rows.push(Row {
             kind: COMBINATOR,
             name: name.as_str(),
             arity: callable.arity() as u32,
-            flags: surface | function | extension,
+            flags: surface | function,
             index: index as u32,
         });
     }
@@ -244,10 +256,37 @@ fn natives(rows: &mut Vec<Row>, phase: Phase) {
     }
 }
 
+/// The names of the extension callables. Their indexes follow the natives.
+fn callables(rows: &mut Vec<Row>) {
+    let first = natives::TABLE.len();
+    for (index, (name, callable)) in extensions::CALLABLES.iter().enumerate() {
+        let method = if callable.surface.method { METHOD } else { 0 };
+        let global = if callable.surface.global { GLOBAL } else { 0 };
+        rows.push(Row {
+            kind: NATIVE,
+            name,
+            arity: callable.arity as u32,
+            flags: method | global,
+            index: (first + index) as u32,
+        });
+    }
+    let first = natives::VALUES.len();
+    for (index, (name, callable)) in extensions::VALUES.iter().enumerate() {
+        rows.push(Row {
+            kind: VALUE,
+            name,
+            arity: callable.arity as u32,
+            flags: GLOBAL,
+            index: (first + index) as u32,
+        });
+    }
+}
+
 /// The ordered rows.
 pub fn rows() -> Vec<Row> {
-    let mut rows = Vec::with_capacity(1200);
+    let mut rows = Vec::with_capacity(1500);
     natives(&mut rows, Phase::Early);
+    callables(&mut rows);
     combinators(&mut rows, DeclaredIn::is_extension);
     combinators(&mut rows, |declared| declared == DeclaredIn::PatternModule);
     for (index, (name, spec)) in CONTROLS.iter().enumerate() {
@@ -316,11 +355,6 @@ pub fn rows() -> Vec<Row> {
     natives(&mut rows, Phase::Late);
     let mut offset = registry_len();
     for extra in EXTRAS.iter() {
-        let surface = if extra.global {
-            METHOD | GLOBAL | PLAIN_CURRY
-        } else {
-            METHOD
-        };
         let function = if extra.callable.takes_function() {
             TAKES_FUNCTION
         } else {
@@ -331,7 +365,7 @@ pub fn rows() -> Vec<Row> {
                 kind: COMBINATOR,
                 name: name.as_str(),
                 arity: extra.callable.arity() as u32,
-                flags: surface | function,
+                flags: METHOD | GLOBAL | PLAIN_CURRY | function,
                 index: offset as u32,
             });
             offset += 1;
@@ -346,20 +380,21 @@ pub fn rows() -> Vec<Row> {
             index: index as u32,
         });
     }
-    for (index, value) in crate::binding::generators::VALUES.iter().enumerate() {
+    for (index, value) in natives::VALUES.iter().enumerate() {
         rows.push(Row {
             kind: VALUE,
             name: value.name,
             arity: value.length,
-            flags: GLOBAL,
+            flags: value.surface,
             index: index as u32,
         });
     }
-    for (name, arity) in FALLBACKS {
+    let composers = ComposeOp::ALL.iter().map(|op| (op.name(), 2));
+    for (name, arity) in FALLBACKS.iter().copied().chain(composers) {
         rows.push(Row {
             kind: FALLBACK,
             name,
-            arity: *arity,
+            arity,
             flags: 0,
             index: 0,
         });

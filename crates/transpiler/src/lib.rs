@@ -78,6 +78,7 @@ pub extern "C" fn tp_scratch(bytes: u32) -> *mut u8 {
 /// diagnostics     { message, offset or null }, empty when the score runs
 ///                 (a refused score has an empty body)
 /// widgets         one record for each slider and visual painter
+/// reads           [name, offset] of each name the score reads and does not declare
 /// registrations   { names, has_dynamic_names, final_expression_is_registration }
 /// ```
 #[unsafe(no_mangle)]

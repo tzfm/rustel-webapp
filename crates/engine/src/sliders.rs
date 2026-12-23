@@ -2,17 +2,22 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::BuildHasherDefault;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustel_core::host_value::Pointer;
 use rustel_core::{Pattern, Value, pure};
 
+use crate::binding::inputs;
 use crate::binding::tape::Fnv;
 use crate::trace::push_json_str;
 
 const SLIDER_REF_BASE: usize = 1 << 29;
-const MIDI_CC_REF_BASE: usize = SLIDER_REF_BASE + (1 << 20);
 const MAX_SLIDERS: usize = 256;
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
+
+/// Where the pointer is on the page, for `mousex` and `mousey`.
+pub static POINTER: LazyLock<Pointer> = LazyLock::new(Pointer::default);
 
 struct Entry {
     id: String,
@@ -46,10 +51,16 @@ pub fn register(id: &str, value: f64) -> Pattern {
     let slot = SLIDERS.with_borrow_mut(|store| {
         let seq = store.score_seq;
         if let Some(&index) = store.by_id.get(id) {
-            store.entries[index].value = value;
-            store.entries[index].active = true;
-            store.entries[index].last_score = seq;
-            return Some((SLIDER_REF_BASE + index, store.entries[index].binding));
+            let entry = &mut store.entries[index];
+            // The voices keep the last move of a binding, over what a score says. A new binding
+            // for each score lets the number in the text play again.
+            if entry.last_score != seq {
+                entry.binding = NEXT_BINDING.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.value = value;
+            entry.active = true;
+            entry.last_score = seq;
+            return Some((SLIDER_REF_BASE + index, entry.binding));
         }
         if store.entries.len() >= MAX_SLIDERS {
             // Recycle the stalest inactive slider slot when normal edits shift byte-offset IDs.
@@ -94,21 +105,7 @@ pub fn register(id: &str, value: f64) -> Pattern {
     }
 }
 
-pub fn midi_cc_pattern(cc: i32, channel: i32) -> Pattern {
-    let c = cc.clamp(0, 127) as usize;
-    let ch = channel.clamp(0, 16) as usize;
-    rustel_core::ref_pattern(MIDI_CC_REF_BASE + ((ch << 7) | c))
-}
-
 pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
-    if let Some(packed) = callback_id.checked_sub(MIDI_CC_REF_BASE)
-        && packed < (17 << 7)
-    {
-        let ch = (packed >> 7) as i32;
-        let cc = (packed & 0x7f) as i32;
-        let value = crate::midi_input_port().read_cc(cc, ch);
-        return Some(pure(Value::F64(value)));
-    }
     let index = callback_id.checked_sub(SLIDER_REF_BASE)?;
     SLIDERS.with_borrow(|store| {
         store
@@ -118,8 +115,26 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
     })
 }
 
-/// Updates the slider value and returns `(live DSP binding token, value changed)`.
+/// The value of a slider of this score.
+pub fn value_of(id: &str) -> Option<f64> {
+    SLIDERS.with_borrow(|store| {
+        let entry = &store.entries[*store.by_id.get(id)?];
+        entry.active.then_some(entry.value)
+    })
+}
+
+/// Updates the value of a slider, of an axis of the pointer or of a part of a
+/// gamepad. Returns `(live DSP binding token, value changed)`.
 pub fn set_value(id: &str, value: f64) -> (u64, bool) {
+    if let Some(axis) = id.strip_prefix("pointer ") {
+        let axis = if axis == "x" { &POINTER.x } else { &POINTER.y };
+        let changes = axis.changes();
+        axis.set(value);
+        return (0, axis.changes() != changes);
+    }
+    if let Some(part) = id.strip_prefix("pad ") {
+        return (0, inputs::move_pad(part, value));
+    }
     SLIDERS.with_borrow_mut(|store| {
         let Some(&index) = store.by_id.get(id) else {
             return (0, false);
@@ -168,5 +183,20 @@ mod tests {
         assert_ne!(binding, 0);
         assert!(changed);
         assert!(!set_value("s\n\t299", 0.75).1);
+    }
+
+    #[test]
+    fn a_new_score_leaves_the_moves_of_the_last_one_behind() {
+        begin_score();
+        let _ = register("gain", 0.45);
+        let (moved, _) = set_value("gain", 0.0);
+        begin_score();
+        let _ = register("gain", 0.45);
+        let (next, changed) = set_value("gain", 0.45);
+        assert_ne!(next, moved, "the last score's moves would hold the voices");
+        assert!(!changed);
+        // The same slider twice in one score is one control.
+        let _ = register("gain", 0.45);
+        assert_eq!(set_value("gain", 0.45).0, next);
     }
 }

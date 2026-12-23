@@ -1,8 +1,8 @@
 //! Names which run only in native rustel. The browser build has no Csound,
-//! no VST3 host, no KabelSalat graph engine and no talkit voice, and the score
-//! Worker opens no socket. Each name refuses with the reason, so a score
-//! written for native rustel stops with a clear message, and not with
-//! "is not defined".
+//! no SuperCollider, no VST3 host, no KabelSalat graph engine and no talkit
+//! voice. It reads no SoundFont 2 file, and the score Worker opens no socket.
+//! Each name refuses with the reason, so a score written for native rustel
+//! stops with a clear message, and not with "is not defined".
 
 use crate::binding::install::{GLOBAL, METHOD};
 use crate::binding::natives::{Call, Native, Phase};
@@ -22,22 +22,34 @@ macro_rules! refuse {
     };
 }
 
+const BOTH: u32 = GLOBAL | METHOD;
+
 pub const TABLE: &[Native] = &[
+    refuse!("csound", BOTH, "the web app has no Csound."),
+    refuse!("csoundm", BOTH, "the web app has no Csound."),
     refuse!("loadCSound", GLOBAL, "the web app has no Csound."),
     refuse!("loadCsound", GLOBAL, "the web app has no Csound."),
     refuse!("loadcsound", GLOBAL, "the web app has no Csound."),
     refuse!("loadOrc", GLOBAL, "the web app has no Csound."),
-    refuse!("vst", METHOD, "the web app hosts no VST3 plugin."),
-    refuse!("vsti", METHOD, "the web app hosts no VST3 plugin."),
+    refuse!("scsynth", BOTH, "the web app has no SuperCollider."),
+    refuse!("scd", GLOBAL, "the web app has no SuperCollider."),
+    refuse!("supercollider", GLOBAL, "the web app has no SuperCollider."),
+    refuse!(
+        "loadSuperCollider",
+        GLOBAL,
+        "the web app has no SuperCollider."
+    ),
+    refuse!("vst", BOTH, "the web app hosts no VST3 plugin."),
+    refuse!("vsti", BOTH, "the web app hosts no VST3 plugin."),
     refuse!(
         "worklet",
-        GLOBAL | METHOD,
+        BOTH,
         "the web app has no KabelSalat graph engine for K()."
     ),
-    refuse!(
-        "talkit",
-        GLOBAL | METHOD,
-        "the web app has no talkit voice."
-    ),
+    refuse!("talkit", BOTH, "the web app has no talkit voice."),
+    refuse!("speak", BOTH, "the web app has no talkit voice."),
+    refuse!("loadSoundfont", GLOBAL, "the web app reads no .sf2 file."),
     refuse!("websocket", GLOBAL, "the score Worker opens no socket."),
+    refuse!("mqtt", METHOD, "the score Worker opens no socket."),
+    refuse!("robot", METHOD, "the score Worker opens no socket."),
 ];

@@ -53,9 +53,11 @@ Settings > Editor takes the lines of a vimrc. In command mode, type `:w` to save
 `:theme nord`, `:viz spectrum`, `:share`, `:export 8`, or `:offline 256m`. Most
 browsers keep Ctrl+W, so the pane keys are under `Space w` too.
 
-Export (Ctrl+Shift+X) renders the master to a WAV file, for a length in seconds
-or cycles. MP3, MIDI, stems, and a length that runs until silence are in native
-rustel only.
+Export (Ctrl+Shift+X) renders the open score through the mixer to a WAV file. Its
+length is in seconds, or in cycles at the tempo of that score, up to 120 seconds.
+The limiter starts with the mixer setting, and a change to it is for that export
+only. In Vim, `:export 8` renders 8 seconds and `:export 8b` renders 8 cycles.
+MP3, MIDI, stems, and a length that runs until silence are in native rustel only.
 
 ## Features
 
@@ -75,7 +77,9 @@ rustel only.
 - Seven Canvas 2D visualizers (`pianoroll`, `punchcard`, `scope`, `spectrum`,
   `spiral`, `pitchwheel`, `wordfall`) in docked or translucent backdrop mode.
 - 16-orbit mixer with live VU meters, mute, solo, and master gain.
-- Web MIDI output (`.midi()`) and CC input (`midin()`).
+- Web MIDI output (`.midi()`), and input from the controls (`midin()`) and the
+  keys (`midikeys()`) of a MIDI device.
+- Buttons and sticks of up to four gamepads (`gamepad()`).
 - Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
   examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
 - Works offline: the app, the engine and each played sample stay in the browser. A
@@ -91,11 +95,18 @@ with native rustel to use them.
 
 | Call | Reason |
 | --- | --- |
-| `loadCSound`, `loadOrc` | The web app has no Csound. |
-| `.vst()`, `.vsti()` | The web app hosts no VST3 plugin. |
+| `csound()`, `csoundm()`, `loadCSound()`, `loadOrc()` | The web app has no Csound. |
+| `scsynth()`, `scd()`, `supercollider()`, `loadSuperCollider()` | The web app has no SuperCollider. |
+| `vst()`, `vsti()` | The web app hosts no VST3 plugin. |
 | `K()`, `worklet()` | The web app has no KabelSalat graph engine. |
-| `talkit()` | The web app has no talkit voice. |
-| `websocket()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
+| `talkit()`, `speak()` | The web app has no talkit voice. |
+| `loadSoundfont()` | The web app reads no `.sf2` file. |
+| `websocket()`, `.mqtt()`, `.robot()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
+
+Other calls do not stop the score. An event with `.superdirt()` is silent. An
+event with `.osc()` or `.serial()` plays in the app and sends nothing. A synth
+with `partials()`, `phases()` or `n` plays its plain wave. The log gives the
+reason one time.
 
 ## How the page is built
 
@@ -112,7 +123,8 @@ app page                   engine frame, on a second site
 
 The frame loads the pattern engine, score transpiler and audio renderer at
 startup. It loads `stretch.wasm` when a live score or WAV export first uses
-`timeStretch`. Scale data, the reference and examples also load on demand.
+`timeStretch`, and `midi.wasm` when you first import a MIDI file. Scale data, the
+reference and examples also load on demand.
 Run `node scripts/size.ts` after a build for the Brotli sizes of each group.
 
 [docs/design.md](docs/design.md) has the details: the parts, the recovery, the

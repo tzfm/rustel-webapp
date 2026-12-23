@@ -37,10 +37,17 @@ hands `engine.wasm` and `transpiler.wasm` to the Workers. The engine module also
 holds the score binding behind one import, `host_call`. The frame loads a
 fourth module, `stretch.wasm`, on the first sample stretch. Live playback
 runs it in a separate Worker. WAV export runs it in the export Worker.
+A fifth module, `midi.wasm`, is the MIDI file importer of native rustel. The
+frame loads it on the first import.
 
 The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
 is strictly `Copy` and verified at compile time to carry no owned heap pointers
 across separate wasm memories.
+
+The scheduler gives an event up to two seconds before its sound. The functions
+a score puts on its events (`onSchedule`, `onTrigger`, `onTriggerTime`) wait in
+`crates/engine/src/binding/hooks.rs` and run in the Worker close to the sound.
+What they print goes to the log of the page.
 
 The Worker runs startup in this order:
 
@@ -59,6 +66,21 @@ the lockdown, applies tempo, sends widgets and slider bindings back to the
 frame, and installs the pattern with the current audio frame. Both Firefox
 error properties and Chrome V8 stack frames map runtime exceptions back to
 exact score line and column positions.
+
+Before the tempo and the sound change, the engine checks the first cycle of the
+new score. A throw, or a control which no voice takes, refuses the score, and
+the last good score keeps playing.
+
+In play, an event for an output which the browser does not reach makes no
+sound (`crates/engine/src/outlet.rs`). The log gives each reason one time:
+`[voice refused]` for an event with no voice, and `[voice notice]` for a voice
+which plays with a part missing.
+
+A `stop` message cuts the sound. With `tail` it sets the stop word to 2. The
+renderer then starts no more notes, and the voices and the effects ring out.
+The renderer sets the word to 1, which is the stop, when nothing has sounded
+for 0.25 s, or for 1.25 s when the score has echoes. The telemetry has
+`stopping` until then. A second `stop` without `tail` cuts what still sounds.
 
 ## Recovery
 
@@ -84,17 +106,23 @@ on demand, decodes via `AudioContext.decodeAudioData`, extracts interleaved
 PCM, releases the `AudioBuffer` immediately, streams PCM to the AudioWorklet in
 64 KiB chunks, and enforces a 64 MiB resident memory ceiling with a 64 MiB
 per-local-sample limit and a 16 MiB per-download limit. Drag-and-drop local
-audio files install through the same path.
+audio files install through the same path. The log names a sound which no
+source holds, and a source of the score which brings no sounds, with the
+reason.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit
-with a new reverb configuration it records parameters in a fixed word slot and
+with a new reverb configuration it records the parameters of that orbit and
 stays strictly allocation-free inside `audio_scope`. The worklet invokes
-`dsp_service_reverb` outside `audio_scope` immediately after rendering to build
-and cache the partitioned impulse response (capped at 20 MiB and 8 responses).
+`dsp_service_reverb` outside `audio_scope` immediately after rendering. Each
+call builds one partitioned impulse response, so the rooms of several orbits
+are ready before the first notes. A cache holds up to 4 responses and 8 MiB.
+The reverb of an orbit which the current score does not use goes when its tail
+has ended, or at once when a new response needs its place in the budget. A stop
+frees the reverbs of all orbits.
 
 The 3,304 Tune.js microtonal scales live in `dist/engine/scales.json.gz`
-rather than inside `engine.wasm`. When a score calls `tune(...)`, the frame
+rather than inside `engine.wasm`. When a score calls `tune` or `xen`, the frame
 fetches and decompresses `scales.json.gz` via `DecompressionStream("gzip")` and
 installs the table into both Workers.
 
@@ -203,9 +231,12 @@ suite in headless Chrome.
 - A promoted standby holds the last good score only. Names registered by an
   earlier score that are not in the current score are not preserved.
 - Sample memory in the renderer is capped at 64 MiB via LRU eviction, with a
-  64 MiB local-sample limit and a 16 MiB download limit, and
-  reverb responses are capped at 20 MiB and 8 entries.
-- Offline WAV export runs in a short-lived sandboxed Worker up to 120 s using
-  the built-in synths and bundled `bd` sample.
+  64 MiB local-sample limit and a 16 MiB download limit.
+- The renderer builds no new reverb response while the current score uses 18 MiB
+  of reverbs, and the orbit stays dry. The reverbs of `.FX(room())` stay in
+  memory until the page reloads.
+- Offline WAV export runs in a short-lived sandboxed Worker. The file starts at
+  the first cycle and holds up to 120 s. A longer one is refused. The log names
+  each sound and note which the file does not hold.
 - The tokenizer treats `${...}` inside backtick strings as mini-notation and
   regular expression literals as division.

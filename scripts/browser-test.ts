@@ -189,6 +189,18 @@ function scoreChecks(result: Result): Check[] {
     ["the sound goes on after the hostile score", num(result.peakAfterProbe) > 0],
     ["timeStretch keeps a 1 kHz tone sounding in an exported WAV", result.timeStretch === true],
     ["a 250 ms region plays for 50 ms at its original pitch", result.timeStretchShort === true],
+    ["an exported WAV has the lane that was solo last", result.lastSoloExported === true],
+    [
+      "an export of one cycle has the length of the cycle in the open score",
+      Math.abs(num(result.shortCycle?.seconds) - 1 / 3) < 1e-4,
+    ],
+    ["an export starts at its first cycle", num(result.shortCycle?.onset) < 0.005],
+    ["the export sheet takes the limiter of the mixer", result.shortCycle?.limiter === "off"],
+    [
+      "an export over 120 s is refused in the sheet",
+      result.longCycle?.seconds === undefined &&
+        result.longCycle?.problem.includes("takes 200 s") === true,
+    ],
     [
       "timeStretch renders a live score through the stretcher worker",
       result.timeStretchLive === true,
@@ -304,10 +316,10 @@ function editorChecks(result: Result): Check[] {
       editor?.autoEvalApplies === true && editor?.autoEvalRefusalAndRecovery === true,
     ],
     [
-      "auto-evaluate never hijacks another tab or split pane, stops cleanly on close, cancels when toggled off, and supports Cmd+S",
+      "auto-evaluate never hijacks another tab or split pane, a closed score plays on, auto-evaluate cancels when toggled off, and supports Cmd+S",
       editor?.autoEvalNoTabHijack === true &&
         editor?.autoEvalSplitPaneTargetsPlaying === true &&
-        editor?.closePlayingSceneStopsAndClearsHash === true &&
+        editor?.closedPlayingScenePlaysOn === true &&
         editor?.autoEvalOffCancelsPending === true &&
         editor?.cmdSEvalsAndSaves === true,
     ],

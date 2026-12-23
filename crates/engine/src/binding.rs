@@ -17,21 +17,32 @@
 //! | `rules.rs` | The calling rules of combinators, controls and composers. |
 //! | `install.rs` | The install list built from the engine registries. |
 //! | `natives.rs` | The hand-written names. |
+//! | `values.rs` | The names which answer a value: notes, frequencies, the time. |
+//! | `haps.rs` | The bind family, `appLeft` and its siblings, `onsetsOnly`. |
 //! | `generators.rs`, `json.rs` | The binary patterns, `morph`, `into`, `timeline`, dictionaries. |
 //! | `pick.rs` | The pick family and the choose family. |
 //! | `stepwise.rs` | `stepcat`, `tour`, `zip`, `polymeter`, `stepalt`. |
 //! | `extras.rs` | The compatibility registrations. |
+//! | `extensions.rs` | The names the extension crate declares. |
+//! | `languages.rs` | The words of Mondo, the operators and lanes of Tidal. |
+//! | `inputs.rs` | What a player does by hand: `midin`, `midikeys`, `gamepad`. |
 //! | `modulators.rs` | `lfo`, `env`, `bmod`, `modulate`. |
 //! | `native_only.rs` | The names which refuse: they run only in native rustel. |
 //! | `host.rs` | The callback host and the import. |
+//! | `hooks.rs` | The functions a score puts on its events. |
 //! | `exports.rs` | The `extern "C"` exports. |
 
 pub mod exports;
+pub mod extensions;
 pub mod extras;
 pub mod generators;
+pub mod haps;
+pub mod hooks;
 pub mod host;
+pub mod inputs;
 pub mod install;
 pub mod json;
+pub mod languages;
 pub mod modulators;
 pub mod native_only;
 pub mod natives;
@@ -43,3 +54,4 @@ pub mod state;
 pub mod stepwise;
 pub mod table;
 pub mod tape;
+pub mod values;

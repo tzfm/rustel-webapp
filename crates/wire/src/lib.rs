@@ -13,7 +13,6 @@ pub const MAX_SAMPLE_FLOATS: usize = 16 * 1024 * 1024;
 
 pub const CONTROL_WORDS: usize = 9;
 pub const MAX_ORBITS: usize = 16;
-pub const REVERB_NEED_WORDS: usize = 10;
 
 /// Heap-free event layout sent across the SharedArrayBuffer ring.
 pub type WireEvent = AudioEvent<()>;

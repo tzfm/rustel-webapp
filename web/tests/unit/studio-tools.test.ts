@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import type { RefItem } from "../../src/app/browser.ts";
+import { type ExportHost, exportCommand } from "../../src/app/export-wav.ts";
 import { parseHydraFromScore } from "../../src/app/hydra.ts";
+import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../../src/app/ingest.ts";
+import { InlineVizManager } from "../../src/app/inline-viz.ts";
+import { readCalls, withEntry, withoutEntry } from "../../src/app/knob-calls.ts";
+import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knob-rails.ts";
+import { numbersThatPlay, withMovedNumbers } from "../../src/app/live-numbers.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -12,14 +20,17 @@ import {
 } from "../../src/app/meter.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import { createEditorMinimap } from "../../src/app/minimap.ts";
-import {
-  extractAllKnobs,
-  extractKnobsAtCaret,
-  extractOutline,
-  importMidiBytes,
-  scanTextOrbitMask,
-} from "../../src/app/studio-tools.ts";
+import { sanitizeStoredSet } from "../../src/app/share.ts";
+import { extractOutline, scanTextOrbitMask } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
+import { importMidi } from "../../src/engine/midi.ts";
+import type { ToFrame, WidgetInfo } from "../../src/protocol.ts";
+
+const MIDI = new WebAssembly.Module(
+  readFileSync(
+    new URL("../../../target/wasm32-unknown-unknown/release/rustel_web_midi.wasm", import.meta.url),
+  ),
+);
 
 test("meter dB knee curve maps -60, -20, 0, +6 dB accurately and round-trips", () => {
   assert.equal(dbToTravel(-60), 0);
@@ -34,6 +45,28 @@ test("meter dB knee curve maps -60, -20, 0, +6 dB accurately and round-trips", (
   assert.ok(Math.abs(linearToDb(dbToLinear(-6)) - -6) < 1e-6);
 });
 
+/** The part of the reference that the rails read. */
+const REFERENCE = new Map<string, RefItem>(
+  [
+    {
+      name: "lpf",
+      summary: "",
+      control: true,
+      paramDocs: [{ name: "frequency", range: [20, 20000, 1] as const }],
+    },
+    { name: "chop", summary: "", paramDocs: [{ name: "n", range: [1, 64, 1] as const }] },
+    {
+      name: "_pianoroll",
+      summary: "",
+      options: [
+        { key: "cycles", range: [1, 10, 1] as const, value: 4 },
+        { key: "playhead", range: [0, 1, 0.01] as const, value: 0.5 },
+        { key: "id", range: [0, 10, 1] as const },
+      ],
+    },
+  ].map((item) => [item.name, item as unknown as RefItem]),
+);
+
 test("extractKnobsAtCaret finds chained numeric controls and slider() bounds", () => {
   const score = [
     "setcps(0.55)",
@@ -42,7 +75,7 @@ test("extractKnobsAtCaret finds chained numeric controls and slider() bounds", (
     "  .gain(slider(0.7, 0, 1.2, 0.05))",
   ].join("\n");
   const caret = score.indexOf("lpf(900)");
-  const knobs = extractKnobsAtCaret(score, caret);
+  const knobs = extractKnobsAtCaret(score, caret, { reference: REFERENCE });
   const labels = knobs.map((k) => k.label);
   assert.deepEqual(labels, ["lpf", "resonance", "room", "orbit", "slider"]);
   assert.equal(knobs[0].log, true);
@@ -76,6 +109,76 @@ test("extractKnobs ignores comments/strings, parses 1-2 arg slider(), and suppor
   assert.equal(all[1].min, 0.1);
 });
 
+/** The text after an edit. */
+const edited = (text: string, edit?: { from: number; to: number; insert: string }) => {
+  assert.ok(edit);
+  return text.slice(0, edit.from) + edit.insert + text.slice(edit.to);
+};
+
+test("a number has a rail wherever it stands, and a count stays whole", () => {
+  const score =
+    'setcpm(26)\n$: gain(0.2, lpf(30000, chop(4, off(1/8, x => x.add(2.5), s("saw")))))';
+  const rails = extractAllKnobs(score, { reference: REFERENCE });
+  assert.deepEqual(
+    rails.map(({ label, value }) => [label, value]),
+    [
+      ["setcpm", 26],
+      ["gain", 0.2],
+      ["lpf", 30000],
+      ["chop", 4],
+      ["add", 2.5],
+    ],
+  );
+  const [, , lpf, chop, add] = rails;
+  assert.deepEqual([chop.min, chop.max, chop.step], [1, 64, 1]);
+  assert.ok(lpf.max >= 30000 && lpf.log, "a number past its range widens it");
+  assert.ok(add.max > 2.5, "a number that nothing documents has room above it");
+});
+
+test("the call at the caret offers its options, and an option goes back as it was", () => {
+  const offered = (score: string, at: string) =>
+    extractKnobsAtCaret(score, score.indexOf(at) + 1, { reference: REFERENCE }).map(
+      ({ label, value, number }) => [label, value, number !== undefined],
+    );
+  const score = 's("bd").lpf({ cycles: 4 })._pianoroll({ playhead: slider(0.3) /* now */ })';
+  assert.deepEqual(offered(score, "slider"), [
+    ["cycles", 4, false],
+    ["playhead", 0.3, true],
+  ]);
+  assert.deepEqual(offered(score, "bd"), [["playhead", 0.3, true]]);
+
+  const [first] = readCalls("_pianoroll()");
+  const one = edited("_pianoroll()", withEntry("_pianoroll()", first, "cycles: 4"));
+  assert.equal(one, "_pianoroll({ cycles: 4 })");
+  const two = edited(one, withEntry(one, readCalls(one)[0], "playhead: 0.5"));
+  assert.equal(two, "_pianoroll({ playhead: 0.5, cycles: 4 })");
+  const [{ options, numbers }] = readCalls(two);
+  assert.ok(options);
+  assert.equal(edited(two, withoutEntry(two, options, numbers[0])), one);
+  assert.equal(
+    edited(two, withoutEntry(two, options, numbers[1])),
+    "_pianoroll({ playhead: 0.5 })",
+  );
+});
+
+test("a moved number plays without the edits that nobody evaluated", () => {
+  const playing = '$: s("saw").lpf(1500).room(0.38)\nsetcpm(26)';
+  const text = '$: s("saw").pan(0.3).lpf(1800).room(0.38)\nsetcpm(40)';
+  const calls = new Map(readCalls(text).map((call) => [call.name, call]));
+  const moved = (name: string) => {
+    const call = calls.get(name);
+    assert.ok(call);
+    return { call, number: call.numbers[0] };
+  };
+  assert.equal(
+    withMovedNumbers(playing, text, [moved("lpf")]),
+    '$: s("saw").lpf(1800).room(0.38)\nsetcpm(26)',
+  );
+  const find = numbersThatPlay(playing, text);
+  const plays = (name: string) => find(moved(name).call, 0, moved(name).number)?.value;
+  assert.deepEqual([plays("room"), plays("pan")], [0.38, undefined]);
+});
+
 test("extractOutline builds statement and method call tree", () => {
   const score = [
     "setcps(0.55)",
@@ -90,62 +193,176 @@ test("extractOutline builds statement and method call tree", () => {
   assert.ok(rows.some((r) => r.depth === 1 && r.label === ".lpf" && r.line === 3));
 });
 
-test("importMidiBytes converts a valid Type 0 SMF into a Strudel gm_* score", () => {
-  // Minimal valid SMF: format 0, 1 track, 480 ppq, tempo 120 bpm, prog 35 (fretless bass), C4 quarter note.
-  const track = [
-    0x00,
-    0xff,
-    0x51,
-    0x03,
-    0x07,
-    0xa1,
-    0x20, // tempo 500000 us = 120 bpm
-    0x00,
-    0xc0,
-    35, // program change ch 0 -> 35 (gm_fretless_bass)
-    0x00,
-    0x90,
-    60,
-    100, // note on C4
-    0x83,
-    0x60,
-    0x80,
-    60,
-    0, // delta 480 ticks, note off C4
-    0x00,
-    0xff,
-    0x2f,
-    0x00, // end of track
+/** A host of the file import which keeps what the import does. The engine module reads MIDI. */
+function importHost() {
+  const seen = {
+    scenes: [] as { name: string; text: string; rewind?: boolean }[],
+    sets: 0,
+    sounds: [] as string[],
+    log: [] as string[],
+    toasts: [] as string[],
+  };
+  const host: FileIngestHost = {
+    askFrame: async (build) => {
+      const message = build(1);
+      if (message.type === "importMidi") {
+        try {
+          return { type: "midiScore", id: 1, ...importMidi(MIDI, message.bytes) };
+        } catch (error) {
+          return { type: "failed", id: 1, error: (error as Error).message };
+        }
+      }
+      if (message.type === "uploadSample") {
+        seen.sounds.push(`${message.sound}:${message.variant}`);
+      }
+      return { type: "done", id: 1, generation: 0 };
+    },
+    sanitizeSet: sanitizeStoredSet,
+    onCreateScene: (name, text, _lang, rewind) => seen.scenes.push({ name, text, rewind }),
+    onLoadSet: () => {
+      seen.sets += 1;
+    },
+    onSoundsUpdated: () => {},
+    onLog: (line, warn) => seen.log.push(`${warn ? "!" : ""}${line}`),
+    onToast: (text) => seen.toasts.push(text),
+  };
+  return { host, seen };
+}
+
+/** A MIDI file with one track, at 480 ticks for a quarter note. */
+function midiFile(name: string, events: number[], format = 0): File {
+  const track = [...events, 0, 0xff, 0x2f, 0];
+  const bytes = new Uint8Array([
+    ...Buffer.from("MThd"),
+    ...[0, 0, 0, 6, 0, format, 0, 1, 1, 0xe0],
+    ...Buffer.from("MTrk"),
+    ...[0, 0, track.length >> 8, track.length & 0xff],
+    ...track,
+  ]);
+  return new File([bytes], name, { type: "audio/mid" });
+}
+
+/** A note of `ticks` right after the last event, on a channel from 1. */
+const midiNote = (key: number, ticks: number, channel = 1) => [
+  ...[0, 0x8f + channel, key, 100],
+  ...[0x80 | (ticks >> 7), ticks & 0x7f, 0x7f + channel, key, 0],
+];
+
+test("a MIDI file opens as the scene that native rustel writes", async () => {
+  const { host, seen } = importHost();
+  const waltz = [
+    ...[0, 0xff, 0x58, 4, 3, 2, 24, 8], // 3/4
+    ...[0, 0xff, 0x51, 3, 0x09, 0x27, 0xc0], // 100 bpm
+    ...[60, 64, 67].flatMap((key) => midiNote(key, 480)),
+    ...[0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20], // 120 bpm
+    ...[36, 60, 75].flatMap((key) => midiNote(key, 480, 10)),
   ];
-  const header = [
-    0x4d,
-    0x54,
-    0x68,
-    0x64, // MThd
-    0x00,
-    0x00,
-    0x00,
-    0x06,
-    0x00,
-    0x00, // format 0
-    0x00,
-    0x01, // 1 track
-    0x01,
-    0xe0, // 480 ppq
-    0x4d,
-    0x54,
-    0x72,
-    0x6b, // MTrk
-    0x00,
-    0x00,
-    0x00,
-    track.length,
+  const triplets = [60, 62, 64].flatMap((key) => midiNote(key, 160)).concat(midiNote(65, 1440));
+  await ingestFilesIntoStudio(
+    [midiFile("waltz.mid", waltz), midiFile("triplets.mid", triplets)],
+    host,
+  );
+  assert.deepEqual(
+    seen.scenes.map(({ name, text, rewind }) => [name, text.split("\n").slice(1), rewind]),
+    [
+      [
+        "waltz",
+        [
+          "setcpm(33.333333333) // 100 bpm in 3/4",
+          "",
+          'ch1: note("c4@4 e4@4 g4@4 ~@12").s("gm_piano").midichan(1).slow(2)',
+          'ch10: s("~@12 bd ~@11").midichan(10).slow(2)',
+          "",
+        ],
+        true,
+      ],
+      [
+        "triplets",
+        [
+          "setcpm(30) // 120 bpm in 4/4",
+          "",
+          'ch1: note("c4 d4 e4 f4@9").s("gm_piano").midichan(1)',
+          "",
+        ],
+        false,
+      ],
+    ],
+  );
+  assert.equal(seen.toasts[0], "Imported waltz.mid: 2 bars, 4 notes");
+  assert.ok(seen.log.includes("!waltz.mid: later tempo changes are not imported"));
+});
+
+test("a file that does not import is a message and changes no scene", async () => {
+  const { host, seen } = importHost();
+  await ingestFilesIntoStudio(
+    [
+      midiFile("empty.mid", []),
+      midiFile("three.mid", midiNote(60, 480), 2),
+      new File(['{"kick": ["kick.wav"]}'], "strudel.json"),
+    ],
+    host,
+  );
+  assert.deepEqual([seen.scenes, seen.sets], [[], 0]);
+  assert.deepEqual(seen.toasts, [
+    "Could not import empty.mid: the MIDI file has no notes",
+    "Could not import three.mid: unsupported MIDI file format 2; use format 0 or 1",
+    "Could not import strudel.json: the file is not a set with scenes",
+  ]);
+  assert.deepEqual(
+    seen.log,
+    seen.toasts.map((line) => `!${line}`),
+  );
+});
+
+test("a sample folder loads its audio and opens no other file", async () => {
+  const { host, seen } = importHost();
+  const set = JSON.stringify({ scenes: [{ id: 1, name: "a", text: "" }] });
+  const files = [
+    new File(["wav"], "k0.wav"),
+    new File(["# A pack"], "README.txt"),
+    new File([set], "strudel.json"),
+    new File(["MThd"], "loop.mid", { type: "audio/mid" }),
+    new File([""], ".DS_Store"),
   ];
-  const bytes = new Uint8Array([...header, ...track]);
-  const out = importMidiBytes(bytes.buffer, "test.mid");
-  assert.ok(out.includes("setcpm(30.0000)"), out);
-  assert.ok(out.includes('ch1: note("c4@4 ~@12").s("gm_fretless_bass").slow(1)'), out);
-  assert.throws(() => importMidiBytes(new Uint8Array(16).buffer, "bad.mid"), /MThd/);
+  for (const file of files) {
+    Object.defineProperty(file, "webkitRelativePath", { value: `pack/${file.name}` });
+  }
+  await ingestSamples(files, host);
+  assert.deepEqual([seen.scenes, seen.sets, seen.sounds], [[], 0, ["pack:0"]]);
+  assert.ok(
+    seen.log.includes("Skipped, not audio: pack/README.txt, pack/strudel.json, pack/loop.mid"),
+    seen.log.join("\n"),
+  );
+});
+
+test("the export command keeps its length as typed and the limiter of the mixer", async () => {
+  const sent: ToFrame[] = [];
+  const toasts: string[] = [];
+  const host: ExportHost = {
+    askFrame: async (build) => {
+      sent.push(build(1));
+      return { type: "failed", id: 1, error: "no such sound" };
+    },
+    getActiveSceneName: () => "demo",
+    getScore: () => 's("bd")',
+    getMix: () => ({ master: 1, orbits: [], limitFlags: 4, limitCeiling: -1 }),
+    describeFailure: (reply) => (reply.type === "failed" ? reply.error : ""),
+    onLog: () => {},
+    onToast: (text) => toasts.push(text),
+  };
+  for (const words of ["", " 0.25", " 1b", " 8 bars"]) {
+    exportCommand(host, words);
+    await new Promise(setImmediate);
+  }
+  assert.deepEqual(
+    sent.map((message) => message.type === "exportWav" && [message.length, message.mix.limitFlags]),
+    [
+      [{ seconds: 8 }, 4],
+      [{ seconds: 0.25 }, 4],
+      [{ cycles: 1 }, 4],
+    ],
+  );
+  assert.equal(toasts[0], "Could not export: no such sound");
 });
 
 test("VisualEngine decodes flat x trace byte ranges for ASCII and UTF-8 scores", () => {
@@ -186,7 +403,7 @@ test("MidiBridge schedules note and CC messages from trace m payload", () => {
   };
   const bridge = new MidiBridge({
     onStateChange() {},
-    onCcInput() {},
+    onInput() {},
   });
   (bridge as unknown as { access: { outputs: Map<string, typeof fakeOut> } }).access = {
     outputs: new Map([["out-0", fakeOut]]),
@@ -222,7 +439,7 @@ test("MidiBridge caches port selector lookups and invalidates on selection chang
   };
   const bridge = new MidiBridge({
     onStateChange() {},
-    onCcInput() {},
+    onInput() {},
   });
   (bridge as unknown as { access: { outputs: Map<string, typeof outA> } }).access = {
     outputs: new Map([
@@ -281,7 +498,7 @@ test("extractOutline ignores comments/strings, parseHydra handles nested parens,
       throw new Error("device disconnected");
     },
   };
-  const bridge = new MidiBridge({ onStateChange() {}, onCcInput() {} });
+  const bridge = new MidiBridge({ onStateChange() {}, onInput() {} });
   (
     bridge as unknown as {
       access: {
@@ -902,4 +1119,50 @@ test("createEditorMinimap lazily creates and cleans up owned canvas and shadow s
     (globalThis as unknown as { CSSStyleSheet: unknown }).CSSStyleSheet = origSheet;
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = origRo;
   }
+});
+
+/** Draws an inline visual of two notes, C4 and then G4, and returns the calls to its canvas. */
+function paintInline(type: string, options: string, frame: number): [string, ...unknown[]][] {
+  const calls: [string, ...unknown[]][] = [];
+  const ctx = new Proxy({} as Record<string, unknown>, {
+    get: (own, name: string) => own[name] ?? ((...args: unknown[]) => calls.push([name, ...args])),
+  });
+  const canvas = { clientWidth: 402, clientHeight: 104, getContext: () => ctx };
+  const viz = new InlineVizManager();
+  const widget = { id: "v", widget_type: type, call_from: 0, call_to: 4, visual_slot: 0, options };
+  viz.setWidgets([widget as unknown as WidgetInfo], "call");
+  viz.pushTraces([
+    { f: 48_000, d: 12_000, g: 1, n: 60, v: 1 },
+    { f: 60_000, d: 12_000, g: 1, n: 67, v: 1 },
+  ]);
+  viz.updateFrame(frame, 48_000);
+  viz.paintBlockWidgets(() => canvas as unknown as HTMLCanvasElement);
+  return calls;
+}
+
+test("inline visuals follow the options of their call", () => {
+  const drawn = (name: string, type: string, options: string) =>
+    paintInline(type, options, 48_000).filter((call) => call[0] === name);
+  const barSize = (options: string) => drawn("rect", "_pianoroll", options)[0].slice(3);
+  // Each note lasts an eighth of a cycle, and the visual has 400 x 100 pixels.
+  assert.deepEqual(barSize("{ cycles: 2, /* half, */ playhead: .5 }"), [24, 6]);
+  assert.deepEqual(barSize("{ cycles: 1, playhead: 0 }"), [49, 6]);
+  assert.deepEqual(barSize("{ cycles: 2, vertical: true }"), [6, 5.25]);
+  assert.equal(drawn("fillText", "_pianoroll", "").length, 0);
+  assert.equal(drawn("fillText", "_pianoroll", "{ labels: 1 }").length, 2);
+  // One dot for each step of the octave, and one for the note that sounds.
+  assert.equal(drawn("arc", "_pitchwheel", "").length, 13);
+  assert.equal(drawn("arc", "_pitchwheel", "{ 'edo': 19 }").length, 20);
+});
+
+test("the inline wordfall lets each note fall in its own lane", () => {
+  const places = (frame: number) =>
+    paintInline("_wordfall", "", frame)
+      .filter((call) => call[0] === "fillText")
+      .map(([, , x, y]) => [x, y] as [number, number]);
+  const before = places(48_000);
+  const after = places(60_000);
+  assert.equal(before.length, 2);
+  assert.ok(before[0][0] < before[1][0]);
+  assert.ok(after.every(([x, y], i) => x === before[i][0] && y > before[i][1]));
 });

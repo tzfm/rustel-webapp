@@ -1,11 +1,13 @@
-// `register`: a score gives a name and a function body. The name becomes a
-// method of patterns and a curried function. The calling rules (which
-// arguments become patterns, when the body runs) are in the module. This
-// file holds what is JavaScript state: the function, the surface, and the
-// names the engine had before a score took them.
+// The names a score adds. `register` takes a name and a function body: the
+// name becomes a method of patterns and a curried function. The calling rules
+// (which arguments become patterns, when the body runs) are in the module.
+// `createParam` takes the name of a control. This file holds what is
+// JavaScript state: the function, the surface, and the names the engine had
+// before a score took them.
 //
 // Source: `register_one`, `remember_displaced`, `restore_surface`
-// (`surface/setup/registration.rs`).
+// (`surface/setup/registration.rs`), `install_custom_param`
+// (`install/compat/patterns.rs`).
 
 import type { Binding, PatternObject } from "./binding.ts";
 import { curry, define, type Surface } from "./surface.ts";
@@ -37,24 +39,22 @@ export interface Registrations {
 }
 
 /**
- * Define `register` on the surface. A name the engine installed is refused,
- * except the names of its extensions. A name which a score took from the
- * engine goes back at the start of the next score. A new name stays once
- * committed, and rolls back if the score fails.
+ * Define `register` on the surface. A name which a score takes from the
+ * engine goes back at the start of the next score, and the log says so once.
+ * A new name stays once committed, and rolls back if the score fails.
  */
 export function installRegister(binding: Binding, surface: Surface): Registrations {
-  const { proto } = surface;
-  const extensions = new Set(
-    surface.rows.filter((row) => row.flags & EXTENSION).map((row) => row.name),
-  );
-  const sealed = new Set(Object.getOwnPropertyNames(proto).filter((name) => !extensions.has(name)));
-  // Extension descriptors replaced by the last committed score, restored before the next score.
+  const { proto, scope } = surface;
+  const builtin = new Set(Object.getOwnPropertyNames(proto));
+  const unnoticed = new Set(builtin);
+  // Engine descriptors replaced by the last committed score, restored before the next score.
   const displaced = new Map<string, PropertyDescriptor | undefined>();
   // Any descriptors touched during the in-progress score before commit.
   const staged = new Map<string, PropertyDescriptor | undefined>();
 
-  function remember(name: string): void {
+  function method(name: string, call: ScoreFunction): void {
     if (!staged.has(name)) staged.set(name, Object.getOwnPropertyDescriptor(proto, name));
+    define(proto, name, call);
   }
 
   function one(name: unknown, options: Options): unknown {
@@ -69,24 +69,60 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
       return Object.fromEntries(name.map((item) => [String(item), one(item, options)]));
     }
     const text = String(name);
-    if (sealed.has(text) || text in Object.prototype) {
+    if (text in Object.prototype) {
       throw new Error(
         `register('${text}') would replace the existing built-in '${text}'. Pick a different name.`,
       );
     }
-    remember(text);
-    if (!extensions.has(text)) binding.pin(text);
+    if (!builtin.has(text)) binding.pin(text);
+    if (unnoticed.delete(text)) {
+      (scope.logger as ScoreFunction)(
+        `register('${text}') replaces the built-in '${text}'. remove the call to get it back.`,
+      );
+    }
     const registered = { name: text, ...options };
     const arity = Number(options.fn.length);
-    define(proto, text, function (this: PatternObject, ...args: unknown[]) {
-      return binding.callRegistered(registered, this, args);
-    });
-    return curry(
+    const free = curry(
       (...args: unknown[]) => binding.callRegistered(registered, null, args),
       arity,
       undefined,
     );
+    function call(this: PatternObject, ...args: unknown[]) {
+      return binding.callRegistered(registered, this, args);
+    }
+    // Mondo reads the free form here, so the two come and go together.
+    call.free = free;
+    method(text, call);
+    if (arity > 1) {
+      method(`_${text}`, function (this: PatternObject, ...args: unknown[]) {
+        return options.fn(...args, this);
+      });
+    }
+    return free;
   }
+
+  // A control of the score: `knob(1)`, `knob(1, pat)` and `pat.knob(1)`.
+  const param = (name: unknown) => {
+    if (!name || typeof name !== "string" || name in Object.prototype) {
+      throw new TypeError(`createParam: invalid parameter name '${name}'`);
+    }
+    const library = scope as Record<string, (value: unknown) => Record<string, ScoreFunction>>;
+    const named = (value: unknown) =>
+      library.reify(value).fmap((inner: unknown) => ({ [name]: inner }));
+    const free = (value: unknown, pattern: unknown) => {
+      if (!pattern) return named(value);
+      return value === undefined ? named(pattern) : library.reify(pattern).set(named(value));
+    };
+    function call(this: PatternObject, value: unknown) {
+      return free(value, this);
+    }
+    method(name, call);
+    method(`_${name}`, call);
+    return free;
+  };
+  scope.createParam = param;
+  scope.createParams = (...names: string[]) =>
+    Object.fromEntries(names.map((name) => [name, param(name)]));
 
   const applyMap = (map: Map<string, PropertyDescriptor | undefined>, del: boolean) => {
     for (const [name, before] of map) {
@@ -111,7 +147,7 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     },
     commit() {
       for (const [name, before] of staged) {
-        if (extensions.has(name) && !displaced.has(name)) displaced.set(name, before);
+        if (builtin.has(name)) displaced.set(name, before);
       }
       staged.clear();
     },
@@ -119,6 +155,3 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
     restore: () => applyMap(displaced, false),
   };
 }
-
-/** The flag of a row for an extension name, see `crates/engine/src/binding/install.rs`. */
-const EXTENSION = 16;

@@ -1,7 +1,8 @@
-// Lazy-loaded Rustel Studio Audio, Recording, MIDI Sync & Camera Dock (0 first-load bytes).
+// Lazy-loaded Rustel Studio Audio, Recording, MIDI Sync, Gamepad & Camera Dock (0 first-load bytes).
 // Zero inline styles: strict `style-src 'self'` CSP compliant.
 
 import type { Telemetry } from "../protocol.ts";
+import { describeGamepad, gamepads } from "./gamepad.ts";
 import type { MidiBridge, MidiDeviceInfo, MidiState } from "./midi.ts";
 import { focusBack, keepFocus } from "./panel-keys.ts";
 import { formatRecDuration, type RecordedTake, type StudioRecorder } from "./recorder.ts";
@@ -9,7 +10,7 @@ import { selectField } from "./select-field.ts";
 import type { PerformanceRecorder, PerformanceTape } from "./session-tape.ts";
 import type { UserPrefs } from "./share.ts";
 
-export type DeviceDockTab = "audio-out" | "audio-in" | "midi" | "camera";
+export type DeviceDockTab = "audio-out" | "audio-in" | "midi" | "gamepad" | "camera";
 export type WebcamStatus = "off" | "idle" | "opening" | "ready" | "error";
 
 export interface IoPrefs {
@@ -295,6 +296,7 @@ export interface DeviceDockHost {
   onDownloadTake(take: RecordedTake): void;
   getWebcam(): WebcamManager;
   onInsertCamSnippet(): void;
+  onInsertGamepad(at: number): void;
   onOpenMemory(): void;
   onResetAudio(): void;
   onOpenMidiPanel(): void;
@@ -305,6 +307,7 @@ const TABS: readonly [DeviceDockTab, string][] = [
   ["audio-out", "audio out"],
   ["audio-in", "record / in"],
   ["midi", "midi"],
+  ["gamepad", "gamepad"],
   ["camera", "camera"],
 ];
 
@@ -330,6 +333,8 @@ export class DeviceDockPopover {
   private latencyEl: HTMLElement | null = null;
   private midiInLed: HTMLElement | null = null;
   private midiOutLed: HTMLElement | null = null;
+  /** What a player holds on each gamepad, by its place. */
+  private readonly padStates = new Map<number, HTMLElement>();
   private sinkError: string | null = null;
 
   constructor(host: DeviceDockHost) {
@@ -337,6 +342,11 @@ export class DeviceDockPopover {
     if (typeof document !== "undefined") {
       document.addEventListener("pointerdown", this.onDocPointerDown, true);
       window.addEventListener("keydown", this.onWinKeyDown);
+      for (const change of ["gamepadconnected", "gamepaddisconnected"]) {
+        window.addEventListener(change, () => {
+          if (this.activeTab === "gamepad") this.refresh();
+        });
+      }
     }
   }
 
@@ -424,6 +434,15 @@ export class DeviceDockPopover {
     if (this.midiOutLed !== null && bridge !== null) {
       this.midiOutLed.classList.toggle("is-lit", bridge.recentlyActiveOut());
     }
+    if (this.padStates.size > 0) this.showPadStates();
+  }
+
+  private showPadStates(): void {
+    const pads = gamepads();
+    for (const [at, state] of this.padStates) {
+      const pad = pads[at];
+      if (pad !== null) state.textContent = describeGamepad(pad);
+    }
   }
 
   setInputLevel(peak: number): void {
@@ -476,7 +495,7 @@ export class DeviceDockPopover {
     root.id = "device-dock";
     root.className = "device-dock";
     root.setAttribute("role", "dialog");
-    root.setAttribute("aria-label", "Audio, MIDI and Camera devices");
+    root.setAttribute("aria-label", "Audio, MIDI, Gamepad and Camera devices");
     root.hidden = true;
 
     const head = document.createElement("div");
@@ -568,11 +587,13 @@ export class DeviceDockPopover {
     this.latencyEl = null;
     this.midiInLed = null;
     this.midiOutLed = null;
+    this.padStates.clear();
     body.replaceChildren();
 
     if (this.activeTab === "audio-out") this.renderAudioOut(body);
     else if (this.activeTab === "audio-in") this.renderAudioIn(body);
     else if (this.activeTab === "midi") this.renderMidi(body);
+    else if (this.activeTab === "gamepad") this.renderGamepads(body);
     else this.renderCamera(body);
   }
 
@@ -1089,6 +1110,48 @@ export class DeviceDockPopover {
 
     foot.append(leds, panicBtn, panelBtn);
     body.append(foot);
+  }
+
+  private renderGamepads(body: HTMLElement): void {
+    const label = document.createElement("div");
+    label.className = "dd-sec-lbl";
+    label.textContent = "gamepads";
+    body.append(label);
+
+    const list = document.createElement("div");
+    list.className = "dd-list";
+    for (const [at, pad] of gamepads().entries()) {
+      if (pad === null) continue;
+      const row = document.createElement("div");
+      row.className = "dd-take-row";
+      const info = document.createElement("span");
+      info.className = "dd-item-name";
+      const name = document.createElement("div");
+      name.textContent = pad.id;
+      const state = document.createElement("div");
+      state.className = "dd-hint";
+      this.padStates.set(at, state);
+      info.append(name, state);
+      const insert = document.createElement("button");
+      insert.type = "button";
+      insert.className = "dd-mini-btn";
+      insert.textContent = `insert gamepad(${at})`;
+      insert.addEventListener("click", () => {
+        this.host.onInsertGamepad(at);
+        this.close();
+      });
+      row.append(info, insert);
+      list.append(row);
+    }
+    this.showPadStates();
+
+    const hint = document.createElement("div");
+    hint.className = "dd-hint";
+    hint.textContent =
+      this.padStates.size > 0
+        ? "Read a button with gamepad(0).a, its toggle with .tglA and a stick with .x1."
+        : "No gamepad yet. Connect one, then press a button on it.";
+    body.append(list, hint);
   }
 
   private renderCamera(body: HTMLElement): void {

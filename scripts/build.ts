@@ -18,6 +18,8 @@ import {
 import { dirname, join, relative, sep } from "node:path";
 import { build, transform } from "esbuild";
 
+import type { RefItem, RefParamDoc } from "../web/src/app/browser.ts";
+import { readReferenceNumbers } from "./reference-numbers.ts";
 import { sampleBanks } from "./sample-banks.ts";
 
 export const root = join(import.meta.dirname, "..");
@@ -34,25 +36,6 @@ export interface Options {
 
 export function buildWasm(): void {
   execFileSync(join(root, "scripts/wasm-build"), ["all"], { stdio: "inherit" });
-}
-
-interface RefParamDoc {
-  name: string;
-  type?: string;
-  desc?: string;
-}
-
-interface RefItem {
-  name: string;
-  synonyms?: string[];
-  summary: string;
-  description?: string;
-  params?: string[];
-  paramDocs?: RefParamDoc[];
-  examples?: string[];
-  tags?: string[];
-  valueOnly?: boolean;
-  noAutocomplete?: boolean;
 }
 
 interface TheoryScale {
@@ -363,8 +346,28 @@ const INLINE_VISUAL_METHODS = new Set([
   "_spectrum",
 ]);
 
+/** Writes each `simple_reference!(...)` of an extension as the entry that it stands for. A file
+ * that installs no pattern function describes a callable that only the native program has. */
+function expandSimpleReferences(src: string): string {
+  if (!src.includes("fn install(registry")) return src;
+  const text = '"(?:[^"\\\\]|\\\\.)*"';
+  const call = new RegExp(
+    `simple_reference!\\(\\s*(${text}),\\s*(${text}),\\s*(${text}),(.*?\\]),?((?:\\s*"[^"]*",?)+)\\s*\\);`,
+    "gs",
+  );
+  const expanded = src.replace(
+    call,
+    'ReferenceEntry { name: $1, summary: $2, description: $3,$4, tags: &["switch angel",$5] };',
+  );
+  if (expanded.includes("simple_reference!(")) {
+    throw new Error("Cannot read a simple_reference! of rustel");
+  }
+  return expanded;
+}
+
 /** Extracts full ReferenceEntry records from rustel core, jsruntime, ext, and studio visuals for lazy Reference/Docs. */
 function buildReferenceJson(coreDir: string): RefItem[] {
+  const numbers = readReferenceNumbers(coreDir);
   const seen = new Map<string, RefItem>();
   const strField = (body: string, field: string): string | null => {
     const at = findFieldStart(body, field);
@@ -464,7 +467,7 @@ function buildReferenceJson(coreDir: string): RefItem[] {
 
   const entryRe = /ReferenceEntry\s*\{/g;
   for (const { path: file, isVisuals } of files) {
-    const src = readFileSync(file, "utf8");
+    const src = expandSimpleReferences(readFileSync(file, "utf8"));
     entryRe.lastIndex = 0;
     let m = entryRe.exec(src);
     while (m !== null) {
@@ -486,13 +489,19 @@ function buildReferenceJson(coreDir: string): RefItem[] {
         m = entryRe.exec(src);
         continue;
       }
-      if (seen.has(name)) {
+      const paramDocs = paramDocsField(blk.body);
+      // Of two entries, the one that names the parameters.
+      if (seen.has(name) && (seen.get(name)?.paramDocs || paramDocs.length === 0)) {
         m = entryRe.exec(src);
         continue;
       }
+      const options = numbers.options(name, paramDocs);
+      for (const param of paramDocs) {
+        const range = numbers.travel(name, param.name);
+        if (range !== undefined) param.range = range;
+      }
       const description = strField(blk.body, "description");
       const synonyms = strListField(blk.body, "synonyms");
-      const paramDocs = paramDocsField(blk.body);
       const examples = strListField(blk.body, "examples");
       const noAutocomplete = boolField(blk.body, "no_autocomplete");
       const item: RefItem = { name, summary };
@@ -505,6 +514,8 @@ function buildReferenceJson(coreDir: string): RefItem[] {
       if (tags.length > 0) item.tags = tags;
       if (VALUE_ONLY_NAMES.has(name) || tags.includes("value")) item.valueOnly = true;
       if (noAutocomplete) item.noAutocomplete = true;
+      if ([name, ...synonyms].some(numbers.isControl)) item.control = true;
+      if (options.length > 0) item.options = options;
       seen.set(name, item);
 
       // Derive inline `_` painter entries exactly like Rustel Studio (`catalogue.rs:342-368`).
@@ -529,6 +540,7 @@ function buildReferenceJson(coreDir: string): RefItem[] {
           };
           if (inlineSyns.length > 0) inlineItem.synonyms = inlineSyns;
           if (item.paramDocs) inlineItem.paramDocs = item.paramDocs;
+          if (item.options) inlineItem.options = item.options;
           if (inlineExamples.length > 0) inlineItem.examples = inlineExamples;
           if (tags.length > 0) inlineItem.tags = tags;
           seen.set(inlineName, inlineItem);
@@ -632,7 +644,9 @@ export async function bundle(options: Options): Promise<void> {
   });
   await build({
     ...common,
-    entryPoints: ["frame", "samples"].map((name) => join(root, `web/src/engine/${name}.ts`)),
+    entryPoints: ["frame", "samples", "midi", "export"].map((name) =>
+      join(root, `web/src/engine/${name}.ts`),
+    ),
     splitting: true,
     outdir: engine,
   });
@@ -676,6 +690,7 @@ export async function bundle(options: Options): Promise<void> {
   });
   writeFileSync(join(engine, "frame.css"), minFrameCss.code);
   copyFileSync(join(release, "rustel_web_stretch.wasm"), join(engine, "stretch.wasm"));
+  copyFileSync(join(release, "rustel_web_midi.wasm"), join(engine, "midi.wasm"));
   copyFileSync(join(release, "rustel_web_dsp.wasm"), join(engine, "dsp.wasm"));
   copyFileSync(join(release, "rustel_web_engine.wasm"), join(engine, "engine.wasm"));
   copyFileSync(join(release, "rustel_web_transpiler.wasm"), join(engine, "transpiler.wasm"));

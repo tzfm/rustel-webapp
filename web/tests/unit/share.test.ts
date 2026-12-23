@@ -1,46 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateRawSync } from "node:zlib";
+import { sceneTitle } from "../../src/app/metadata.ts";
 import {
-  extractScoreTitle,
+  defaultSet,
   loadPrefs,
   loadStoredSet,
   playerFacingError,
-  sanitizeSceneName,
   savePrefs,
   saveStoredSet,
+  wrapScoreLanguage,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
-import { cancelScoreUrlSync, syncScoreUrl } from "../../src/app/studio-tools.ts";
-
-test("extractScoreTitle parses leading line, block, and starred comments identically to rustel-studio", () => {
-  assert.equal(
-    extractScoreTitle('// @title night drive\n\n// @by me\n$: s("bd sd")'),
-    "night drive",
-  );
-  assert.equal(
-    extractScoreTitle("/*\n  @title distortedguitar\n  @by froos\n*/\nsaw(55).out()\n"),
-    "distortedguitar",
-  );
-  assert.equal(extractScoreTitle("/**\n * @title starred\n */\n$: s('bd')"), "starred");
-  assert.equal(extractScoreTitle("/* @title single */\n$: s('bd')"), "single");
-  assert.equal(extractScoreTitle('$: s("bd") // @title hidden\n'), null);
-  assert.equal(extractScoreTitle("//\n// @\n// @  spaced\n$: s('bd')"), null);
-});
-
-test("sanitizeSceneName matches rustel-studio scenes.rs rules", () => {
-  assert.equal(sanitizeSceneName("  night drive!! "), "night drive");
-  assert.equal(sanitizeSceneName("acid / 303: live"), "acid - 303- live");
-  assert.equal(sanitizeSceneName("---"), null);
-  assert.equal(sanitizeSceneName("a".repeat(60))?.length, 40);
-  // 45 two-UTF-16-unit astral letters (\p{L}) must truncate cleanly without splitting surrogates.
-  const longAstral = sanitizeSceneName("𐐷".repeat(45));
-  assert.ok(longAstral !== null);
-  assert.equal([...longAstral].length, 40);
-  assert.equal(longAstral, "𐐷".repeat(40));
-  const boundary = sanitizeSceneName(`${"a".repeat(39)}𐐷b`);
-  assert.equal(boundary, `${"a".repeat(39)}𐐷`);
-});
+import { applyScoreHash, cancelScoreUrlSync, syncScoreUrl } from "../../src/app/share-link.ts";
 
 test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
   const store = new Map<string, string>();
@@ -296,6 +268,23 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
   }
 });
 
+test("a link to a Tidal score opens as a Tidal scene, and once", async () => {
+  const set = defaultSet('s("bd")');
+  const text = '-- @title night\nd1 $ s "bd" # n "`$${x}\\"';
+  const hash = await encodeScoreHash(wrapScoreLanguage(text, "tidal"));
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal(await applyScoreHash(hash, set, "", sceneTitle, assert.fail), true);
+    assert.deepEqual(set.scenes.slice(1), [
+      { id: 2, name: "night", text, savedText: text, lang: "tidal" },
+    ]);
+    assert.equal(set.activeId, 2);
+    set.activeId = 1;
+  }
+  // The same text in Strudel is another score.
+  await applyScoreHash(await encodeScoreHash(text), set, "", sceneTitle, assert.fail);
+  assert.equal(set.scenes[2].lang, undefined);
+});
+
 test("playerFacingError extracts concise cause from nested engine wrappers", () => {
   assert.equal(
     playerFacingError(
@@ -311,6 +300,13 @@ test("playerFacingError extracts concise cause from nested engine wrappers", () 
     playerFacingError("pattern callback 7 failed: ReferenceError: foo is not defined"),
     "foo is not defined",
   );
+  for (const refusal of [
+    "replacement query failed; last-good score kept (no lamp (at 2))",
+    "score query failed; score was not installed (no lamp (at 2))",
+    "replacement contains an invalid audio control (no lamp (at 2)); last-good score kept",
+  ]) {
+    assert.equal(playerFacingError(refusal), "no lamp (at 2)");
+  }
 });
 
 test("compact #r= share hash round-trips Strudel scores and Unicode, and stays shorter than plain #z=", async () => {

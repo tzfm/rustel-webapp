@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { formatScore } from "../../src/app/format.ts";
+import { formatScore, formatSelection } from "../../src/app/format.ts";
 import { loadPrefs, savePrefs } from "../../src/app/share.ts";
 
 describe("formatScore", () => {
@@ -114,6 +114,31 @@ describe("formatScore", () => {
     const out = formatScore(input);
     assert.equal(out, expected);
     assert.equal(formatScore(out), expected);
+  });
+});
+
+describe("formatSelection", () => {
+  test("formats the statements that the selection touches, and leaves each other character", () => {
+    const drums = '$: s( "bd*4" ).gain(0.8 ,0.2).lpf(1200)  // low';
+    const stack = '$: stack(\n  s("hh*8").gain(0.4),note("c4").room(0.5),\n)';
+    const lead = '$lead: note("e4").s("sine").pan(0.2)';
+    const score = `// kit\n${drums}\n\n${stack}\n  setcps(0.5); const x = 1;${lead}`;
+    const tidyStack = '$: stack(\n  s("hh*8")\n    .gain(0.4),\n  note("c4")\n    .room(0.5),\n)';
+    for (const [selected, statement, formatted] of [
+      ["bd*4", drums, '$: s( "bd*4" )\n  .gain(0.8, 0.2)\n  .lpf(1200)  // low'],
+      ["room", stack, tidyStack],
+      // A selection of whole lines ends where the next line starts.
+      ["\n)\n", stack, tidyStack],
+      ["sine", lead, '$lead: note("e4")\n  .s("sine")\n  .pan(0.2)'],
+      ["kit", "", ""],
+      ["\n\n", "", ""],
+    ]) {
+      const from = score.indexOf(selected);
+      assert.equal(
+        formatSelection(score, from, from + selected.length),
+        score.replace(statement, formatted),
+      );
+    }
   });
 });
 

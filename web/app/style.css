@@ -398,6 +398,10 @@ input:focus-visible {
   color: var(--ok);
 }
 
+.state-word.stopping {
+  color: var(--warn);
+}
+
 .go-chip {
   padding: 0 3px;
   font-weight: 700;
@@ -574,24 +578,23 @@ input:focus-visible {
 }
 
 .stage-wrap.viz-backdrop {
+  z-index: 1;
   background: var(--bg);
 }
 
+/* Under everything else in the stage, such as the lane bar. */
 .stage-wrap.viz-backdrop .viz-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  z-index: 0;
-  opacity: 0.65;
+  z-index: -1;
   background: transparent;
   border: 0;
   pointer-events: none;
 }
 
 .stage-wrap.viz-backdrop .editor {
-  position: relative;
-  z-index: 1;
   --editor-bg: transparent;
   --editor-gutter-bg: color-mix(in srgb, var(--bg) 58%, transparent);
   text-shadow: 0 1px 2px #000c;

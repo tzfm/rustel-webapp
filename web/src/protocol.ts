@@ -127,21 +127,36 @@ export interface RawLintDiag {
   e?: number;
 }
 
+/** The gains and the limiter of the mixer. */
+export interface Mix {
+  master: number;
+  orbits: number[];
+  /** Bit 0 turns the limiter on. Bits 1 and 2 are its character, and bit 3 is its makeup gain. */
+  limitFlags: number;
+  limitCeiling: number;
+}
+
+/** The length of a WAV export. A cycle lasts as long as the exported score makes it. */
+export type ExportLength = { seconds: number } | { cycles: number };
+
+/** A MIDI file as a score. */
+export interface MidiScore {
+  source: string;
+  bars: number;
+  notes: number;
+  /** What the score leaves out of the file. */
+  warnings: string[];
+}
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
   | { type: "play"; id: number; text: string }
   | { type: "set"; id: number; text: string }
-  | { type: "stop"; id: number }
+  /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
+  | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }
   | { type: "slider"; id: number; sliderId: string; value: number }
-  | {
-      type: "mixer";
-      id: number;
-      master: number;
-      orbits: number[];
-      limitFlags?: number;
-      limitCeiling?: number;
-    }
+  | ({ type: "mixer"; id: number } & Mix)
   | { type: "visuals"; id: number; maskLo: number; maskHi: number; tap: boolean; stereo?: boolean }
   | {
       type: "lane";
@@ -150,7 +165,9 @@ export type ToFrame =
       lane?: number;
       value?: number;
     }
-  | { type: "midiCc"; id: number; channel: number; cc: number; value: number }
+  /** `names` holds a MIDI input on each line. A `move` is a key or a control: the line of its
+   * input, the status and two values, a byte each. No move, 0, tells a new score of the inputs. */
+  | { type: "midi"; id: number; names: string; move: number }
   | {
       type: "audition";
       id: number;
@@ -187,7 +204,8 @@ export type ToFrame =
     }
   | { type: "clearSamples"; id: number }
   | { type: "resetAudio"; id: number }
-  | { type: "exportWav"; id: number; text: string; seconds: number; limiter?: boolean }
+  | { type: "exportWav"; id: number; text: string; length: ExportLength; mix: Mix }
+  | { type: "importMidi"; id: number; bytes: ArrayBuffer }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number }
@@ -201,6 +219,8 @@ export interface Telemetry {
   sampleRate: number;
   frame: number;
   playing?: boolean;
+  /** A stop with a tail has not ended yet. */
+  stopping?: boolean;
   cycle?: number | null;
   generation: number;
   accepted: number;
@@ -284,8 +304,10 @@ export type FromFrame =
       durationSecs: number;
     }
   | { type: "scalesStatus"; loaded: boolean; count?: number; error?: string }
-  | { type: "wavReady"; id: number; bytes: ArrayBuffer }
+  /** The WAV file, and the log lines which say what it does not hold. */
+  | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | { type: "linted"; id: number; diags: RawLintDiag[] }
+  | ({ type: "midiScore"; id: number } & MidiScore)
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean; preview?: boolean }
   | { type: "frameReady" }

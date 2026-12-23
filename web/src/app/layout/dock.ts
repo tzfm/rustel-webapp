@@ -20,6 +20,7 @@ import {
   moveTab,
   nextVisualsTab,
   type PanelTabId,
+  paneForScenes,
   panelTab,
   removeTab,
   reorderTab,
@@ -172,6 +173,8 @@ export class SplitDock {
   private tree: LayoutNode;
   private focusedLeafId: string;
   private lastPrimaryLeafId: string | null = null;
+  /** The pane whose own button opens a scene. */
+  private openIn: string | null = null;
   private suppressBarDblclickUntil = 0;
   private cleanups: (() => void)[] = [];
   /** Moves the border of each split without a new render. */
@@ -200,6 +203,19 @@ export class SplitDock {
 
   getFocusedLeafId(): string {
     return this.focusedLeafId;
+  }
+
+  /** The pane where new scenes open: the focused one or the stage, unless it shows a panel. */
+  paneForScenes(sceneIds: readonly number[]): string {
+    const first = [this.focusedLeafId, this.lastPrimaryLeafId];
+    return this.openIn ?? paneForScenes(this.tree, sceneIds, first).id;
+  }
+
+  /** Opens a new scene in a pane, whatever it shows. */
+  private newSceneIn(leafId: string): void {
+    this.focusedLeafId = this.openIn = leafId;
+    this.host.onNewScene();
+    this.openIn = null;
   }
 
   setTree(next: LayoutNode, focusedLeafId?: string): void {
@@ -431,7 +447,7 @@ export class SplitDock {
       this.splitFocused(dir);
     } else {
       const before = new Set(listLeaves(this.tree).flatMap((l) => l.tabs.map((t) => t.id)));
-      this.host.onNewScene();
+      this.newSceneIn(leafId);
       const created = listLeaves(this.tree)
         .flatMap((l) => l.tabs)
         .find((t) => !before.has(t.id));
@@ -478,40 +494,24 @@ export class SplitDock {
     }
   }
 
-  /** Picks which leaf currently hosts the primary `#stage-wrap` / `#editor` / `#viz-canvas`. */
+  /** Picks which leaf currently hosts the primary `#stage-wrap` / `#editor` / `#viz-canvas`: the
+   * one with the playing scene, for its highlights and visuals, else the focused one. While a panel
+   * has the focus, the stage stays where it is. */
   private primarySceneLeafId(): string | null {
     const leaves = listLeaves(this.tree);
-    // Keep visualizations & live highlights pinned strictly to the playing scene's pane!
+    const shown = (l: LeafNode) => l.tabs.find((t) => t.id === l.activeTabId && t.kind === "scene");
     const playingId = this.host.getPlayingSceneId();
-    if (playingId !== null) {
-      const playingLeaf = leaves.find((l) => {
-        const active = l.tabs.find((t) => t.id === l.activeTabId);
-        return active?.kind === "scene" && active.sceneId === playingId;
-      });
-      if (playingLeaf) return playingLeaf.id;
-    }
-    const focused = leaves.find((l) => l.id === this.focusedLeafId);
-    if (focused) {
-      const active = focused.tabs.find((t) => t.id === focused.activeTabId);
-      if (active?.kind === "scene") return focused.id;
-    }
-    const anyActiveScene = leaves.find((l) => {
-      const active = l.tabs.find((t) => t.id === l.activeTabId);
-      return active?.kind === "scene";
-    });
-    if (anyActiveScene) return anyActiveScene.id;
-    return null;
+    const order = [
+      leaves.find((l) => shown(l)?.sceneId === playingId),
+      leaves.find((l) => l.id === this.focusedLeafId),
+      leaves.find((l) => l.id === this.lastPrimaryLeafId),
+      ...leaves,
+    ];
+    return order.find((l) => l !== undefined && shown(l) !== undefined)?.id ?? null;
   }
 
   render(): void {
-    // Snapshot primary editor scroll position before moving #stage-wrap in the DOM.
-    const stageWrap = this.host.stageWrap;
-    const primaryScroller = stageWrap
-      .querySelector("#editor")
-      ?.shadowRoot?.querySelector<HTMLElement>(".ed-scroller");
-    const savedTop = primaryScroller?.scrollTop ?? 0;
-    const savedLeft = primaryScroller?.scrollLeft ?? 0;
-
+    const { stageWrap } = this.host;
     const keyboard = this.rootEl.contains(document.activeElement);
 
     // Tear down prior splitters and secondary pane mounts (never destroys primary #stage-wrap).
@@ -526,6 +526,12 @@ export class SplitDock {
     this.host.onPrimarySceneChanged?.(
       primaryTab?.kind === "scene" ? (primaryTab.sceneId ?? null) : null,
     );
+    // The stage moves in the page, and an editor that moves forgets where it is scrolled to.
+    const primaryScroller = stageWrap
+      .querySelector(".editor:not([hidden])")
+      ?.shadowRoot?.querySelector<HTMLElement>(".ed-scroller");
+    const savedTop = primaryScroller?.scrollTop ?? 0;
+    const savedLeft = primaryScroller?.scrollLeft ?? 0;
 
     this.sheet.deleteRulesByPrefix("[data-split=");
     const frag = document.createDocumentFragment();
@@ -860,11 +866,11 @@ export class SplitDock {
     actions.className = "pane-actions";
 
     const addTabHere = (): void => {
-      this.focusedLeafId = leaf.id;
       if (isVisualsLeaf) {
+        this.focusedLeafId = leaf.id;
         this.openNewVisualsTab("center", leaf.id);
       } else {
-        this.host.onNewScene();
+        this.newSceneIn(leaf.id);
       }
     };
 

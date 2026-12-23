@@ -204,9 +204,11 @@ export async function clearAllLocalSamples(): Promise<void> {
   db.close();
 }
 
+/** A MIDI file and a playlist have an `audio/` type and hold no sound. */
 function isAudioFile(file: File): boolean {
   return (
-    file.type.startsWith("audio/") || /\.(wav|mp3|ogg|flac|m4a|aiff?|opus|webm)$/i.test(file.name)
+    /\.(wav|mp3|og[ga]|flac|m4a|aiff?|opus|webm)$/i.test(file.name) ||
+    (file.type.startsWith("audio/") && !/(midi?|mpegurl|scpls)$/.test(file.type))
   );
 }
 
@@ -214,14 +216,22 @@ function isAudioFile(file: File): boolean {
  * Groups picked or dropped audio files using Studio's folder rules.
  * Files inside a chosen folder join a bank named for that folder; files in
  * child folders join one bank per child folder. Hidden entries are skipped.
+ * `other` holds each visible file that is not audio.
  */
-export function planLocalAudioUploads(files: Iterable<File>): PlannedLocalUpload[] {
+export function planLocalAudioUploads(files: Iterable<File>): {
+  plan: PlannedLocalUpload[];
+  other: File[];
+} {
   const grouped = new Map<string, File[]>();
+  const other: File[] = [];
   for (const file of files) {
-    if (!isAudioFile(file)) continue;
     const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath ?? "";
     const parts = rel ? rel.split("/").filter((p) => p.length > 0) : [file.name];
     if (parts.some((p) => p.startsWith("."))) continue;
+    if (!isAudioFile(file)) {
+      other.push(file);
+      continue;
+    }
     let bankRaw: string;
     if (parts.length >= 2) {
       bankRaw = parts[parts.length - 2];
@@ -244,7 +254,7 @@ export function planLocalAudioUploads(files: Iterable<File>): PlannedLocalUpload
       plan.push({ sound, variant, file: list[variant] });
     }
   }
-  return plan;
+  return { plan, other };
 }
 
 export function formatBytes(bytes: number): string {

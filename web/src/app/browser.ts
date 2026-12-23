@@ -35,6 +35,18 @@ export interface RefParamDoc {
   name: string;
   type?: string;
   desc?: string;
+  /** The travel of a slider on the number. */
+  range?: [min: number, max: number, step: number];
+}
+
+/** A key of an options object that takes a number, such as `cycles` of `_pianoroll`. */
+export interface RefOption {
+  key: string;
+  /** Its short names. */
+  aliases?: string[];
+  range: [min: number, max: number, step: number];
+  /** What the call takes without it. */
+  value?: number;
 }
 
 export interface RefItem {
@@ -48,6 +60,9 @@ export interface RefItem {
   tags?: string[];
   valueOnly?: boolean;
   noAutocomplete?: boolean;
+  /** The entry sets a control of the sound, such as `lpf`. */
+  control?: boolean;
+  options?: RefOption[];
 }
 
 export interface AuditionReq {

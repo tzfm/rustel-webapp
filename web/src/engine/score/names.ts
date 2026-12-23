@@ -1,5 +1,7 @@
 // Host-state score names: `.p`/`.q`/`all` lanes, tempo setters and
-// `getCps`, gain curve, `samples`, `preload`, `midin`, and `setGainCurve`.
+// `getCps`, gain curve, `samples`, `preload`, `midin`, `midikeys`, `gamepad`,
+// `sliderValues`, and `setGainCurve`. The rules of a tempo, a lane, a device and
+// a slider are functions of the module, with a space in their name.
 
 import type { SampleRequest } from "../samples.ts";
 import type { Binding, PatternObject } from "./binding.ts";
@@ -36,11 +38,45 @@ export interface ScoreNames {
   finish: (returned: unknown) => unknown;
 }
 
-const TEMPO_VALUE_POLICY = "setCps and setCpm need a finite tempo above zero";
+/** Refuses the numbers that Hydra cannot draw, in an argument or in a list. */
+function checkHydraArgument(arg: unknown): void {
+  const isList = Array.isArray(arg);
+  for (const value of isList ? arg : [arg]) {
+    if (typeof value === "number" ? !Number.isFinite(value) : isList) {
+      throw new TypeError(
+        typeof value === "number"
+          ? "a hydra numeric argument must be finite (NaN and Infinity are not supported)"
+          : "a hydra array entry must be a finite number",
+      );
+    }
+  }
+}
+
+/** Hydra's list calls. The page draws a list from the score text, so `fit` alone changes it here. */
+function hydraListCall(this: number[], setting: unknown): number[] {
+  if (typeof setting === "function") {
+    throw new TypeError(
+      "array .ease(fn) cannot run at render time here - use one of hydra's easing names, like .ease('sin')",
+    );
+  }
+  checkHydraArgument(setting);
+  return this;
+}
+
+function fitHydraList(this: number[], low = 0, high = 1): number[] {
+  const least = Math.min(...this);
+  const share = (high - low) / (Math.max(...this) - least);
+  return this.map((entry) => (entry - least) * share + low);
+}
+
+// The lockdown freezes the prototype, so the module defines the calls as it loads.
+for (const name of ["fast", "smooth", "offset", "ease", "fit"]) {
+  Object.defineProperty(Array.prototype, name, {
+    value: name === "fit" ? fitHydraList : hydraListCall,
+  });
+}
 
 interface HostExports {
-  bind_midi_cc?: (cc: number, channel: number) => number;
-  bind_with_lane?: (handle: number, lane: number) => number;
   engine_cps?: () => number;
 }
 
@@ -49,9 +85,9 @@ interface HostExports {
  * must already be there.
  */
 export function installNames(surface: Surface, binding?: Binding): ScoreNames {
-  const { scope, proto } = surface;
+  const { scope, script, proto } = surface;
   const silence = scope.silence as PatternObject;
-  const stack = scope.stack as (...patterns: unknown[]) => PatternObject;
+  const library = scope as Record<string, (...args: unknown[]) => unknown>;
   const effects: Effects = {
     cps: undefined,
     samples: 0,
@@ -64,6 +100,8 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const allTransforms: unknown[] = [];
   const eachTransforms: unknown[] = [];
   let hydraActive = false;
+  /** The sources that `setFunction` named. Each is a global until the next score. */
+  const hydraSources: string[] = [];
 
   let gainCurve: unknown;
 
@@ -76,6 +114,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   function reset(): void {
     clearLanes();
     hydraActive = false;
+    for (const name of hydraSources.splice(0)) Reflect.deleteProperty(globalThis, name);
     gainCurve = undefined;
     effects.cps = undefined;
     effects.samples = 0;
@@ -84,30 +123,14 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     effects.preload = [];
   }
 
-  const FAILED = 0xffffffff;
-  define(proto, "p", function (this: PatternObject, ...args: unknown[]) {
-    let id = args[0];
+  define(proto, "p", function (this: PatternObject, id: unknown, lane: unknown) {
     if (typeof id === "string") {
       if (id.startsWith("_") || id.endsWith("_")) return silence;
       if (id.includes("$")) id = `${id}${anonymous++}`;
     }
-    const ln = args[1];
-    const ex = binding?.exports as unknown as HostExports | undefined;
-    if (
-      binding &&
-      typeof ln === "number" &&
-      ln >= 0 &&
-      Number.isInteger(ln) &&
-      ex?.bind_with_lane
-    ) {
-      if (!(this instanceof binding.Pattern)) throw new TypeError("expected a live pattern");
-      if (binding.tape.isWriting()) throw new RangeError("re-entrant");
-      const tagged = ex.bind_with_lane(binding.handleOf(this), ln) >>> 0;
-      if (tagged === FAILED) throw new TypeError(binding.lastError());
-      lanes[id as string] = new binding.Pattern(tagged);
-    } else {
-      lanes[id as string] = this;
-    }
+    lanes[id as string] = (
+      typeof lane === "number" ? library["host lane"](this, lane) : this
+    ) as PatternObject;
     return this;
   });
 
@@ -124,20 +147,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     return silence;
   };
 
-  const tempo = (perMinute: boolean, allowLane: boolean) => (value?: unknown) => {
-    if (value == null) {
-      throw new TypeError(`Cannot read properties of ${value} (reading '_Pattern')`);
-    }
-    const isPattern = value instanceof surface.Pattern;
-    if (allowLane && (isPattern || typeof value !== "number")) {
-      const makeLane = scope.__cpsLane as ((arg: unknown) => PatternObject) | undefined;
-      if (makeLane !== undefined) return makeLane(value);
-    }
-    const raw = isPattern ? undefined : value;
-    const cps = perMinute ? Number(raw) / 60 : raw === undefined ? 0.5 : raw;
-    if (typeof cps !== "number" || !Number.isFinite(cps) || cps <= 0) {
-      throw new RangeError(TEMPO_VALUE_POLICY);
-    }
+  const tempo = (perMinute: boolean, lane: boolean) => (value?: unknown) => {
+    const cps = library["host tempo"](value, perMinute, lane);
+    // Anything but a number is a lane of the `cps` control.
+    if (typeof cps !== "number") return cps;
     effects.cps = cps;
     return silence;
   };
@@ -152,6 +165,18 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     gainCurve = curve;
   };
 
+  /** A source of the score: its text, or a copy of its map. */
+  const plain = (source: unknown): unknown => {
+    if (typeof source === "string") return source;
+    if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
+    try {
+      return JSON.parse(JSON.stringify(source));
+    } catch {
+      // A map with a circle or a BigInt is no source.
+      return undefined;
+    }
+  };
+
   // Records a sample pack URL or map for the frame loader and resolves immediately
   // so synchronous score evaluation never blocks on network I/O.
   scope.samples = (source?: unknown, baseUrl?: unknown) => {
@@ -161,14 +186,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
       throw new TypeError(`samples() URL is invalid: sample source "${source}" names no scheme`);
     }
     effects.samples += 1;
-    let clean: unknown = typeof source === "string" ? source : undefined;
-    if (clean === undefined && source && typeof source === "object" && !Array.isArray(source)) {
-      try {
-        clean = JSON.parse(JSON.stringify(source));
-      } catch {
-        // Ignore unserializable user objects (circular refs / BigInt).
-      }
-    }
+    const clean = plain(source);
     if (clean !== undefined) {
       effects.sampleSpecs.push({
         source: clean,
@@ -179,14 +197,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   };
 
   scope.aliasBank = (source?: unknown, alias?: unknown) => {
-    if (typeof source === "string") {
-      if (typeof alias === "string") effects.bankAliases.push({ [source]: alias });
-      else effects.bankAliases.push(source);
-    } else if (source && typeof source === "object" && !Array.isArray(source)) {
-      try {
-        effects.bankAliases.push(JSON.parse(JSON.stringify(source)));
-      } catch {}
-    }
+    const clean = plain(source);
+    if (typeof source === "string" && typeof alias === "string") {
+      effects.bankAliases.push({ [source]: alias });
+    } else if (clean !== undefined) effects.bankAliases.push(clean);
     return Promise.resolve();
   };
 
@@ -211,36 +225,37 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     return Promise.resolve();
   };
 
-  // `midin`: resolves to a CC accessor function returning a native Rust pattern.
-  scope.midin = (_selector?: unknown) => {
-    const exports = binding?.exports as unknown as HostExports | undefined;
-    const ccAccessor = (cc: unknown, chan = 0) => {
-      const c = Math.trunc(Number(cc) || 0);
-      const ch = Math.trunc(Number(chan) || 0);
-      if (binding !== undefined && typeof exports?.bind_midi_cc === "function") {
-        if (binding.tape.isWriting()) throw new RangeError("re-entrant");
-        const handle = exports.bind_midi_cc(c, ch) >>> 0;
-        if (handle === FAILED) throw new TypeError(binding.lastError());
-        return new binding.Pattern(handle);
-      }
-      return silence;
+  // A MIDI input: a function that gives a control, or the keys, as a pattern.
+  for (const [name, read] of Object.entries({ midin: "host cc", midikeys: "host keys" })) {
+    scope[name] = (input?: unknown) => {
+      const device = library["host input"](name, input);
+      return Promise.resolve((...args: unknown[]) => library[read](device, ...args));
     };
-    return Promise.resolve(ccAccessor);
+  }
+  // A gamepad: a pattern for each button and stick, and one for a run of buttons.
+  scope.gamepad = (index?: unknown) => {
+    const pad = library["host pad"](index) as Record<string, unknown>;
+    for (const name of ["btnSequence", "btnSeq", "btnseq", "checkSequence"]) {
+      pad[name] = (buttons: unknown) => library["host sequence"](index, buttons);
+    }
+    return pad;
   };
 
+  // The value of each slider and `sliderWithID` by its id, as it stands when read.
+  script.sliderValues = new Proxy(Object.freeze({}), {
+    get: (_, id) => (typeof id === "string" ? library["host slider"](id) : undefined),
+  });
+
   // Safe Hydra visual chain stubs (app-side WebGL2 HydraEngine parses and renders the chain).
+  // Only a script sees them: a bare `a` or `s0` in Mondo is a text.
   const hydraChain: Record<string, unknown> = new Proxy(Object.freeze(Object.create(null)), {
     get: (_, k) => (typeof k === "symbol" || k === "then" ? undefined : hydraSelf),
   });
-  const hydraSelf = () => {
+  const hydraSelf = (...args: unknown[]) => {
+    args.forEach(checkHydraArgument);
     hydraActive = true;
     return hydraChain;
   };
-  const noop = () => undefined;
-  const fft = Object.freeze([0, 0, 0, 0]);
-  const hydraAudio = new Proxy(Object.freeze({ fft }), {
-    get: (_, k) => (k === "fft" ? fft : typeof k === "symbol" || k === "then" ? undefined : noop),
-  });
   scope.initHydra = () => {
     hydraActive = true;
     return Promise.resolve();
@@ -248,19 +263,35 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   scope.clearHydra = () => {
     hydraActive = false;
   };
-  for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
-    const orig = scope[fn];
-    if (typeof orig === "function") {
-      scope[fn] = function (this: unknown, ...args: unknown[]) {
-        if (hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)) {
-          return hydraSelf();
-        }
-        return (orig as (...a: unknown[]) => unknown).apply(this, args);
-      };
-    } else if (orig === undefined) scope[fn] = hydraSelf;
+  const calls =
+    "osc noise voronoi gradient solid shape src render initCam " +
+    "setResolution update afterUpdate bpm fps";
+  for (const fn of calls.split(" ")) {
+    const orig = library[fn];
+    script[fn] = orig
+      ? (...args: unknown[]) =>
+          hydraActive || args[0] === hydraChain || (fn === "osc" && args.length > 1)
+            ? hydraSelf(...args)
+            : orig(...args)
+      : hydraSelf;
   }
-  for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) scope[buf] ??= hydraChain;
-  scope.a ??= hydraAudio;
+  for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) script[buf] = hydraChain;
+  script.a = Object.create(hydraChain, { fft: { value: Object.freeze([0, 0, 0, 0]) } });
+  // The page draws, so a score reads the numbers of a still picture.
+  script.mouse = Object.freeze({ x: 0, y: 0 });
+  script.width = 640;
+  script.height = 360;
+  // The GLSL does not compile. A new transform leaves the chain, a new source draws nothing.
+  script.setFunction = ({ name, type }: { name?: unknown; type?: unknown } = {}) => {
+    if (typeof name !== "string") {
+      throw new TypeError("setFunction({ name, type, glsl }) needs an object with a name");
+    }
+    if (type === "src" && !(name in scope) && !(name in script) && !(name in globalThis)) {
+      (globalThis as Record<string, unknown>)[name] = hydraSelf;
+      hydraSources.push(name);
+    }
+    return silence;
+  };
 
   function applyList(list: unknown[], label: string, pat: unknown): unknown {
     let cur = pat;
@@ -289,7 +320,7 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     let result =
       selected.length === 0
         ? applyList(eachTransforms, "each", base)
-        : stack(...selected.map((p) => applyList(eachTransforms, "each", p)));
+        : library.stack(...selected.map((p) => applyList(eachTransforms, "each", p)));
     result = applyList(allTransforms, "all", result);
     if (typeof gainCurve === "function")
       result = shapeGain(result, gainCurve as (gain: unknown) => unknown);

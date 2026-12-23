@@ -24,6 +24,15 @@ pub fn onset_frame_at(target_time: f64, sample_rate: u32) -> u64 {
     }
 }
 
+/// Whether an onset falls before the first frame, as the first voice of a
+/// `strum` at cycle zero does. No sound plays in the past, so such an onset
+/// plays nothing and is no refused voice.
+pub fn before_the_start(target_time: f64, sample_rate: u32) -> bool {
+    target_time.is_finite()
+        && target_time < 0.0
+        && onset_frame_at(target_time, sample_rate) == u64::MAX
+}
+
 /// The first instant, in seconds, whose onset [`onset_frame_at`] puts on
 /// `frame` or later: an onset is before this instant exactly when its frame
 /// is before `frame`.

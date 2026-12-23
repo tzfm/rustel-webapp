@@ -2,7 +2,7 @@
 # Builds the wasm modules. The gate and scripts/build.ts both call this file,
 # so one set of cargo commands and path remaps builds every module.
 #
-#     scripts/wasm-build [dsp|engine|stretch|transpiler|all]
+#     scripts/wasm-build [dsp|engine|midi|stretch|transpiler|all]
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -25,9 +25,10 @@ flags="$flags${sep}--remap-path-prefix=$(compiler_path "$cargo_home")=cargo"
 flags="$flags${sep}--remap-path-prefix=$(rustc --print sysroot)=rust"
 flags="$flags${sep}--remap-path-prefix=$(compiler_path "$(pwd -P)")=."
 
-# The renderer and the sample stretcher use size level "s" and a 128 KiB stack.
-# Build each as a cdylib so Cargo can apply fat LTO to the full module.
-build_audio_module() {
+# The renderer, the sample stretcher and the MIDI importer use size level "s"
+# and a 128 KiB stack. Build each as a cdylib so Cargo can apply fat LTO to the
+# full module.
+build_small_module() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
         CARGO_ENCODED_RUSTFLAGS="$flags${sep}-Clink-arg=-zstack-size=131072" \
         cargo rustc --release -p "rustel-web-$1" --target wasm32-unknown-unknown \
@@ -60,17 +61,18 @@ build_transpiler() {
 }
 
 case "${1:-all}" in
-dsp|stretch) build_audio_module "$1" ;;
+dsp|midi|stretch) build_small_module "$1" ;;
 engine) build_engine ;;
 transpiler) build_transpiler ;;
 all)
-    build_audio_module dsp
-    build_audio_module stretch
+    build_small_module dsp
+    build_small_module stretch
+    build_small_module midi
     build_engine
     build_transpiler
     ;;
 *)
-    echo "usage: scripts/wasm-build [dsp|engine|stretch|transpiler|all]" >&2
+    echo "usage: scripts/wasm-build [dsp|engine|midi|stretch|transpiler|all]" >&2
     exit 2
     ;;
 esac

@@ -1313,6 +1313,7 @@
 /* ── Studio Knobs Panel ─────────────────────────────────────────────────── */
 
 .knob-row {
+  position: relative;
   padding: 5px 0 6px;
   border-bottom: 1px solid var(--rule);
   user-select: none;
@@ -1328,12 +1329,15 @@
 }
 
 .knob-name {
+  overflow: hidden;
   background: transparent;
   border: 0;
   padding: 0;
   color: var(--fg);
   font: inherit;
   text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -2642,7 +2646,7 @@
 }
 
 .b-det {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   color: var(--muted);
   font-size: 11px;
   overflow: hidden;
@@ -2936,9 +2940,11 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
 }
 
 .knob-live {
+  flex: 0 0 auto;
   font-size: 10px;
   font-weight: 700;
   padding: 0 4px;
@@ -2963,18 +2969,75 @@
   color: var(--accent);
 }
 
+/* The fields lie over the next row, so no rail moves under the pointer when they close. */
+.knob-form {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  right: 0;
+  left: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px 6px;
+  padding: 4px 6px 6px;
+  background: var(--overlay);
+  border: 1px solid var(--accent);
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .knob-val-input {
-  width: 64px;
+  width: 100%;
   background: var(--bg);
   color: var(--fg);
-  border: 1px solid var(--accent);
+  border: 1px solid var(--rule);
   font: inherit;
+  font-size: 12px;
   text-align: right;
   padding: 0 3px;
 }
 
-.knob-rail.is-live {
-  color: var(--accent);
+.knob-val-input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.knob-form-problem {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--error);
+}
+
+.knob-form-problem:empty {
+  display: none;
+}
+
+/* An option that the score leaves out, and a number that waits for an update. */
+.knob-row.is-off .knob-name,
+.knob-row.is-off .knob-val,
+.knob-row.is-waiting .knob-val,
+.knob-row.is-waiting .knob-live {
+  color: var(--muted);
+}
+
+.knob-row.is-waiting .knob-live {
+  border-color: var(--muted);
+}
+
+.knob-row.is-waiting .knob-range {
+  border-style: dashed;
+}
+
+.knob-row:is(.is-off, .is-waiting) .knob-range::-webkit-slider-thumb {
+  background: var(--muted);
+  box-shadow: -1600px 0 0 1600px color-mix(in srgb, var(--muted) 24%, var(--meter-track));
+}
+
+.knob-row:is(.is-off, .is-waiting) .knob-range::-moz-range-progress {
+  background: color-mix(in srgb, var(--muted) 24%, var(--meter-track));
+}
+
+.knob-row:is(.is-off, .is-waiting) .knob-range::-moz-range-thumb {
+  background: var(--muted);
 }
 
 .prob-list {
@@ -3289,6 +3352,19 @@
   color: var(--accent-fg);
   border-color: var(--accent);
   font-weight: 700;
+}
+
+.settings-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 190px;
+  font-size: 12px;
+}
+
+.settings-range output {
+  flex: 0 0 4ch;
+  text-align: right;
 }
 
 .piano-bar {

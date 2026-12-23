@@ -6,6 +6,7 @@ import { keepOffline } from "../offline.ts";
 import { dropOffline } from "../offline-reset.ts";
 import type {
   FromFrame,
+  Mix,
   RawLintDiag,
   SampleSourceConfig,
   Telemetry,
@@ -58,7 +59,7 @@ import {
   SLOT_TAP_FRAMES,
   SLOT_TAP_IDS,
   SLOT_TAP_MAX,
-  setStop,
+  STOP,
   slotTapReadLatest,
   T_ACCEPTED,
   T_FLUSHED,
@@ -77,17 +78,11 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
+import type { BankGraph } from "./live-bank.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
-import type {
-  LocalSampleRaw,
-  SampleCatalog,
-  SampleManager,
-  SampleManagerCallbacks,
-  StretchPcm,
-} from "./samples.ts";
+import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
-import type { StretchReply, ToStretch } from "./stretch-worker.ts";
-import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
+import type { SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
 
 const noop = (): void => undefined;
@@ -108,32 +103,10 @@ let sStereoTap = false;
 let halted = false;
 let scoreOp = 0;
 let offlineSeq = 0;
-let stretchWorker: Worker | undefined;
-let stretchWorkerSeq = 0;
 let stretchSeq = 0;
-let pendingStretch: { id: number; finish: (pcm: StretchPcm | null) => void } | undefined;
 
-function closeStretchWorker(): void {
-  stretchWorker?.terminate();
-  stretchWorker = undefined;
-  pendingStretch?.finish(null);
-}
-
-function openStretchWorker(module: WebAssembly.Module): Worker {
-  if (stretchWorker !== undefined) return stretchWorker;
-  const worker = new Worker(engineUrl(`stretch-worker.js?${BOOT_NONCE}&st=${++stretchWorkerSeq}`), {
-    type: "module",
-  });
-  worker.onmessage = ({ data }: MessageEvent<StretchReply>) => {
-    if (pendingStretch?.id === data.id) pendingStretch.finish(data.body);
-  };
-  worker.onerror = () => {
-    if (worker === stretchWorker) closeStretchWorker();
-  };
-  worker.postMessage({ type: "init", module } satisfies ToStretch);
-  stretchWorker = worker;
-  return worker;
-}
+const spawnStretcher = (): Worker =>
+  new Worker(engineUrl(`stretch-worker.js?${BOOT_NONCE}&st=${++stretchSeq}`), { type: "module" });
 
 const sReplays = new Map<string, Extract<ToWorker, { type: "sl" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
@@ -159,6 +132,9 @@ let workletSeq = 0;
 let lastQuanta = 0;
 let resumeWatch: ReturnType<typeof setTimeout> | undefined;
 
+/** Writes a line to the log of the page. */
+const say = (log: string) => send({ type: "traces", events: [{ f: 0, d: 0, g: 0, log }] });
+
 const loadSamplesMod = () => (samplesMod ??= import("./samples.ts"));
 
 async function getCatalog(): Promise<SampleCatalog> {
@@ -168,6 +144,7 @@ async function getCatalog(): Promise<SampleCatalog> {
     sharedCatalog = createSampleCatalog(
       (entries) => activeNotify(entries),
       () => send({ type: "catalogChanged" }),
+      (fault) => say(`[samples] ${fault}`),
     );
     if (pendingSources) void sharedCatalog.setGlobalSources(pendingSources);
   }
@@ -240,11 +217,11 @@ function next<T extends { type: string }>(target: MessagePort, type: string): Pr
 }
 
 function scoreNeedsNamedScales(text: string): boolean {
-  return /\btune\s*\(/.test(text);
+  return /\b(?:tune|xen)\s*\(|#\s*(?:tune|xen)\b/.test(text);
 }
 
 // Only a sample request needs the bank and its decoders.
-function liveSampleBank(callbacks: SampleManagerCallbacks) {
+function liveSampleBank(graph: BankGraph) {
   let current: SampleManager | undefined;
   let loading: Promise<SampleManager> | undefined;
   return {
@@ -255,9 +232,12 @@ function liveSampleBank(callbacks: SampleManagerCallbacks) {
       if (current) return current;
       if (!loading) {
         loading = (async () => {
-          const [{ SampleManager }, catalog] = await Promise.all([loadSamplesMod(), getCatalog()]);
+          const [{ SampleManager, liveBank }, catalog] = await Promise.all([
+            loadSamplesMod(),
+            getCatalog(),
+          ]);
           if (!current) {
-            current = new SampleManager(callbacks, catalog);
+            current = new SampleManager(liveBank(graph), catalog);
             if (pendingLocalRaw.length > 0) {
               current.restoreLocalRaw(pendingLocalRaw);
             }
@@ -282,90 +262,16 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
 
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
-  let commitWaiter: { sequence: number; finish: (ok: boolean) => void } | undefined;
-  let commitSequence = 0;
-  let bankGeneration = 0;
 
   const bcast = (msg: ToWorker) => pairRef?.bc(msg);
-  const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
-
-  let installChain: Promise<unknown> = Promise.resolve();
   const samples = liveSampleBank({
-    decode: (bytes) => context.decodeAudioData(bytes),
-    targetSampleRate: context.sampleRate,
-    installToWorklet(id, sampleRate, channels, pcm, chunkSize) {
-      const generation = bankGeneration;
-      const job = async (): Promise<boolean> => {
-        if (!nodeRef || context !== startedCtx || generation !== bankGeneration) return false;
-        postW({ type: "sb", id, sr: sampleRate, ch: channels, n: pcm.length });
-        const direct =
-          pcm.length <= chunkSize && !pcm.byteOffset && pcm.byteLength === pcm.buffer.byteLength;
-        for (let o = 0, step = 0; o < pcm.length; o += chunkSize, step += 1) {
-          if (step > 0 && (step & 15) === 0) await new Promise((r) => setTimeout(r, 0));
-          if (context !== startedCtx || generation !== bankGeneration) return false;
-          const chunk = direct ? pcm : pcm.slice(o, o + chunkSize);
-          nodeRef.port.postMessage({ type: "sc", id, o, d: chunk }, [chunk.buffer]);
-        }
-        return new Promise<boolean>((resolve) => {
-          const sequence = ++commitSequence;
-          const finish = (ok: boolean) => {
-            clearTimeout(timer);
-            commitWaiter = undefined;
-            resolve(ok);
-          };
-          const timer = setTimeout(() => finish(false), 15_000);
-          commitWaiter = { sequence, finish };
-          postW({ type: "sk", id, sequence });
-        });
-      };
-      const p = installChain.then(job, job);
-      installChain = p;
-      return p;
-    },
-    evictFromWorklet: (id) => postW({ type: "sx", id }),
-    async stretchInWorker(job) {
-      const generation = bankGeneration;
-      if (context !== startedCtx) return null;
-      const module = await getMod("stretch.wasm");
-      if (context !== startedCtx || generation !== bankGeneration) return null;
-      const worker = openStretchWorker(module);
-      return new Promise<StretchPcm | null>((resolve) => {
-        const id = ++stretchSeq;
-        const finish = (pcm: StretchPcm | null): void => {
-          clearTimeout(timer);
-          pendingStretch = undefined;
-          resolve(pcm);
-        };
-        const timer = setTimeout(closeStretchWorker, 60_000);
-        pendingStretch = { id, finish };
-        try {
-          worker.postMessage(
-            { ...job, type: "stretch", id } satisfies ToStretch,
-            job.pcm ? [job.pcm.buffer] : [],
-          );
-        } catch {
-          finish(null);
-        }
-      });
-    },
-    clearWorkletSamples() {
-      bankGeneration += 1;
-      commitWaiter?.finish(false);
-      if (context === startedCtx) closeStretchWorker();
-      postW({ type: "sa" });
-      bcast({ type: "cs" });
-    },
-    notifyWorkersVariantsBatch: (e) => bcast({ type: "vb", e }),
-    notifyWorkersReady: (m) => bcast({ type: "sr", m }),
-    notifyWorkersFontReady: (m) => bcast({ type: "fr", m }),
-    notifyWorkersStretchReady: (m) => bcast({ type: "xs", m }),
-    notifyWorkersStretchState: (sound, variant, ratio, begin, end, state) =>
-      bcast({ type: "xs2", sound, variant, ratio, begin, end, state }),
-    notifyWorkersState: (sound, variant, state) => bcast({ type: "ss", sound, variant, state }),
-    onStatus: (sound, variant, state, detail, stretch) =>
-      send({ type: "sampleStatus", sound, variant, state, detail, stretch }),
-    onWaveform: (sound, variant, peaks, durationSecs) =>
-      send({ type: "sampleWaveform", sound, variant, peaks, durationSecs }),
+    context,
+    live: () => context === startedCtx,
+    port: () => nodeRef?.port,
+    bc: bcast,
+    send,
+    stretchModule: () => getMod("stretch.wasm"),
+    spawnStretcher,
   });
 
   const sampleError = (error: unknown) => {
@@ -450,9 +356,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     };
     node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
       const data = event.data;
-      if (data?.type === "sm") {
-        if (data.sequence === commitWaiter?.sequence) commitWaiter.finish(data.ok);
-      } else if (data?.type === "rec") {
+      if (data?.type === "rec") {
         send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [
           data.pcm.buffer,
         ]);
@@ -529,14 +433,15 @@ function watchAudio(ctx: AudioContext, ms: number): void {
 
 function resetAudio(): void {
   blockedPreview = undefined;
-  if (sSamples?.current) pendingLocalRaw = sSamples.current.exportLocalRaw();
+  const bank = sSamples?.current;
+  if (bank) pendingLocalRaw = bank.exportLocalRaw();
   staleAudio = ready = sScalesInstalled = ctxGestured = ctxEverRan = false;
   pendingReset = true;
   ctxBornAt = lastQuanta = 0;
   activeNotify = noop;
   clearTimeout(resumeWatch);
   wakePump = undefined;
-  closeStretchWorker();
+  bank?.close();
   try {
     sNode?.disconnect();
     sPair?.close();
@@ -686,20 +591,14 @@ async function ensureScalesInstalled(): Promise<void> {
 
 async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<SampleManager> {
   if (sSamples) return sSamples.load();
-  const [{ SampleManager }, catalog] = await Promise.all([loadSamplesMod(), getCatalog()]);
+  const [{ SampleManager, quietBank }, catalog] = await Promise.all([
+    loadSamplesMod(),
+    getCatalog(),
+  ]);
   if (!catalogMgr) {
+    const decode = (bytes: ArrayBuffer) => new OfflineAudioContext(1, 1, sr).decodeAudioData(bytes);
     catalogMgr = new SampleManager(
-      {
-        decode: (b) => new OfflineAudioContext(1, 1, sr).decodeAudioData(b),
-        installToWorklet: () => true,
-        evictFromWorklet: noop,
-        clearWorkletSamples: noop,
-        notifyWorkersVariantsBatch: (e) => activeNotify(e),
-        notifyWorkersReady: noop,
-        notifyWorkersFontReady: noop,
-        notifyWorkersState: noop,
-        onStatus: noop,
-      },
+      quietBank(decode, (entries) => activeNotify(entries)),
       catalog,
     );
     if (pendingLocalRaw.length > 0) catalogMgr.restoreLocalRaw(pendingLocalRaw);
@@ -707,84 +606,42 @@ async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<Samp
   return catalogMgr;
 }
 
-async function runOfflineExport(
-  id: number,
-  text: string,
-  seconds: number,
-  lim = true,
-): Promise<void> {
+function writeMix(mx: Int32Array, mix: Mix): void {
+  mx[MX_MASTER] = floatBits(fin(mix.master));
+  for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(mix.orbits[i]));
+  mx[MX_LIMIT_FLAGS] = mix.limitFlags;
+  mx[MX_LIMIT_CEILING] = floatBits(fin(mix.limitCeiling, -1));
+}
+
+async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Promise<void> {
   if (startedReady !== undefined && !ready) await startedReady.catch(noop);
-  const [engineModule, dspModule, transpilerModule] = await Promise.all(WASMS.map(getMod));
-  let scalesJson = getLoadedScalesJson();
-  if (scalesJson === null && scoreNeedsNamedScales(text)) {
-    scalesJson = await loadScalesJson().catch(() => null);
-  }
+  const { id, text, length } = message;
+  const [{ renderWav }, e, d, t] = await Promise.all([
+    import("./export.ts"),
+    ...WASMS.map(getMod),
+  ] as const);
+  let sj = getLoadedScalesJson();
+  if (sj === null && scoreNeedsNamedScales(text)) sj = await loadScalesJson().catch(() => null);
   const sr = startedCtx?.sampleRate ?? 48_000;
-  const worker = spawnWorker(`off=${++offlineSeq}`);
-  let done = false;
-  try {
-    const result = await new Promise<FromWorker>((resolve, reject) => {
-      const timer = setTimeout(() => finish(new Error("Offline timeout.")), 45_000);
-      const finish = (err?: Error, val?: FromWorker) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        if (err) reject(err);
-        else resolve(val as FromWorker);
-      };
-      worker.onmessage = (event: MessageEvent<FromWorker>) => {
-        const data = event.data;
-        if (data.type === "on") {
-          void getSampleMgr(sr)
-            .then((bank) => bank.offline(data.items, data.ss, data.ba))
-            .catch(() => ({ samples: [], fonts: [], stretches: [], variants: [] }))
-            .then(async (res) => {
-              if (done) return;
-              const stretchModule = res.stretches.length ? await getMod("stretch.wasm") : undefined;
-              if (done) return;
-              const xfer: Transferable[] = [
-                ...res.samples.map((s) => s.pcm.buffer),
-                ...res.fonts.flatMap((f) => f.zones.map((z) => z.pcm.buffer)),
-              ];
-              worker.postMessage({ type: "or", ...res, stretchModule } satisfies ToWorker, xfer);
-            })
-            .catch((error) => finish(error));
-          return;
-        }
-        finish(undefined, data);
-      };
-      worker.onerror = (event) => finish(new Error(event.message || "Offline worker failed."));
-      const variants = sharedCatalog?.variants();
-      const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
-      if (variants?.length) replays.push({ type: "vb", e: variants });
-      const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
-      if (!ready) {
-        mx.fill(floatBits(1), 0, MAX_ORBITS + 1);
-        mx[MX_LIMIT_CEILING] = floatBits(-1);
-      }
-      mx[MX_LIMIT_FLAGS] = lim ? mx[MX_LIMIT_FLAGS] | 1 : mx[MX_LIMIT_FLAGS] & ~1;
-      worker.postMessage({
-        type: "ow",
-        id,
-        e: engineModule,
-        d: dspModule,
-        t: transpilerModule,
-        text,
-        sec: seconds,
-        sr,
-        sj: scalesJson,
-        mx,
-        rp: replays,
-      } satisfies ToWorker);
-    });
-    if (result.type === "wavReady") {
-      send({ type: "wavReady", id, bytes: result.bytes }, [result.bytes]);
-    } else if (result.type === "failed" || result.type === "fatal") {
-      send({ type: "failed", id, error: result.error });
-    }
-  } finally {
-    done = true;
-    worker.terminate();
+  const mx = new Int32Array(MX_LIMIT_CEILING + 1);
+  writeMix(mx, message.mix);
+  // The text has the number of each slider.
+  const rp: ToWorker[] = [...lReplays.values()];
+  const variants = sharedCatalog?.variants();
+  if (variants?.length) rp.push({ type: "vb", e: variants });
+  const reply = await renderWav(
+    spawnWorker(`off=${++offlineSeq}`),
+    { type: "ow", id, e, d, t, text, length, sr, sj, mx, rp },
+    () => getSampleMgr(sr),
+    () => getMod("stretch.wasm"),
+  );
+  if (reply.type === "wavReady") {
+    reply.refused.forEach(say);
+    send(reply, [reply.bytes]);
+  } else if (reply.type === "failed") {
+    send(reply);
+  } else if (reply.type === "fatal") {
+    throw new Error(reply.error);
   }
 }
 
@@ -845,13 +702,14 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       case "lint":
         send({ type: "linted", id: message.id, diags: await runLint(message.text, message.lang) });
         return;
+      case "importMidi": {
+        const { importMidi } = await import("./midi.ts");
+        const score = importMidi(await getMod("midi.wasm"), message.bytes);
+        send({ type: "midiScore", id: message.id, ...score });
+        return;
+      }
       case "exportWav":
-        await runOfflineExport(
-          message.id,
-          message.text,
-          message.seconds,
-          message.limiter !== false,
-        );
+        await exportWav(message);
         return;
       case "getSampleCatalog":
         send({
@@ -929,6 +787,10 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         else if (sharedCatalog) sharedCatalog.clearLocal();
         doneMsg(message.id);
         return;
+      case "midi":
+        // A key does not start the audio.
+        if (ready) sPair.bc(message);
+        return;
       case "resetAudio":
         resetAudio();
         staleAudio = true;
@@ -964,7 +826,6 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         await sPair.post(message);
         return;
       case "stop":
-        setStop(sBridge, true);
         await sPair.post(message);
         break;
       case "allocations":
@@ -974,19 +835,12 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
           count: (await askWorklet(sNode, { type: "a" }, "a")).count,
         });
         return;
-      case "mixer": {
-        const mx = sMixer;
-        lastMasterBits = floatBits(fin(message.master));
-        mx[MX_MASTER] = silentSink ? 0 : lastMasterBits;
-        const orbits = Array.isArray(message.orbits) ? message.orbits : [];
-        for (let i = 0; i < MAX_ORBITS; i += 1) mx[MX_ORBITS + i] = floatBits(fin(orbits[i]));
-        if (message.limitFlags !== undefined) mx[MX_LIMIT_FLAGS] = message.limitFlags | 0;
-        if (message.limitCeiling !== undefined) {
-          mx[MX_LIMIT_CEILING] = floatBits(fin(message.limitCeiling, -1));
-        }
-        lockWrite(sBridge.words, MIXER_SEQ, MIXER, mx);
+      case "mixer":
+        writeMix(sMixer, message);
+        lastMasterBits = sMixer[MX_MASTER];
+        if (silentSink) sMixer[MX_MASTER] = 0;
+        lockWrite(sBridge.words, MIXER_SEQ, MIXER, sMixer);
         break;
-      }
       case "visuals":
         sMixer[MX_VISUAL_LO] = message.maskLo | 0;
         sMixer[MX_VISUAL_HI] = message.maskHi | 0;
@@ -997,10 +851,11 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         break;
       case "lane":
         if (message.action === "clear") lReplays.clear();
-        else lReplays.set(`${message.action}:${message.lane ?? ""}`, message);
+        // Only one lane is solo, so a solo takes the place of the one before it.
+        else if (message.action === "solo") lReplays.set("solo", message);
+        else lReplays.set(`${message.action}:${message.lane}`, message);
         sPair.bc(message);
         break;
-      case "midiCc":
       case "cps":
         sPair.bc(message);
         return;
@@ -1134,7 +989,8 @@ function startPump(context: AudioContext): void {
       p.limitGr = f(OP_LIMIT_GR);
     }
     const peak = bitsFloat(words[T_PEAK]);
-    const isIdle = playing === 0 && peak === 0 && (p.auditionPeak ?? 0) === 0;
+    p.stopping = Atomics.load(w, STOP) === 2;
+    const isIdle = playing === 0 && !p.stopping && peak === 0 && (p.auditionPeak ?? 0) === 0;
     idleFrames = isIdle ? idleFrames + 1 : 0;
     // Sleep rAF when idle/silent (timer-only ~8.3 Hz) to eliminate 60-120 Hz idle wakeups.
     const wasIdle = pumpIdle;

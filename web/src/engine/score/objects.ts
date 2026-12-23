@@ -374,6 +374,16 @@ export class Fraction {
   show(): string {
     return `${this.s * this.n}/${this.d}`;
   }
+
+  /** `3/4`, and `2` for a whole number. */
+  toFraction(): string {
+    return this.d === ONE ? String(this.s * this.n) : this.show();
+  }
+
+  /** `0.75`. */
+  toString(): string {
+    return String(this.valueOf());
+  }
 }
 
 /** A span of time, from `begin` to `end`. */
@@ -483,6 +493,11 @@ export class Hap {
     return duration;
   }
 
+  /** The time the event ends, with `clip`. */
+  get endClipped(): Fraction {
+    return (this.whole as TimeSpan).begin.add(this.duration);
+  }
+
   wholeOrPart(): TimeSpan {
     return this.whole ? this.whole : this.part;
   }
@@ -496,6 +511,20 @@ export class Hap {
   withValue(map: (value: unknown) => unknown): Hap {
     if (typeof map !== "function") throw new TypeError("f is not a function");
     return new Hap(this.whole, this.part, map(this.value), this.context);
+  }
+
+  setContext(context: Record<string, unknown>): Hap {
+    return new Hap(this.whole, this.part, this.value, context);
+  }
+
+  withContext(map: (context: Record<string, unknown>) => Record<string, unknown>): Hap {
+    return this.setContext(map(this.context));
+  }
+
+  /** The context of both haps, with the places in the score of both. */
+  combineContext(other: Hap): Record<string, unknown> {
+    const places = (hap: Hap) => (hap.context.locations as unknown[] | undefined) ?? [];
+    return { ...this.context, ...other.context, locations: [...places(this), ...places(other)] };
   }
 
   hasOnset(): boolean {
@@ -517,6 +546,14 @@ export class Hap {
 
   equals(other: Hap): boolean {
     return this.spanEquals(other) && this.part.equals(other.part) && this.value === other.value;
+  }
+
+  toString(): string {
+    return this.show();
+  }
+
+  showWhole(compact = false): string {
+    return `${this.whole ? this.whole.show() : "~"}: ${render(this.value, Boolean(compact))}`;
   }
 
   show(compact = false): string {
@@ -545,9 +582,13 @@ export class State {
     this.controls = controls;
   }
 
+  setSpan(span: TimeSpan): State {
+    return new State(span, this.controls);
+  }
+
   withSpan(map: (span: TimeSpan) => TimeSpan): State {
     if (typeof map !== "function") throw new TypeError("func is not a function");
-    return new State(map(this.span), this.controls);
+    return this.setSpan(map(this.span));
   }
 }
 

@@ -3,15 +3,18 @@
 // into typed shader uniforms driven at 60 FPS by live 4-band audio FFT + peak + cycle.
 // Gracefully falls back to Canvas 2D rendering if WebGL2 is unavailable.
 
+import { type HydraFrame, MAX_ARGUMENT_LENGTH, readHydraArgument } from "./hydra-value.ts";
+
 export type HydraPresetId = "kaleid" | "plasma" | "voronoi" | "tunnel" | "waves" | "score";
 
 export interface HydraUniformState {
-  preset: number;
   oscFreq: number;
   oscSync: number;
   oscOffset: number;
   kaleid: number;
+  /** The angle, and how fast it turns. */
   rotate: number;
+  spin: number;
   scale: number;
   colorR: number;
   colorG: number;
@@ -45,12 +48,12 @@ export const HYDRA_PRESETS: readonly [HydraPresetId, string][] = [
 
 function defaultUniforms(): HydraUniformState {
   return {
-    preset: 0,
     oscFreq: 14,
     oscSync: 0.12,
     oscOffset: 0.8,
-    kaleid: 5,
-    rotate: 0.18,
+    kaleid: 0,
+    rotate: 0,
+    spin: 0.08,
     scale: 1.0,
     colorR: 0.45,
     colorG: 0.92,
@@ -67,8 +70,11 @@ function defaultUniforms(): HydraUniformState {
 
 const STRIP_SCAN_RE = /\/\/|\/\*|["'`]/g;
 
-/** Strips JS comments and quoted strings in linear O(n) time using SIMD token jumps without backtracking. */
-function stripCommentsAndStrings(src: string): string {
+/**
+ * Blanks JS comments and quoted strings in linear O(n) time, using SIMD token jumps without
+ * backtracking. The rest of the text keeps its place.
+ */
+function maskCommentsAndStrings(src: string): string {
   const len = src.length;
   STRIP_SCAN_RE.lastIndex = 0;
   let m = STRIP_SCAN_RE.exec(src);
@@ -79,7 +85,6 @@ function stripCommentsAndStrings(src: string): string {
     const at = m.index;
     const ch = src.charCodeAt(at);
     if (at > segStart) chunks.push(src.slice(segStart, at));
-    chunks.push(" ");
     let end: number;
     if (ch === 47) {
       if (src.charCodeAt(at + 1) === 47) {
@@ -106,6 +111,7 @@ function stripCommentsAndStrings(src: string): string {
         break;
       }
     }
+    chunks.push(" ".repeat(end - at));
     segStart = end;
     STRIP_SCAN_RE.lastIndex = end;
     m = STRIP_SCAN_RE.exec(src);
@@ -114,115 +120,127 @@ function stripCommentsAndStrings(src: string): string {
   return chunks.join("");
 }
 
-function extractCallArgs(code: string, headRe: RegExp): string | null {
-  const m = headRe.exec(code);
-  if (!m) return null;
-  let depth = 1;
-  let i = (m.index ?? 0) + m[0].length;
-  const start = i;
-  while (i < code.length && depth > 0) {
-    const ch = code.charCodeAt(i);
-    if (ch === 40) depth += 1;
-    else if (ch === 41) {
+/** Where each argument of a call stands, from the place after its bracket. */
+function argumentRanges(code: string, start: number): [from: number, to: number][] {
+  const ranges: [number, number][] = [];
+  const end = Math.min(code.length, start + MAX_ARGUMENT_LENGTH);
+  let from = start;
+  let depth = 0;
+  for (let i = start; i < end; i += 1) {
+    const ch = code[i];
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === "," && depth === 0) {
+      ranges.push([from, i]);
+      from = i + 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
       depth -= 1;
-      if (depth === 0) return code.slice(start, i);
+      if (depth < 0) {
+        ranges.push([from, i]);
+        break;
+      }
     }
-    i += 1;
   }
-  return code.slice(start, i);
+  return ranges;
+}
+
+/** Which argument of which call sets each number of the shader. */
+const SHADER_ARGUMENTS: readonly (readonly [
+  name: keyof HydraUniformState,
+  call: RegExp,
+  index: number,
+  low: number,
+  high: number,
+  /** The number for a call without this argument. */
+  absent?: number,
+])[] = [
+  ["oscFreq", /(?:^|[^.\w$])osc\s*\(/g, 0, 1, 80],
+  ["oscSync", /(?:^|[^.\w$])osc\s*\(/g, 1, -4, 4],
+  ["oscOffset", /(?:^|[^.\w$])osc\s*\(/g, 2, 0, 4],
+  ["kaleid", /\.kaleid\s*\(/g, 0, 0, 24],
+  ["rotate", /\.rotate\s*\(/g, 0, -Infinity, Infinity],
+  ["spin", /\.rotate\s*\(/g, 1, -6, 6, 0],
+  ["scale", /\.scale\s*\(/g, 0, 0.15, 8],
+  ["colorR", /\.color\s*\(/g, 0, 0, 2.5],
+  ["colorG", /\.color\s*\(/g, 1, 0, 2.5],
+  ["colorB", /\.color\s*\(/g, 2, 0, 2.5],
+  ["noiseScale", /(?:^|[^.\w$])noise\s*\(/g, 0, 0.5, 30],
+  ["voronoiScale", /(?:^|[^.\w$])voronoi\s*\(/g, 0, 1, 30],
+  ["modulate", /\.modulate(?:Kaleid|Rotate|Scale)?\s*\(/g, 1, 0, 2, 0.35],
+  ["pixelate", /\.pixelate\s*\(/g, 0, 4, 256],
+  ["invert", /\.invert\s*\(/g, 0, 0, 1, 1],
+  ["contrast", /\.contrast\s*\(/g, 0, 0.2, 4],
+  ["saturate", /\.saturate\s*\(/g, 0, 0, 4],
+];
+
+/** Stands for a value that the page cannot compute, such as `slider(4, 1, 9)`. */
+function firstNumber(text: string): number | undefined {
+  const match = /(?:^|[^\w$.])(-?(?:\d+\.?\d*|\.\d+))/.exec(text);
+  return match === null ? undefined : Number(match[1]);
+}
+
+/** What the text of a score asks Hydra to draw. */
+export interface HydraSketch {
+  /** The score calls Hydra, also when it draws nothing. */
+  isSketch: boolean;
+  /** The score draws a picture. */
+  hasHydra: boolean;
+  /** A camera is in the picture. */
+  usesCam: boolean;
+  /** The picture has more in it than a camera. */
+  hasGenerator: boolean;
+  state: HydraUniformState;
+  /** Each one sets an argument that moves to its value in a frame. */
+  moves: ((frame: HydraFrame) => void)[];
 }
 
 /** Parses Strudel/Hydra source chains safely without eval into uniform parameters. */
-export function parseHydraFromScore(source: string): {
-  hasHydra: boolean;
-  usesCam: boolean;
-  state: HydraUniformState;
-} {
-  const s = defaultUniforms();
-  if (!source.includes(".out") && !source.includes("initCam") && !source.includes("initHydra")) {
-    return { hasHydra: false, usesCam: false, state: s };
-  }
-  const code = stripCommentsAndStrings(source);
-  const usesCam = /\binitCam\s*\(/.test(code) || /\bsrc\s*\(\s*s0\s*\)/.test(code);
-  const hasHydra =
-    usesCam ||
-    (/\b(?:initHydra|osc|voronoi|noise|shape|gradient|solid)\s*\(/.test(code) &&
-      /\.out\s*\(/.test(code));
-  if (!hasHydra) return { hasHydra: false, usesCam, state: s };
-
-  s.preset = 5;
-  const nums = (headRe: RegExp): number[] | null => {
-    const raw = extractCallArgs(code, headRe);
-    if (raw === null) return null;
-    const out: number[] = [];
-    let depth = 0;
-    let tok = "";
-    for (let i = 0; i <= raw.length; i += 1) {
-      const ch = i < raw.length ? raw[i] : ",";
-      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-      else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
-      if (ch === "," && depth === 0) {
-        const numMatch = /-?(?:\d+\.?\d*|\.\d+)/.exec(tok);
-        if (numMatch) {
-          const n = Number.parseFloat(numMatch[0]);
-          if (Number.isFinite(n)) out.push(n);
-        }
-        tok = "";
-      } else {
-        tok += ch;
-      }
-    }
-    return out;
+export function parseHydraFromScore(source: string): HydraSketch {
+  const state = defaultUniforms();
+  const sketch: HydraSketch = {
+    isSketch: false,
+    hasHydra: false,
+    usesCam: false,
+    hasGenerator: false,
+    state,
+    moves: [],
   };
-
-  const osc = nums(/\bosc\s*\(/);
-  if (osc) {
-    if (osc[0] !== undefined) s.oscFreq = Math.max(1, Math.min(80, osc[0]));
-    if (osc[1] !== undefined) s.oscSync = Math.max(-4, Math.min(4, osc[1]));
-    if (osc[2] !== undefined) s.oscOffset = Math.max(0, Math.min(4, osc[2]));
+  if (!source.includes(".out") && !source.includes("initCam") && !source.includes("initHydra")) {
+    return sketch;
   }
-  const kaleid = nums(/\.kaleid\s*\(/);
-  if (kaleid?.[0] !== undefined) s.kaleid = Math.max(0, Math.min(24, kaleid[0]));
-  else s.kaleid = 0;
+  const code = maskCommentsAndStrings(source);
+  const draws = /\.out\s*\(/.test(code);
+  sketch.isSketch = draws || /\binit(?:Cam|Hydra)\s*\(/.test(code);
+  if (!draws) return sketch;
 
-  const rot = nums(/\.rotate\s*\(/);
-  if (rot?.[0] !== undefined) s.rotate = Math.max(-6, Math.min(6, rot[0]));
-  else s.rotate = 0.08;
-
-  const sc = nums(/\.scale\s*\(/);
-  if (sc?.[0] !== undefined) s.scale = Math.max(0.15, Math.min(8, sc[0]));
-
-  const col = nums(/\.color\s*\(/);
-  if (col) {
-    if (col[0] !== undefined) s.colorR = Math.max(0, Math.min(2.5, col[0]));
-    if (col[1] !== undefined) s.colorG = Math.max(0, Math.min(2.5, col[1]));
-    if (col[2] !== undefined) s.colorB = Math.max(0, Math.min(2.5, col[2]));
+  // Only `initCam` fills a source here. Another source stays empty, and so
+  // does an output that nothing draws to.
+  const cams = new Set<string>();
+  for (const m of code.matchAll(/(?:\b(s[0-3])\s*\.\s*)?\binitCam\s*\(/g)) cams.add(m[1] ?? "s0");
+  for (const m of code.matchAll(/\bsrc\s*\(\s*(s[0-3])\s*\)/g)) {
+    if (cams.has(m[1])) sketch.usesCam = true;
   }
-  const ns = nums(/\bnoise\s*\(/);
-  if (ns?.[0] !== undefined) s.noiseScale = Math.max(0.5, Math.min(30, ns[0]));
+  sketch.hasGenerator = /(?:^|[^.\w$])(?:osc|noise|voronoi|shape|gradient|solid)\s*\(/.test(code);
+  sketch.hasHydra = sketch.hasGenerator || sketch.usesCam;
+  if (!sketch.hasHydra) return sketch;
 
-  const vor = nums(/\bvoronoi\s*\(/);
-  if (vor?.[0] !== undefined) s.voronoiScale = Math.max(1, Math.min(30, vor[0]));
-
-  const mod = nums(/\.modulate(?:Kaleid|Rotate|Scale)?\s*\(/);
-  if (mod)
-    s.modulate =
-      mod[1] !== undefined
-        ? Math.max(0, Math.min(2, mod[1]))
-        : mod[0] !== undefined
-          ? Math.max(0, Math.min(2, mod[0]))
-          : 0.35;
-
-  const pix = nums(/\.pixelate\s*\(/);
-  if (pix?.[0] !== undefined) s.pixelate = Math.max(4, Math.min(256, pix[0]));
-
-  if (/\.invert\s*\(/.test(code)) s.invert = 1;
-  const ct = nums(/\.contrast\s*\(/);
-  if (ct?.[0] !== undefined) s.contrast = Math.max(0.2, Math.min(4, ct[0]));
-  const sat = nums(/\.saturate\s*\(/);
-  if (sat?.[0] !== undefined) s.saturate = Math.max(0, Math.min(4, sat[0]));
-
-  return { hasHydra: true, usesCam, state: s };
+  for (const [name, call, index, low, high, absent] of SHADER_ARGUMENTS) {
+    const set = (value: number) => {
+      if (Number.isFinite(value)) state[name] = Math.max(low, Math.min(high, value));
+    };
+    for (const match of code.matchAll(call)) {
+      const ranges = argumentRanges(code, match.index + match[0].length);
+      const [from, to] = ranges[index] ?? [0, 0];
+      const text = source.slice(from, to).trim();
+      const value =
+        text === "" ? absent : (readHydraArgument(text) ?? firstNumber(code.slice(from, to)));
+      // A lane has a `scale` and a `color` of its own, with a name in it.
+      if (value === undefined) continue;
+      if (typeof value === "number") set(value);
+      else sketch.moves.push((frame) => set(value(frame)));
+      break;
+    }
+  }
+  return sketch;
 }
 
 const VERT_SRC = `#version 300 es
@@ -245,6 +263,7 @@ uniform float u_peak;
 uniform int u_preset;
 uniform vec4 u_osc;     // freq, sync, offset, kaleid
 uniform vec4 u_xform;   // rotate, scale, modulate, pixelate
+uniform float u_spin;   // how fast the rotation turns
 uniform vec4 u_color;   // r, g, b, invert
 uniform vec4 u_extra;   // noiseScale, voronoiScale, contrast, saturate
 uniform sampler2D u_cam;
@@ -356,7 +375,7 @@ void main() {
     col *= 0.68 + treble * 0.5 + u_peak * 0.35;
   } else {
     // Score-parsed Hydra chain
-    vec2 q = rot2(p * u_xform.y, t * u_xform.x + bass * 0.35);
+    vec2 q = rot2(p / u_xform.y, bass * 0.35 - u_xform.x - t * u_spin);
     q = kaleidUv(q, u_osc.w);
     float n = vnoise(q * u_extra.x + vec2(t * 0.35, -t * 0.25));
     float v = voronoi(q * u_extra.y, t * 0.9);
@@ -375,7 +394,7 @@ void main() {
       col = oscCol;
     }
     col *= u_color.rgb * (0.72 + u_peak * 0.45);
-    if (u_color.a > 0.5) col = 1.0 - col;
+    col = mix(col, 1.0 - col, u_color.a);
   }
   if (u_hasCam > 0.5 && u_preset != 5) {
     vec2 cuv = vec2(1.0 - uv.x, 1.0 - uv.y);
@@ -414,7 +433,7 @@ export class HydraEngine {
   private lastExtRender = 0;
   private locs: Record<string, WebGLUniformLocation | null> = {};
   private preset: HydraPresetId = "kaleid";
-  private state: HydraUniformState = defaultUniforms();
+  private sketch: HydraSketch = parseHydraFromScore("");
   private uniformsDirty = true;
   private lastPw = 0;
   private lastPh = 0;
@@ -424,6 +443,26 @@ export class HydraEngine {
   private cachedH = 0;
   private ro: ResizeObserver | null = null;
   private contextLost = false;
+  private pointerAt: { x: number; y: number } | null = null;
+  private pointerWatch: AbortController | null = null;
+  private readonly onPointer = (e: PointerEvent): void => {
+    this.pointerAt = { x: e.clientX, y: e.clientY };
+  };
+  /** Where the pointer is in the picture. The first frame that asks starts to follow it. */
+  private readonly pointer = (): { x: number; y: number } => {
+    if (this.pointerWatch === null) {
+      this.pointerWatch = new AbortController();
+      const options = { capture: true, passive: true, signal: this.pointerWatch.signal };
+      window.addEventListener("pointermove", this.onPointer, options);
+      window.addEventListener("pointerdown", this.onPointer, options);
+    }
+    if (this.pointerAt === null) return { x: 0, y: 0 };
+    const box = this.canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(box.width, this.pointerAt.x - box.left)),
+      y: Math.max(0, Math.min(box.height, this.pointerAt.y - box.top)),
+    };
+  };
   private readonly onContextLost = (e: Event): void => {
     e.preventDefault();
     this.contextLost = true;
@@ -462,7 +501,6 @@ export class HydraEngine {
   private initContext(): void {
     try {
       const gl = this.canvas.getContext("webgl2", {
-        alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
@@ -508,6 +546,7 @@ export class HydraEngine {
                 "u_preset",
                 "u_osc",
                 "u_xform",
+                "u_spin",
                 "u_color",
                 "u_extra",
                 "u_cam",
@@ -578,24 +617,23 @@ export class HydraEngine {
 
   setPreset(preset: HydraPresetId): void {
     this.preset = preset;
-    this.state.preset = PRESET_MAP[preset];
     this.uniformsDirty = true;
   }
 
+  /** Follows the sketch of a score. Returns whether the score draws a picture. */
   syncScore(source: string): boolean {
-    const parsed = parseHydraFromScore(source);
-    if (parsed.hasHydra) {
-      this.state = parsed.state;
-      this.preset = "score";
-      this.uniformsDirty = true;
-      return true;
-    }
-    if (this.preset === "score") {
-      this.state = defaultUniforms();
-      this.preset = "kaleid";
-      this.uniformsDirty = true;
-    }
-    return false;
+    this.sketch = parseHydraFromScore(source);
+    if (this.sketch.isSketch) this.preset = "score";
+    else if (this.preset === "score") this.preset = "kaleid";
+    this.uniformsDirty = true;
+    return this.sketch.hasHydra;
+  }
+
+  /** The camera, when it has a frame and the picture reads it. */
+  private camera(): HTMLVideoElement | null {
+    const video = this.camVideo;
+    if (video === null || video.readyState < 2 || video.videoWidth <= 0) return null;
+    return this.preset !== "score" || this.sketch.usesCam ? video : null;
   }
 
   private updateAudioBands(audioTap?: Float32Array): number {
@@ -665,6 +703,8 @@ export class HydraEngine {
     }
     const peak = this.updateAudioBands(audioTap);
     const t = (performance.now() - this.startMs) * 0.001;
+    const camera = this.camera();
+    const isEmpty = this.preset === "score" && !this.sketch.hasGenerator && camera === null;
 
     if (!this.contextLost && this.gl && this.program && this.vao && !this.gl.isContextLost()) {
       const gl = this.gl;
@@ -674,24 +714,29 @@ export class HydraEngine {
         gl.viewport(0, 0, pw, ph);
         gl.uniform2f(this.locs.u_res, pw, ph);
       }
+      if (isEmpty) {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        return;
+      }
+      if (this.preset === "score" && this.sketch.moves.length > 0) {
+        const frame = { time: t, width: w, height: h, pointer: this.pointer, fft: this.fft };
+        for (const move of this.sketch.moves) move(frame);
+        this.uniformsDirty = true;
+      }
       if (this.uniformsDirty) {
-        const st = this.state;
+        const st = this.sketch.state;
         gl.uniform1i(this.locs.u_preset, PRESET_MAP[this.preset]);
         gl.uniform4f(this.locs.u_osc, st.oscFreq, st.oscSync, st.oscOffset, st.kaleid);
         gl.uniform4f(this.locs.u_xform, st.rotate, st.scale, st.modulate, st.pixelate);
+        gl.uniform1f(this.locs.u_spin, st.spin);
         gl.uniform4f(this.locs.u_color, st.colorR, st.colorG, st.colorB, st.invert);
         gl.uniform4f(this.locs.u_extra, st.noiseScale, st.voronoiScale, st.contrast, st.saturate);
         this.uniformsDirty = false;
       }
-      const camReady =
-        this.camVideo !== null &&
-        this.camVideo.readyState >= 2 &&
-        this.camVideo.videoWidth > 0 &&
-        this.camTex !== null;
-      if (camReady && this.camVideo && this.camTex) {
+      if (camera !== null && this.camTex) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.camTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.camVideo);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, camera);
         gl.uniform1f(this.locs.u_hasCam, 1);
       } else {
         gl.uniform1f(this.locs.u_hasCam, 0);
@@ -707,10 +752,14 @@ export class HydraEngine {
     const ctx = this.ctx2d;
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (this.camVideo !== null && this.camVideo.readyState >= 2 && this.camVideo.videoWidth > 0) {
+    if (isEmpty) {
+      ctx.clearRect(0, 0, w, h);
+      return;
+    }
+    if (camera !== null) {
       ctx.save();
       ctx.scale(-1, 1);
-      ctx.drawImage(this.camVideo, -w, 0, w, h);
+      ctx.drawImage(camera, -w, 0, w, h);
       ctx.restore();
       return;
     }
@@ -744,6 +793,7 @@ export class HydraEngine {
     this.camRaf = 0;
     this.ro?.disconnect();
     this.ro = null;
+    this.pointerWatch?.abort();
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
     if (this.gl) {

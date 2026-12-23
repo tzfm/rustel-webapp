@@ -1,5 +1,5 @@
-// localStorage persistence for multi-scene sets and studio preferences, score metadata
-// (`@title` sync), concise error formatting, and file download helpers.
+// localStorage persistence for multi-scene sets and studio preferences, and concise
+// error formatting.
 
 const STORAGE_SCORE = "rustel.score.v1";
 const STORAGE_SCENES = "rustel.scenes.v1";
@@ -41,6 +41,10 @@ export interface UserPrefs {
   inlineViz: boolean;
   vizMode: string;
   vizBackdrop: boolean;
+  /** How strongly a picture behind the code appears, in percent. */
+  vizOpacity: number;
+  /** How solid the code area is over it, in percent. */
+  editorOpacity: number;
   lineNumbers: boolean;
   minimap: boolean;
   wordWrap: boolean;
@@ -100,6 +104,8 @@ const DEFAULT_PREFS: UserPrefs = {
   inlineViz: true,
   vizMode: "pianoroll",
   vizBackdrop: false,
+  vizOpacity: 65,
+  editorOpacity: 0,
   lineNumbers: true,
   minimap: false,
   wordWrap: true,
@@ -127,32 +133,6 @@ const DEFAULT_PREFS: UserPrefs = {
   evalAnim: "flash",
   laneControls: false,
 };
-
-// ── Score Metadata & Scene Name Sync (matches rustel-studio/src/metadata.rs + scenes.rs) ──
-
-/** Reads leading `//` and `/* ... *\/` comments (allowing blank lines between them) and returns `@title`. */
-export function extractScoreTitle(text: string): string | null {
-  const head = /^(?:\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/))*/.exec(text)?.[0] ?? "";
-  for (const rawLine of head.split("\n")) {
-    const line = rawLine
-      .trim()
-      .replace(/^(?:\/\*|\/\/|\*)\s*/, "")
-      .replace(/\*\/$/, "")
-      .trim();
-    const m = /^@title\s+(.+)$/.exec(line);
-    if (m) return m[1];
-  }
-  return null;
-}
-
-/** Sanitizes a `@title` into a scene name identically to `rustel-studio/src/scenes.rs:sanitize_name`. */
-export function sanitizeSceneName(title: string): string | null {
-  const out = Array.from(title.trim().replace(/[^\p{L}\p{N} _]+/gu, "-"))
-    .slice(0, 40)
-    .join("")
-    .replace(/^[-\s]+|[-\s]+$/g, "");
-  return out.length > 0 ? out : null;
-}
 
 /** Strips nested engine routing wrappers for concise footer errors (matches rustel-studio evaluation.rs). */
 export function playerFacingError(message: string): string {
@@ -197,8 +177,11 @@ export function playerFacingError(message: string): string {
   while (s.startsWith("evaluation: ") || s.startsWith("javascript: ")) {
     s = s.slice(12);
   }
-  const rep = "replacement query failed; last-good score kept (";
-  if (s.startsWith(rep) && s.endsWith(")")) s = s.slice(rep.length, -1);
+  // What the engine says around a reason: which score it refused, and what plays now.
+  s = s.replace(
+    /^(?:replacement|score) (?:query failed; [^(]*|contains an invalid audio control )\((.*)\)(?:; [^)]*)?$/s,
+    "$1",
+  );
   s = s.replace(/^pattern callback \d+ failed: /, "");
   s = s.replace(/^(?:Type|Reference|Syntax|Range|Eval)?Error: /, "");
   return s;
@@ -336,6 +319,8 @@ export function loadPrefs(): UserPrefs {
       Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fb;
     prefs.masterGain = clampNum(prefs.masterGain, 0, 2, 1);
     prefs.limiterCeilingDb = clampNum(prefs.limiterCeilingDb, -24, 0, -1);
+    prefs.vizOpacity = clampNum(prefs.vizOpacity, 0, 100, 65);
+    prefs.editorOpacity = clampNum(prefs.editorOpacity, 0, 100, 0);
     return prefs;
   } catch {
     return mob ? { ...DEFAULT_PREFS, laneControls: true } : { ...DEFAULT_PREFS };

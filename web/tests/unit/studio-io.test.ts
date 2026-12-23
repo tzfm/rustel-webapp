@@ -1,5 +1,5 @@
 // Unit tests for Studio I/O parity features:
-// - parseScoreLanes + Wasm bind_with_lane + engine_set_lane_mute / engine_set_lane_solo
+// - parseScoreLanes + the lane of a hap + engine_set_lane_mute / engine_set_lane_solo
 // - StudioRecorder, trimSilence, encodeWav16, formatRecDuration
 // - MidiBridge per-port In/Out gating & 24 PPQN MIDI Clock Sync In/Out
 // - Hydra initCam() detection
@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { loadIoPrefs, saveIoPrefs } from "../../src/app/device-dock.ts";
-import { parseHydraFromScore } from "../../src/app/hydra.ts";
+import { GamepadFeed } from "../../src/app/gamepad.ts";
+import { HydraEngine, parseHydraFromScore } from "../../src/app/hydra.ts";
 import { MidiBridge } from "../../src/app/midi.ts";
 import {
   encodeWav16,
@@ -20,9 +21,11 @@ import {
 import {
   PerformanceRecorder,
   PerformanceReplayer,
+  type PerformanceTape,
   parseImportedTape,
+  type ReplayHost,
 } from "../../src/app/session-tape.ts";
-import { parseScoreLanes } from "../../src/app/workstation.ts";
+import { parseScoreLanes, pictureStrength } from "../../src/app/workstation.ts";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
 import { createTranspiler } from "../../src/engine/transpiler.ts";
 import { open } from "./score-fixture.ts";
@@ -57,7 +60,7 @@ describe("lane solo / mute parser and Wasm engine lane tagging", () => {
     );
   });
 
-  test("transpiled multi-lane score tags haps via bind_with_lane so engine_set_lane_mute/solo filter events", async () => {
+  test("transpiled multi-lane score tags haps with their lane so engine_set_lane_mute/solo filter events", async () => {
     const transpiler = createTranspiler(transpilerMod);
     const { host } = await open(() => transpiler);
     const exports = host.binding.exports as unknown as {
@@ -205,10 +208,93 @@ describe("recorder WAV encoding, silence trimming, and live take capture", () =>
 });
 
 describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
+  test("the first note for a port opens the ports, and a page with no output says why", async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const outputs = new Map<string, unknown>();
+    let asked = 0;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        requestMIDIAccess: async () => {
+          asked += 1;
+          return { inputs: new Map(), outputs, onstatechange: null };
+        },
+      },
+    });
+    try {
+      const unsent: string[] = [];
+      const sent: number[][] = [];
+      const bridge = new MidiBridge({
+        onStateChange() {},
+        onInput() {},
+        onSilent: (reason) => unsent.push(reason),
+      });
+      const note = [{ f: 0, d: 4800, g: 1, m: { ch: 1, n: 60, v: 0.8 } }];
+      const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+      bridge.scheduleTraces([{ f: 0, d: 4800, g: 1 }], 0, 48_000);
+      assert.equal(asked, 0, "a score with no MIDI must not ask for the ports");
+      bridge.scheduleTraces(note, 0, 48_000);
+      bridge.scheduleTraces(note, 0, 48_000);
+      await settled();
+      assert.equal(asked, 1);
+      bridge.scheduleTraces(note, 0, 48_000);
+      bridge.scheduleTraces(note, 0, 48_000);
+      assert.deepEqual(unsent, ["midi() sends no message. There is no MIDI output."]);
+      outputs.set("a", {
+        id: "a",
+        name: "Synth",
+        send: (data: Uint8Array) => sent.push([...data]),
+      });
+      bridge.scheduleTraces(note, 0, 48_000);
+      assert.equal(sent.length, 2);
+      bridge.dispose();
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
+  test("a gamepad gives a score each part that moved, and a pad that left is at rest", () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let pads: unknown[] = [];
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { getGamepads: () => pads },
+    });
+    const up = { value: 0, pressed: false };
+    const down = { value: 1, pressed: true };
+    const feed = new GamepadFeed();
+    const moves = (generation: number, score = "n(0).mask(gamepad(1).b)") => {
+      const sent: string[] = [];
+      feed.sync(
+        generation,
+        () => score,
+        (build) => {
+          const message = build(0);
+          if (message.type === "slider") sent.push(`${message.sliderId} = ${message.value}`);
+        },
+      );
+      return sent;
+    };
+    try {
+      assert.deepEqual(moves(1), []);
+      pads = [null, { buttons: [up, down], axes: [0.004, -1] }];
+      assert.deepEqual(moves(1, "s('bd')"), [], "a score with no gamepad gets nothing");
+      assert.deepEqual(moves(1), ["pad 1 1 = 1", "pad 1 18 = -1"]);
+      assert.deepEqual(moves(2), [], "the engine keeps the values for the next score");
+      assert.deepEqual(moves(1), ["pad 1 1 = 1", "pad 1 18 = -1"], "a new engine knows no pad");
+      pads = [null, null];
+      assert.deepEqual(moves(1), ["pad 1 1 = 0", "pad 1 18 = 0"]);
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
   test("MidiBridge gates per-port input/output and tracks 24 PPQN MIDI clock sync", async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const sentOut: { port: string; data: number[] }[] = [];
-    const ccIn: [number, number, number][] = [];
+    const moves: [string, number][] = [];
     const clockCps: number[] = [];
     const clockTrans: string[] = [];
 
@@ -237,9 +323,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     try {
       const bridge = new MidiBridge({
         onStateChange() {},
-        onCcInput(ch, cc, v) {
-          ccIn.push([ch, cc, v]);
-        },
+        onInput: (names, move) => moves.push([names, move]),
         onClockCps(cps) {
           clockCps.push(cps);
         },
@@ -247,21 +331,27 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
           clockTrans.push(a);
         },
       });
-      assert.equal(await bridge.enable(), true);
+      // A score that reads MIDI opens the ports, and it gets the controls that moved before it.
+      await bridge.greet("note('c3').midi()");
+      assert.equal(bridge.getState(), "idle");
+      await bridge.greet("const kb = await midikeys(0)");
+      assert.deepEqual(moves.splice(0).pop(), ["KeyStep", 0]);
 
-      // CC input works when enabled and is gated when toggled off
+      // A control works when enabled and is gated when toggled off
       mockInput.onmidimessage?.({
         data: new Uint8Array([0xb0, 74, 100]),
         timeStamp: 100,
       } as unknown as MIDIMessageEvent);
-      assert.equal(ccIn.length, 1);
+      assert.deepEqual(moves, [["KeyStep", 0xb04a64]]);
+      await bridge.greet("const cc = await midin(0)");
+      assert.deepEqual(moves.splice(0).pop(), ["KeyStep", 0xb04a64]);
 
       assert.equal(bridge.toggleInput("KeyStep"), false);
       mockInput.onmidimessage?.({
         data: new Uint8Array([0xb0, 74, 50]),
         timeStamp: 110,
       } as unknown as MIDIMessageEvent);
-      assert.equal(ccIn.length, 1, "disabled MIDI input port must ignore CC");
+      assert.deepEqual(moves, [], "a MIDI input which is off gives no control");
 
       // MIDI Clock Sync In (24 PPQN -> 120 BPM = 0.5 cps -> ~20.833 ms per clock pulse)
       bridge.setClockIn("KeyStep");
@@ -327,6 +417,125 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     assert.equal(parseHydraFromScore(noCam).usesCam, false);
   });
 
+  test("a Hydra source without a picture draws nothing, and the camera needs initCam()", () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origWin = g.window;
+    g.window = { devicePixelRatio: 1 };
+    try {
+      const calls: string[] = [];
+      const ctx = new Proxy({} as Record<string, unknown>, {
+        get: (_, name) => () => {
+          calls.push(String(name));
+          return { addColorStop() {} };
+        },
+        set: () => true,
+      });
+      const canvas = {
+        clientWidth: 320,
+        clientHeight: 180,
+        addEventListener() {},
+        removeEventListener() {},
+        getContext: (type: string) => (type === "2d" ? ctx : null),
+      };
+      const hydra = new HydraEngine(canvas as unknown as HTMLCanvasElement);
+      hydra.setWebcamVideo({ readyState: 4, videoWidth: 640 } as HTMLVideoElement);
+      const paint = (score: string) => {
+        calls.length = 0;
+        const draws = hydra.syncScore(score);
+        hydra.render();
+        return { draws, camera: calls.includes("drawImage"), generator: calls.includes("arc") };
+      };
+
+      for (const empty of [
+        "await initHydra()\ns0.initScreen()\nsrc(s0).out()",
+        "s0.initImage('a.png')\nsrc(s0).kaleid(4).out()\n$: s('bd').shape(0.5)",
+        "s0.initCam()\nsrc(s1).out()",
+        "mySource().out()",
+      ]) {
+        assert.deepEqual(paint(empty), { draws: false, camera: false, generator: false }, empty);
+      }
+      assert.deepEqual(paint("s1.initCam()\nsrc(s1).out()"), {
+        draws: true,
+        camera: true,
+        generator: false,
+      });
+      assert.deepEqual(paint("osc(10).out()"), { draws: true, camera: false, generator: true });
+      hydra.destroy();
+    } finally {
+      g.window = origWin;
+    }
+  });
+
+  test("Hydra arguments follow the pointer, the clock and lists", (t) => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origWin = g.window;
+    const page = new EventTarget();
+    g.window = Object.assign(page, { devicePixelRatio: 1 });
+    let now = 0;
+    t.mock.method(performance, "now", () => now * 1000);
+    try {
+      const shader: Record<string, number[]> = {};
+      const gl: unknown = new Proxy({} as Record<string, unknown>, {
+        get: (_, name) => {
+          if (name === "getUniformLocation") return (_program: unknown, uniform: string) => uniform;
+          if (name === "isContextLost") return () => false;
+          if (name !== "uniform4f") return () => gl;
+          return (uniform: string, ...values: number[]) => {
+            shader[uniform] = values;
+          };
+        },
+      });
+      const canvas = {
+        clientWidth: 800,
+        clientHeight: 600,
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect: () => ({ left: 80, top: 40, width: 800, height: 600 }),
+        getContext: () => gl,
+      };
+      const hydra = new HydraEngine(canvas as unknown as HTMLCanvasElement);
+      const paint = (seconds: number) => {
+        now = seconds;
+        hydra.render();
+        const round = (values: number[]) => values.map((n) => Math.round(n * 1e6) / 1e6);
+        return { osc: round(shader.u_osc).slice(0, 3), rotate: round(shader.u_xform)[0] };
+      };
+
+      hydra.syncScore(`$: n("0 2").scale("C:minor")
+        osc(() => mouse.x / width * 40, [0.5, 1.5].smooth(), () => mouse.y / height)
+          .rotate(() => Math.sin(time) * 2)
+          .out()`);
+      assert.deepEqual(paint(1), { osc: [1, 0.5, 0], rotate: 1.682942 });
+      page.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 480, clientY: 130 }));
+      assert.deepEqual(paint(2), { osc: [20, 1, 0.15], rotate: 1.818595 });
+
+      for (const [list, at, value] of [
+        ["[4, 8, 12]", 3, 8],
+        ["[4, 8].fast(4)", 0.5, 8],
+        ["[4, 8].offset(1.5)", 1, 8],
+        ["[4, 8].ease('easeInQuad')", 2, 5],
+        ["[1, 2].fit(4, 8)", 2, 8],
+      ] as const) {
+        hydra.syncScore(`osc(${list}).out()`);
+        assert.equal(paint(at).osc[0], value, list);
+      }
+      hydra.destroy();
+    } finally {
+      g.window = origWin;
+    }
+  });
+
+  test("the code area caps the picture behind it, and hides it when solid", () => {
+    assert.equal(pictureStrength(65, 0), 0.65);
+    assert.equal(pictureStrength(0, 0), 0);
+    assert.equal(pictureStrength(100, 100), 0);
+    const steps = [0, 25, 50, 75, 100].map((editor) => pictureStrength(100, editor));
+    assert.deepEqual(
+      steps.map((strength) => strength.toFixed(2)),
+      ["1.00", "0.53", "0.22", "0.05", "0.00"],
+    );
+  });
+
   test("IoPrefs persistence validates and round-trips cleanly", () => {
     const store = new Map<string, string>();
     const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -359,7 +568,46 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     }
   });
 
-  test("PerformanceRecorder captures cues, round-trips JSON, and PerformanceReplayer reconstructs state on seek", () => {
+  const TAPE: PerformanceTape = {
+    id: 1,
+    name: "take",
+    createdAt: 0,
+    durationMs: 4000,
+    cues: [
+      { tMs: 1000, kind: "eval", scene: "live", text: "bd" },
+      { tMs: 1500, kind: "lane", action: "solo", lane: 0 },
+      { tMs: 1800, kind: "slider", sliderId: "s0", value: 3 },
+      { tMs: 2000, kind: "eval", scene: "live", text: "sd" },
+      { tMs: 2200, kind: "mixer", master: 0.5, orbits: [1], muted: [false], solo: -1 },
+      { tMs: 2400, kind: "slider", sliderId: "s0", value: 5 },
+      { tMs: 2600, kind: "slider", sliderId: "s0", value: 7 },
+    ],
+  };
+
+  /** A page that writes down what a replay does to it. The player has muted lane 3. */
+  function replayPage() {
+    const log: string[] = [];
+    const say = (text: string) => void log.push(text);
+    const host: ReplayHost = {
+      onShow: (_tape, { text }) => say(`show ${text}`),
+      getText: () => null,
+      onPlay: async () => say("play"),
+      onStop: () => say("stop"),
+      onSlider: (id, value) => say(`slider ${id} ${value}`),
+      getDesk: () => ({
+        mixer: { orbits: [1], muted: [false], solo: -1 },
+        lanes: { muted: new Set([3]), solo: -1 },
+      }),
+      onMixer: ({ master }) => say(`mixer ${master ?? "own"}`),
+      onLanes: ({ muted, solo }) => say(`lanes [${[...muted]}] ${solo}`),
+      onClose: () => say("close"),
+      onDownloadTape() {},
+      onToast: say,
+    };
+    return { replayer: new PerformanceReplayer(host), take: () => log.splice(0) };
+  }
+
+  test("PerformanceRecorder captures cues, and round-trips JSON", () => {
     const store = new Map<string, string>();
     const origLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
@@ -372,10 +620,10 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
     });
     try {
       const rec = new PerformanceRecorder();
-      rec.start("live", 's("bd")', true);
+      rec.start({ name: "live", text: 's("bd")', lang: "strudel" });
       rec.recordSlider("s0", 420);
       rec.recordLane("mute", 0, 1);
-      rec.recordEval("live", 's("bd sd")', false);
+      rec.recordEval({ name: "live", text: "s [bd sd]", lang: "mondo" });
       rec.recordStop();
       const tape = rec.stop("live", { sound: "recordings", variant: 0 });
       assert.ok(tape !== null);
@@ -384,68 +632,48 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
 
       const reimported = parseImportedTape(JSON.stringify({ version: 1, ...tape }));
       assert.equal(reimported.cues.length, 5);
-
-      const appliedEvals: string[] = [];
-      const appliedLanes: string[] = [];
-      let stopped = 0;
-      const replayer = new PerformanceReplayer({
-        onApplyEval: (txt) => appliedEvals.push(txt),
-        onApplySlider() {},
-        onApplyMixer() {},
-        onApplyLane: (a, l) => appliedLanes.push(`${a}:${l ?? ""}`),
-        onApplyStop: () => {
-          stopped += 1;
-        },
-        onDownloadTape() {},
-        onToast() {},
-      });
-      // Build deterministic timestamps to test seek mid-tape
-      const timed = {
-        ...reimported,
-        durationMs: 4000,
-        cues: [
-          { tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' },
-          { tMs: 1000, kind: "lane" as const, action: "mute" as const, lane: 0, value: 1 },
-          { tMs: 2000, kind: "eval" as const, scene: "live", text: 's("bd sd")' },
-          { tMs: 3500, kind: "stop" as const },
+      // A replay reads each save in the language it was played in.
+      assert.deepEqual(
+        reimported.cues.filter((cue) => cue.kind === "eval").map(({ text, lang }) => [text, lang]),
+        [
+          ['s("bd")', undefined],
+          ["s [bd sd]", "mondo"],
         ],
-      };
-      replayer.open(timed, false);
-      replayer.seek(2500);
-      assert.deepEqual(appliedEvals, []);
-      assert.deepEqual(appliedLanes, ["clear:", "mute:0"]);
-      replayer.play();
-      assert.deepEqual(appliedEvals, ['s("bd sd")']);
-      replayer.seek(3600);
-      assert.ok(stopped >= 1);
-      replayer.close();
+      );
     } finally {
       if (origLs) Object.defineProperty(globalThis, "localStorage", origLs);
       else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
   });
 
-  test("a replay keeps its last state playing after its end, until it closes", (t) => {
+  test("a replay is silent before its first save, plays its last state on, and gives the lanes back", (t) => {
     t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
-    let stopped = 0;
-    const toasts: string[] = [];
-    const replayer = new PerformanceReplayer({
-      onApplyEval() {},
-      onApplySlider() {},
-      onApplyMixer() {},
-      onApplyLane() {},
-      onApplyStop: () => {
-        stopped += 1;
-      },
-      onDownloadTape() {},
-      onToast: (message) => toasts.push(message),
-    });
-    const cues = [{ tMs: 0, kind: "eval" as const, scene: "live", text: 's("bd")' }];
-    replayer.open({ id: 1, name: "take", createdAt: 0, durationMs: 1000, cues });
-    t.mock.timers.tick(1500);
-    assert.equal(stopped, 0);
-    assert.match(toasts.at(-1) ?? "", /plays on/);
+    const { replayer, take } = replayPage();
+    replayer.open(TAPE);
+    assert.deepEqual(take(), ["show bd", "lanes [] -1", "stop"]);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(take(), ["show bd", "play"]);
+    t.mock.timers.tick(500);
+    assert.deepEqual(take(), ["lanes [] 0"]);
+    t.mock.timers.tick(3000);
+    assert.deepEqual(take().at(-1), 'Finished replaying "take". The last state plays on.');
     replayer.close();
-    assert.equal(stopped, 1);
+    assert.deepEqual(take(), ["mixer own", "lanes [3] -1", "close"]);
+  });
+
+  test("a paused replay shows the code of a moment, and plays from there", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
+    const { replayer, take } = replayPage();
+    replayer.open(TAPE, false);
+    replayer.seek(2800);
+    assert.deepEqual(take(), ["show sd"]);
+    replayer.play();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(take(), ["show sd", "mixer 0.5", "lanes [] 0", "play", "slider s0 7"]);
+    // Another score of the player ends the run, and has the desk of the player.
+    replayer.playerPlays(false);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(take(), ["mixer own", "lanes [3] -1"]);
   });
 });
