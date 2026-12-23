@@ -246,7 +246,6 @@ const MENUS: MenuGroup[] = [
       {
         id: "panel:midi",
         label: "Web MIDI",
-        key: "Ctrl+P",
         checked: (s) => s.bottomPanel === "midi",
       },
       {
@@ -299,7 +298,7 @@ const MENUS: MenuGroup[] = [
     rest: "ptions",
     items: [
       { id: "opt:settings", label: "Settings...", key: "Ctrl+," },
-      { id: "opt:devices", label: "Audio, MIDI & Camera Devices..." },
+      { id: "opt:devices", label: "Audio, MIDI & Camera Devices...", key: "Ctrl+P" },
       { sep: true },
       {
         id: "opt:autoeval",

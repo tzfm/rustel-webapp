@@ -1783,7 +1783,6 @@ export class Workstation {
       "master:down": "MS+ArrowDown M+F11",
       "panel:mixer": "F4 A+m",
       "panel:log": "F9 A+l",
-      "panel:midi": "M+p",
       "panel:problems": "A+e",
       "panel:toggle": "M+j",
       "side:docs": "M+d A+d",
@@ -1802,6 +1801,7 @@ export class Workstation {
       "file:share": "A+s",
       "file:share-md": "AS+s",
       "opt:settings": "M+,",
+      "opt:devices": "M+p",
     })) {
       for (const ch of keys.split(" ")) chords.set(ch, act);
     }

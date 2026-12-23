@@ -358,8 +358,9 @@ export class DeviceDockPopover {
     return this.activeTab;
   }
 
-  toggle(tab: DeviceDockTab = "audio-out"): void {
-    if (this.openState && this.activeTab === tab) {
+  /** Closes an open dock, or opens it on `tab`. An open dock with another tab changes to it. */
+  toggle(tab?: DeviceDockTab): void {
+    if (this.openState && (tab === undefined || this.activeTab === tab)) {
       this.close();
       return;
     }

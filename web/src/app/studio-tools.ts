@@ -1980,12 +1980,8 @@ export class StudioTools {
     }
   }
 
-  toggleDeviceDock(tab: DeviceDockTab = "audio-out"): void {
+  toggleDeviceDock(tab?: DeviceDockTab): void {
     this.deviceDock.toggle(tab);
-  }
-
-  openDeviceDock(tab: DeviceDockTab = "audio-out"): void {
-    this.deviceDock.open(tab);
   }
 
   getRecMode(): "idle" | "perf" | "take" | "sample" {
@@ -5204,7 +5200,7 @@ export class StudioTools {
         ["F4 / Alt+M", "Mixer Desk, the same way"],
         ["F9 / Alt+L", "Log, the same way"],
         ["Alt+E", "Problems, the same way"],
-        ["Ctrl+P", "Web MIDI, the same way"],
+        ["Ctrl+P", "Audio, MIDI and camera devices, the same way"],
         ["Ctrl+B", "Set panel: the scores and the recorded sessions"],
         ["Ctrl+E / Ctrl+\\", "Split pane right"],
         ["F10", "Go to the next pane"],
