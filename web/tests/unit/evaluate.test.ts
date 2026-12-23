@@ -54,7 +54,6 @@ function stage(binding: Binding) {
     engine_scratch(bytes: number): number;
     engine_set_slider(idLength: number, value: number, frame: number): bigint;
     engine_midi(namesLength: number, move: number, frame: number): void;
-    engine_set_traces(enabled: number): void;
     engine_set_score(handle: number, frame: number): number;
     engine_play(frame: number): void;
     engine_launch_at(cycle: number): void;
@@ -63,7 +62,6 @@ function stage(binding: Binding) {
     engine_trace_len(): number;
   };
   engine.engine_init(48_000);
-  engine.engine_set_traces(1);
   const text = (value: string) => {
     const at = engine.engine_scratch(value.length);
     new TextEncoder().encodeInto(value, new Uint8Array(engine.memory.buffer, at, value.length));

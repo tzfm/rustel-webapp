@@ -14,8 +14,8 @@ use rustel_audio::reverb::{
 };
 use rustel_audio::tripwire::{self, TripwireAlloc, Violations};
 use rustel_audio::{
-    DecodedSample, FxStage, LiveFlipAtomics, LiveScalarBackend, Ring, SAMPLE_BANK_CAPACITY,
-    SampleId,
+    AudioBackend, DecodedSample, FxStage, LiveFlipAtomics, LiveScalarBackend, OnsetEvent, Ring,
+    SAMPLE_BANK_CAPACITY, SampleId, ScalarBackend,
 };
 use rustel_web_wire::{
     CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, WireEvent, canonical_event, unpack,
@@ -355,6 +355,8 @@ struct FxReverb {
 
 struct Dsp {
     live: LiveScalarBackend,
+    /// The renderer of a file.
+    file: Option<ScalarBackend>,
     ring: Ring,
     generation: AtomicU64,
     takeover_frame: AtomicU64,
@@ -498,6 +500,79 @@ impl Dsp {
         // The limit holds until a score sets another one.
         if self.control[4] > 0 {
             self.live.set_max_polyphony(self.control[4] as usize);
+        }
+    }
+
+    /// Puts the master gain and the limiter on the block in `out`. Gives the peaks
+    /// and how much the limiter takes away.
+    fn master(&mut self) -> (f32, f32, f32) {
+        let target_gain = if self.master_gain.is_finite() {
+            self.master_gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        if self.limiter_active {
+            let g0 = self.smooth_master_gain;
+            let step = (target_gain - g0) / QUANTUM as f32;
+            self.smooth_master_gain = target_gain;
+            if (g0 - 1.0).abs() > 1e-6 || (target_gain - 1.0).abs() > 1e-6 {
+                let mut g = g0;
+                for i in 0..QUANTUM {
+                    g += step;
+                    self.out[i * 2] *= g;
+                    self.out[i * 2 + 1] *= g;
+                }
+            }
+            let dry = if self.limiter_xfade {
+                self.limiter_xfade = false;
+                Some(self.out)
+            } else {
+                None
+            };
+            self.limiter.process_stereo(&mut self.out);
+            if let Some(pre) = dry {
+                let inv_q = 1.0 / QUANTUM as f32;
+                for i in 0..QUANTUM {
+                    let t = (i + 1) as f32 * inv_q;
+                    let u = 1.0 - t;
+                    let dl = if pre[i * 2].is_finite() {
+                        pre[i * 2]
+                    } else {
+                        0.0
+                    };
+                    let dr = if pre[i * 2 + 1].is_finite() {
+                        pre[i * 2 + 1]
+                    } else {
+                        0.0
+                    };
+                    self.out[i * 2] = dl * u + self.out[i * 2] * t;
+                    self.out[i * 2 + 1] = dr * u + self.out[i * 2 + 1] * t;
+                }
+            }
+            let r = self.limiter.take_reduction();
+            let gr_db = if r < 0.9999 {
+                -20.0 * r.max(1e-6).log10()
+            } else {
+                0.0
+            };
+            let mg = self.limiter_makeup_gain;
+            let (pl, pr) = post_process_stereo(
+                &mut self.out,
+                &mut self.out_l,
+                &mut self.out_r,
+                mg,
+                &mut self.smooth_limiter_makeup,
+            );
+            (pl, pr, gr_db)
+        } else {
+            let (pl, pr) = post_process_stereo(
+                &mut self.out,
+                &mut self.out_l,
+                &mut self.out_r,
+                target_gain,
+                &mut self.smooth_master_gain,
+            );
+            (pl, pr, 0.0)
         }
     }
 
@@ -988,7 +1063,8 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
     let _ = rustel_audio::set_sample_pcm_ceiling(MAX_SAMPLE_FLOATS * size_of::<f32>());
     // The notes to come and the voices that fade out take slots too, and a score
     // can ask for twice the voices.
-    let slots = (voice_capacity as usize).max(4 * DEFAULT_WEB_POLYPHONY);
+    let voices = voice_capacity as usize;
+    let slots = voices.max(4 * voices.min(DEFAULT_WEB_POLYPHONY));
     let Ok(mut live) = LiveScalarBackend::new(sample_rate, slots) else {
         return ptr::null();
     };
@@ -1020,6 +1096,7 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
     }
     let mut state = Box::new(Dsp {
         live,
+        file: None,
         ring,
         generation: AtomicU64::new(0),
         takeover_frame: AtomicU64::new(0),
@@ -1274,74 +1351,7 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             return report.accepted as u32;
         }
         dsp.silent_stopped = false;
-        let target_gain = if dsp.master_gain.is_finite() {
-            dsp.master_gain.clamp(0.0, 2.0)
-        } else {
-            1.0
-        };
-        let (peak_l, peak_r, limit_gr) = if dsp.limiter_active {
-            let g0 = dsp.smooth_master_gain;
-            let step = (target_gain - g0) / QUANTUM as f32;
-            dsp.smooth_master_gain = target_gain;
-            if (g0 - 1.0).abs() > 1e-6 || (target_gain - 1.0).abs() > 1e-6 {
-                let mut g = g0;
-                for i in 0..QUANTUM {
-                    g += step;
-                    dsp.out[i * 2] *= g;
-                    dsp.out[i * 2 + 1] *= g;
-                }
-            }
-            let dry = if dsp.limiter_xfade {
-                dsp.limiter_xfade = false;
-                Some(dsp.out)
-            } else {
-                None
-            };
-            dsp.limiter.process_stereo(&mut dsp.out);
-            if let Some(pre) = dry {
-                let inv_q = 1.0 / QUANTUM as f32;
-                for i in 0..QUANTUM {
-                    let t = (i + 1) as f32 * inv_q;
-                    let u = 1.0 - t;
-                    let dl = if pre[i * 2].is_finite() {
-                        pre[i * 2]
-                    } else {
-                        0.0
-                    };
-                    let dr = if pre[i * 2 + 1].is_finite() {
-                        pre[i * 2 + 1]
-                    } else {
-                        0.0
-                    };
-                    dsp.out[i * 2] = dl * u + dsp.out[i * 2] * t;
-                    dsp.out[i * 2 + 1] = dr * u + dsp.out[i * 2 + 1] * t;
-                }
-            }
-            let r = dsp.limiter.take_reduction();
-            let gr_db = if r < 0.9999 {
-                -20.0 * r.max(1e-6).log10()
-            } else {
-                0.0
-            };
-            let mg = dsp.limiter_makeup_gain;
-            let (pl, pr) = post_process_stereo(
-                &mut dsp.out,
-                &mut dsp.out_l,
-                &mut dsp.out_r,
-                mg,
-                &mut dsp.smooth_limiter_makeup,
-            );
-            (pl, pr, gr_db)
-        } else {
-            let (pl, pr) = post_process_stereo(
-                &mut dsp.out,
-                &mut dsp.out_l,
-                &mut dsp.out_r,
-                target_gain,
-                &mut dsp.smooth_master_gain,
-            );
-            (pl, pr, 0.0)
-        };
+        let (peak_l, peak_r, limit_gr) = dsp.master();
         let audition_peak = if dsp.audition_active {
             let mix = dsp.live.ui_visual_mix(AUDITION_VISUAL_SLOT, QUANTUM);
             let pk = peak_abs_slice(mix);
@@ -1382,6 +1392,70 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
         dsp.reverb_need = 1;
     }
     accepted
+}
+
+/// Starts a file with the samples of the bank. It has the renderer of a file from
+/// the terminal, which makes each reverb where its note starts. `voices` is the
+/// limit of `setMaxPolyphony`, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_start_file(voices: u32) {
+    let Some(dsp) = dsp() else { return };
+    let mut file = ScalarBackend::with_dispatch(dsp.live.dispatch());
+    file.render_offline();
+    file.set_max_polyphony(match voices {
+        0 => DEFAULT_WEB_POLYPHONY,
+        limit => limit as usize,
+    });
+    for id in (0..SAMPLE_BANK_CAPACITY as u32).map(SampleId) {
+        if let Some(sample) = dsp.live.clear_sample(id) {
+            let _ = file.install_sample(id, sample);
+        }
+    }
+    // The mixer is as it is from the first frame on.
+    file.set_orbit_gains(&dsp.orbit_gains);
+    dsp.smooth_master_gain = dsp.master_gain;
+    dsp.smooth_limiter_makeup = dsp.limiter_makeup_gain;
+    dsp.limiter_xfade = false;
+    if file.init(dsp.live.sample_rate()).is_ok() {
+        dsp.file = Some(file);
+    }
+}
+
+/// Takes the notes in the inbox into the file.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_file_notes(records: u32) {
+    let Some(dsp) = dsp() else { return };
+    let Some(file) = &mut dsp.file else { return };
+    for index in 0..(records as usize).min(INBOX_RECORDS) {
+        // SAFETY: glue copied `WireEvent` bytes verified via canonical match.
+        let event = unpack(unsafe { dsp.inbox[index].assume_init_read() });
+        let note = OnsetEvent {
+            onset_frame: event.target_frame,
+            generation: event.generation,
+            ui_visuals: 0,
+            onset_lead: event.onset_lead,
+            freq_hz: event.freq_hz,
+            gain: event.gain,
+            duration_secs: event.duration_secs,
+            controls: event.controls,
+            sample: event.sample,
+            wavetable: event.wavetable,
+            synth: event.synth,
+            cut: event.cut,
+        };
+        if file.prepare_note(&note).is_ok() {
+            file.note(note);
+        }
+    }
+}
+
+/// Renders the next quantum of the file.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_render_file() {
+    let Some(dsp) = dsp() else { return };
+    let Some(file) = &mut dsp.file else { return };
+    file.process_block(&mut dsp.out, QUANTUM);
+    dsp.master();
 }
 
 /// Configures the master safety limiter in-place with zero allocations.

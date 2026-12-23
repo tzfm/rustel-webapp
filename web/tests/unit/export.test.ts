@@ -5,6 +5,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
+import {
+  floatBits,
+  MAX_ORBITS,
+  MX_LIMIT_CEILING,
+  MX_LIMIT_FLAGS,
+  MX_MASTER,
+  MX_ORBITS,
+} from "../../src/engine/bridge.ts";
 import type { FromExport, ToExport } from "../../src/engine/export-worker.ts";
 
 const RATE = 48_000;
@@ -18,7 +26,7 @@ const built = (name: string) =>
     ),
   );
 
-function exported(text: string, seconds: number): Promise<FromExport> {
+function exported(text: string, seconds: number, mx?: Int32Array): Promise<FromExport> {
   const worker = new Worker(new URL("./engine-worker.ts", import.meta.url), {
     workerData: "export-worker.ts",
   });
@@ -34,6 +42,7 @@ function exported(text: string, seconds: number): Promise<FromExport> {
     length: { seconds },
     sr: RATE,
     sj: null,
+    mx,
   });
   return new Promise<FromExport>((resolve, reject) => {
     worker.on("error", reject);
@@ -84,16 +93,66 @@ $: note("c2*16").s("sine").clip(0.1).pan(1)`,
   assert.ok(peak(0.8, 0.85) > 1000, "the first note is on time");
 });
 
-test("setMaxPolyphony sets how many voices sound", async () => {
-  /** The energy on the left between two times. */
-  const energy = async (score: string, seconds: number, ...times: [number, number][]) => {
-    const reply = await exported(`setcps(1)\n${score}`, seconds);
+/** The energy on the left between two times. A cycle takes a second. */
+async function energy(score: string, seconds: number, ...times: [number, number][]) {
+  const reply = await exported(`setcps(1)\n${score}`, seconds);
+  if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
+  const left = new Int16Array(reply.bytes, 44).filter((_, at) => at % 2 === 0);
+  return times.map(([from, to]) =>
+    left.subarray(from * RATE, to * RATE).reduce((sum, sample) => sum + sample ** 2, 0),
+  );
+}
+
+test("an export asks the score for the time spans that the terminal asks for", async () => {
+  const reply = await exported(
+    `const spans = []
+$: new Pattern(({ span }) => {
+  if (span.begin.valueOf() === 0) spans.length = 0
+  spans.push(\`\${span.begin.valueOf()}-\${span.end.valueOf()}\`)
+  if (spans.length === 4) throw new Error(spans.join(' '))
+  return []
+})`,
+    1,
+  );
+  if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
+  assert.equal(reply.refused.length, 1);
+  assert.match(reply.refused[0], / 0-0\.25 0\.25-0\.275 0\.275-0\.324 0\.324-0\.349$/);
+});
+
+test("in an export a room sounds until a note with another room starts", async () => {
+  const [before, last] = await energy(
+    '$: s("white ~").clip(0.1).room(1).size(4)\n$: s("~ white").pan(1).room(1).size(2)',
+    1,
+    [0.4, 0.45],
+    [0.45, 0.5],
+  );
+  assert.ok(before > 0);
+  assert.ok(last > before / 2, `${last} after ${before}`);
+});
+
+test("the mixer is in an exported file from its first frame on", async () => {
+  const sound = async (mx?: Int32Array) => {
+    const reply = await exported('note("c4").s("square").gain(0.2)', 1, mx);
     if (reply.type !== "wavReady") throw new Error(JSON.stringify(reply));
-    const left = new Int16Array(reply.bytes, 44).filter((_, at) => at % 2 === 0);
-    return times.map(([from, to]) =>
-      left.subarray(from * RATE, to * RATE).reduce((sum, sample) => sum + sample ** 2, 0),
-    );
+    return new Int16Array(reply.bytes, 44);
   };
+  // The master takes 6 dB away, and the limiter makes up for them.
+  const mx = new Int32Array(MX_LIMIT_CEILING + 1);
+  mx[MX_MASTER] = floatBits(0.5);
+  mx.fill(floatBits(1), MX_ORBITS, MX_ORBITS + MAX_ORBITS);
+  mx[MX_LIMIT_FLAGS] = 1 | 8;
+  mx[MX_LIMIT_CEILING] = floatBits(20 * Math.log10(0.5));
+  const plain = await sound();
+  // The limiter gives each frame one frame later.
+  const mixed = (await sound(mx)).subarray(2);
+  assert.ok(plain.some((sample) => sample > 1000));
+  assert.equal(
+    plain.findIndex((sample, at) => Math.abs(mixed[at] - sample) > 1),
+    -1,
+  );
+});
+
+test("setMaxPolyphony sets how many voices sound", async () => {
   // The second note takes the voice of the first one.
   const [first, taken] = await energy(
     'setMaxPolyphony(1)\n$: note("c3").s("sine").pan(0)\n$: note("~ c4").s("sine").pan(1)',

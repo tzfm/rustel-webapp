@@ -70,7 +70,7 @@ interface EngineExports {
   engine_adopt(frame: number): number;
   engine_trace_len(): number;
   engine_trace_ptr(): number;
-  engine_set_traces(enabled: number): void;
+  engine_start_file(): void;
   engine_set_end(frame: number): void;
   engine_install_scales(len: number): number;
   engine_scales_loaded(): number;

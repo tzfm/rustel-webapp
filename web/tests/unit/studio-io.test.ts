@@ -73,7 +73,6 @@ describe("lane solo / mute parser and Wasm engine lane tagging", () => {
       engine_set_cps(cps: number, frame: number): void;
       engine_set_score(handle: number, frame: number): number;
       engine_play(frame: number): void;
-      engine_set_traces(enabled: number): void;
       engine_turn(frame: number, freeRecords: number): number;
       engine_set_lane_mute(lane: number, muted: number): void;
       engine_set_lane_solo(lane: number): void;
@@ -83,7 +82,6 @@ describe("lane solo / mute parser and Wasm engine lane tagging", () => {
       memory: WebAssembly.Memory;
     };
     exports.engine_init(48_000);
-    exports.engine_set_traces(1);
     let scoreHandle = 0;
     const player: Player = {
       setCps: (cps, frame) => exports.engine_set_cps(cps, frame),
