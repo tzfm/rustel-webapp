@@ -10,6 +10,16 @@ let shareHashTimer: ReturnType<typeof setTimeout> | undefined;
 let lastHashText = "";
 let lastHashVal = "";
 
+/** The part of the address that holds a score. An empty score has none. */
+async function hashOf(text: string): Promise<string> {
+  if (text === lastHashText) return lastHashVal;
+  const blank = unwrapScoreLanguage(text).text.trim() === "";
+  const hash = blank ? "" : await encodeScoreHash(text);
+  lastHashText = text;
+  lastHashVal = hash;
+  return hash;
+}
+
 function writeScoreHash(hash: string): void {
   try {
     history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
@@ -26,19 +36,13 @@ export function cancelScoreUrlSync(): void {
 export function syncScoreUrl(text: string, getCurrentText: () => string, delayMs = 1500): void {
   cancelScoreUrlSync();
   if (text.length > 24_000) return;
-  if (text === lastHashText && lastHashVal !== "" && location.hash === lastHashVal) return;
+  if (text === lastHashText && location.hash === lastHashVal) return;
   const seq = shareHashSeq;
   const apply = () => {
     if (seq !== shareHashSeq || getCurrentText() !== text) return;
-    const encoded =
-      text === lastHashText && lastHashVal !== ""
-        ? Promise.resolve(lastHashVal)
-        : encodeScoreHash(text);
-    void encoded
+    void hashOf(text)
       .then((hash) => {
         if (seq !== shareHashSeq || getCurrentText() !== text) return;
-        lastHashText = text;
-        lastHashVal = hash;
         if (hash.length <= 16_000 && location.hash !== hash) writeScoreHash(hash);
       })
       .catch(() => {});
@@ -56,10 +60,8 @@ export function syncScoreUrl(text: string, getCurrentText: () => string, delayMs
 export async function shareScore(text: string, label: string, asMarkdown = false): Promise<string> {
   try {
     cancelScoreUrlSync();
-    const hash =
-      text === lastHashText && lastHashVal !== "" ? lastHashVal : await encodeScoreHash(text);
-    lastHashText = text;
-    lastHashVal = hash;
+    const hash = await hashOf(text);
+    if (hash === "") return "Nothing to share, the scene is empty";
     const url = `${location.origin}${location.pathname}${location.search}${hash}`;
     const payload = asMarkdown
       ? `[▶ Play "${label.replace(/[[\]()]/g, "")}" in Rustel](${url})`
@@ -124,6 +126,10 @@ export async function applyScoreHash(
     return false;
   }
   const { text, lang } = unwrapScoreLanguage(code);
+  if (text.trim() === "") {
+    writeScoreHash("");
+    return false;
+  }
   const cur = set.scenes.find((s) => s.id === set.activeId) ?? set.scenes[0];
   const existing = [cur, ...set.scenes].find(
     (s) => s.text === text && (s.lang ?? "strudel") === (lang ?? "strudel"),

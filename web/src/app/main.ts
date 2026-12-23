@@ -1445,6 +1445,7 @@ function clearStaleHash(): void {
   if (location.hash.length > 1) {
     try {
       history.replaceState(null, "", location.pathname + location.search);
+      localStorage.removeItem("rustel.selfHash");
     } catch {}
   }
 }
@@ -2050,6 +2051,8 @@ const editorReady: Promise<Editor> = import("./editor.ts").then(async ({ createE
     if (ok) saveStoredSet(set);
   }
   primarySceneId = activeId = set.activeId;
+  // Older versions gave an empty scene a link too.
+  if (activeScene().text.trim() === "") clearStaleHash();
   const created = mountStageEditor(editorHost, activeScene().text);
   editorHost.replaceChildren();
   editor = created;

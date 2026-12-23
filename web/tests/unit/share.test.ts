@@ -12,7 +12,12 @@ import {
   wrapScoreLanguage,
 } from "../../src/app/share.ts";
 import { decodeScoreHash, encodeScoreHash } from "../../src/app/share-codec.ts";
-import { applyScoreHash, cancelScoreUrlSync, syncScoreUrl } from "../../src/app/share-link.ts";
+import {
+  applyScoreHash,
+  cancelScoreUrlSync,
+  shareScore,
+  syncScoreUrl,
+} from "../../src/app/share-link.ts";
 
 test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
   const store = new Map<string, string>();
@@ -255,6 +260,16 @@ test("syncScoreUrl coalesces rapid calls, respects cancelScoreUrlSync, and rejec
       syncScoreUrl(cur, () => cur, 0);
       await new Promise((r) => origSetTimeout(r, 20));
       assert.equal(pushes.length, 2);
+
+      // An empty score is not in the address.
+      for (const empty of ["", " \n\n", wrapScoreLanguage("", "tidal")]) {
+        for (cur of ['note("c3")', empty]) {
+          syncScoreUrl(cur, () => cur, 0);
+          await new Promise((r) => origSetTimeout(r, 20));
+        }
+        assert.equal(pushes.at(-1), "/");
+        assert.equal(await shareScore(cur, ""), "Nothing to share, the scene is empty");
+      }
     } finally {
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
@@ -283,6 +298,12 @@ test("a link to a Tidal score opens as a Tidal scene, and once", async () => {
   // The same text in Strudel is another score.
   await applyScoreHash(await encodeScoreHash(text), set, "", sceneTitle, assert.fail);
   assert.equal(set.scenes[2].lang, undefined);
+});
+
+test("a link to an empty score opens nothing", async () => {
+  const set = defaultSet('s("bd")');
+  assert.equal(await applyScoreHash("#r=AwA", set, "", sceneTitle, assert.fail), false);
+  assert.equal(set.scenes.length, 1);
 });
 
 test("playerFacingError extracts concise cause from nested engine wrappers", () => {
