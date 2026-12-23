@@ -165,7 +165,7 @@ export function openTidal(
         return call(right, left);
       case ".":
         return (value: unknown) => call(left, call(right, value));
-      // The time is on the left, as in TidalCycles.
+      // The time is on the left.
       case "~>":
         return reify(right).late(left);
       case "<~":

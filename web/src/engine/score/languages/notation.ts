@@ -7,7 +7,7 @@
 // Source: `install/notation.rs`.
 
 import type { Binding, PatternObject } from "../binding.ts";
-import { isControls, type Surface } from "../surface.ts";
+import type { Surface } from "../surface.ts";
 import ARGUMENTS from "./arguments.json" with { type: "json" };
 
 export type Fn = (...args: unknown[]) => unknown;
@@ -88,7 +88,10 @@ export function child(parent: Env, names: string[] = [], values: unknown[] = [])
 
 export type Notation = ReturnType<typeof openNotation>;
 
-export function openNotation({ scope, proto, holdsControls }: Surface, binding: Binding) {
+export function openNotation(
+  { scope, proto, isControls, holdsControls }: Surface,
+  binding: Binding,
+) {
   const library = scope as Record<string, Fn>;
   const rows = new Map<string, ArgumentRow>();
   for (const row of ARGUMENTS as ArgumentRow[]) {
