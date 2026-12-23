@@ -244,10 +244,9 @@ pub const VALUES: &[ValueNative] = &[
         number(args, 0).rem_euclid(number(args, 1))
     ))),
     value!("host tempo", 3, tempo),
-    value!("host slider", 1, |args| Ok(crate::sliders::value_of(text(
-        at(args, 0)
-    ))
-    .map_or(Value::Undefined, Value::F64))),
+    value!("host sliders", 0, |_| Ok(Value::Object(
+        crate::sliders::values()
+    ))),
 ];
 
 /// The first value of cycle 0 of a pattern.
