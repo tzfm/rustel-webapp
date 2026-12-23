@@ -8,11 +8,14 @@
 
 import { dropOffline } from "../offline-reset.ts";
 import type {
+  FormatOptions,
+  FromFrame,
   RawLintDiag,
   SampleCacheStats,
   SampleCatalogEntry,
   SampleSourceConfig,
   SampleSourceReport,
+  SampleStatusEvent,
   Telemetry,
   ToFrame,
   TraceEvent,
@@ -34,15 +37,18 @@ import {
 } from "./complete.ts";
 import { CompletionMenu } from "./completion-menu.ts";
 import {
+  clockField,
   DeviceDockPopover,
   type DeviceDockTab,
   enumerateStudioDevices,
   type IoPrefs,
   loadIoPrefs,
+  offsetField,
+  releaseClocks,
   saveIoPrefs,
   WebcamManager,
 } from "./device-dock.ts";
-import { DueEvents, MIDI_LEAD } from "./due-events.ts";
+import { DueEvents } from "./due-events.ts";
 import type { EditorHoverTip, OverlayMetrics } from "./editor.ts";
 import {
   composeExamplePreview,
@@ -69,6 +75,7 @@ import { InlineVizManager } from "./inline-viz.ts";
 import { computeSmartInsertion, type InsertPayload } from "./insert.ts";
 import { isTravel, type Travel } from "./knob-ranges.ts";
 import { KnobsPanel, type KnobsScope } from "./knobs.ts";
+import { LAUNCH_UNITS, Launch } from "./launch.ts";
 import {
   convertRawLintDiags,
   type LintCatalog,
@@ -81,7 +88,9 @@ import { MidiBridge, type MidiDeviceInfo, type MidiState } from "./midi.ts";
 import { createEditorMinimap } from "./minimap.ts";
 import { focusBack, keepFocus, listKey, useVimLists, wirePanelKeys } from "./panel-keys.ts";
 import { PointerFeed } from "./pointer.ts";
+import { Readiness } from "./readiness.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
+import { KINDS } from "./reference-kinds.ts";
 import {
   deleteLocalSampleBank,
   formatBytes,
@@ -103,6 +112,7 @@ import { SetPanel } from "./set-panel.ts";
 import type {
   EvalAnim,
   LimiterCharacter,
+  SceneItem,
   ScoreLanguage,
   SpectrumStyle,
   ThemeId,
@@ -169,6 +179,15 @@ interface Theory {
   chords?: TheoryChord[];
   spellings?: string[];
 }
+
+/** What the formatter of native rustel does without a setting. */
+export const FORMAT_DEFAULTS: Required<UserPrefs["format"]> = {
+  indent: 2,
+  width: 80,
+  chains: "auto",
+  lanes: "one",
+  onSave: false,
+};
 
 const isMobileTools = (): boolean =>
   typeof matchMedia === "function" && matchMedia("(max-width:760px),(pointer:coarse)").matches;
@@ -421,6 +440,13 @@ export interface ToolsHost extends ExportHost, FindHost {
     solo: number;
   };
   getPrefs(): UserPrefs;
+  /** Counts the evaluations and the stops. */
+  evaluations(): number;
+  /** The scene in the editor. */
+  activeScene(): SceneItem;
+  hasScene(scene: Pick<SceneItem, "id">): boolean;
+  /** The errors of the score. */
+  getProblems(): number;
   onUpdatePrefs(patch: Partial<UserPrefs>): void;
   onReplaceSlice(from: number, to: number, insert: string, coalesceKey?: string): void;
   /** Evaluates the focused score when it is the one that plays. `read` can give another text of
@@ -440,7 +466,6 @@ export interface ToolsHost extends ExportHost, FindHost {
   onClearSamples(): void;
   onClearLogs(): void;
   onMidiClockCps(cps: number): void;
-  onMidiClockTransport(action: "start" | "stop"): void;
   isPlaying(): boolean;
   isPlayingActiveScene?(): boolean;
   sendFrame(build: (id: number) => ToFrame): void;
@@ -452,10 +477,19 @@ export interface ToolsHost extends ExportHost, FindHost {
   onReplaySlider(sliderId: string, value: number): void;
   onRenameScene(name: string): void;
   onPianoStatus(text: string | null, chordSnippet: string | null): void;
-  onAction(action: string): void;
+  /** Runs an action. A save with a format gives the promise of its end. */
+  onAction(action: string): unknown;
   onCloseSide(): void;
   onCloseBottom(): void;
 }
+
+/** What the engine frame tells of the sounds and the scales. */
+type SoundNews = Extract<
+  FromFrame,
+  {
+    type: "catalogChanged" | "sampleStatus" | "sampleWaveform" | "scalesStatus" | "soundsReady";
+  }
+>;
 
 const ORBIT_SCAN_RE = /\/\/|\/\*|["'`]|\.(?:orbit|o)\s*\(\s*(\d{1,2})\s*\)/g;
 
@@ -1015,6 +1049,7 @@ const KEY_HELP: [string, string][] = [
   ["Browser: Alt+A / Alt+Up / Alt+Down", "Auto-play on or off / preview level"],
   ["Knobs: Enter / r / f / Home / End", "Value and range / put it back / fine steps / the ends"],
   ["Knobs: Delete, or Left at the low end", "Take an option out of the score. Right puts it back"],
+  ["Knobs: a", "Search the options of the call, such as sync of lfo(), and add one"],
   ["Mixer: 0 / m / c / b", "Unity / mute / limiter character / limiter on or off"],
   ["Outline: Enter / m / s", "Go to the code / mute / solo"],
   ["Pane tab: Shift+Left / Alt+arrow", "Reorder / move to the pane on that side"],
@@ -1550,6 +1585,8 @@ export class StudioTools {
   private readonly recorder: StudioRecorder;
   private readonly perfRecorder: PerformanceRecorder;
   readonly replayer: PerformanceReplayer;
+  readonly launch: Launch;
+  readonly readiness: Readiness;
   private readonly webcam: WebcamManager;
   private readonly deviceDock: DeviceDockPopover;
   private recBtnEl: HTMLButtonElement | null = null;
@@ -1585,6 +1622,7 @@ export class StudioTools {
       names: () => this.intelCatalog?.complete,
       savePrefs: () => this.saveToolPrefs(),
       isMobile: isMobileTools,
+      onMove: (move, evaluates) => this.launch.onMove(move, evaluates),
     });
     const sendAud = (req: AuditionReq) =>
       host.sendFrame((id) => ({ type: "audition", id, ...req }));
@@ -1594,6 +1632,7 @@ export class StudioTools {
       onAudition: sendAud,
       onAuditionStop: stopAud,
       onAuditionGain: (gain) => host.sendFrame((id) => ({ type: "auditionGain", id, gain })),
+      hiddenKinds: () => host.getPrefs().hiddenKinds,
       onRemoveSample: (sound, variant) => void this.removeLocalSample(sound, variant),
       onLoadCatalog: () =>
         this.ensureIntelligenceCatalogAsync().then((cat) => ({
@@ -1646,6 +1685,7 @@ export class StudioTools {
 
     this.due = new DueEvents({
       hidden: () => document.hidden,
+      offset: (port) => this.midi.offsetSecs(port),
       onMidi: (events, frame, sampleRate) => {
         clearTimeout(this.lastPanic);
         this.midi.scheduleTraces(events, frame, sampleRate);
@@ -1681,13 +1721,16 @@ export class StudioTools {
       onSilent: (reason) => host.onLog(reason, true),
       onClockCps: (cps) => {
         host.onMidiClockCps(cps);
+        this.setDetachedCps(cps);
         host.sendFrame((id) => ({ type: "cps", id, cps }));
       },
-      onClockTransport: (action) => host.onMidiClockTransport(action),
     });
     this.midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+    this.midi.setOffsets(this.ioPrefs.midiOffsetMs, this.ioPrefs.midiPortOffsets);
     this.midi.setClockIn(this.ioPrefs.midiClockIn);
     this.midi.setClockOut(this.ioPrefs.midiClockOut);
+    this.midi.setScoreTempo(host.getCps());
+    this.onTransportChange(host.isPlaying(), host.getCps());
     if (this.ioPrefs.audioOutputId !== "") {
       host.sendFrame((id) => ({ type: "sink", id, sinkId: this.ioPrefs.audioOutputId }));
     }
@@ -1717,6 +1760,17 @@ export class StudioTools {
     });
 
     this.perfRecorder = new PerformanceRecorder();
+    this.launch = new Launch(host, () => this.readiness.refresh());
+    this.readiness = new Readiness({
+      getProblems: () => host.getProblems(),
+      getText: () => host.getText(),
+      evaluations: () => host.evaluations(),
+      waits: () => this.launch.loads,
+      onOpen: () => {
+        host.onAction("edit:jump-error");
+        if (!this.isPanelActive("log")) host.onAction("panel:log");
+      },
+    });
     this.replayer = new PerformanceReplayer({
       onShow: ({ name }, { text, lang }, front) =>
         host.workstation()?.showTape(name, text, lang, front),
@@ -1951,16 +2005,18 @@ export class StudioTools {
     const prevSink = this.ioPrefs.audioOutputId;
     const prevCam = this.ioPrefs.hydraWebcam;
     const prevCamDev = this.ioPrefs.webcamDeviceId;
-    Object.assign(this.ioPrefs, patch);
-    saveIoPrefs(this.ioPrefs);
-    const midi = this.midi;
-    if (patch.midiClockIn !== undefined) midi.setClockIn(this.ioPrefs.midiClockIn);
-    if (patch.midiClockOut !== undefined) {
-      midi.setClockOut(this.ioPrefs.midiClockOut);
+    const { ioPrefs: io, midi } = this;
+    Object.assign(io, patch);
+    releaseClocks(io);
+    saveIoPrefs(io);
+    midi.setOffsets(io.midiOffsetMs, io.midiPortOffsets);
+    if (io.midiClockIn !== midi.getClockIn()) midi.setClockIn(io.midiClockIn);
+    if (io.midiClockOut !== midi.getClockOut()) {
+      midi.setClockOut(io.midiClockOut);
       midi.setTransportClock(this.host.isPlaying(), this.host.getCps());
     }
     if (patch.midiInDisabled !== undefined || patch.midiOutDisabled !== undefined) {
-      midi.setDisabledPorts(this.ioPrefs.midiInDisabled, this.ioPrefs.midiOutDisabled);
+      midi.setDisabledPorts(io.midiInDisabled, io.midiOutDisabled);
     }
     if (patch.audioOutputId !== undefined && patch.audioOutputId !== prevSink) {
       const targetSink = this.ioPrefs.audioOutputId;
@@ -2000,12 +2056,8 @@ export class StudioTools {
     }
   }
 
-  toggleDeviceDock(tab: DeviceDockTab = "audio-out"): void {
+  toggleDeviceDock(tab?: DeviceDockTab): void {
     this.deviceDock.toggle(tab);
-  }
-
-  openDeviceDock(tab: DeviceDockTab = "audio-out"): void {
-    this.deviceDock.open(tab);
   }
 
   getRecMode(): "idle" | "perf" | "take" | "sample" {
@@ -2052,7 +2104,7 @@ export class StudioTools {
         const saved = await this.recorder.stopTake(this.ioPrefs.trimRecordings);
         if (saved) audioTake = { sound: saved.sound, variant: saved.variant };
       }
-      const tape = this.perfRecorder.stop(this.host.getActiveSceneName(), audioTake);
+      const tape = this.perfRecorder.stop(this.host.activeScene().name, audioTake);
       this.syncHeaderIndicators();
       this.showTapes();
       if (tape !== null) {
@@ -2418,10 +2470,16 @@ export class StudioTools {
     if (/^(?:w|write|wq|x|xit)$/.test(cmd)) {
       const refusal = host.workstation()?.saveRefusal();
       if (refusal) return refusal;
-      host.onAction("scene:save");
-      const note = `saved "${host.getActiveSceneName()}"`;
-      if (verb !== "w" && verb !== "write") host.onAction("scene:close");
-      return note;
+      const scene = host.activeScene();
+      const closes = verb !== "w" && verb !== "write";
+      const close = () => {
+        if (closes && host.activeScene() === scene) host.onAction("scene:close");
+      };
+      // The tab closes after the save, which can wait for a format.
+      const saving = host.onAction("scene:save");
+      if (saving instanceof Promise) void saving.then(close);
+      else close();
+      return `saved "${scene.name}"`;
     }
     if (verb === "share") {
       host.onAction(arg === "md" || arg === "discord" ? "file:share-md" : "file:share");
@@ -2535,6 +2593,7 @@ export class StudioTools {
         complete: {
           refs,
           ...scoreNames(refs),
+          hiddenKinds: () => this.host.getPrefs().hiddenKinds,
           library: this.library,
           sounds: this.library.entries,
           banks: [...this.library.banks.values()],
@@ -2629,6 +2688,7 @@ export class StudioTools {
   /** Updates the diagnostics list shown in the Problems panel. */
   setDiagnostics(diags: readonly LintDiagnostic[]): void {
     this.diagnostics = diags;
+    this.readiness.refresh();
     if (this.isPanelActive("problems")) {
       this.renderProblems();
     }
@@ -2908,7 +2968,13 @@ export class StudioTools {
     }
   }
 
-  setDetachedCps(cps: number): void {
+  /** Takes the tempo that a new score sets. */
+  onScoreTempo(cps: number): void {
+    this.setDetachedCps(cps);
+    this.midi.setScoreTempo(cps);
+  }
+
+  private setDetachedCps(cps: number): void {
     for (let i = 0; i < this.detachedVisuals.length; i += 1) {
       this.detachedVisuals[i].engine.setCps(cps);
     }
@@ -2980,6 +3046,12 @@ export class StudioTools {
         true,
       );
     }
+  }
+
+  /** Follows the clock of the sound. */
+  onClock(clock: Telemetry): void {
+    this.due.sync(clock);
+    this.launch.tick();
   }
 
   onGeneration(generation: number, takeoverFrame: number): void {
@@ -3265,11 +3337,11 @@ export class StudioTools {
   }
 
   midiPanic(log = false): void {
-    this.due.clear();
-    this.midi.panic();
     // A note that went to the port early starts after this.
     clearTimeout(this.lastPanic);
-    this.lastPanic = setTimeout(() => this.midi.panic(), MIDI_LEAD * 1000);
+    this.lastPanic = setTimeout(() => this.midi.panic(), this.due.inPort() * 1000);
+    this.due.clear();
+    this.midi.panic();
     if (log) this.host.onLog("Sent MIDI All Notes Off.");
   }
 
@@ -3312,8 +3384,33 @@ export class StudioTools {
     });
   }
 
-  onSampleWaveform(sound: string, variant: number, peaks: number[], durationSecs: number): void {
-    this.browser.onSampleWaveform(sound, variant, peaks, durationSecs);
+  onSoundNews(news: SoundNews): void {
+    const { host } = this;
+    switch (news.type) {
+      case "catalogChanged":
+        this.onSoundsUpdated();
+        break;
+      case "sampleStatus": {
+        if (news.stretch) break;
+        const { sound, variant, state, detail } = news;
+        this.onSampleStatus(news);
+        if (state === "loading") break;
+        const isFailed = state === "failed";
+        const why = isFailed ? ` (${detail ?? "error"})` : "";
+        host.onLog(`Sample ${state}: ${sound}:${variant}${why}`, isFailed);
+        break;
+      }
+      case "sampleWaveform":
+        this.browser.onSampleWaveform(news.sound, news.variant, news.peaks, news.durationSecs);
+        break;
+      case "scalesStatus":
+        if (news.loaded) host.onLog(`Loaded ${news.count ?? 0} Tune.js microtonal scales.`);
+        else if (news.error) host.onLog(`Scale table error: ${news.error}`, true);
+        break;
+      case "soundsReady":
+        this.launch.arrived();
+        break;
+    }
   }
 
   // ── Side Columns ───────────────────────────────────────────────────────────
@@ -4290,11 +4387,9 @@ export class StudioTools {
     if (t !== null) this.onTelemetry(t, this.host.isPlaying());
   }
 
-  onSampleStatus(
-    sound: string,
-    variant: number,
-    state: "loading" | "ready" | "failed" | "evicted",
-  ): void {
+  private onSampleStatus(status: SampleStatusEvent): void {
+    const { sound, variant, state } = status;
+    this.readiness.onSampleStatus(status);
     this.completionMenu.onSampleStatus(sound, variant, state);
     if (this.exPreviewId === null || this.exPreviewKind !== "music") return;
     const key = `${sound}:${variant}`;
@@ -4855,74 +4950,48 @@ export class StudioTools {
     const row = document.createElement("div");
     row.className = "panel-row";
 
-    if (info.state === "unsupported") {
-      const p = document.createElement("p");
-      p.className = "panel-muted";
-      p.textContent = "Web MIDI API is not available in this browser context.";
-      body.append(p);
-      return;
-    }
-
     if (info.state !== "ready") {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tui-act is-accent";
-      btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
-      btn.addEventListener("click", () => void this.midi.enable());
-      row.append(btn);
-      body.append(row);
+      if (info.state !== "unsupported") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tui-act is-accent";
+        btn.textContent = info.state === "denied" ? "[retry web midi]" : "[enable web midi]";
+        btn.addEventListener("click", () => void this.midi.enable());
+        row.append(btn);
+        body.append(row);
+      }
+      const why = document.createElement("p");
+      why.className = "panel-muted";
+      why.textContent = bridge.blocked();
+      body.append(why);
       return;
     }
 
-    const outLabel = document.createElement("label");
-    outLabel.className = "slider-chip";
-    const span = document.createElement("span");
-    span.textContent = "default out";
     const sel = document.createElement("select");
-    if (info.outputs.length === 0) {
+    sel.title = "Where .midi() plays: its port 0";
+    const { outputs } = info;
+    if (outputs.length === 0) {
       const opt = document.createElement("option");
       opt.textContent = "no midi outputs";
       sel.append(opt);
     } else {
-      for (const out of info.outputs) {
+      for (const out of outputs) {
         const opt = document.createElement("option");
         opt.value = out.id;
-        opt.textContent = out.name;
+        opt.textContent = bridge.isOutputEnabled(out.name) ? out.name : `${out.name} (off)`;
         if (out.id === info.selectedOut) opt.selected = true;
         sel.append(opt);
       }
       sel.addEventListener("change", () => this.midi.setSelectedOutput(sel.value));
     }
-    outLabel.append(span, selectField(sel));
 
-    const mkClockSel = (
-      lbl: string,
-      ports: readonly MidiDeviceInfo[],
-      cur: string,
-      onChange: (v: string) => void,
-    ) => {
-      const wrap = document.createElement("label");
-      wrap.className = "slider-chip";
-      const sp = document.createElement("span");
-      sp.textContent = lbl;
-      const s = document.createElement("select");
-      const noneOpt = document.createElement("option");
-      noneOpt.value = "";
-      noneOpt.textContent = "none";
-      s.append(noneOpt);
-      const seen = new Set<string>();
-      for (const p of ports) {
-        if (seen.has(p.name)) continue;
-        seen.add(p.name);
-        const o = document.createElement("option");
-        o.value = p.name;
-        o.textContent = p.name;
-        s.append(o);
-      }
-      s.value = cur;
-      s.addEventListener("change", () => onChange(s.value));
-      wrap.append(sp, selectField(s));
-      return wrap;
+    const chipOf = (label: string, field: HTMLElement) => {
+      const chip = document.createElement("label");
+      chip.className = "slider-chip";
+      const name = document.createElement("span");
+      name.textContent = label;
+      chip.append(name, field);
+      return chip;
     };
 
     const panicBtn = document.createElement("button");
@@ -4938,12 +5007,14 @@ export class StudioTools {
     dockBtn.addEventListener("click", () => this.deviceDock.open("midi"));
 
     row.append(
-      outLabel,
-      mkClockSel("sync in", info.inputs, this.ioPrefs.midiClockIn, (v) =>
-        this.updateIoPrefs({ midiClockIn: v }),
+      chipOf("default out", selectField(sel)),
+      chipOf(
+        "clock in",
+        clockField(bridge, "in", "MIDI clock in", (v) => this.updateIoPrefs({ midiClockIn: v })),
       ),
-      mkClockSel("sync out", info.outputs, this.ioPrefs.midiClockOut, (v) =>
-        this.updateIoPrefs({ midiClockOut: v }),
+      chipOf(
+        "clock out",
+        clockField(bridge, "out", "MIDI clock out", (v) => this.updateIoPrefs({ midiClockOut: v })),
       ),
       panicBtn,
       dockBtn,
@@ -5226,7 +5297,7 @@ export class StudioTools {
         ["F4 / Alt+M", "Mixer Desk, the same way"],
         ["F9 / Alt+L", "Log, the same way"],
         ["Alt+E", "Problems, the same way"],
-        ["Ctrl+P", "Web MIDI, the same way"],
+        ["Ctrl+P", "Audio, MIDI and camera devices, the same way"],
         ["Ctrl+B", "Set panel: the scores and the recorded sessions"],
         ["Ctrl+E / Ctrl+\\", "Split pane right"],
         ["F10", "Go to the next pane"],
@@ -5274,7 +5345,7 @@ export class StudioTools {
       const inp = document.createElement("input");
       inp.type = "text";
       inp.className = "sheet-input";
-      inp.value = this.host.getActiveSceneName();
+      inp.value = this.host.activeScene().name;
       const problem = document.createElement("p");
       problem.className = "sheet-msg";
       problem.setAttribute("role", "alert");
@@ -5322,7 +5393,7 @@ export class StudioTools {
         this.host.onToast("Score is already empty");
         return;
       }
-      const sceneName = this.host.getActiveSceneName();
+      const sceneName = this.host.activeScene().name;
       title.textContent = "clear score";
       const form = document.createElement("div");
       form.className = "sheet-form";
@@ -5441,6 +5512,13 @@ export class StudioTools {
         row.append(info, control);
         curPanel.append(row);
         return row;
+      };
+
+      const addTitle = (text: string): void => {
+        const title = document.createElement("div");
+        title.className = "settings-sec";
+        title.textContent = text;
+        curPanel.append(title);
       };
 
       const makeToggle = (
@@ -5687,6 +5765,92 @@ export class StudioTools {
           (v) => this.host.onUpdatePrefs({ typingPauseMs: v }),
         ),
       );
+      addRow(
+        "Launch",
+        "An update waits for the next beat or cycle",
+        makeSeg(
+          LAUNCH_UNITS,
+          () => this.host.getPrefs().launch,
+          (v) => this.host.onUpdatePrefs({ launch: v }),
+        ),
+      );
+      addRow(
+        "Load mode",
+        "wait plays a score once the sounds of its first two cycles are here, async leaves out late notes",
+        makeSeg<UserPrefs["loadMode"]>(
+          [
+            ["wait", "wait"],
+            ["async", "async"],
+          ],
+          () => this.host.getPrefs().loadMode,
+          (v) => this.host.onUpdatePrefs({ loadMode: v }),
+        ),
+      );
+      const format = () => ({ ...FORMAT_DEFAULTS, ...this.host.getPrefs().format });
+      const setFormat = (patch: UserPrefs["format"]) =>
+        this.host.onUpdatePrefs({ format: { ...this.host.getPrefs().format, ...patch } });
+      addTitle("Score formatting");
+      addRow(
+        "Indent",
+        "What Edit > Format puts in front of a line for each level",
+        makeSeg<FormatOptions["indent"]>(
+          [
+            [2, "2 spaces"],
+            [4, "4 spaces"],
+            ["tabs", "tabs"],
+          ],
+          () => format().indent,
+          (indent) => setFormat({ indent }),
+        ),
+      );
+      addRow(
+        "Line width",
+        "The columns that fit on a line before chains and calls wrap",
+        makeSeg<FormatOptions["width"]>(
+          [
+            [60, "60"],
+            [80, "80"],
+            [100, "100"],
+            [120, "120"],
+          ],
+          () => format().width,
+          (width) => setFormat({ width }),
+        ),
+      );
+      addRow(
+        "Method chains",
+        "auto wraps long chains, multiline puts each call on a line, compact fills the lines",
+        makeSeg<FormatOptions["chains"]>(
+          [
+            ["auto", "auto"],
+            ["multiline", "multiline"],
+            ["compact", "compact"],
+          ],
+          () => format().chains,
+          (chains) => setFormat({ chains }),
+        ),
+      );
+      addRow(
+        "Lane spacing",
+        "The blank lines that a format leaves between lanes",
+        makeSeg<FormatOptions["lanes"]>(
+          [
+            ["one", "one"],
+            ["none", "none"],
+            ["keep", "keep"],
+          ],
+          () => format().lanes,
+          (lanes) => setFormat({ lanes }),
+        ),
+      );
+      addRow(
+        "Format on save",
+        "Play, an update, Ctrl+S and :w format the score first. A score with an error stays as it is",
+        makeToggle(
+          () => format().onSave,
+          (onSave) => setFormat({ onSave }),
+        ),
+      );
 
       startTab("visuals", "Visuals");
       addRow(
@@ -5918,49 +6082,23 @@ export class StudioTools {
         midiCtrl,
       );
 
-      const mkMidiSyncSel = (
-        ports: readonly MidiDeviceInfo[],
-        cur: string,
-        aria: string,
-        onChange: (v: string) => void,
-      ) => {
-        const s = document.createElement("select");
-        s.setAttribute("aria-label", aria);
-        const noneOpt = document.createElement("option");
-        noneOpt.value = "";
-        noneOpt.textContent = "none";
-        s.append(noneOpt);
-        const seen = new Set<string>();
-        for (const p of ports) {
-          if (seen.has(p.name)) continue;
-          seen.add(p.name);
-          const o = document.createElement("option");
-          o.value = p.name;
-          o.textContent = p.name;
-          s.append(o);
-        }
-        if (cur && !seen.has(cur)) {
-          const st = document.createElement("option");
-          st.value = cur;
-          st.textContent = `${cur} (offline)`;
-          s.append(st);
-        }
-        s.value = cur;
-        s.addEventListener("change", () => onChange(s.value));
-        return selectField(s);
-      };
       addRow(
         "MIDI Clock Sync In",
-        "Follow external 24 PPQN MIDI Clock + Start/Stop transport",
-        mkMidiSyncSel(midiInfo.inputs, this.ioPrefs.midiClockIn, "MIDI Clock Sync In", (v) =>
-          this.updateIoPrefs({ midiClockIn: v }),
-        ),
+        "The tempo of an external MIDI clock leads the score",
+        clockField(this.midi, "in", "MIDI clock in", (v) => this.updateIoPrefs({ midiClockIn: v })),
       );
       addRow(
         "MIDI Clock Sync Out",
-        "Broadcast 24 PPQN MIDI Clock + Start/Stop to external hardware or DAW",
-        mkMidiSyncSel(midiInfo.outputs, this.ioPrefs.midiClockOut, "MIDI Clock Sync Out", (v) =>
+        "Send 24 pulses per beat, Start and Stop to external hardware or a DAW",
+        clockField(this.midi, "out", "MIDI clock out", (v) =>
           this.updateIoPrefs({ midiClockOut: v }),
+        ),
+      );
+      addRow(
+        "MIDI Output Offset",
+        "Milliseconds for .midi() and the clock out. A negative number sends earlier",
+        offsetField("MIDI output offset", this.ioPrefs.midiOffsetMs, 0, (ms = 0) =>
+          this.updateIoPrefs({ midiOffsetMs: ms }),
         ),
       );
 
@@ -6029,6 +6167,24 @@ export class StudioTools {
 
       startTab("samples", "Samples");
       this.buildSamplesSettingsTab(curPanel);
+
+      startTab("reference", "Reference");
+      addTitle("Listed in Docs and the suggestions");
+      const hiddenKinds = () => this.host.getPrefs().hiddenKinds;
+      for (const { tag, label, hint } of KINDS) {
+        addRow(
+          label,
+          hint,
+          makeToggle(
+            () => !hiddenKinds().includes(tag),
+            (on) => {
+              const others = hiddenKinds().filter((kind) => kind !== tag);
+              this.host.onUpdatePrefs({ hiddenKinds: on ? others : [...others, tag] });
+              this.browser.refreshDocs();
+            },
+          ),
+        );
+      }
 
       const initialTab = tabDefs.some((t) => t.id === this.settingsTab)
         ? this.settingsTab

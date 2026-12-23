@@ -32,7 +32,8 @@ export interface Parts {
   sr: number;
   first?: Worker;
   send: (message: FromFrame) => void;
-  onSs: (specs: SampleSpec[], aliases?: unknown[]) => void;
+  /** The sample packs of a score. With `waits`, it settles when the lists of all packs are in. */
+  onSs: (specs: SampleSpec[], aliases?: unknown[], waits?: boolean) => Promise<void>;
   onSr: (items: SampleRequest[]) => void;
   onSb: (bindings: SliderBindings) => void;
   onWs: (postToOne: (msg: ToWorker) => void) => void;
@@ -180,10 +181,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
       case "done": {
         const text = inflight.get(data.id);
         clearInflight(data.id);
-        if (text !== undefined) {
-          parts.onSs(data.ss ?? [], data.ba);
-        } else if (data.ss?.length || data.ba?.length) {
-          parts.onSs(data.ss ?? [], data.ba);
+        if (text !== undefined || data.ss?.length || data.ba?.length) {
+          void parts.onSs(data.ss ?? [], data.ba);
         }
         if (data.sb) parts.onSb(data.sb);
         if (text !== undefined) remember(text, data.tp);
@@ -206,6 +205,16 @@ export async function openPair(parts: Parts): Promise<Opened> {
         break;
       case "si":
         send({ type: "scalesStatus", loaded: true, count: data.count });
+        break;
+      case "waits":
+        clearInflight(data.id);
+        send({ type: "waits", id: data.id });
+        void parts
+          .onSs(data.ss, data.ba, true)
+          .then(() => postSlot(slot, { type: "listed", id: data.id }));
+        break;
+      case "soundsReady":
+        send(data);
         break;
       case "failed":
         clearInflight(data.id);
@@ -364,6 +373,8 @@ export async function openPair(parts: Parts): Promise<Opened> {
     for (const refusedId of refused) {
       send({ type: "failed", id: refusedId, error: recoveryText(reason, kept) });
     }
+    // This Worker looks for the sounds of no score that waits.
+    send({ type: "soundsReady" });
     startStandby(lastGood, lastTranspiled);
   }
 

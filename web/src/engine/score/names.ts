@@ -5,7 +5,7 @@
 
 import { HYDRA_CLOCK } from "../../hydra-clock.ts";
 import type { SampleRequest } from "../samples.ts";
-import type { Binding, PatternObject } from "./binding.ts";
+import { type Binding, messageOf, type PatternObject } from "./binding.ts";
 import { define, type Surface } from "./surface.ts";
 
 /** One recorded `samples(...)` specification from a score. */
@@ -37,7 +37,15 @@ export interface ScoreNames {
   reset: () => void;
   /** Put the lanes together after the score returned. */
   finish: (returned: unknown) => unknown;
+  /** The score plays from now on, and with it the hooks of its sketch. */
+  commit: () => void;
+  /** Run Hydra's `update` and `afterUpdate` of the score that plays. */
+  runHooks: () => void;
 }
+
+/** The hooks of Hydra's render loop, in the order in which they run. */
+const HYDRA_HOOKS = ["update", "afterUpdate"] as const;
+type Hooks = Partial<Record<(typeof HYDRA_HOOKS)[number], unknown>>;
 
 /** Refuses the numbers that Hydra cannot draw, in an argument or in a list. */
 function checkHydraArgument(arg: unknown): void {
@@ -101,6 +109,10 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   const allTransforms: unknown[] = [];
   const eachTransforms: unknown[] = [];
   let hydraActive = false;
+  let hooks: Hooks = {};
+  let playingHooks: Hooks = {};
+  /** The hooks of the score that plays whose error is in the log. */
+  const failedHooks = new Set<string>();
   /** The sources that `setFunction` named. Each is a global until the next score. */
   const hydraSources: string[] = [];
 
@@ -138,10 +150,49 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     }
   }
 
+  /** A score assigns a hook, as `update = fn`, or passes it, as `update(fn)`. */
+  function openHooks(): void {
+    const own: Hooks = {};
+    hooks = own;
+    for (const name of HYDRA_HOOKS) {
+      const call = (hook: unknown) => {
+        if (typeof hook === "function") own[name] = hook;
+        return hydraSelf();
+      };
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get: () => own[name] ?? call,
+        set(hook: unknown) {
+          own[name] = hook;
+        },
+      });
+    }
+  }
+
+  function commit(): void {
+    playingHooks = hydraActive ? hooks : {};
+    failedHooks.clear();
+  }
+
+  function runHooks(): void {
+    for (const name of HYDRA_HOOKS) {
+      const hook = playingHooks[name];
+      if (typeof hook !== "function") continue;
+      try {
+        hook();
+      } catch (error) {
+        if (binding?.poisoned()) throw error;
+        if (!failedHooks.has(name)) library.logger(`Hydra ${name}(): ${messageOf(error)}`, "error");
+        failedHooks.add(name);
+      }
+    }
+  }
+
   function reset(): void {
     clearLanes();
     hydraActive = false;
     openClock();
+    openHooks();
     for (const name of hydraSources.splice(0)) Reflect.deleteProperty(globalThis, name);
     gainCurve = undefined;
     effects.cps = undefined;
@@ -296,10 +347,9 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
   };
   scope.clearHydra = () => {
     hydraActive = false;
+    openHooks();
   };
-  const calls =
-    "osc noise voronoi gradient solid shape src render initCam setResolution update afterUpdate";
-  for (const fn of calls.split(" ")) {
+  for (const fn of "osc noise voronoi gradient solid shape src render initCam".split(" ")) {
     const orig = library[fn];
     script[fn] = orig
       ? (...args: unknown[]) =>
@@ -308,6 +358,12 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
             : orig(...args)
       : hydraSelf;
   }
+  script.setResolution = (width: unknown, height: unknown) => {
+    if (![width, height].every((edge) => Number.isFinite(edge) && (edge as number) > 0)) {
+      throw new TypeError("setResolution(width, height) requires finite positive dimensions");
+    }
+    return hydraSelf();
+  };
   for (const buf of "o0 o1 o2 o3 s0 s1 s2 s3".split(" ")) script[buf] = hydraChain;
   script.a = Object.create(hydraChain, { fft: { value: Object.freeze([0, 0, 0, 0]) } });
   // The page draws, so a score reads the numbers of a still picture.
@@ -372,5 +428,5 @@ export function installNames(surface: Surface, binding?: Binding): ScoreNames {
     });
   }
 
-  return { effects, reset, finish };
+  return { effects, reset, finish, commit, runHooks };
 }

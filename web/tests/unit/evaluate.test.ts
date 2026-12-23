@@ -43,7 +43,7 @@ async function setup(make?: (module: WebAssembly.Module) => Exports) {
   const evaluate = createEvaluator({ transpiler, host, player, frame: () => FRAME });
   const queryLast = (start: number, end: number) =>
     binding.query(new binding.Pattern(lastHandle), start, end);
-  return { evaluate, calls, transpiler, queryLast, binding, handle: () => lastHandle };
+  return { evaluate, calls, transpiler, queryLast, host, binding, handle: () => lastHandle };
 }
 
 /** The engine at 48 kHz, and what the page tells it of the hands of a player. */
@@ -57,6 +57,7 @@ function stage(binding: Binding) {
     engine_set_traces(enabled: number): void;
     engine_set_score(handle: number, frame: number): number;
     engine_play(frame: number): void;
+    engine_launch_at(cycle: number): void;
     engine_turn(frame: number, freeRecords: number): number;
     engine_trace_ptr(): number;
     engine_trace_len(): number;
@@ -71,10 +72,10 @@ function stage(binding: Binding) {
   return {
     engine,
     slide: (id: string, value: number) => engine.engine_set_slider(text(id), value, 0),
-    /** A message of the second of two inputs, or the names of the inputs alone. */
+    /** A message of the second of three inputs, or the names of the inputs alone. The third is off. */
     midi: (frame: number, [status, first, second] = [0, 0, 0]) => {
       const move = status && (1 << 24) | (status << 16) | (first << 8) | second;
-      engine.engine_midi(text("Launchpad\nArturia KeyStep 32"), move, frame);
+      engine.engine_midi(text("Launchpad\nArturia KeyStep 32\n\tDigitakt"), move, frame);
     },
     /** The next turn: how many events go to the renderer, and their traces. */
     turn: (frame: number): { events: number; traces: TraceEvent[] } => {
@@ -384,16 +385,53 @@ describe("a score which plays", () => {
     assert.deepEqual(heard, ["sine 60", "square 64"]);
   });
 
-  test("names the MIDI input which is not there", async () => {
+  test("keeps the start of a timeline until the music starts again", async () => {
+    const { evaluate, binding, handle } = await setup();
+    const { engine, turn } = stage(binding);
+    let frame = 0;
+    /** The note at each onset. The events of an edit take the place of the ones before. */
+    const notes = new Map<number, number | undefined>();
+    const until = (cycle: number) => {
+      for (; frame < cycle * 96_000; frame += 4_800) {
+        for (const { f, n } of turn(frame).traces) notes.set(f, n);
+      }
+    };
+    const edit = async (score: string) => {
+      assert.equal((await evaluate(score)).ok, true);
+      engine.engine_set_score(handle(), frame);
+    };
+    await edit('note("<c3 d3 e3 f3>").timeline(1)');
+    engine.engine_play(frame);
+    until(5.2);
+    await edit('note("<c4 d4 e4 f4>").timeline(1)');
+    until(7.2);
+    await edit('note("<c4 d4 e4 f4>").timeline(-1)');
+    until(10.2);
+    assert.deepEqual(
+      [...notes.values()].slice(0, 11),
+      [48, 50, 52, 53, 48, 50, 64, 65, 62, 64, 65],
+    );
+    notes.clear();
+    engine.engine_play(frame);
+    until(13);
+    assert.deepEqual([...notes.values()].slice(0, 3), [60, 62, 64]);
+  });
+
+  test("names the MIDI input which is off or not there", async () => {
     const { evaluate, binding, handle } = await setup();
     const { engine, turn, midi } = stage(binding);
-    await evaluate("const kb = await midikeys('Rocket')\n$: kb().s('sine')");
+    await evaluate(
+      "const kb = await midikeys('Rocket')\nconst cc = await midin('digitakt')\n$: kb().s('sine').gain(cc(7))",
+    );
     engine.engine_set_score(handle(), 0);
     engine.engine_play(0);
     midi(0);
     assert.deepEqual(
       turn(0).traces.map((trace) => trace.log),
-      ['[midi] MIDI input "Rocket" not found; available: Launchpad, Arturia KeyStep 32'],
+      [
+        '[midi] MIDI input "Rocket" not found; available: Launchpad, Arturia KeyStep 32, Digitakt',
+        "[midi] Digitakt is not enabled for MIDI in. Switch it on in the devices panel.",
+      ],
     );
   });
 
@@ -417,8 +455,12 @@ describe("a score which plays", () => {
   test("plays with the names of another host, and logs each one time", async () => {
     const said = (name: string) => `[warn] ${name} is not supported in rustel`;
     for (const [score, same, names] of [
-      ['note("c3").x(0).y(0).x(1)._y(1).zoomIn(0.5)', 'note("c3")', ["x", "y"]],
-      ['stack(x(0.2).y(0.3), superdough(), note("c3"))', 'note("c3")', ["x", "y", "superdough"]],
+      ['note("c3").draw(0).bypass(0).draw(1)._bypass(1)', 'note("c3")', ["draw", "bypass"]],
+      [
+        'stack(func(0.2).draw(0.3), superdough(), note("c3"))',
+        'note("c3")',
+        ["func", "draw", "superdough"],
+      ],
       ['stack(note("c3"), note("e3").pan(accX.range(0, 1)))', 'note("c3")', ["accX"]],
       ["register('ratchet', (pat) => pat.fast(2))\nnote('c3').ratchet()", 'note("c3*2")', []],
       ['const x = 0.5\nnote("c3 e3").gain(x)', 'note("c3 e3")', []],
@@ -443,6 +485,33 @@ describe("a score which plays", () => {
     assert.deepEqual(await played(hook(", true")), { events: 0, log: beside.log });
     const thrown = await played("s('bd*4').onTriggerTime(() => { throw new Error('no lamp') })");
     assert.deepEqual(thrown.log, ["[query error] no lamp"]);
+  });
+
+  test("calls the functions of a score until the line of the next one", async () => {
+    const { host, binding, transpiler } = await setup();
+    const { engine, turn } = stage(binding);
+    let frame = 0;
+    const setScore = (handle: number, at: number) => {
+      engine.engine_set_score(handle, at);
+      return null;
+    };
+    const player = { setCps: () => {}, setScore };
+    const evaluate = createEvaluator({ transpiler, host, player, frame: () => frame });
+    const log: string[] = [];
+    const playTo = (seconds: number) => {
+      for (; frame < seconds * 48_000; frame += 480) {
+        for (const trace of turn(frame).traces) if (trace.log) log.push(trace.log);
+      }
+    };
+    const score = (name: string) => `s("bd*8").onTrigger(() => console.log('${name}'))`;
+    await evaluate(score("old"));
+    engine.engine_play(0);
+    playTo(3.7);
+    // Cycle 2 starts at 4 seconds.
+    engine.engine_launch_at(2);
+    await evaluate(score("new"));
+    playTo(4.9);
+    assert.deepEqual(log, [...Array(16).fill("old"), ...Array(4).fill("new")]);
   });
 });
 
@@ -531,11 +600,12 @@ describe("score callback and registered body reclamation", () => {
       const out = await evaluate(score);
       assert.equal(out.ok, true);
     }
+    // The last score and the one before it, which plays until the last one takes over.
     assert.ok(
-      binding.liveCallbacks() <= 4,
+      binding.liveCallbacks() <= 6,
       `expected bounded callbacks, got ${binding.liveCallbacks()}`,
     );
-    assert.ok(liveBodies() <= 2, `expected bounded bodies, got ${liveBodies()}`);
+    assert.ok(liveBodies() <= 4, `expected bounded bodies, got ${liveBodies()}`);
     assert.ok(queryLast(0, 2).count > 0);
   });
 
@@ -578,13 +648,14 @@ describe("score callback and registered body reclamation", () => {
     assert.equal(ok2.ok, true);
     assert.equal(queryLast(0, 2).count, count1);
 
-    // Score 3 overwrites 'plusSaved', releasing Score 1's closure generation.
+    // Score 3 overwrites 'plusSaved'. Score 4 takes over from it, so nothing uses Score 1 now.
     const ok3 = await evaluate(`
       register('plusSaved', (n, pat) => pat.fast(n));
       note("g3").plusSaved("<1 2>")
     `);
     assert.equal(ok3.ok, true);
     assert.equal(queryLast(0, 2).count, 3);
+    assert.equal((await evaluate(`note("b3").plusSaved("<1 2>")`)).ok, true);
     assert.ok(
       binding.liveCallbacks() <= 2,
       `expected reclaimed callbacks, got ${binding.liveCallbacks()}`,
@@ -724,9 +795,38 @@ describe("a Hydra sketch", () => {
       ["fps = 'fast'", /^Hydra's fps takes a finite number$/],
       ["time = Infinity", /^Hydra's time takes a finite number$/],
       ["fps = 0", /^Hydra's fps takes a number from 1 to 240$/],
+      ["setResolution(-1, 360)", /^setResolution\(width, height\) requires finite positive dim/],
+      ["setResolution(NaN, 360)", /requires finite positive dimensions$/],
+      ["setResolution(640)", /requires finite positive dimensions$/],
     ] as const) {
       assert.match(refusal(await evaluate(sketch(code))).error, error, code);
     }
+  });
+
+  test("runs its hooks while its score plays, and logs an error one time", async () => {
+    const { evaluate, host, binding, queryLast } = await setup();
+    const { engine, turn } = stage(binding);
+    const count = "$: note('c3').fmap((v) => ({ ...v, n: u * 10 + au }))";
+    const shown = () => /n:(\d+)/.exec(new TextDecoder().decode(queryLast(0, 1).bytes))?.[1];
+    const run = (times: number) => {
+      for (let i = 0; i < times; i += 1) host.names.runHooks();
+    };
+    const hooks = "let u = 0, au = 0\nafterUpdate = () => { au = u }\nupdate(() => { u += 1 })";
+    assert.equal((await evaluate(sketch(`${hooks}\nosc(8).out()\n${count}`))).ok, true);
+    run(3);
+    assert.equal(shown(), "33", "afterUpdate runs after update");
+    // The hooks of a refused score do not run, and those of the score that plays go on.
+    refusal(await evaluate(sketch("update = () => { throw new Error('refused') }\nnope()")));
+    run(1);
+    assert.equal(shown(), "44");
+
+    const broken = "update = () => { throw new Error('boom') }\nosc(8).out()";
+    const outcome = await evaluate(sketch(broken));
+    assert.equal(outcome.ok, true);
+    run(3);
+    engine.engine_play(0);
+    const logs = turn(0).traces.flatMap(({ log }) => log ?? []);
+    assert.deepEqual(logs, ["[error] Hydra update(): boom"]);
   });
 });
 
@@ -749,6 +849,52 @@ describe("a sample source", () => {
     assert.equal(path.error, 'samples() URL is invalid: sample source "./drums" names no scheme');
     assert.equal((await evaluate('samples("github:user/kit")\n$: s("bd")')).ok, true);
   });
+});
+
+describe("an update which is refused, or waits for its sounds", () => {
+  // A score, and an update which writes something that the score still reads.
+  const UPDATES: [writes: string, score: string, update: string][] = [
+    ["the default chords", "chord('C^7').voicing()", "setDefaultVoicings('lefthand')"],
+    [
+      "a dictionary of chords",
+      "addVoicings('mine', { '^7': ['0 4 7'] })\nchord('C^7').dict('mine').voicing()",
+      "addVoicings('mine', { '^7': ['0 5 7'] })",
+    ],
+    ["the random numbers", "note(irand(24).segment(4))", "useRNG('precise')"],
+    [
+      "the default join",
+      "setDefaultJoin('mix')\npure(40).bind((v) => note(v).add(note(\"0 12\")))",
+      "",
+    ],
+    ["a slider", "note(sliderWithID('key', 48, 0, 99))", "sliderWithID('key', 60, 0, 99)"],
+    ["the MIDI map of all lanes", "note('c3').lpf(500).midi('a')", "defaultmidimap({ lpf: 74 })"],
+    [
+      "a MIDI map with a name",
+      "midimaps({ lead: { lpf: 74 } })\nnote('c3').lpf(500).midi('a').midimap('lead')",
+      "midimaps({ lead: { lpf: 20 } })",
+    ],
+  ];
+
+  for (const [writes, score, update] of UPDATES) {
+    test(`leaves ${writes} of the score that plays`, async () => {
+      const { evaluate, binding, handle } = await setup();
+      const { engine, turn } = stage(binding);
+      /** The first events of a new start. */
+      const start = () => {
+        engine.engine_play(0);
+        return turn(0).traces.map(({ g, ...event }) => event);
+      };
+      assert.equal((await evaluate(score)).ok, true);
+      engine.engine_set_score(handle(), 0);
+      const plays = start();
+      assert.notEqual(plays.length, 0);
+      refusal(await evaluate(`${update}\nnothing()`));
+      assert.deepEqual(start(), plays, "refused");
+      const waiting = await evaluate(`${update}\n${score}`, undefined, () => true);
+      assert.equal(waiting.ok && waiting.waits, true);
+      assert.deepEqual(start(), plays, "waits");
+    });
+  }
 });
 
 describe("a score which no voice can play", () => {
@@ -790,6 +936,8 @@ describe("a score which no voice can play", () => {
       ['s("sawtooth").cutoff(NaN)', "cutoff must be a finite number"],
       ['s("in:16")', "in:16 is outside the input channels 0 to 15"],
       ['s("bd").withValue(() => { throw new Error("boom"); })', "boom"],
+      ['note("c3").fast(1e9)', "covers more than 1000000 cycles"],
+      ['s("bd").euclid(3, 100000)', "the Euclidean rhythm requested 100000 steps"],
     ]) {
       const { error } = refusal(await evaluate(`setcps(3)\n${score}`));
       assert.match(error, /^replacement .*last-good score kept/);
@@ -797,5 +945,7 @@ describe("a score which no voice can play", () => {
     }
     assert.equal(installed, 1);
     assert.equal(engine.engine_cps(), 0.75);
+    // Many short events are no reason: the scheduler plays them in small slices.
+    assert.equal((await evaluate('s("hh*60000")')).ok, true);
   });
 });

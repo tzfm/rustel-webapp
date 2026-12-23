@@ -2,7 +2,7 @@
 
 import { isFrequency, isLogTravel } from "./inline-sliders.ts";
 import { type CallNumber, callAt, readCalls, type ScoreCall, type Span } from "./knob-calls.ts";
-import { isOption, type Travel, travelOf } from "./knob-ranges.ts";
+import { isOption, startOf, type Travel, travelOf } from "./knob-ranges.ts";
 import { namesAt, type Reference, type ScoreNames } from "./score-names.ts";
 
 /** A number of the score, or an option that the score leaves out. */
@@ -105,9 +105,7 @@ function railsOf(
   const named = suggest ? options.filter((option) => option.value !== undefined) : [];
   for (const option of named.slice(0, SUGGESTED)) {
     if (keys.some((key) => isOption(option, key))) continue;
-    const [min, max] = option.range;
-    const value = Math.min(max, Math.max(min, option.value ?? min));
-    add(option.key, value, { from: home, to: home });
+    add(option.key, startOf(option), { from: home, to: home });
   }
 
   // The call names a number that is its only one.

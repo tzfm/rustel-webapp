@@ -1484,6 +1484,8 @@ describe("SampleManager waveform preview", () => {
     await from("a.wav");
     assert.equal(await note(), "ready");
     await from("b.wav");
+    // The old file plays until the new one has come.
+    assert.equal(state, "ready");
     assert.equal(await note(), "ready");
     await mgr.setScoreSpecs([]);
     assert.equal(state, "absent");
@@ -3844,6 +3846,16 @@ describe("SampleManager waveform preview", () => {
         canvas.width * canvas.height <= 525_000,
         `large backdrop Hydra buffer must be capped near 520k px (got ${canvas.width}x${canvas.height} = ${canvas.width * canvas.height})`,
       );
+      for (const [asked, width, height] of [
+        ["setResolution(320, 180)", 320, 180],
+        ["setResolution(64 * 10, 1)", 640, 64],
+        ["setResolution(1e4, 1e4)", 2048, 2048],
+        ["// setResolution(320, 180)", 912, 570],
+      ] as const) {
+        hydra.syncScore(`${asked}\nosc(8).out()`);
+        hydra.render();
+        assert.deepEqual([canvas.width, canvas.height], [width, height], asked);
+      }
       hydra.destroy();
     } finally {
       g.window = origWin;

@@ -91,7 +91,7 @@ stage(join(root, "dist/app"), join(root, "dist/vercel/app"), [
 
 stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
   {
-    src: "^/worker\\.js$",
+    src: "^/(?:export-)?worker\\.js$",
     headers: { ...workerHeaders, "Cache-Control": "no-store" },
     continue: true,
   },
@@ -100,7 +100,7 @@ stage(join(root, "dist/engine"), join(root, "dist/vercel/engine"), [
     headers: { ...stretchWorkerHeaders, "Cache-Control": "no-store" },
     continue: true,
   },
-  { src: "^/(?!(?:worker|stretch-worker)\\.js$).*$", headers: engineHeaders, continue: true },
+  { src: "^/(?!(?:export-|stretch-)?worker\\.js$).*$", headers: engineHeaders, continue: true },
   {
     src: "^/(?:sw\\.js|worklet\\.js|samples\\.js|frame\\.html|frame\\.js|frame\\.css|sample-banks\\.json|gm-fonts\\.json|scales\\.json\\.gz|[^/]+\\.wasm)$",
     headers: { "Cache-Control": "no-store" },

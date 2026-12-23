@@ -20,6 +20,7 @@ import {
   controlGeneration,
   errText,
   floatBits,
+  isPlaying,
   isStopped,
   liveControlPush,
   lockRead,
@@ -78,10 +79,12 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
+import type { EngineNews } from "./engine-host.ts";
 import type { BankGraph } from "./live-bank.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
 import type { LocalSampleRaw, SampleCatalog, SampleManager } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
+import type { SampleSpec } from "./score/names.ts";
 import type { SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
 
@@ -102,7 +105,6 @@ let sAudioTap = false;
 let sStereoTap = false;
 let halted = false;
 let scoreOp = 0;
-let offlineSeq = 0;
 let stretchSeq = 0;
 
 const spawnStretcher = (): Worker =>
@@ -278,6 +280,8 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     if (context === startedCtx) send({ type: "fatal", error: errText(error) });
   };
   let hadScoreSpecs = false;
+  let scoreSpecs: SampleSpec[] = [];
+  let scoreAliases: unknown[] = [];
   let scalesInstalled = false;
   const [pair, dspModule] = await Promise.all([
     openPair({
@@ -286,12 +290,22 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       sr: context.sampleRate,
       first,
       send,
-      onSs: (specs, aliases) => {
-        if (!hadScoreSpecs && specs.length === 0 && !aliases?.length) return;
-        hadScoreSpecs = specs.length > 0 || Boolean(aliases?.length);
-        void getCatalog()
-          .then((cat) => cat.setScoreSpecs(specs, aliases))
-          .catch(sampleError);
+      async onSs(ss, ba = [], waits) {
+        // The score that plays keeps its sounds while the next one waits. The last source wins.
+        const keeps = waits && isPlaying(sBridge);
+        const specs = keeps ? [...ss, ...scoreSpecs] : ss;
+        const aliases = keeps ? [...ba, ...scoreAliases] : ba;
+        if (!keeps) [scoreSpecs, scoreAliases] = [ss, ba];
+        const has = specs.length + aliases.length > 0;
+        const changes = has || hadScoreSpecs;
+        hadScoreSpecs = has;
+        try {
+          const catalog = waits || changes ? await getCatalog() : undefined;
+          if (changes) void catalog?.setScoreSpecs(specs, aliases);
+          if (waits) await catalog?.arrived();
+        } catch (error) {
+          sampleError(error);
+        }
       },
       onSr: (items) =>
         void samples
@@ -627,11 +641,10 @@ async function exportWav(message: Extract<ToFrame, { type: "exportWav" }>): Prom
   const mx = new Int32Array(MX_LIMIT_CEILING + 1);
   writeMix(mx, message.mix);
   // The text has the number of each slider.
-  const rp: ToWorker[] = [...lReplays.values()];
+  const rp: EngineNews[] = [...lReplays.values()];
   const variants = sharedCatalog?.variants();
   if (variants?.length) rp.push({ type: "vb", e: variants });
   const reply = await renderWav(
-    spawnWorker(`off=${++offlineSeq}`),
     { type: "ow", id, e, d, t, text, length, sr, sj, mx, rp },
     () => getSampleMgr(sr),
     () => getMod("stretch.wasm"),
@@ -703,12 +716,10 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
       case "lint":
         send({ type: "linted", id: message.id, diags: await runLint(message.text, message.lang) });
         return;
-      case "importMidi": {
-        const { importMidi } = await import("./midi.ts");
-        const score = importMidi(await getMod("midi.wasm"), message.bytes);
-        send({ type: "midiScore", id: message.id, ...score });
+      case "importMidi":
+      case "format":
+        send(await (await import("./on-demand.ts")).answer(message, getMod));
         return;
-      }
       case "exportWav":
         await exportWav(message);
         return;
@@ -918,8 +929,12 @@ function startPump(context: AudioContext): void {
     isolated: crossOriginIsolated,
     orbitPeaks: orbitOut,
     ahead: 0,
+    cycle: null,
     outLatencyMs: (context.baseLatency || 0) * 1000,
   } as Telemetry;
+  let anchorSecond = 0;
+  let anchorCycle = 0;
+  let anchorCps = 0;
 
   let rafId = 0;
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -962,9 +977,13 @@ function startPump(context: AudioContext): void {
       playing = isStopped(sBridge) ? 0 : position[P_PLAYING];
       p.ahead = playing === 0 ? 0 : Math.max(0, wordsValue(position, P_COVERED) - frame);
       p.playing = playing !== 0;
-      const anchorSecond = wordsFloat64(position, P_SECOND);
-      const anchorCycle = wordsFloat64(position, P_CYCLE);
-      const anchorCps = wordsFloat64(position, P_CPS);
+      const second = wordsFloat64(position, P_SECOND);
+      // A new clock starts at its own second. Until then, the last one goes on.
+      if (second <= frame / sr || p.cycle === null) {
+        anchorSecond = second;
+        anchorCycle = wordsFloat64(position, P_CYCLE);
+        anchorCps = wordsFloat64(position, P_CPS);
+      }
       p.cycle =
         playing !== 0 &&
         sr > 0 &&

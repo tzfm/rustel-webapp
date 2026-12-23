@@ -7,7 +7,7 @@ import { selectField } from "./select-field.ts";
 /** What an export needs from the Studio. */
 export interface ExportHost {
   askFrame: AskFrameFn;
-  getActiveSceneName(): string;
+  activeScene(): { name: string };
   /** The focused score with its unsaved edits, as the engine reads it. */
   getScore(): string;
   getMix(): Mix;
@@ -117,7 +117,7 @@ export function exportForm(host: ExportHost, close: () => void): HTMLElement {
   const nameInput = document.createElement("input");
   nameInput.type = "text";
   nameInput.className = "sheet-input";
-  nameInput.value = `${host.getActiveSceneName()}.wav`;
+  nameInput.value = `${host.activeScene().name}.wav`;
 
   let includeLimiter = (host.getMix().limitFlags & LIMITER_ON) !== 0;
   const limRow = document.createElement("div");

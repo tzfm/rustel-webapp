@@ -9,9 +9,9 @@ thread_local! {
     static REPLY: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// The host fills these bytes with the file before it calls `midi_import`.
+/// The host fills these bytes with the file before it calls `run`.
 #[unsafe(no_mangle)]
-extern "C" fn midi_file(len: usize) -> *mut u8 {
+extern "C" fn input(len: usize) -> *mut u8 {
     let mut file = vec![0; len];
     let ptr = file.as_mut_ptr();
     FILE.set(file);
@@ -37,7 +37,7 @@ fn import(file: &[u8]) -> Result<String, SmfError> {
 /// Reads the file. Returns the byte length of the reply. A negative length says
 /// that the reply is the reason why the file gives no score.
 #[unsafe(no_mangle)]
-extern "C" fn midi_import() -> i32 {
+extern "C" fn run() -> i32 {
     let (reply, sign) = match import(&FILE.take()) {
         Ok(reply) => (reply, 1),
         Err(error) => (error.to_string(), -1),
@@ -47,8 +47,8 @@ extern "C" fn midi_import() -> i32 {
     len
 }
 
-/// Remains valid until the next call to `midi_import`.
+/// Remains valid until the next call to `run`.
 #[unsafe(no_mangle)]
-extern "C" fn midi_reply() -> *const u8 {
+extern "C" fn reply() -> *const u8 {
     REPLY.with_borrow(|reply| reply.as_ptr())
 }

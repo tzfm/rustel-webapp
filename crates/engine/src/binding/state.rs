@@ -34,6 +34,8 @@ thread_local! {
     pub static PRINTS: Slot<u32> = const { Slot::new(0) };
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// How many lines were in the log as the score began.
+    static BEFORE: Slot<usize> = const { Slot::new(0) };
 }
 
 /// A line for the log of the page. The next turn which plays takes the line.
@@ -68,7 +70,13 @@ pub fn take_log() -> Vec<String> {
 /// Start a score: its lines count anew.
 pub fn begin_score() {
     LOGGED.with_borrow_mut(HashSet::clear);
+    BEFORE.set(LOG.with_borrow(Vec::len));
     PRINTS.set(0);
+}
+
+/// Drop the lines of the score so far: it ran before, and logged them then.
+pub fn forget_log() {
+    LOG.with_borrow_mut(|lines| lines.truncate(BEFORE.get()));
 }
 
 /// A clone of a pattern of the table.

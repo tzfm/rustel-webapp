@@ -1,6 +1,8 @@
 // localStorage persistence for multi-scene sets and studio preferences, and concise
 // error formatting.
 
+import type { FormatOptions } from "../protocol.ts";
+
 const STORAGE_SCORE = "rustel.score.v1";
 const STORAGE_SCENES = "rustel.scenes.v1";
 const STORAGE_PREFS = "rustel.prefs.v2";
@@ -66,6 +68,16 @@ export interface UserPrefs {
   autoSave: boolean;
   autoEvaluate: boolean;
   typingPauseMs: 250 | 500 | 1000 | 2000;
+  /** Cycles between the lines that an update waits for. 0 is no wait. */
+  launch: 0 | 0.25 | 1 | 2 | 4 | 8;
+  /** With `wait` a score plays once the sounds of its first cycles are here. With `async` it
+   * leaves out late notes. */
+  loadMode: "wait" | "async";
+  /** What native rustel does by default is not set. With `onSave`, an update and a save format the
+   * score first. */
+  format: Partial<FormatOptions & { onSave: boolean }>;
+  /** The kinds of reference entries that the docs and the suggestions leave out. */
+  hiddenKinds: string[];
   syncNameFromTitle: boolean;
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
@@ -129,6 +141,10 @@ const DEFAULT_PREFS: UserPrefs = {
   autoSave: true,
   autoEvaluate: true,
   typingPauseMs: 500,
+  launch: 0,
+  loadMode: "wait",
+  format: {},
+  hiddenKinds: [],
   syncNameFromTitle: true,
   highlights: true,
   highlightFadeMs: 90,

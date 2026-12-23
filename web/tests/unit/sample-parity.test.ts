@@ -106,7 +106,7 @@ describe("Studio sample parity", () => {
     );
   });
 
-  test("bank aliases expand case-insensitively without overwriting existing keys", () => {
+  test("bank aliases expand case-insensitively, the last one wins, and existing keys stay", () => {
     const banks = new Map<string, string[]>([
       ["RolandTR808_bd", ["https://example.com/808bd.wav"]],
       ["tr808_sd", ["https://example.com/custom.wav"]],
@@ -118,6 +118,18 @@ describe("Studio sample parity", () => {
     assert.deepEqual(banks.get("tr808_bd"), ["https://example.com/808bd.wav"]);
     assert.deepEqual(banks.get("808_bd"), ["https://example.com/808bd.wav"]);
     assert.deepEqual(banks.get("tr808_sd"), ["https://example.com/custom.wav"]);
+    for (const machine of ["RolandTR808", "RolandTR909"]) {
+      const kit = new Map([
+        ["RolandTR808_bd", "RolandTR808"],
+        ["RolandTR909_bd", "RolandTR909"],
+      ]);
+      expandBankAliases(kit, [
+        ["RolandTR808", "kit"],
+        ["RolandTR909", "kit"],
+        [machine, "kit"],
+      ]);
+      assert.equal(kit.get("kit_bd"), machine);
+    }
   });
 
   test("layer precedence, case-folding, array note keys, and score replacement", async () => {

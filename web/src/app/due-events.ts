@@ -2,18 +2,26 @@
 // and the line of `.log()` wait here for the note. So an update or a stop takes back the ones of
 // notes that did not sound yet.
 
-import type { Telemetry, TraceEvent } from "../protocol.ts";
+import type { MidiTrace, Telemetry, TraceEvent } from "../protocol.ts";
 
 /** MIDI goes to its port this many seconds early, so a short stall of the page delays no note. */
-export const MIDI_LEAD = 0.15;
+const MIDI_LEAD = 0.15;
 /** The copies of a note in two versions of a score start this close together, in seconds. */
 const SAME_START = 0.002;
 /** How long a note that went out is known, in seconds. */
 const SENT_SECS = 1;
 
+/** What an event sends to MIDI. A note counts by its number, whatever its velocity and its length. */
+function sends({ p, b }: MidiTrace): string {
+  const note = b.find(([, status]) => (status & 0xf0) === 0x90);
+  return [p, ...(note?.slice(1, 3) ?? b)].join();
+}
+
 export interface DueHost {
   /** A hidden page sleeps, for up to a minute at a time. */
   hidden(): boolean;
+  /** How many seconds a message for a port waits past its time. A negative number sends it early. */
+  offset(port: string): number;
   /** Sends the MIDI messages of events. `frame` is the time of now on the audio clock. */
   onMidi(events: readonly TraceEvent[], frame: number, sampleRate: number): void;
   /** An event with a log line or a lane starts. */
@@ -31,6 +39,16 @@ export class DueEvents {
 
   constructor(host: DueHost) {
     this.host = host;
+  }
+
+  /** The frame of the audio clock at a time of the page. */
+  private frameAt({ frame, sampleRate, ms: then }: Clock & { ms: number }, ms: number): number {
+    return frame + ((ms - then) * sampleRate) / 1000;
+  }
+
+  /** The frame at which the port of an event plays it. */
+  private portFrame({ f, m }: TraceEvent, sampleRate: number): number {
+    return f + this.host.offset(m?.p ?? "") * sampleRate;
   }
 
   /** Takes the time of the audio clock, and hands out what is due. */
@@ -65,15 +83,25 @@ export class DueEvents {
     this.sent = [];
   }
 
+  /** How many seconds the last note that went out waits at its port. */
+  inPort(ms = performance.now()): number {
+    if (this.clock === null) return 0;
+    const { sampleRate } = this.clock;
+    const now = this.frameAt(this.clock, ms);
+    const last = Math.max(now, ...this.sent.map((event) => this.portFrame(event, sampleRate)));
+    return (last - now) / sampleRate;
+  }
+
   /** Hands out what is due. A hidden page sends all its MIDI, as it can miss the time of a note. */
   flush(ms = performance.now()): void {
     if (this.clock === null) return;
     const { sampleRate } = this.clock;
-    const now = this.clock.frame + ((ms - this.clock.ms) * sampleRate) / 1000;
+    const now = this.frameAt(this.clock, ms);
     const until = this.host.hidden() ? Number.POSITIVE_INFINITY : now + MIDI_LEAD * sampleRate;
-    const midi = this.midi.filter((event) => event.f <= until);
+    const waits = (event: TraceEvent) => this.portFrame(event, sampleRate) > until;
+    const midi = this.midi.filter((event) => !waits(event));
     if (midi.length > 0) {
-      this.midi = this.midi.filter((event) => event.f > until);
+      this.midi = this.midi.filter(waits);
       this.sent = this.sent.filter((event) => event.f > now - SENT_SECS * sampleRate);
       const fresh = midi.filter((event) => !this.wentOut(event, SAME_START * sampleRate));
       this.sent.push(...fresh);
@@ -85,17 +113,10 @@ export class DueEvents {
     for (const event of starts) this.host.onStart(event);
   }
 
-  /** The last version of the score sent this note before the update. */
+  /** The last version of the score sent this event before the update. */
   private wentOut({ f, g, m }: TraceEvent, near: number): boolean {
-    const note = m?.n?.[0];
-    if (note === undefined) return false;
     return this.sent.some(
-      (old) =>
-        old.g < g &&
-        Math.abs(old.f - f) < near &&
-        old.m?.n?.[0] === note &&
-        old.m.ch === m?.ch &&
-        old.m.p === m.p,
+      (old) => old.g < g && Math.abs(old.f - f) < near && m && old.m && sends(old.m) === sends(m),
     );
   }
 }

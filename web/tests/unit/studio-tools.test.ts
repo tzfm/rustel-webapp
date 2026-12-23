@@ -8,7 +8,7 @@ import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../..
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
 import { readCalls, withEntry, withoutEntry } from "../../src/app/knob-calls.ts";
 import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knob-rails.ts";
-import { numbersThatPlay, withMovedNumbers } from "../../src/app/live-numbers.ts";
+import { movesLive, numbersThatPlay, withMovedNumbers } from "../../src/app/live-numbers.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -23,8 +23,9 @@ import { createEditorMinimap } from "../../src/app/minimap.ts";
 import { sanitizeStoredSet } from "../../src/app/share.ts";
 import { extractOutline, scanTextOrbitMask } from "../../src/app/studio-tools.ts";
 import { VisualEngine } from "../../src/app/visuals.ts";
-import { importMidi } from "../../src/engine/midi.ts";
+import { answer } from "../../src/engine/on-demand.ts";
 import type { ToFrame, TraceEvent, WidgetInfo } from "../../src/protocol.ts";
+import { noteOut } from "./midi-fixture.ts";
 
 const MIDI = new WebAssembly.Module(
   readFileSync(
@@ -52,9 +53,10 @@ const REFERENCE = new Map<string, RefItem>(
       name: "lpf",
       summary: "",
       control: true,
+      live: 1,
       paramDocs: [{ name: "frequency", range: [20, 20000, 1] as const }],
     },
-    { name: "chop", summary: "", paramDocs: [{ name: "n", range: [1, 64, 1] as const }] },
+    { name: "chop", summary: "", live: 1, paramDocs: [{ name: "n", range: [1, 64, 1] as const }] },
     {
       name: "_pianoroll",
       summary: "",
@@ -179,6 +181,20 @@ test("a moved number plays without the edits that nobody evaluated", () => {
   assert.deepEqual([plays("room"), plays("pan")], [0.38, undefined]);
 });
 
+test("a number moves live where the engine reads a pattern", () => {
+  const live = (score: string) =>
+    readCalls(score).flatMap((call) =>
+      call.numbers
+        .filter((number) => movesLive(score, { refByName: REFERENCE }, call, number))
+        .map(({ value }) => value),
+    );
+  const score =
+    '$: s("saw").lpf(900, 3).chop(4).boost(2)._pianoroll({ cycles: 5 }).pan(slider(0.6))';
+  assert.deepEqual(live(score), [900, 4, 0.6]);
+  // The score has a chop of its own, which takes its number as it is.
+  assert.deepEqual(live(`register("chop", (n, pat) => pat.fast(n))\n${score}`), [900, 0.6]);
+});
+
 test("extractOutline builds statement and method call tree", () => {
   const score = [
     "setcps(0.55)",
@@ -207,7 +223,7 @@ function importHost() {
       const message = build(1);
       if (message.type === "importMidi") {
         try {
-          return { type: "midiScore", id: 1, ...importMidi(MIDI, message.bytes) };
+          return await answer(message, async () => MIDI);
         } catch (error) {
           return { type: "failed", id: 1, error: (error as Error).message };
         }
@@ -343,7 +359,7 @@ test("the export command keeps its length as typed and the limiter of the mixer"
       sent.push(build(1));
       return { type: "failed", id: 1, error: "no such sound" };
     },
-    getActiveSceneName: () => "demo",
+    activeScene: () => ({ name: "demo" }),
     getScore: () => 's("bd")',
     getMix: () => ({ master: 1, orbits: [], limitFlags: 4, limitCeiling: -1 }),
     describeFailure: (reply) => (reply.type === "failed" ? reply.error : ""),
@@ -410,13 +426,20 @@ test("MidiBridge schedules note and CC messages from trace m payload", () => {
   };
   bridge.setSelectedOutput("out-0");
   bridge.scheduleTraces(
-    [{ f: 48000, d: 12000, g: 1, m: { ch: 2, n: [60, 95], cc: [74, 64] } }],
+    [
+      {
+        f: 48000,
+        d: 12000,
+        g: 1,
+        m: { p: "0", b: [[0, 0xb1, 74, 64], ...noteOut("0", 60, 0x91).b] },
+      },
+    ],
     48000,
     48000,
   );
   assert.equal(sent.length, 3);
   assert.deepEqual(sent[0], [0xb1, 74, 64]);
-  assert.deepEqual(sent[1], [0x91, 60, 95]);
+  assert.deepEqual(sent[1], [0x91, 60, 102]);
   assert.deepEqual(sent[2], [0x81, 60, 0]);
 });
 
@@ -450,9 +473,9 @@ test("MidiBridge caches port selector lookups and invalidates on selection chang
   bridge.setSelectedOutput("a");
   bridge.scheduleTraces(
     [
-      { f: 48000, d: 4800, g: 1, m: { ch: 1, n: [60, 64], p: "digitakt" } },
-      { f: 48000, d: 4800, g: 1, m: { ch: 1, n: [64, 64], p: "1" } },
-      { f: 48000, d: 4800, g: 1, m: { ch: 1, n: [67, 64] } },
+      { f: 48000, d: 4800, g: 1, m: noteOut("digitakt") },
+      { f: 48000, d: 4800, g: 1, m: noteOut("1", 64) },
+      { f: 48000, d: 4800, g: 1, m: noteOut("0", 67) },
     ],
     48000,
     48000,
@@ -460,7 +483,7 @@ test("MidiBridge caches port selector lookups and invalidates on selection chang
   assert.equal(sentB.length, 4);
   assert.equal(sentA.length, 2);
   bridge.setSelectedOutput("b");
-  bridge.scheduleTraces([{ f: 48000, d: 4800, g: 1, m: { ch: 1, n: [72, 64] } }], 48000, 48000);
+  bridge.scheduleTraces([{ f: 48000, d: 4800, g: 1, m: noteOut("0", 72) }], 48000, 48000);
   assert.equal(sentB.length, 6);
   bridge.panic();
   assert.equal(sentA.length, 18);
@@ -527,7 +550,7 @@ test("extractOutline ignores comments/strings, parseHydra handles nested parens,
     onstatechange: () => {},
   };
   bridge.setSelectedOutput("dead");
-  bridge.scheduleTraces([{ f: 48000, d: 4800, g: 1, m: { ch: 1, n: [60, 64] } }], 48000, 48000);
+  bridge.scheduleTraces([{ f: 48000, d: 4800, g: 1, m: noteOut("0") }], 48000, 48000);
   bridge.panic();
   assert.ok(calls > 0);
   assert.equal(cleared, 1);

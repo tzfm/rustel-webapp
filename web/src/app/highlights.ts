@@ -282,29 +282,18 @@ export class HighlightTracker {
     this.decaySecs = Math.max(0.05, Math.min(3.0, ms / 1000));
   }
 
-  /** Records the evaluated score text and generation so older generations drop cleanly. */
-  setGeneration(generation: number, evaluatedText: string): void {
+  /** Takes the text of a new score. `adoptGeneration` tells from which frame on it plays, and
+   * the marks of the last score stay until then. The marks of another scene have no place here. */
+  setGeneration(generation: number, evaluatedText: string, isSameScene = true): void {
+    if (!isSameScene) {
+      this.events = [];
+      this.head = 0;
+      this.monotonic = true;
+    }
     this.activeGen = generation;
     this.evalSource = evaluatedText;
     this.byteMap = buildByteToUtf16(evaluatedText);
     this.pendingEdits.length = 0;
-    // Drop buffered events from older generations immediately on live re-eval.
-    let write = 0;
-    let mono = true;
-    let prevF = 0;
-    for (let i = this.head; i < this.events.length; i += 1) {
-      const ev = this.events[i];
-      if (ev.g >= generation) {
-        if (write > 0 && ev.f < prevF) mono = false;
-        prevF = ev.f;
-        this.events[write] = ev;
-        write += 1;
-      }
-    }
-    this.events.length = write;
-    this.head = 0;
-    this.monotonic = mono;
-    this.lastPushedFrame = prevF;
     if (this.earlyTraces.length > 0) {
       const buffered = this.earlyTraces;
       this.earlyTraces = [];
@@ -314,7 +303,7 @@ export class HighlightTracker {
 
   /** Advances generation on live slider requery without dropping active spans or pending edit offsets. */
   adoptGeneration(generation: number, takeoverFrame: number): void {
-    if (generation <= this.activeGen) return;
+    if (generation < this.activeGen) return;
     this.activeGen = generation;
     let write = 0;
     let mono = true;
@@ -356,7 +345,9 @@ export class HighlightTracker {
     if (delta === 0 && from === to) return;
     this.pendingEdits.push({ from, to, delta });
     for (let i = this.head; i < this.events.length; i += 1) {
-      const spans = this.events[i].spans;
+      const { g, spans } = this.events[i];
+      // The marks of the last score followed each edit already.
+      if (g < this.activeGen) continue;
       for (let j = 0; j + 1 < spans.length; j += 2) {
         const s0 = spans[j];
         const s1 = spans[j + 1];

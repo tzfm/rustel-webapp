@@ -62,6 +62,12 @@ pub fn set_clock(frame: u64, sample_rate: u32) {
     let _ = nanos;
 }
 
+/// The names of the inputs, one on each line, without their marks.
+pub fn names(lines: &str) -> Vec<String> {
+    let plain = |line: &str| line.trim_start_matches('\t').to_owned();
+    lines.lines().map(plain).collect()
+}
+
 /// Takes a message of the MIDI input at `device` in `names`. When that moves
 /// something in the score, the answer is how long the move waits for the next.
 pub fn hear(names: &[String], device: usize, message: [u8; 3]) -> Option<f64> {
@@ -95,12 +101,21 @@ pub fn hear(names: &[String], device: usize, message: [u8; 3]) -> Option<f64> {
     })
 }
 
-/// Logs each input that the score reads and that is not in `names`.
-pub fn check(names: &[String]) {
+/// Logs each input that the score reads and that gives it nothing. A tab in
+/// front of a name in `lines` marks an input that is off.
+pub fn check(lines: &str) {
+    let names = names(lines);
     PORTS.with_borrow(|ports| {
         for port in ports.iter().filter(|port| is_read(port)) {
-            let found = port_for_selector(&port.selector, names);
-            if found.is_none_or(|index| index >= names.len()) {
+            let found = port_for_selector(&port.selector, &names)
+                .and_then(|index| Some((names.get(index)?, lines.lines().nth(index)?)));
+            if let Some((name, line)) = found {
+                if name != line {
+                    log_once(format!(
+                        "[midi] {name} is not enabled for MIDI in. Switch it on in the devices panel."
+                    ));
+                }
+            } else {
                 let available = if names.is_empty() {
                     "none".to_owned()
                 } else {

@@ -7,6 +7,7 @@ release=target/wasm32-unknown-unknown/release
 dsp_wasm=$release/rustel_web_dsp.wasm
 stretch_wasm=$release/rustel_web_stretch.wasm
 midi_wasm=$release/rustel_web_midi.wasm
+format_wasm=$release/rustel_web_format.wasm
 engine_wasm=$release/rustel_web_engine.wasm
 transpiler_wasm=$release/rustel_web_transpiler.wasm
 home_path='[/\\](home|Users)[/\\]'
@@ -21,14 +22,14 @@ step() {
     }
 }
 
-# The renderer, stretcher, importer and transpiler take no imports. The engine takes one,
-# `host_call`, which carries a score function from the module to the host.
+# The renderer, stretcher, importer, formatter and transpiler take no imports. The engine takes
+# one, `host_call`, which carries a score function from the module to the host.
 # Each module holds no local path.
 check_wasm() {
     node -e '
 const { readFileSync } = require("node:fs");
-const [dsp, stretch, midi, engine, transpiler] = process.argv.slice(1);
-const wanted = [[dsp, []], [stretch, []], [midi, []], [engine, ["binding.host_call"]], [transpiler, []]];
+const [dsp, stretch, midi, format, engine, transpiler] = process.argv.slice(1);
+const wanted = [[dsp, []], [stretch, []], [midi, []], [format, []], [engine, ["binding.host_call"]], [transpiler, []]];
 for (const [path, expected] of wanted) {
   const module = new WebAssembly.Module(readFileSync(path));
   const imports = WebAssembly.Module.imports(module).map((entry) => `${entry.module}.${entry.name}`);
@@ -37,8 +38,8 @@ for (const [path, expected] of wanted) {
     process.exit(1);
   }
 }
-' "$dsp_wasm" "$stretch_wasm" "$midi_wasm" "$engine_wasm" "$transpiler_wasm" || return 1
-    for wasm in "$dsp_wasm" "$stretch_wasm" "$midi_wasm" "$engine_wasm" "$transpiler_wasm"; do
+' "$dsp_wasm" "$stretch_wasm" "$midi_wasm" "$format_wasm" "$engine_wasm" "$transpiler_wasm" || return 1
+    for wasm in "$dsp_wasm" "$stretch_wasm" "$midi_wasm" "$format_wasm" "$engine_wasm" "$transpiler_wasm"; do
         if grep -a -E -q "$home_path" "$wasm"; then
             echo "$wasm holds a local user path" >&2
             return 1
@@ -64,11 +65,12 @@ check_dist() {
 
 step "rustfmt" cargo fmt --all -- --check
 step "clippy, host" cargo clippy --workspace --all-targets -- -D warnings
-step "clippy, wasm32" cargo clippy -p rustel-web-dsp -p rustel-web-stretch -p rustel-web-midi -p rustel-web-engine -p rustel-web-transpiler --lib --target wasm32-unknown-unknown -- -D warnings
+step "clippy, wasm32" cargo clippy -p rustel-web-dsp -p rustel-web-stretch -p rustel-web-midi -p rustel-web-format -p rustel-web-engine -p rustel-web-transpiler --lib --target wasm32-unknown-unknown -- -D warnings
 step "tests" cargo test --workspace
 step "wasm build, crates/dsp" scripts/wasm-build dsp
 step "wasm build, crates/stretch" scripts/wasm-build stretch
 step "wasm build, crates/midi" scripts/wasm-build midi
+step "wasm build, crates/format" scripts/wasm-build format
 step "wasm build, crates/engine" scripts/wasm-build engine
 step "wasm build, crates/transpiler" scripts/wasm-build transpiler
 step "wasm imports and paths" check_wasm

@@ -2,7 +2,7 @@
 # Builds the wasm modules. The gate and scripts/build.ts both call this file,
 # so one set of cargo commands and path remaps builds every module.
 #
-#     scripts/wasm-build [dsp|engine|midi|stretch|transpiler|all]
+#     scripts/wasm-build [dsp|engine|format|midi|stretch|transpiler|all]
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -52,27 +52,29 @@ build_engine() {
         --crate-type cdylib -- -C llvm-args=-inline-threshold=25
 }
 
-# The transpiler uses size level "z" and a 1 MiB stack for nested input.
+# The transpiler and the formatter use size level "z" and a 1 MiB stack for
+# nested input.
 build_transpiler() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
         CARGO_ENCODED_RUSTFLAGS="$flags${sep}-Clink-arg=-zstack-size=1048576" \
-        cargo rustc --release -p rustel-web-transpiler --target wasm32-unknown-unknown \
+        cargo rustc --release -p "rustel-web-$1" --target wasm32-unknown-unknown \
         --crate-type cdylib
 }
 
 case "${1:-all}" in
 dsp|midi|stretch) build_small_module "$1" ;;
 engine) build_engine ;;
-transpiler) build_transpiler ;;
+format|transpiler) build_transpiler "$1" ;;
 all)
     build_small_module dsp
     build_small_module stretch
     build_small_module midi
     build_engine
-    build_transpiler
+    build_transpiler transpiler
+    build_transpiler format
     ;;
 *)
-    echo "usage: scripts/wasm-build [dsp|engine|midi|stretch|transpiler|all]" >&2
+    echo "usage: scripts/wasm-build [dsp|engine|format|midi|stretch|transpiler|all]" >&2
     exit 2
     ;;
 esac

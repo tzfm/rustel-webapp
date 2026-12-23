@@ -16,6 +16,7 @@ import {
   typeIn,
   vimListsOn,
 } from "./panel-keys.ts";
+import { isHidden, matchesTag, readSearch } from "./reference-kinds.ts";
 import { groups } from "./sound-library.ts";
 
 export type BrowserTab = "sounds" | "scales" | "chords" | "docs";
@@ -62,6 +63,8 @@ export interface RefItem {
   noAutocomplete?: boolean;
   /** The entry sets a control of the sound, such as `lpf`. */
   control?: boolean;
+  /** How many arguments, from the first, take a number that moves while the score plays. */
+  live?: number;
   options?: RefOption[];
 }
 
@@ -79,6 +82,8 @@ export interface BrowserHost {
   onAudition(req: AuditionReq): void;
   onAuditionStop(): void;
   onAuditionGain(gain: number): void;
+  /** The kinds of entries that the settings leave out of the docs. */
+  hiddenKinds(): readonly string[];
   onLoadCatalog?: () => Promise<{
     refs: readonly RefItem[];
     scales: readonly TheoryScale[];
@@ -567,13 +572,17 @@ export class StudioBrowser {
         .then((r) => r.json())
         .then((items: RefItem[]) => {
           this.indexDocs(items);
-          if (this.container && this.tab === "docs") {
-            this.renderList();
-            this.syncPreviewVisual();
-          }
+          this.refreshDocs();
         })
         .catch(() => undefined);
     }
+  }
+
+  /** Lists the docs again, after a change of the entries or of the kinds that the settings hide. */
+  refreshDocs(): void {
+    if (!this.container || this.tab !== "docs") return;
+    this.renderList();
+    this.syncPreviewVisual();
   }
 
   private canOpen(row: BrowserRow | undefined): boolean {
@@ -1064,7 +1073,7 @@ export class StudioBrowser {
           ? "Filter scales (dorian, phrygian, blues...)"
           : this.tab === "chords"
             ? "Filter chords (m7, M7, 9, sus, alt...)"
-            : "Filter functions & controls...";
+            : "Filter functions & controls, tag:vis...";
     search.value = this.query;
     search.setAttribute("aria-label", search.placeholder);
     search.setAttribute("aria-controls", "browser-list");
@@ -1938,10 +1947,12 @@ export class StudioBrowser {
     } else {
       const docs = this.docs;
       const search = this.docSearch;
+      const { tag, text } = readSearch(q);
+      const hidden = this.host.hiddenKinds();
       let idx = 0;
       for (let i = 0; i < docs.length && idx < this.docRows; i += 1) {
-        if (q && !search[i].includes(q)) continue;
         const r = docs[i];
+        if (!search[i].includes(text) || !matchesTag(r, tag) || isHidden(r, hidden, tag)) continue;
         this.currentRows.push({
           key: r.name,
           level: 1,

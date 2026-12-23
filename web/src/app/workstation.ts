@@ -12,7 +12,7 @@ import type {
   Editor,
   EditorOptions,
 } from "./editor.ts";
-import { formatScore, formatSelection } from "./format.ts";
+import { followLayout } from "./format.ts";
 import type { AskFrameFn } from "./ingest.ts";
 import { compactLayout, type PanelBounds, panelBounds } from "./layout/dimensions.ts";
 import {
@@ -1195,37 +1195,57 @@ export class Workstation {
 
   /** Formats the statements that the selection touches, or the whole score without a selection. */
   async formatActive(): Promise<void> {
-    const { host } = this;
-    const say = (text: string) => host.onToast?.(text);
-    const activeId = host.getActiveSceneId();
-    const lang = this.scenes().find((s) => s.id === activeId)?.lang ?? "strudel";
-    if (lang !== "strudel") return say("Cannot format: the score is not Strudel");
-    const ed = host.getEditor?.();
+    const ed = this.host.getEditor?.();
     if (!ed) return;
-    const prev = ed.text();
     const [from, to] = ed.selection?.() ?? [0, 0];
-    // An open bracket hides where a statement ends.
-    const check = await host
-      .askFrame((id) => ({ type: "lint", id, text: prev, lang: 0 }), undefined, 2000)
-      .catch(() => null);
-    if (ed.text() !== prev) return;
-    if (check?.type === "linted" && check.diags.length > 0) {
-      return say(`Cannot format: ${check.diags[0].m}`);
+    const said = await this.format(
+      this.host.getActiveSceneId(),
+      ed,
+      from < to ? [from, to] : undefined,
+    ).catch((error: Error) => `Cannot format: ${error.message}`);
+    if (said) this.host.onToast?.(said);
+  }
+
+  /** Formats a score before an update or a save, when the settings ask for it. The score of a tape
+   * and one with an error stay as they are, and the update says what is wrong. */
+  formatOnSave(sceneId = this.host.getActiveSceneId()): Promise<unknown> | undefined {
+    const { host, tape } = this;
+    const formats = host.prefs.format.onSave && sceneId !== tape?.id;
+    const ed = formats ? host.editorOf(sceneId) : undefined;
+    return ed && this.format(sceneId, ed).catch(() => {});
+  }
+
+  /** Formats the statements that a range touches. Returns what to say about it, or nothing when the
+   * score changed in the meantime. */
+  private async format(
+    sceneId: number,
+    ed: Editor,
+    range?: readonly [number, number],
+  ): Promise<string | undefined> {
+    const { host } = this;
+    const prev = ed.text();
+    const scene = this.scenes().find((s) => s.id === sceneId);
+    if (!scene || this.languageOf(scene, prev) !== "strudel") {
+      throw new Error("the score is not Strudel");
     }
-    const next = from < to ? formatSelection(prev, from, to) : formatScore(prev);
-    if (next === prev) return say("Already formatted");
+    const [from, to] = range ?? [0, prev.length];
+    const options = host.prefs.format;
+    const reply = await host.askFrame((id) => ({
+      type: "format",
+      id,
+      text: prev,
+      from,
+      to,
+      options,
+    }));
+    if (reply.type === "failed") throw new Error(reply.error);
+    if (reply.type !== "formatted" || ed.text() !== prev) return undefined;
+    const { edit } = reply;
+    if (!edit) return "Nothing to format";
+    const next = prev.slice(0, edit.from) + edit.text + prev.slice(edit.to);
+    if (next === prev) return "Already formatted";
     const { start, prevEnd, nextEnd } = changedPart(prev, next);
-    // Where the code at an offset stands after the format, which only moves spacing and separators.
-    const follow = (at: number): number => {
-      if (at < start) return at;
-      if (at >= prevEnd) return at + nextEnd - prevEnd;
-      let pos = start;
-      for (let i = start; ; i += 1) {
-        if (prev.charCodeAt(i) > 32) while (next.charCodeAt(pos) <= 32) pos += 1;
-        if (i === at) return pos;
-        if (prev[i] === next[pos]) pos += 1;
-      }
-    };
+    const follow = (at: number) => followLayout(prev, next, at);
     // The caret keeps its place on the page, or the first line does when the caret is off the page.
     const caret = ed.caret();
     const { left, top, bottom } = ed.page.getBoundingClientRect();
@@ -1234,7 +1254,7 @@ export class Workstation {
     const before = lineTop(ed, held);
     ed.replaceSlice(start, prevEnd, next.slice(start, nextEnd), "", follow(caret));
     ed.page.scrollTop += lineTop(ed, follow(held)) - before;
-    say(from < to ? "Formatted selection" : "Formatted score");
+    return range ? "Formatted selection" : "Formatted score";
   }
 
   /** The language to read a score in: the one its `@lang` names, else the one of its scene. */
@@ -1812,7 +1832,6 @@ export class Workstation {
       "master:down": "MS+ArrowDown M+F11",
       "panel:mixer": "F4 A+m",
       "panel:log": "F9 A+l",
-      "panel:midi": "M+p",
       "panel:problems": "A+e",
       "panel:toggle": "M+j",
       "side:docs": "M+d A+d",
@@ -1831,6 +1850,7 @@ export class Workstation {
       "file:share": "A+s",
       "file:share-md": "AS+s",
       "opt:settings": "M+,",
+      "opt:devices": "M+p",
     })) {
       for (const ch of keys.split(" ")) chords.set(ch, act);
     }

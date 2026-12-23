@@ -37,8 +37,9 @@ hands `engine.wasm` and `transpiler.wasm` to the Workers. The engine module also
 holds the score binding behind one import, `host_call`. The frame loads a
 fourth module, `stretch.wasm`, on the first sample stretch. Live playback
 runs it in a separate Worker. WAV export runs it in the export Worker.
-A fifth module, `midi.wasm`, is the MIDI file importer of native rustel. The
-frame loads it on the first import.
+Two more modules hold a tool of native rustel each: `midi.wasm` the MIDI file
+importer, and `format.wasm` the score formatter. The frame loads each on its
+first use. Both read their input with `input`, `run` and `reply`.
 
 The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
 is strictly `Copy` and verified at compile time to carry no owned heap pointers
@@ -70,6 +71,14 @@ exact score line and column positions.
 Before the tempo and the sound change, the engine checks the first cycle of the
 new score. A throw, or a control which no voice takes, refuses the score, and
 the last good score keeps playing.
+
+A score can wait before it plays. A start waits for the sounds of its first two
+cycles, and an update waits for its sounds and for its launch line
+(`web/src/app/launch.ts`). The Worker then evaluates the text two times. The
+first run checks the score and lists its sounds. After it, the settings and the
+sliders of the score that plays come back. The second run, 0.3 s before the
+line, installs the score. The functions and the sample packs of the old score
+stay until the new one takes over.
 
 In play, an event for an output which the browser does not reach makes no
 sound (`crates/engine/src/outlet.rs`). The log gives each reason one time:
@@ -109,7 +118,8 @@ limit for each sound. Drag-and-drop local audio files install through the same
 path. The log names a sound which no source holds, and a source of the score
 which brings no sounds, with the reason. A sound or a list that did not load
 gets another try after 5 s, and then after a longer rest, up to 1 min. When an
-update of the score gives a sound another file, the next note loads that file.
+update of the score gives a sound another file, the old file plays until the
+new one has come.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit
@@ -203,12 +213,12 @@ size is not the browser default.
 
 ## Headers
 
-Both sites send the headers in `headers.json`. `/worker.js` on the engine site
-sends the `engineWorker` headers, where `default-src 'none'` blocks all network
-access and `'unsafe-eval'` exists for score evaluation only. The `engine` frame
-allows `connect-src 'self' https:` for validated sample fetches. The `app` page
-allows `connect-src 'self'` for lazy `examples.json` and `reference.json`
-fetches and keeps `style-src 'self'` strict.
+Both sites send the headers in `headers.json`. `/worker.js` and
+`/export-worker.js` on the engine site send the `engineWorker` headers, where
+`default-src 'none'` blocks all network access and `'unsafe-eval'` exists for
+score evaluation only. The `engine` frame allows `connect-src 'self' https:` for
+validated sample fetches. The `app` page allows `connect-src 'self'` for lazy
+`examples.json` and `reference.json` fetches and keeps `style-src 'self'` strict.
 
 ## Gate
 
@@ -216,7 +226,7 @@ fetches and keeps `style-src 'self'` strict.
 scripts/gate
 ```
 
-The gate runs `rustfmt`, host and wasm32 `clippy`, workspace tests, all four
+The gate runs `rustfmt`, host and wasm32 `clippy`, workspace tests, all six
 wasm builds, wasm import and local path checks, wasm
 smoke, transpiler equivalence over 1,500 scores, `npm ci`, Biome, TypeScript,
 unit tests, score conformance, production build, brotli-11 size budget,

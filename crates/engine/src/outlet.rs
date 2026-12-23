@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use rustel_audio::{OnsetEvent, SynthSource};
 use rustel_core::{
-    Hap, Pattern, QueryArcOutcome, State, TimeSpan, Value, take_query_callback_failure,
+    Hap, Pattern, QueryArcOutcome, QueryLimit, State, TimeSpan, Value, take_query_callback_failure,
     take_query_contained_throw, with_callback_host,
 };
 use rustel_fraction::Fraction;
@@ -20,7 +20,8 @@ use rustel_voice::{
 };
 
 use crate::binding::host::HOST;
-use crate::trace::{extract_midi, refused_controller};
+use crate::midi;
+use crate::samples::{Awaited, SampleCatalog, Wanted};
 
 /// More events than this in one cycle are not checked. The scheduler plays
 /// the score in short slices, and reports the slice which is too heavy.
@@ -48,17 +49,17 @@ pub fn of(value: &Value) -> Outlet {
         );
     }
     let updates_group = value.get("dough").and_then(Value::as_str) == Some("update_group");
-    let to_midi = match value.get("midiport") {
-        Some(Value::Str(_)) => !updates_group,
-        Some(Value::F64(port)) => !updates_group && port.is_finite(),
-        _ => false,
-    };
-    if !to_midi {
-        Outlet::Voice
-    } else if extract_midi(value).is_some() {
-        Outlet::Midi
-    } else {
-        Outlet::Closed("midi() has no message to send: the web app sends a note, or ccn with ccv.")
+    match midi::output(value) {
+        Some(output) if !updates_group => {
+            if rustel_midi::has_output(&output.controls) {
+                Outlet::Midi
+            } else {
+                Outlet::Closed(
+                    "midi() has no message to send: an event needs a note or a MIDI control, such as ccn with ccv.",
+                )
+            }
+        }
+        _ => Outlet::Voice,
     }
 }
 
@@ -70,7 +71,7 @@ pub fn unsent(value: &Value) -> Option<Cow<'static, str>> {
     } else if asks("serialport") {
         Some("serial() sends only in native rustel: the web app opens no serial port.".into())
     } else {
-        refused_controller(value).map(Cow::Owned)
+        midi::refused(value).map(Cow::Owned)
     }
 }
 
@@ -143,6 +144,11 @@ pub fn voice(
     cps: f64,
     samples: &dyn SampleLookup,
 ) -> Result<OnsetEvent, VoiceError> {
+    if value.get("talkit").is_some() {
+        return Err(VoiceError::InvalidControl(
+            "talkit() runs only in native rustel: the web app has no talkit voice.".into(),
+        ));
+    }
     let stopped = non_finite(value);
     if let Some(control) = stopped.as_ref().filter(|control| !control.sample_only) {
         return Err(control.refusal());
@@ -178,9 +184,77 @@ pub fn voice(
     }
 }
 
-/// Why a new score does not play: its first cycle throws, or holds a control
-/// which no voice takes. A sound that the app does not have is no reason, as
-/// the rest of the score plays. `playing` tells that another score plays.
+/// Whether an event plays a voice whose sound has a name.
+fn has_voice(hap: &Hap) -> bool {
+    let unexpanded = |name| {
+        hap.value
+            .get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                text.contains(|c: char| c.is_whitespace() || MINI_CHARS.contains(c))
+            })
+    };
+    // A function of the score can take the place of the sound.
+    let replaced = hap
+        .schedule_hooks()
+        .is_some_and(|hooks| hooks.iter().any(|hook| hook.dominant));
+    hap.has_onset()
+        && !replaced
+        && hap.value.as_object().is_some()
+        && matches!(of(&hap.value), Outlet::Voice)
+        && !unexpanded("n")
+        && !unexpanded("s")
+}
+
+/// The voice of an event of a score which does not play yet. The time of the
+/// event is no part of the check: a humanized event can start before its cycle.
+fn checked_voice(
+    hap: &Hap,
+    sample_rate: u32,
+    cps: f64,
+    samples: &dyn SampleLookup,
+) -> Result<OnsetEvent, VoiceError> {
+    let duration_secs = hap.duration().to_f64() / cps;
+    voice(
+        &hap.value,
+        duration_secs,
+        0.0,
+        0.0,
+        sample_rate,
+        cps,
+        samples,
+    )
+}
+
+/// The sounds which a score plays in the two cycles from each of `places` on.
+pub fn sounds_ahead(
+    pattern: &Pattern,
+    places: &[Fraction],
+    sample_rate: u32,
+    cps: f64,
+    catalog: &SampleCatalog,
+) -> Vec<Wanted> {
+    let samples = Awaited::new(catalog);
+    for &begin in places {
+        let window = State::new(TimeSpan::new(begin, begin + Fraction::from(2)));
+        let queried = with_callback_host(&HOST, || {
+            pattern.query_arc_outcome_with_budget(&window, CHECK_HAP_BUDGET)
+        });
+        // The check of the score and its playback tell of an error.
+        let _ = (take_query_contained_throw(), take_query_callback_failure());
+        if let Ok(QueryArcOutcome::Haps(haps)) = queried {
+            for hap in haps.iter().filter(|hap| has_voice(hap)) {
+                let _ = checked_voice(hap, sample_rate, cps, &samples);
+            }
+        }
+    }
+    samples.into_list()
+}
+
+/// Why a new score does not play: its first cycle throws, asks for more than
+/// the engine gives, or holds a control which no voice takes. A sound that the
+/// app does not have is no reason, as the rest of the score plays. `playing`
+/// tells that another score plays.
 pub fn first_refusal(
     pattern: &Pattern,
     playing: bool,
@@ -202,54 +276,23 @@ pub fn first_refusal(
     let haps = match queried {
         Ok(QueryArcOutcome::Haps(haps)) => haps,
         Ok(QueryArcOutcome::Thrown(message)) => return threw(message),
-        Err(_) => return None,
+        Err(QueryLimit::HapBudget { .. }) => return None,
+        Err(limit) => {
+            return Some(format!(
+                "{score} is too heavy to schedule live; {kept} ({limit})"
+            ));
+        }
     };
     // A callback which fails and keeps the notes stops nothing.
     if let Some(message) = contained.or(failed.filter(|_| haps.is_empty())) {
         return threw(message);
     }
-    let refused = |hap: &Hap| {
-        let unexpanded = |name| {
-            hap.value
-                .get(name)
-                .and_then(Value::as_str)
-                .is_some_and(|text| {
-                    text.contains(|c: char| c.is_whitespace() || MINI_CHARS.contains(c))
-                })
-        };
-        // A function of the score can take the place of the sound.
-        let replaced = hap
-            .schedule_hooks()
-            .is_some_and(|hooks| hooks.iter().any(|hook| hook.dominant));
-        if replaced
-            || hap.value.as_object().is_none()
-            || !matches!(of(&hap.value), Outlet::Voice)
-            || unexpanded("n")
-            || unexpanded("s")
-        {
-            return None;
-        }
-        // The time of an event is no part of the check: a humanized event can
-        // start before its cycle.
-        let duration_secs = hap.duration().to_f64() / cps;
-        let checked = voice(
-            &hap.value,
-            duration_secs,
-            0.0,
-            0.0,
-            sample_rate,
-            cps,
-            samples,
-        );
-        match checked {
+    let message = haps.iter().filter(|hap| has_voice(hap)).find_map(|hap| {
+        match checked_voice(hap, sample_rate, cps, samples) {
             Err(VoiceError::InvalidControl(message)) => Some(message),
             _ => None,
         }
-    };
-    let message = haps
-        .iter()
-        .filter(|hap| hap.has_onset())
-        .find_map(refused)?;
+    })?;
     Some(format!(
         "{score} contains an invalid audio control ({message}); {kept}"
     ))

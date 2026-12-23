@@ -396,19 +396,20 @@ export function collectBankAliasPairs(
   }
 }
 
+/** Adds the sounds of the aliases. The last alias of a name wins, and a sound that is there stays. */
 export function expandBankAliases<T>(
   banks: Map<string, T>,
   aliases: readonly [string, string][],
 ): void {
   if (aliases.length === 0) return;
-  const lookup = new Map<string, string[]>();
-  for (const [canonical, alias] of aliases) {
+  const lookup = new Map<string, [number, string][]>();
+  for (const [at, [canonical, alias]] of aliases.entries()) {
     const key = canonical.toLowerCase();
     const list = lookup.get(key) ?? [];
-    list.push(alias);
+    list.push([at, alias]);
     lookup.set(key, list);
   }
-  const expanded: [string, T][] = [];
+  const expanded: [number, string, T][] = [];
   for (const [key, bank] of banks) {
     const sep = key.indexOf("_");
     if (sep <= 0) continue;
@@ -416,11 +417,12 @@ export function expandBankAliases<T>(
     const suffix = key.slice(sep + 1);
     const names = lookup.get(prefix);
     if (!names) continue;
-    for (const alias of names) {
-      expanded.push([`${alias}_${suffix}`.toLowerCase(), bank]);
+    for (const [at, alias] of names) {
+      expanded.push([at, `${alias}_${suffix}`.toLowerCase(), bank]);
     }
   }
-  for (const [key, bank] of expanded) {
+  expanded.sort((a, b) => b[0] - a[0]);
+  for (const [, key, bank] of expanded) {
     if (!banks.has(key)) banks.set(key, bank);
   }
 }
@@ -1337,6 +1339,8 @@ export function createSampleCatalog(
     followers,
     lookup,
     entries,
+    /** Settles when no source is on its way. */
+    arrived: () => arriving,
     registerSpecs: arrives(registerSpecs),
     setScoreSpecs: arrives(setScoreSpecs),
     setGlobalSources: arrives(setGlobalSources),

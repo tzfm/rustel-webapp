@@ -677,6 +677,111 @@ impl SampleLookup for Expected<'_> {
     }
 }
 
+/// The most sounds that a score waits for.
+const MAX_AWAITED: usize = 256;
+
+/// A sound as a voice looks it up, with the part and the ratio of a stretched one.
+#[derive(Debug, PartialEq)]
+pub struct Wanted {
+    sound: String,
+    index: f64,
+    midi: f64,
+    stretch: Option<(Region, f64)>,
+}
+
+/// The catalog as a score reads it before it plays. It keeps a list of the
+/// sounds, and it does not ask the host for them.
+pub struct Awaited<'a> {
+    catalog: &'a SampleCatalog,
+    list: RefCell<Vec<Wanted>>,
+}
+
+impl<'a> Awaited<'a> {
+    pub fn new(catalog: &'a SampleCatalog) -> Self {
+        Self {
+            catalog,
+            list: RefCell::default(),
+        }
+    }
+
+    pub fn into_list(self) -> Vec<Wanted> {
+        self.list.into_inner()
+    }
+
+    fn keep(&self, sound: &str, index: f64, midi: f64, stretch: Option<(Region, f64)>) {
+        let wanted = Wanted {
+            sound: sound.to_owned(),
+            index,
+            midi,
+            stretch,
+        };
+        let mut list = self.list.borrow_mut();
+        if list.len() < MAX_AWAITED && !list.contains(&wanted) {
+            list.push(wanted);
+        }
+    }
+}
+
+impl SampleLookup for Awaited<'_> {
+    fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
+        self.keep(sound, index, midi, None);
+        self.catalog.look(sound, index, midi).0
+    }
+
+    fn time_stretch(
+        &self,
+        sound: &str,
+        index: f64,
+        midi: f64,
+        region: Region,
+        ratio: f64,
+    ) -> SampleResolution {
+        self.keep(sound, index, midi, Some((region, ratio)));
+        self.catalog.time_stretch(sound, index, midi, region, ratio)
+    }
+
+    fn bus_names(&self) -> Option<&BusNames> {
+        self.catalog.bus_names()
+    }
+
+    fn note_range(&self, sound: &str, index: f64) -> Option<(f64, f64)> {
+        self.catalog.note_range(sound, index)
+    }
+}
+
+impl SampleCatalog {
+    /// Whether a sound has neither come nor failed, and the body to ask the
+    /// host for. A stretched sound asks for itself.
+    fn missing<'a>(&'a self, wanted: &'a Wanted) -> (bool, Option<(&'a str, u32)>) {
+        let &Wanted {
+            ref sound,
+            index,
+            midi,
+            stretch,
+        } = wanted;
+        let (resolution, asks) = match stretch {
+            Some((region, ratio)) => (self.time_stretch(sound, index, midi, region, ratio), None),
+            None => self.look(sound, index, midi),
+        };
+        let is_missing = asks.is_some() || matches!(resolution, SampleResolution::Loading);
+        (is_missing, asks)
+    }
+
+    /// Whether a sound has neither come nor failed.
+    pub fn lacks(&self, wanted: &Wanted) -> bool {
+        self.missing(wanted).0
+    }
+
+    /// The same, for a score that waits: the host has to bring the sound.
+    pub fn awaits(&self, wanted: &Wanted) -> bool {
+        let (is_missing, asks) = self.missing(wanted);
+        if let Some((name, variant)) = asks {
+            self.note_missing(name, variant);
+        }
+        is_missing
+    }
+}
+
 impl SampleLookup for SampleCatalog {
     fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
         let (resolution, wanted) = self.look(sound, index, midi);

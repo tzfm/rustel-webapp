@@ -28,16 +28,12 @@ export interface WidgetInfo {
   frequency?: boolean;
 }
 
-/** The MIDI output of an event. The numbers of `n` and `cc` are MIDI data bytes. */
+/** The MIDI output of an event. */
 export interface MidiTrace {
-  /** The channel, from 1. */
-  ch: number;
-  /** The name or the number of the port. */
-  p?: string;
-  /** The note and its velocity. */
-  n?: [number, number];
-  /** The controller and its value. */
-  cc?: [number, number];
+  /** The name or the number of the port, as the score gives it. */
+  p: string;
+  /** The bytes of each message, after its time in frames from the start of the event. */
+  b: [at: number, ...bytes: number[]][];
 }
 
 /** Compact scheduled hap trace from the engine Worker. */
@@ -154,10 +150,44 @@ export interface MidiScore {
   warnings: string[];
 }
 
+/** How the formatter of native rustel lays out a score, in its own words. */
+export interface FormatOptions {
+  /** The spaces of an indent. */
+  indent: 2 | 4 | "tabs";
+  /** The columns of a line. */
+  width: 60 | 80 | 100 | 120;
+  chains: "auto" | "multiline" | "compact";
+  /** The blank lines between two lanes. */
+  lanes: "one" | "none" | "keep";
+}
+
+/** The new text for `from..to` of a score. */
+export interface FormatEdit {
+  from: number;
+  to: number;
+  text: string;
+}
+
+/**
+ * What an evaluation does about sounds of its first two cycles that are still to come. With `wait`
+ * it leaves the score that plays alone and answers `waits`, and `soundsReady` follows. With `load`
+ * it does so in any case. `came` sends the score again after that. Without this, the score plays
+ * now, and the notes of a sound that comes late are left out.
+ */
+export type SoundWait = "wait" | "load" | "came";
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
-  | { type: "play"; id: number; text: string }
-  | { type: "set"; id: number; text: string }
+  /** With `line`, the score that plays goes on until that cycle. The next lines come each `unit`
+   * cycles, and with `load` the sounds are the ones for this line and the next. */
+  | {
+      type: "play" | "set";
+      id: number;
+      text: string;
+      line?: number;
+      unit?: number;
+      sounds?: SoundWait;
+    }
   /** With `tail`, the voices and the effects of a playing score ring out. Without it, a cut. */
   | { type: "stop"; id: number; tail?: boolean }
   | { type: "allocations"; id: number }
@@ -171,8 +201,9 @@ export type ToFrame =
       lane?: number;
       value?: number;
     }
-  /** `names` holds a MIDI input on each line. A `move` is a key or a control: the line of its
-   * input, the status and two values, a byte each. No move, 0, tells a new score of the inputs. */
+  /** `names` holds a MIDI input on each line, with a tab before one that is off. A `move` is a key
+   * or a control: the line of its input, the status and two values, a byte each. No move, 0, tells
+   * a new score of the inputs. */
   | { type: "midi"; id: number; names: string; move: number }
   | {
       type: "audition";
@@ -215,7 +246,16 @@ export type ToFrame =
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number }
-  | { type: "lint"; id: number; text: string; lang: number };
+  | { type: "lint"; id: number; text: string; lang: number }
+  /** Formats the statements that the range touches, or the whole score for its whole range. */
+  | {
+      type: "format";
+      id: number;
+      text: string;
+      from: number;
+      to: number;
+      options: Partial<FormatOptions>;
+    };
 
 /** One snapshot of the engine, sent once per animation frame. */
 export interface Telemetry {
@@ -296,6 +336,9 @@ export type FromFrame =
       cps?: number;
     }
   | { type: "failed"; id: number; error: string; position?: Position }
+  | { type: "waits"; id: number }
+  /** Each sound of the last score that waits has come or failed. */
+  | { type: "soundsReady" }
   | { type: "allocations"; id: number; count: number }
   | { type: "traces"; events: TraceEvent[] }
   | SampleStatusEvent
@@ -314,6 +357,8 @@ export type FromFrame =
   | { type: "wavReady"; id: number; bytes: ArrayBuffer; refused: string[] }
   | { type: "linted"; id: number; diags: RawLintDiag[] }
   | ({ type: "midiScore"; id: number } & MidiScore)
+  /** Without an edit, the range holds no code. */
+  | { type: "formatted"; id: number; edit?: FormatEdit }
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean; preview?: boolean }
   | { type: "frameReady" }
@@ -326,7 +371,7 @@ export type Refusal = Error & { position?: Position };
 
 export interface Bench {
   evaluate(text: string): Promise<number>;
-  play(text?: string): Promise<void>;
+  play(text?: string): Promise<number>;
   stop(): Promise<void>;
   telemetry(): Telemetry | null;
   recovery(): Recovered | null;

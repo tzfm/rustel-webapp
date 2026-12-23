@@ -1185,6 +1185,17 @@
   padding: 2px 6px;
 }
 
+.dd-offset {
+  flex: 0 0 auto;
+  width: 8ch;
+  font-size: 11px;
+  text-align: right;
+}
+
+.dd-offset:disabled {
+  opacity: 0.4;
+}
+
 .tui-select {
   position: relative;
   display: inline-flex;
@@ -3021,6 +3032,21 @@
   text-transform: uppercase;
 }
 
+.knob-add {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  background: transparent;
+  border: 1px solid var(--rule);
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.knob-add:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .knob-val {
   background: transparent;
   border: 1px solid transparent;
@@ -3052,6 +3078,15 @@
   border: 1px solid var(--accent);
   color: var(--muted);
   font-size: 11px;
+}
+
+.knob-options {
+  display: flex;
+  flex-direction: column;
+}
+
+.knob-options .browser-list {
+  max-height: 180px;
 }
 
 .knob-val-input {
@@ -4088,6 +4123,7 @@ button.metric-chip {
     touch-action: manipulation;
   }
   .knob-val,
+  .knob-add,
   .knob-fine-ind {
     min-width: 28px;
     min-height: 28px;
@@ -4265,7 +4301,35 @@ button.metric-chip {
   }
 }
 
+.go-chip.is-warn,
+.state-word.loading {
+  color: var(--warn);
+}
+
+@media (max-width: 519px) {
+  .go-chip span {
+    display: none;
+  }
+}
+
 /* ── Header Recording & Camera Privacy Indicators ────────────────────────── */
+
+/* The countdown to a launch line. The name gives way before the number does. */
+.launch-chip {
+  display: flex;
+  gap: 1ch;
+  min-width: 10ch;
+  color: var(--warn);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.launch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .rec-chip,
 .cam-chip {

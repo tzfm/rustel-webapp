@@ -2,6 +2,7 @@
 
 pub mod binding;
 mod frames;
+mod midi;
 mod outlet;
 mod requery;
 pub mod samples;
@@ -105,15 +106,22 @@ struct Engine {
     pending: VecDeque<WireEvent>,
     pending_dirty: bool,
     hooks: binding::hooks::Hooks,
+    /// The generation with which the score took over. Its sliders bring newer ones.
+    score_generation: u64,
     audition_pending: VecDeque<WireEvent>,
     audition_epoch: u64,
     audition_onset_id: u64,
     held: Vec<(u64, u64)>,
     turned: u64,
+    /// The score that plays goes on until this frame.
+    launch_frame: u64,
     requery: Requery,
     catalog: SampleCatalog,
-    horizon_secs: f64,
+    /// The sounds of the score that waits for them.
+    awaited: Vec<samples::Wanted>,
     needs_fill: bool,
+    /// Where a file ends, in seconds. Playback has no end.
+    end_secs: f64,
     traces_enabled: bool,
     events_scratch: Vec<Event>,
     /// The gain of the voice of each event in `events_scratch`.
@@ -265,13 +273,16 @@ impl Engine {
         self.layout.error_len.set(0);
         self.told.clear();
         self.requery = Requery::default();
-        self.hooks.clear();
+        // The last score plays on until this one takes over. The host keeps the
+        // functions of that one, and of none before it.
+        self.hooks.keep_from(self.score_generation);
         self.pattern = pattern;
         self.catalog.reset_stretched_usage();
         if self.state.is_playing() {
             self.take_over(whole_frame(frame));
             inputs::retire_keys(self.takeover_cycle());
         }
+        self.score_generation = self.generation;
         i32::try_from(self.engine_generation()).unwrap_or(i32::MAX)
     }
 
@@ -317,24 +328,27 @@ impl Engine {
 
     /// Plays the score from its first cycle, and returns the frame of that cycle.
     fn start(&mut self, frame: u64) -> u64 {
-        let first_frame = frame.saturating_add(PLAY_LEAD_FRAMES);
+        let first_frame = frame
+            .saturating_add(PLAY_LEAD_FRAMES)
+            .max(self.launch_frame);
         let first_onset = first_frame as f64 / f64::from(self.sample_rate);
         self.generation =
             self.scheduler
                 .replace_pattern(self.pattern.clone(), first_onset, Some(self.cps));
         self.scheduler.rebase_start_anchor(first_onset);
         self.anchor = (first_onset, 0.0);
-        self.pending.clear();
-        self.pending_dirty = false;
-        self.held.clear();
+        // What the last score plays before its line stays.
+        let takeover = self.launch_frame;
+        self.pending_dirty = true;
+        self.held.retain(|(onset, _)| *onset < takeover);
         self.told.clear();
         binding::state::begin_score();
         self.requery = Requery::default();
         inputs::clear_keys();
         self.state = PlaybackState::Playing {
-            takeover_frame: 0,
+            takeover_frame: takeover,
             covered: 0,
-            reach: FIRST_REACH_SECS.min(self.horizon_secs),
+            reach: FIRST_REACH_SECS,
         };
         first_frame
     }
@@ -345,7 +359,7 @@ impl Engine {
     }
 
     fn take_over(&mut self, frame: u64) {
-        let takeover = frame.saturating_add(LEAD_FRAMES);
+        let takeover = frame.saturating_add(LEAD_FRAMES).max(self.launch_frame);
         let edge = onset_frame_edge(takeover, self.sample_rate);
         if self.tempo_diverged() {
             self.anchor = (edge, self.scheduler.cycle_at_time(edge));
@@ -372,7 +386,7 @@ impl Engine {
         self.state = PlaybackState::Playing {
             takeover_frame: takeover,
             covered: prev_covered,
-            reach: FIRST_REACH_SECS.min(self.horizon_secs),
+            reach: FIRST_REACH_SECS,
         };
     }
 
@@ -500,10 +514,10 @@ impl Engine {
             return;
         }
         let now = frame as f64 / f64::from(self.sample_rate);
-        let horizon = self.horizon_secs;
-        let refill_batch = REFILL_BATCH_SECS.min(horizon * 0.25);
         let through = now + reach;
-        if !self.needs_fill && reach >= horizon && self.queried_secs(now) >= through - refill_batch
+        if !self.needs_fill
+            && reach >= HORIZON_SECS
+            && self.queried_secs(now) >= through - REFILL_BATCH_SECS
         {
             return;
         }
@@ -562,7 +576,7 @@ impl Engine {
         let next_reach = if hit_cap {
             reach
         } else {
-            (reach + REACH_STEP_SECS).min(horizon)
+            (reach + REACH_STEP_SECS).min(HORIZON_SECS)
         };
         if tick_status == TickStatus::Refused {
             self.count_refused();
@@ -598,6 +612,7 @@ impl Engine {
             if event.is_part_update
                 || self.hooks.add(event, self.cps)
                 || before_the_start(event.target_time, self.sample_rate)
+                || event.target_time >= self.end_secs
             {
                 continue;
             }
@@ -728,12 +743,17 @@ impl Engine {
     }
 
     /// What a turn does for the functions of the score: the time `getTime()`
-    /// reads, the functions which are due, and the lines for the log.
+    /// reads, and the functions which are due.
     fn serve_score(&mut self, frame: u64) {
         let now = frame as f64 / f64::from(self.sample_rate);
         binding::state::CYCLE.set(self.scheduler.cycle_at_time(now).max(0.0));
         let edge = onset_frame_edge(self.state.takeover_frame(), self.sample_rate);
         self.hooks.run(now, self.generation, edge);
+    }
+
+    /// Hands out the lines for the log. A score which waits to play and one
+    /// which the engine refused logged theirs too.
+    fn drain_log(&mut self, frame: u64) {
         let generation = self.engine_generation();
         for line in binding::state::take_log() {
             // An export prints nothing. Its log tells what the file lacks.
@@ -827,15 +847,18 @@ pub extern "C" fn engine_init(sample_rate: u32) -> *const EngineLayout {
         pending: VecDeque::new(),
         pending_dirty: false,
         hooks: binding::hooks::Hooks::default(),
+        score_generation: 0,
         audition_pending: VecDeque::new(),
         audition_epoch: 1,
         audition_onset_id: 1 << 60,
         held: Vec::new(),
         turned: 0,
+        launch_frame: 0,
         requery: Requery::default(),
         catalog: SampleCatalog::default(),
-        horizon_secs: HORIZON_SECS,
+        awaited: Vec::new(),
         needs_fill: true,
+        end_secs: f64::INFINITY,
         traces_enabled: true,
         events_scratch: Vec::new(),
         gains_scratch: Vec::new(),
@@ -937,6 +960,46 @@ pub extern "C" fn engine_check_score(handle: u32, cps: f64) -> i32 {
     refusal.map_or(0, |reason| engine.fail(&reason))
 }
 
+/// Lists the sounds of the two cycles which a score plays first, from cycle
+/// `begin` on. Their wait can cost it that place, so the list has the two cycles
+/// from `step` cycles later on too. Tells how many have neither come nor failed.
+/// A negative `begin` is the cycle that plays now, and a `step` of 0 no place.
+/// A handle which names no pattern goes through the last list again: it asks the
+/// host for the sounds which are missing, and drops the others.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_await_sounds(handle: u32, cps: f64, begin: f64, step: f64) -> u32 {
+    let Some(engine) = engine() else { return 0 };
+    let catalog = &engine.catalog;
+    if let Some(pattern) = binding::state::pattern(handle) {
+        let now = engine.turned as f64 / f64::from(engine.sample_rate);
+        let begin = if begin < 0.0 && engine.state.is_playing() {
+            engine.scheduler.cycle_at_time(now)
+        } else {
+            begin.max(0.0)
+        };
+        let places = [begin, begin + step]
+            .map(|cycle| Fraction::from_f64(cycle).unwrap_or_else(|| Fraction::from(0)));
+        engine.awaited = outlet::sounds_ahead(
+            &pattern,
+            if step > 0.0 { &places } else { &places[..1] },
+            engine.sample_rate,
+            if cps > 0.0 { cps } else { engine.cps },
+            catalog,
+        );
+        let missing = engine.awaited.iter().filter(|wanted| catalog.lacks(wanted));
+        return missing.count() as u32;
+    }
+    engine.awaited.retain(|wanted| catalog.awaits(wanted));
+    engine.awaited.len() as u32
+}
+
+/// Drops what the last score logged. The host calls it for a score which it
+/// evaluated before, and which logged the same lines then.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_forget_log() {
+    binding::state::forget_log();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_set_cps(cps: f64, frame: f64) {
     let Some(engine) = engine() else { return };
@@ -966,6 +1029,16 @@ pub extern "C" fn engine_cycle_frame(cycle: f64) -> f64 {
     onset_frame_at(engine.scheduler.time_at_cycle(cycle), engine.sample_rate) as f64
 }
 
+/// The next score plays from the start of `cycle` of the clock that runs now.
+/// A cycle in the past holds nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_launch_at(cycle: f64) {
+    let frame = whole_frame(engine_cycle_frame(cycle));
+    if let Some(engine) = engine() {
+        engine.launch_frame = frame;
+    }
+}
+
 /// Starts the score, and returns the frame of its first cycle.
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_play(frame: f64) -> f64 {
@@ -976,6 +1049,7 @@ pub extern "C" fn engine_play(frame: f64) -> f64 {
 pub extern "C" fn engine_stop() {
     if let Some(engine) = engine() {
         engine.state = PlaybackState::Stopped;
+        engine.launch_frame = 0;
         engine.pending.clear();
         engine.pending_dirty = false;
         engine.audition_pending.clear();
@@ -1004,6 +1078,7 @@ pub extern "C" fn engine_turn(frame: f64, free_records: u32) -> u32 {
         engine.fill_into(frame_u64, &mut written, max_out);
         engine.serve_score(frame_u64);
     }
+    engine.drain_log(frame_u64);
     engine.publish();
     engine.refresh_position();
     written as u32
@@ -1031,17 +1106,11 @@ pub extern "C" fn engine_set_traces(enabled: u32) {
     }
 }
 
+/// Sets the frame where a file ends. The voices from there on are left out.
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_set_horizon(secs: f64) {
-    if let Some(engine) = engine()
-        && secs.is_finite()
-    {
-        let h = secs.clamp(0.04, HORIZON_SECS);
-        engine.horizon_secs = h;
-        engine.scheduler.set_horizon(h);
-        if let PlaybackState::Playing { reach, .. } = &mut engine.state {
-            *reach = (*reach).min(h);
-        }
+pub extern "C" fn engine_set_end(frame: f64) {
+    if let Some(engine) = engine() {
+        engine.end_secs = frame / f64::from(engine.sample_rate);
     }
 }
 
@@ -1123,11 +1192,6 @@ pub extern "C" fn engine_register_sample(
     variant: u32,
     id: u32,
     duration_secs: f32,
-    transpose: f32,
-    loop_start: f32,
-    loop_end: f32,
-    has_loop: u32,
-    soundfont: u32,
     preview_begin: f32,
 ) {
     let Some(engine) = engine() else { return };
@@ -1142,14 +1206,10 @@ pub extern "C" fn engine_register_sample(
             0.0
         },
         duration_secs: samples::sanitize_duration_secs(f64::from(duration_secs)),
-        transpose: if transpose.is_finite() {
-            f64::from(transpose)
-        } else {
-            0.0
-        },
-        loop_secs: (has_loop != 0).then_some((f64::from(loop_start), f64::from(loop_end))),
+        transpose: 0.0,
+        loop_secs: None,
         envelope_peak: 1.0,
-        soundfont: soundfont != 0,
+        soundfont: false,
     };
     engine.catalog.register_ready(name, variant, meta);
     engine.needs_fill = true;
@@ -1298,18 +1358,18 @@ pub extern "C" fn engine_set_slider(name_len: u32, value: f64, frame: f64) -> u6
 
 /// Takes a message of a MIDI input: the place of the input in the list, the
 /// status and its two values, one byte each. The scratch holds the names of
-/// the inputs, one on each line. With no message, the log tells which input of
-/// the score is not in the list.
+/// the inputs, one on each line, with a tab before one that is off. With no
+/// message, the log tells which input of the score is off or not in the list.
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_midi(names_len: u32, message: u32, frame: f64) {
     let Some(engine) = engine() else { return };
     let Some(names) = scratch_str(&engine.scratch, names_len) else {
         return;
     };
-    let names: Vec<String> = names.lines().map(str::to_owned).collect();
     if message == 0 {
-        return inputs::check(&names);
+        return inputs::check(names);
     }
+    let names = inputs::names(names);
     let [device, message @ ..] = message.to_be_bytes();
     let frame = whole_frame(frame);
     inputs::set_clock(frame, engine.sample_rate);
@@ -1600,6 +1660,7 @@ mod tests {
             )))
         };
         let text = |text: &str| Value::Str(text.into());
+        let speech = Value::Object(OrderedMap::from_entries([("text".into(), text("hi"))]));
         let score = rustel_core::fastcat(vec![
             event(&[("note", Value::F64(60.0)), ("midiport", text("out"))]),
             event(&[("s", text("bd")), ("midiport", text("out"))]),
@@ -1613,6 +1674,7 @@ mod tests {
                 ("ccn", Value::F64(200.0)),
                 ("ccv", Value::F64(1.0)),
             ]),
+            event(&[("note", Value::F64(60.0)), ("talkit", speech)]),
         ]);
         assert_eq!(engine().unwrap().adopt(score, 0.0), 0);
         engine_play(0.0);
@@ -1623,8 +1685,9 @@ mod tests {
             logs.push_str(&engine().unwrap().trace_json);
         }
         assert_eq!(voices, 4, "the synth and the input of two cycles");
-        assert_eq!(logs.matches("[voice refused]").count(), 3, "{logs}");
+        assert_eq!(logs.matches("[voice refused]").count(), 4, "{logs}");
         for reason in [
+            "talkit() runs only in native rustel",
             "midi() has no message to send",
             "superdirt() runs only in native rustel",
             "gain must be a finite number",
@@ -1785,40 +1848,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_horizon_bounds_synchronous_offline_lookahead() {
-        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
-        engine_set_traces(0);
-        engine_set_horizon(0.04);
-        engine_set_cps(10.0, 0.0);
-        let dense = b"c3*64";
-        unsafe { ptr::copy_nonoverlapping(dense.as_ptr(), layout.text, dense.len()) };
-        assert_eq!(engine_set_pattern(dense.len() as u32, 0, 0, 0.0), 0);
-        engine_play(0.0);
-        let mut total = 0u32;
-        let mut max_held = 0usize;
-        for turn in 0..100u64 {
-            let frame = turn * 512;
-            total += engine_turn(frame as f64, 64);
-            let eng = engine().unwrap();
-            max_held = max_held.max(eng.held.len());
-            assert!(
-                eng.pending.capacity() == 0,
-                "40ms offline horizon should emit directly without allocating pending"
-            );
-        }
-        assert!(
-            total >= 600,
-            "expected >= 600 events over ~1.07s, got {total}"
-        );
-        assert!(
-            max_held < 128,
-            "expected small in-flight pool under 40ms horizon, got {max_held}"
-        );
-        assert_eq!(layout.refused.get(), 0);
-    }
-
-    #[test]
     fn slider_update_immediately_requeries_prefetched_horizon() {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
@@ -1934,6 +1963,58 @@ mod tests {
     }
 
     #[test]
+    fn a_score_with_a_line_plays_from_it_and_the_last_one_up_to_it() {
+        const LAUNCH: u64 = 4_800;
+        const HERTZ: [f32; 8] = [165., 165., 196., 196., 220., 220., 247., 247.];
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (restarts, first_step) in [(false, 2), (true, 0)] {
+            // SAFETY: layout stays live until next init.
+            let layout = unsafe { engine_init(48_000).as_ref() }.expect("the engine starts");
+            let keep = |notes: &str| {
+                let notes = rustel_mini::mini(notes).unwrap();
+                binding::state::keep(control("note").standalone(&notes))
+            };
+            engine_set_cps(0.7, 0.0);
+            assert!(engine_set_score(keep("c3*64"), 0.0) >= 0);
+            engine_play(0.0);
+            let line = engine_cycle_frame(0.25);
+
+            let mut heard = Vec::new();
+            for frame in (0..72_000).step_by(480) {
+                let now = frame as f64;
+                if frame == LAUNCH {
+                    engine_launch_at(0.25);
+                    engine_set_cps(1.0, now);
+                    assert!(engine_set_score(keep("e3*2 g3*2 a3*2 b3*2"), now) >= 0);
+                    if restarts {
+                        assert_eq!(engine_play(now), line);
+                    }
+                }
+                // The notes of the last score still wait for room in the ring.
+                let room = if frame < LAUNCH { 0 } else { RECORD_CAPACITY };
+                let count = engine_turn(now, room as u32) as usize;
+                // SAFETY: the turn wrote `count` records.
+                let records = unsafe {
+                    std::slice::from_raw_parts(layout.records.cast::<WireEvent>(), count)
+                };
+                heard.extend(records.iter().map(|r| (r.target_frame, r.freq_hz.round())));
+            }
+            let line = line as u64;
+            let (last, new) = heard.split_at(16);
+            assert!(last.iter().all(|(at, hz)| *at < line && *hz == 131.0));
+            let expected = (0..8usize).map(|step| {
+                let hertz = HERTZ[(first_step + step) % HERTZ.len()];
+                (line + step as u64 * 6_000, hertz)
+            });
+            assert_eq!(
+                new[..8],
+                expected.collect::<Vec<_>>(),
+                "restarts: {restarts}"
+            );
+        }
+    }
+
+    #[test]
     fn lane_mute_immediately_requeries_prefetched_horizon() {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _layout = unsafe { engine_init(48_000).as_ref() }.expect("engine init");
@@ -2008,6 +2089,56 @@ mod tests {
         );
     }
 
+    /// Each sound of the first two cycles keeps the score waiting until it has
+    /// come or failed. A synth and the bundled `bd` do not.
+    #[test]
+    fn a_score_waits_for_the_sounds_of_its_first_two_cycles() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_init(48_000).is_null());
+        let sounds = |names: &[&str]| {
+            rustel_core::fastcat(
+                names
+                    .iter()
+                    .map(|name| {
+                        let sound = ("s".to_string(), Value::Str((*name).into()));
+                        pure(Value::Object(OrderedMap::from_entries([sound])))
+                    })
+                    .collect(),
+            )
+        };
+        let score = rustel_core::slowcat(vec![
+            sounds(&["sine", "bd", "kick", "kick"]),
+            sounds(&["snare", "hat"]),
+            sounds(&["late"]),
+        ]);
+        let named = |name: &str| {
+            let len = name.len();
+            let ptr = engine_scratch(len as u32);
+            unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, len) };
+            len as u32
+        };
+        let handle = binding::state::keep(score);
+        let again = || engine_await_sounds(u32::MAX, 0.0, 0.0, 0.0);
+        let asked = || engine().unwrap().catalog.take_requests_json();
+        engine_register_sample(named("hat"), 0, 4, 0.2, 0.0);
+        assert_eq!(engine_await_sounds(handle, 0.5, 0.0, 0.0), 2);
+        assert_eq!(asked(), "");
+        // The packs of the score have another file for a sound that was here.
+        engine_set_sample_state(named("hat"), 0, 0);
+        assert_eq!(again(), 3);
+        assert_eq!(asked(), r#"[["kick",0],["snare",0],["hat",0]]"#);
+        engine_set_sample_state(named("kick"), 0, 1);
+        assert_eq!(again(), 3);
+        engine_register_sample(named("kick"), 0, 5, 0.2, 0.0);
+        engine_register_sample(named("hat"), 0, 4, 0.2, 0.0);
+        assert_eq!(again(), 1);
+        engine_set_sample_state(named("snare"), 0, 3);
+        assert_eq!(again(), 0);
+        // The host drops a sound for another one. The wait is over.
+        engine_set_sample_state(named("kick"), 0, 0);
+        assert_eq!(again(), 0);
+    }
+
     #[test]
     fn audition_retries_failed_note_keyed_sample_and_preserves_short_duration() {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2043,7 +2174,7 @@ mod tests {
         let name = b"click";
         let ptr = engine_scratch(name.len() as u32);
         unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len()) };
-        engine_register_sample(name.len() as u32, 0, 5, 0.002, 0.0, 0.0, 0.0, 0, 0, 0.0);
+        engine_register_sample(name.len() as u32, 0, 5, 0.002, 0.0);
         let eng = engine().unwrap();
         assert!(matches!(
             rustel_voice::SampleLookup::resolve(&eng.catalog, "click", 0.0, 36.0),

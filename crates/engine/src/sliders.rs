@@ -1,7 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::hash::BuildHasherDefault;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,7 +7,6 @@ use rustel_core::host_value::Pointer;
 use rustel_core::{OrderedMap, Pattern, Value, pure};
 
 use crate::binding::inputs;
-use crate::binding::tape::Fnv;
 use crate::trace::push_json_str;
 
 const SLIDER_REF_BASE: usize = 1 << 29;
@@ -19,6 +16,7 @@ static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
 /// Where the pointer is on the page, for `mousex` and `mousey`.
 pub static POINTER: LazyLock<Pointer> = LazyLock::new(Pointer::default);
 
+#[derive(Clone)]
 struct Entry {
     id: String,
     binding: u64,
@@ -30,8 +28,15 @@ struct Entry {
 #[derive(Default)]
 struct SliderStore {
     entries: Vec<Entry>,
-    by_id: HashMap<String, usize, BuildHasherDefault<Fnv>>,
+    /// The entries of the score that plays, while a new score runs.
+    last_good: Option<Vec<Entry>>,
     score_seq: u64,
+}
+
+impl SliderStore {
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
 }
 
 thread_local! {
@@ -41,8 +46,22 @@ thread_local! {
 pub fn begin_score() {
     SLIDERS.with_borrow_mut(|store| {
         store.score_seq = store.score_seq.wrapping_add(1);
+        if store.last_good.is_none() {
+            store.last_good = Some(store.entries.clone());
+        }
         for entry in &mut store.entries {
             entry.active = false;
+        }
+    });
+}
+
+/// End a score. When it does not play, the sliders of the score that plays come back.
+pub fn end_score(plays: bool) {
+    SLIDERS.with_borrow_mut(|store| {
+        if let Some(entries) = store.last_good.take()
+            && !plays
+        {
+            store.entries = entries;
         }
     });
 }
@@ -50,7 +69,7 @@ pub fn begin_score() {
 pub fn register(id: &str, value: f64) -> Pattern {
     let slot = SLIDERS.with_borrow_mut(|store| {
         let seq = store.score_seq;
-        if let Some(&index) = store.by_id.get(id) {
+        if let Some(index) = store.index_of(id) {
             let entry = &mut store.entries[index];
             // The voices keep the last move of a binding, over what a score says. A new binding
             // for each score lets the number in the text play again.
@@ -72,8 +91,6 @@ pub fn register(id: &str, value: f64) -> Pattern {
                 .min_by_key(|(_, e)| e.last_score)
                 .map(|(idx, _)| idx);
             if let Some(index) = recycle {
-                let old_id = store.entries[index].id.clone();
-                store.by_id.remove(&old_id);
                 let binding = NEXT_BINDING.fetch_add(1, Ordering::Relaxed);
                 store.entries[index] = Entry {
                     id: id.to_owned(),
@@ -82,7 +99,6 @@ pub fn register(id: &str, value: f64) -> Pattern {
                     active: true,
                     last_score: seq,
                 };
-                store.by_id.insert(id.to_owned(), index);
                 return Some((SLIDER_REF_BASE + index, binding));
             }
             return None;
@@ -96,7 +112,6 @@ pub fn register(id: &str, value: f64) -> Pattern {
             active: true,
             last_score: seq,
         });
-        store.by_id.insert(id.to_owned(), index);
         Some((SLIDER_REF_BASE + index, binding))
     });
     match slot {
@@ -118,14 +133,17 @@ pub fn read_pattern(callback_id: usize) -> Option<Pattern> {
 /// The value of each slider of this score by its id, in the order of the score.
 pub fn values() -> OrderedMap {
     SLIDERS.with_borrow(|store| {
-        let mut active: Vec<&Entry> = store.entries.iter().filter(|e| e.active).collect();
         // A slot outlives its score, but each score gives new bindings.
-        active.sort_by_key(|entry| entry.binding);
-        OrderedMap::from_entries(
-            active
-                .into_iter()
-                .map(|entry| (entry.id.clone(), Value::F64(entry.value))),
-        )
+        let mut active: Vec<&Entry> = Vec::new();
+        for entry in store.entries.iter().filter(|entry| entry.active) {
+            let at = active.partition_point(|other| other.binding < entry.binding);
+            active.insert(at, entry);
+        }
+        let mut values = OrderedMap::new();
+        for entry in active {
+            values.insert(entry.id.clone(), Value::F64(entry.value));
+        }
+        values
     })
 }
 
@@ -142,7 +160,7 @@ pub fn set_value(id: &str, value: f64) -> (u64, bool) {
         return (0, inputs::move_pad(part, value));
     }
     SLIDERS.with_borrow_mut(|store| {
-        let Some(&index) = store.by_id.get(id) else {
+        let Some(index) = store.index_of(id) else {
             return (0, false);
         };
         let changed = store.entries[index].value.to_bits() != value.to_bits();

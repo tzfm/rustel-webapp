@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- An update can wait for the next beat, the next cycle, or a line of two, four or eight cycles: Settings > Editor > Launch. The header counts the cycles to it. Before, each update played at once.
+- A score starts once the sounds of its first two cycles are here, and an update waits for its new sounds while the last score plays on. Settings > Editor > Load mode turns this off. The header tells which sounds load or fail, and a click on it opens the log. Before, a sound that came late was silent.
+- MIDI output has an offset from -500 to 500 ms, one for all ports and one for each port, in the Devices panel, which Ctrl+P now opens. An outside MIDI clock now sets only the tempo. Before, its Start and Stop also started and stopped the score.
+- `.midi()` now sends all that native rustel sends: also program changes, pitch bend, aftertouch, NRPN, clock messages and the controllers of `midimaps()`. It also reads its options, as `midichannel`. Before, only notes and `ccn` with `ccv` went out.
+- In Knobs, `a` or the + button lists every option of a call, as `sync` of `lfo()`, and adds one to the score. With auto-evaluate off, a number that plays only after an update now shows "not live", as in native rustel. Before, a move of it updated the whole score.
+- Format Score now lays out a score as native rustel does. Settings > Editor sets the indent, the line width, the method chains and the lane spacing, and can format the score at each update. Before, each call went on a line of its own.
+- Docs lists the entries of a tag, as `tag:vis`. Settings > Reference hides kinds of entries from Docs and the suggestions, such as the FM routing matrix.
 - Ctrl+B opens the Set panel, as in the terminal Studio. It lists every score and recorded session, with a filter for names and `@` fields. A closed tab now keeps its score in the set, and only Delete removes it, after a question. Before, closing a tab deleted the score.
 - Play a score with the keys of a MIDI device through `midikeys()`, and read the buttons and sticks of a gamepad with `gamepad()`. The Devices panel lists the gamepads. Before, both calls stopped the score.
 - Use the whole app without a mouse: arrows and Escape navigate every panel, menu, tab bar and dialog, Alt+/ opens menus, Shift+F10 cycles panels, and F1 lists all keys. Space previews and Enter inserts in Browser and Examples (double-click no longer inserts), Docs now lists every function, and the score focuses on open.

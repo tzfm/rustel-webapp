@@ -1,11 +1,12 @@
 //! Prints what rustel documents, as JSON for `scripts/reference.ts`. The tables come from the
 //! crates and not from their text, where a macro or a function can write an entry.
 
+use rustel_audio::DISTORTION_ALGORITHMS;
 use rustel_core::controls_generated::{CONTROLS, visible_reference_entries};
 use rustel_core::reference::{REFERENCE_NUMBERS, ReferenceEntry};
 use rustel_core::register::default_registry;
 use rustel_voice::SOUND_REFERENCE;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use studio::painter::{self, PAINTER_TERMINAL};
 
 /// The part of native Studio that `build.rs` finds.
@@ -33,6 +34,19 @@ fn entry(entry: &ReferenceEntry) -> Value {
         "tags": entry.tags,
         "noAutocomplete": entry.no_autocomplete,
     })
+}
+
+/// How many of its first arguments each function reads as patterns. A number there can move while
+/// the score plays.
+fn patterns() -> Map<String, Value> {
+    let registry = rustel_ext::default_registry();
+    // The last argument is the pattern itself.
+    let functions = registry.names().into_iter().filter_map(|name| {
+        let function = registry.get(name).filter(|function| function.patternify)?;
+        Some((name.to_owned(), function.arity.saturating_sub(1).into()))
+    });
+    let waveshapers = DISTORTION_ALGORITHMS.map(|name| (name.to_owned(), 1.into()));
+    functions.chain(waveshapers).collect()
 }
 
 fn main() {
@@ -78,6 +92,7 @@ fn main() {
         "hydra": table(rustel_jsruntime::hydra_reference_entries()),
         "sounds": table(SOUND_REFERENCE.iter()),
         "controls": controls.copied().collect::<Value>(),
+        "patterns": patterns(),
         "travels": travels.collect::<Value>(),
         "painterOptions": options.collect::<Value>(),
     });

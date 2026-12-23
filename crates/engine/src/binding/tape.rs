@@ -903,7 +903,7 @@ pub fn to_value(arg: &Arg, identity: &mut u64) -> Value {
         ]),
         // A hap a function gives back is read as an object by the engine
         // (`arpWith` reads `value` and `context`). Its times are numbers here.
-        Arg::Hap(hap) => Value::object([
+        Arg::Hap(hap) => Value::object(vec![
             (
                 "whole".to_owned(),
                 hap.whole.map_or(Value::Undefined, |whole| {

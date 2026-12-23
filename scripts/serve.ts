@@ -1,7 +1,7 @@
 // Serves the built files on two origins, so the app page and the engine frame
-// are two sites. Both servers send the headers of headers.json. The answer
-// which carries the Worker script of the engine site sends the `engineWorker`
-// headers: the policy of the Worker lives there. Used by scripts/dev.ts and
+// are two sites. Both servers send the headers of headers.json. The answers
+// which carry a Worker script that runs scores send the `engineWorker` headers:
+// the policy of the Worker lives there. Used by scripts/dev.ts and
 // scripts/browser-test.ts.
 
 import { readFileSync } from "node:fs";
@@ -33,6 +33,8 @@ type Headers = Record<string, string>;
 
 /** The path of the Worker script on the engine site. */
 export const WORKER_PATH = "/worker.js";
+/** The Worker scripts that run scores: the one that plays, and the one that writes a file. */
+const SCORE_WORKERS = [WORKER_PATH, "/export-worker.js"];
 
 /** Answers one request with the headers of its site, or of the Worker script
  * for its path. `omit` names headers to leave out. */
@@ -94,7 +96,7 @@ export async function serve(
     const server = createServer(async (request, reply) => {
       const path = pathOf(request);
       const set =
-        kind === "engine" && path === WORKER_PATH
+        kind === "engine" && SCORE_WORKERS.includes(path)
           ? headers.engineWorker
           : kind === "engine" && path === "/stretch-worker.js"
             ? headers.stretchWorker

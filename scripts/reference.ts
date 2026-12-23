@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 
 import type { RefItem, RefParamDoc } from "../web/src/app/browser.ts";
+import { hasKind } from "../web/src/app/reference-kinds.ts";
 import { type NativeNumbers, readReferenceNumbers } from "./reference-numbers.ts";
 
 /** An entry of a table of rustel. A list or a text can be empty. */
@@ -25,6 +26,7 @@ interface NativeTables extends NativeNumbers {
   hydra: NativeEntry[];
   sounds: NativeEntry[];
   controls: string[];
+  patterns: Record<string, number>;
 }
 
 /** What only native rustel plays or draws. */
@@ -35,7 +37,7 @@ const HYDRA_NAMES = new Set(
   (
     "osc noise out kaleid rotate scale color modulate modulateKaleid modulateRotate " +
     "modulateScale pixelate invert contrast saturate fft width height time speed bpm " +
-    "fast smooth offset ease fit"
+    "fast smooth offset ease fit setResolution"
   ).split(" "),
 );
 
@@ -108,6 +110,25 @@ const PAGE_ENTRIES: RefItem[] = [
     tags: ["visuals", "hydra"],
     noAutocomplete: true,
     examples: ["await initHydra()\nfps = 8\nnoise(4).out()"],
+  },
+  {
+    name: "update",
+    summary: "Runs a function 30 times a second while the sketch plays.",
+    description:
+      "Assign the function, as update = () => { ... }, or pass it, as update(() => { ... }). Each score starts without one. An error goes to the log, and the score plays on.",
+    paramDocs: [{ name: "func", type: "function", desc: "The function to run." }],
+    tags: ["visuals", "hydra"],
+    noAutocomplete: true,
+    examples: ["await initHydra()\nlet frame = 0\nupdate = () => { frame += 1 }\nosc(10).out()"],
+  },
+  {
+    name: "afterUpdate",
+    summary: "Runs a function after update, 30 times a second.",
+    description: "Takes its function as update does.",
+    paramDocs: [{ name: "func", type: "function", desc: "The function to run." }],
+    tags: ["visuals", "hydra"],
+    noAutocomplete: true,
+    examples: ["await initHydra()\nlet done = 0\nafterUpdate = () => { done += 1 }\nosc(10).out()"],
   },
 ];
 
@@ -205,9 +226,15 @@ export function buildReferenceJson(root: string): RefItem[] {
     if (NATIVE_ONLY.has(name) || entry.tags.includes("hydra") || functions.has(name)) continue;
     item.options = filled(numbers.options(name, paramDocs));
     for (const param of paramDocs) param.range = numbers.travel(name, param.name);
-    if ([name, ...synonyms].some((name) => controls.has(name))) item.control = true;
-    // The editor would offer `fmh2` to `fmh8` before the names that most scores use.
-    if (entry.tags.includes("fm") && /\d$/.test(name)) item.noAutocomplete = true;
+    const names = [name, ...synonyms];
+    if (names.some((name) => controls.has(name))) item.control = true;
+    // A control reads its value as a pattern.
+    const live = Math.max(
+      ...names.map((name) => tables.patterns[name] ?? Number(controls.has(name))),
+    );
+    if (live > 0) item.live = live;
+    // The editor offers a kind until the settings hide it.
+    if (hasKind(item)) item.noAutocomplete = undefined;
     functions.set(name, item);
   }
   for (const { name } of tables.painters) {

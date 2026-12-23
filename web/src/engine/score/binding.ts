@@ -63,6 +63,7 @@ interface Exports {
   bind_call_effect: (index: number, cells: number) => number;
   bind_call_value: (index: number, cells: number) => number;
   bind_begin_score: () => void;
+  bind_end_score: (plays: number) => void;
   bind_reclaim_gen: (gen: number) => void;
   bind_live_bodies: () => number;
   bind_query: (handle: number, begin: number, end: number) => number;
@@ -99,6 +100,15 @@ export interface QueryResult {
   bytes: Uint8Array;
   /** The message the query threw. Empty after a query which did not throw. */
   thrown: string;
+}
+
+/** The text of what a score threw. */
+export function messageOf(error: unknown): string {
+  try {
+    return String((error as Error | undefined)?.message ?? error);
+  } catch {
+    return "The score threw a value which has no text.";
+  }
 }
 
 /** A pattern of the module. The object holds a handle and nothing else. */
@@ -193,12 +203,13 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   let nextFnId = 0;
   const ids = new Map<ScoreFunction, number>();
   let currentGen = 0;
-  let committedGen = 0;
+  /** The last two scores that took over, with the older generations that they use. The first one
+   * plays until the line of the second. */
+  let committed: { gen: number; refs: Set<number> }[] = [];
   const liveGens = new Set<number>();
   const currentRefs = new Set<number>();
   const pinnedNames = new Map<string, number>();
   const pendingPins: string[] = [];
-  let committedRefs = new Set<number>();
   let poisoned = false;
   let crossings = 0;
   let firstThrow: string | undefined;
@@ -348,7 +359,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
 
   function reclaim(): void {
     for (const g of liveGens) {
-      if (g === committedGen || committedRefs.has(g) || isPinned(g)) continue;
+      if (committed.some(({ gen, refs }) => gen === g || refs.has(g)) || isPinned(g)) continue;
       for (const [id, entry] of functions) {
         if (entry.gen === g) {
           ids.delete(entry.fn);
@@ -453,9 +464,9 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
       pendingPins.push(name);
     },
     endScore(commit) {
+      guarded(() => wasm.bind_end_score(commit ? 1 : 0));
       if (commit) {
-        committedGen = currentGen;
-        committedRefs = new Set(currentRefs);
+        committed = [...committed.slice(-1), { gen: currentGen, refs: new Set(currentRefs) }];
         for (const name of pendingPins) pinnedNames.set(name, currentGen);
       }
       pendingPins.length = 0;

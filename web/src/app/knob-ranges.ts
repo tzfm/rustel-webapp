@@ -57,6 +57,13 @@ export function isOption({ key, aliases = [] }: RefOption, written: string): boo
   return [key, ...aliases].some((spelling) => spelling.toLowerCase() === name);
 }
 
+/** The number that an option comes on at: what the call takes without it, which changes nothing, or
+ * the middle of its travel. The low end of a rate can stop the call. */
+export function startOf({ range: [min, max, step], value }: RefOption): number {
+  const middle = min + Math.round((max - min) / 2 / step) * step;
+  return Math.min(max, Math.max(min, value ?? tidy(middle)));
+}
+
 /** The travel of a number: argument `place` of `call`, or the entry `place` of its options. */
 export function travelOf(
   value: number,

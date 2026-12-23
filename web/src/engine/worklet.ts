@@ -63,11 +63,9 @@ import {
   wordsFloat64,
   wordsValue,
 } from "./bridge.ts";
+import { copyWords, createStage, INBOX_RECORDS } from "./stage.ts";
 
-const INBOX_RECORDS = 64;
 const VOICES = 128;
-const STAGE_SLOTS = 2048;
-const STAGE_MASK = STAGE_SLOTS - 1;
 const PEAK_WINDOW = 32;
 const MODULE_TELEMETRY_WORDS = 8;
 const MODULE_CONTROL_WORDS = CONTROL_WORDS + 1;
@@ -171,24 +169,9 @@ function createRenderer(
   const ringU32 = new Uint32Array(buffer, bridge.ring.byteOffset, bridge.ring.byteLength >>> 2);
   const sameSize = f[0] === recordBytes;
   const recordWords = recordBytes >>> 2;
-  const stage = new Uint8Array(STAGE_SLOTS * recordBytes);
-  const stageU32 = new Uint32Array(stage.buffer);
-  const copyWords = (
-    src: Uint32Array,
-    sOff: number,
-    dst: Uint32Array,
-    dOff: number,
-    len: number,
-  ) => {
-    for (let i = 0; i < len; i += 1) dst[dOff + i] = src[sOff + i];
-  };
-  const stageFrame = new Float64Array(STAGE_SLOTS);
-  const stageGen = new Float64Array(STAGE_SLOTS);
-  let stageHead = 0;
-  let stageTail = 0;
+  const stage = createStage(recordWords, sampleRate);
   let curGen = 0;
   let curTakeover = 0;
-  const admitFrames = Math.round(sampleRate * 0.024);
   const snapshot = new Int32Array(CONTROL_WORDS);
   const telemetry = new Int32Array(TELEMETRY_WORDS);
   const mixerScratch = new Int32Array(MIXER_WORDS);
@@ -216,10 +199,14 @@ function createRenderer(
   let dspLoad = 0;
   let windowDspPeak = 0;
   let lastDspPeak = 0;
-  let dateAccMs = 0;
-  let dateAccQuanta = 0;
+  let loadMs = 0;
+  let loadQuanta = 0;
   const invBudget = (100 * sampleRate) / (QUANTUM * 1000);
-  const hasPerfClock = typeof performance !== "undefined" && typeof performance.now === "function";
+  // `Date` counts whole milliseconds, so with it the load is a mean over more quanta.
+  const fineClock = typeof performance !== "undefined" && typeof performance.now === "function";
+  const clock = fineClock ? performance : Date;
+  const loadWindow = fineClock ? 1 : 128;
+  const loadKept = fineClock ? 0.92 : 0.7;
   let stagingPtr = 0;
   let stagingId = 0;
   let stagingLen = 0;
@@ -245,15 +232,14 @@ function createRenderer(
         reply({ type: "a", count: dsp.dsp_allocations() });
         break;
       case "sb": {
-        const ptr = dsp.dsp_sample_begin(message.id, message.sr, message.ch, message.n);
+        stagingPtr = dsp.dsp_sample_begin(message.id, message.sr, message.ch, message.n);
         ensureViews();
-        stagingPtr = ptr;
-        stagingId = ptr ? message.id : 0;
-        stagingLen = ptr ? message.n : 0;
+        stagingId = stagingPtr && message.id;
+        stagingLen = message.n;
         break;
       }
       case "sc": {
-        if (stagingPtr === 0 || stagingId !== message.id) break;
+        if (stagingId !== message.id) break;
         const end = message.o + message.d.length;
         if (message.o >= 0 && end <= stagingLen) {
           vF32.set(message.d, (stagingPtr >>> 2) + message.o);
@@ -369,20 +355,7 @@ function createRenderer(
         if (nextGen !== curGen) {
           curGen = nextGen;
           curTakeover = nextTakeover;
-          let w = stageHead;
-          for (let r = stageHead; r !== stageTail; r = (r + 1) | 0) {
-            const rs = r & STAGE_MASK;
-            if (stageGen[rs] === nextGen || stageFrame[rs] < nextTakeover) {
-              if (w !== r) {
-                const ws = w & STAGE_MASK;
-                stage.copyWithin(ws * recordBytes, rs * recordBytes, (rs + 1) * recordBytes);
-                stageGen[ws] = stageGen[rs];
-                stageFrame[ws] = stageFrame[rs];
-              }
-              w = (w + 1) | 0;
-            }
-          }
-          stageTail = w;
+          stage.flip(nextGen, nextTakeover);
         }
       } else {
         controlOk = false;
@@ -395,62 +368,33 @@ function createRenderer(
     prevStopped = stopped;
     if (stopping) stopping = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
     const inboxWordBase = inboxBase >>> 2;
-    if (stopped !== 0) {
-      stageHead = stageTail = 0;
-      if (controlOk && !stopping) {
-        records = Math.min(ringPending(bridge, tail), INBOX_RECORDS);
-        if (records > 0) {
-          const rHead = Atomics.load(words, RING_HEAD);
-          for (let i = 0; i < records; i += 1) {
-            const sWord = ((rHead + i) & (RING_SLOTS - 1)) * recordWords;
-            copyWords(ringU32, sWord, vU32, inboxWordBase + i * recordWords, recordWords);
+    if (controlOk && !stopping) {
+      const pending = ringPending(bridge, tail);
+      const rHead = Atomics.load(words, RING_HEAD);
+      let consumed = 0;
+      for (; consumed < pending; consumed += 1) {
+        const uBase = ((rHead + consumed) & (RING_SLOTS - 1)) * recordWords;
+        // An audition plays at once, also while the score is stopped.
+        if (stopped !== 0 || (ringU32[uBase + visHiW] & 0x8000_0000) !== 0) {
+          if (records >= INBOX_RECORDS) break;
+          copyWords(ringU32, uBase, vU32, inboxWordBase + records * recordWords, recordWords);
+          records += 1;
+        } else {
+          const evGen = wordsValue(ringU32, uBase + genW);
+          const evFrame = wordsValue(ringU32, uBase + frameW);
+          if (evGen === curGen || evFrame < curTakeover) {
+            if (stage.room() === 0) break;
+            stage.add(ringU32, uBase, evGen, evFrame);
           }
-          ringRelease(bridge, records);
         }
       }
+      if (consumed > 0) ringRelease(bridge, consumed);
+    }
+    if (stopped !== 0) {
+      stage.clear();
       if (records > 0) auditionGrace = 160;
     } else {
-      if (controlOk) {
-        const pending = ringPending(bridge, tail);
-        if (pending > 0) {
-          const rHead = Atomics.load(words, RING_HEAD);
-          let consumed = 0;
-          for (; consumed < pending; consumed += 1) {
-            const uBase = ((rHead + consumed) & (RING_SLOTS - 1)) * recordWords;
-            if ((ringU32[uBase + visHiW] & 0x8000_0000) !== 0) {
-              if (records >= INBOX_RECORDS) break;
-              copyWords(ringU32, uBase, vU32, inboxWordBase + records * recordWords, recordWords);
-              records += 1;
-            } else {
-              const evGen = wordsValue(ringU32, uBase + genW);
-              const evFrame = wordsValue(ringU32, uBase + frameW);
-              if (evGen === curGen || evFrame < curTakeover) {
-                if (((stageTail - stageHead) | 0) >= STAGE_SLOTS) break;
-                const ts = stageTail & STAGE_MASK;
-                copyWords(ringU32, uBase, stageU32, ts * recordWords, recordWords);
-                stageGen[ts] = evGen;
-                stageFrame[ts] = evFrame;
-                stageTail = (stageTail + 1) | 0;
-              }
-            }
-          }
-          if (consumed > 0) ringRelease(bridge, consumed);
-        }
-      }
-      const deadline = quanta * QUANTUM + admitFrames;
-      while (records < INBOX_RECORDS && stageHead !== stageTail) {
-        const hs = stageHead & STAGE_MASK;
-        if (stageFrame[hs] > deadline) break;
-        copyWords(
-          stageU32,
-          hs * recordWords,
-          vU32,
-          inboxWordBase + records * recordWords,
-          recordWords,
-        );
-        records += 1;
-        stageHead = (stageHead + 1) | 0;
-      }
+      records = stage.take(quanta * QUANTUM, vU32, inboxWordBase, records);
     }
 
     const idleStopped =
@@ -463,23 +407,15 @@ function createRenderer(
       dspLoad = 0;
       Atomics.compareExchange(words, STOP, 2, 1);
     } else {
-      const t0 = hasPerfClock ? performance.now() : Date.now();
+      const t0 = clock.now();
       dsp.dsp_render(quanta * QUANTUM, records);
-      if (hasPerfClock) {
-        const pct = (performance.now() - t0) * invBudget;
-        dspLoad = dspLoad * 0.92 + pct * 0.08;
-        if (pct > windowDspPeak) windowDspPeak = pct;
-      } else {
-        const dt = Date.now() - t0;
-        if (dt > 0) dateAccMs += dt;
-        dateAccQuanta += 1;
-        if (dateAccQuanta >= 128) {
-          const pct = (dateAccMs * invBudget) / dateAccQuanta;
-          dspLoad = dspLoad * 0.7 + pct * 0.3;
-          if (pct > windowDspPeak) windowDspPeak = pct;
-          dateAccMs = 0;
-          dateAccQuanta = 0;
-        }
+      loadMs += Math.max(0, clock.now() - t0);
+      loadQuanta += 1;
+      if (loadQuanta === loadWindow) {
+        const pct = (loadMs * invBudget) / loadWindow;
+        dspLoad = dspLoad * loadKept + pct * (1 - loadKept);
+        windowDspPeak = Math.max(windowDspPeak, pct);
+        loadMs = loadQuanta = 0;
       }
       // Native bulk memcpy of planar output computed inside dsp_render (zero JS sample loop!).
       outputs[0][0].set(vOutL);

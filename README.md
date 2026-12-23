@@ -125,8 +125,9 @@ app page                   engine frame, on a second site
 
 The frame loads the pattern engine, score transpiler and audio renderer at
 startup. It loads `stretch.wasm` when a live score or WAV export first uses
-`timeStretch`, and `midi.wasm` when you first import a MIDI file. Scale data, the
-reference and examples also load on demand.
+`timeStretch`, `midi.wasm` when you first import a MIDI file, and `format.wasm`
+when you first format a score. Scale data, the reference and examples also load
+on demand.
 Run `node scripts/size.ts` after a build for the Brotli sizes of each group.
 
 [docs/design.md](docs/design.md) has the details: the parts, the recovery, the

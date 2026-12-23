@@ -108,7 +108,13 @@ impl Hooks {
         });
     }
 
-    /// Forget the functions of a score which another replaces.
+    /// Forget the functions of the generations before one.
+    pub fn keep_from(&mut self, generation: u64) {
+        self.waiting
+            .retain(|waiting| waiting.generation >= generation);
+    }
+
+    /// Forget all functions of a score which stops.
     pub fn clear(&mut self) {
         self.waiting.clear();
     }
