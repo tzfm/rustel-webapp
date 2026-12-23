@@ -636,6 +636,21 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await key("Enter", { altKey: true });
   check("an update names a scene after its title", await until(() => label() === "▶ 2 Half"));
   await bench.stop();
+  const first = document.querySelector(".pane-tab-label")?.textContent?.slice(2) ?? "";
+  for (const [name, tab] of [
+    [first, "2 Half"],
+    ["../half", "2 Half"],
+    ["Whole", "2 Whole"],
+  ]) {
+    if (!on(".sheet-input")) await key("F2");
+    check("F2 asks for a name", await until(() => on(".sheet-input")));
+    (focused() as HTMLInputElement).value = name;
+    await key("Enter");
+    check(
+      `"${name}" gives the tab "${tab}"`,
+      label() === tab && on(".sheet-input") === (tab === "2 Half"),
+    );
+  }
   input.value = "";
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await key("1", { altKey: true });

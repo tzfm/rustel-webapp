@@ -93,12 +93,16 @@ export function scoreTitle(text: string, language: ScoreLanguage = "strudel"): s
 
 /** A title as the name of a scene. Characters that a name cannot hold turn into dashes. */
 export function sanitizeSceneName(title: string): string | null {
-  const out = Array.from(title.trim().replace(/[^\p{L}\p{N} _]+/gu, "-"))
+  const out = Array.from(title.trim().replace(/[^\p{Alphabetic}\p{N} _]+/gu, "-"))
     .slice(0, 40)
     .join("")
     .replace(/^[-\s]+|[-\s]+$/g, "");
   return out.length > 0 ? out : null;
 }
+
+/** Whether a scene can have a name. The name is also the name of a file. */
+export const isSceneName = (name: string): boolean =>
+  /^[\p{Alphabetic}\p{N} _-]{1,40}$/u.test(name);
 
 /** The name that the `@title` of a score gives to its scene. */
 export function sceneTitle(text: string, language?: ScoreLanguage): string | null {

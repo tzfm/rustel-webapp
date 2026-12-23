@@ -41,6 +41,7 @@ test("every field of the leading comments has its value", () => {
 test("sanitizeSceneName matches rustel-studio scenes.rs rules", () => {
   assert.equal(sanitizeSceneName("  night drive!! "), "night drive");
   assert.equal(sanitizeSceneName("acid / 303: live"), "acid - 303- live");
+  assert.equal(sanitizeSceneName("हिंदी: 2"), "हिंदी- 2");
   assert.equal(sanitizeSceneName("---"), null);
   assert.equal(sanitizeSceneName("a".repeat(60))?.length, 40);
   // 45 two-UTF-16-unit astral letters (\p{L}) must truncate cleanly without splitting surrogates.
