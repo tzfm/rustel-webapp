@@ -823,6 +823,8 @@ describe("a score which no voice can play", () => {
       ['s("sawtooth").cutoff(NaN)', "cutoff must be a finite number"],
       ['s("in:16")', "in:16 is outside the input channels 0 to 15"],
       ['s("bd").withValue(() => { throw new Error("boom"); })', "boom"],
+      ['note("c3").fast(1e9)', "covers more than 1000000 cycles"],
+      ['s("bd").euclid(3, 100000)', "the Euclidean rhythm requested 100000 steps"],
     ]) {
       const { error } = refusal(await evaluate(`setcps(3)\n${score}`));
       assert.match(error, /^replacement .*last-good score kept/);
@@ -830,5 +832,7 @@ describe("a score which no voice can play", () => {
     }
     assert.equal(installed, 1);
     assert.equal(engine.engine_cps(), 0.75);
+    // Many short events are no reason: the scheduler plays them in small slices.
+    assert.equal((await evaluate('s("hh*60000")')).ok, true);
   });
 });

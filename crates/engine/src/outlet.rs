@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use rustel_audio::{OnsetEvent, SynthSource};
 use rustel_core::{
-    Hap, Pattern, QueryArcOutcome, State, TimeSpan, Value, take_query_callback_failure,
+    Hap, Pattern, QueryArcOutcome, QueryLimit, State, TimeSpan, Value, take_query_callback_failure,
     take_query_contained_throw, with_callback_host,
 };
 use rustel_fraction::Fraction;
@@ -249,9 +249,10 @@ pub fn sounds_ahead(
     samples.into_list()
 }
 
-/// Why a new score does not play: its first cycle throws, or holds a control
-/// which no voice takes. A sound that the app does not have is no reason, as
-/// the rest of the score plays. `playing` tells that another score plays.
+/// Why a new score does not play: its first cycle throws, asks for more than
+/// the engine gives, or holds a control which no voice takes. A sound that the
+/// app does not have is no reason, as the rest of the score plays. `playing`
+/// tells that another score plays.
 pub fn first_refusal(
     pattern: &Pattern,
     playing: bool,
@@ -273,7 +274,12 @@ pub fn first_refusal(
     let haps = match queried {
         Ok(QueryArcOutcome::Haps(haps)) => haps,
         Ok(QueryArcOutcome::Thrown(message)) => return threw(message),
-        Err(_) => return None,
+        Err(QueryLimit::HapBudget { .. }) => return None,
+        Err(limit) => {
+            return Some(format!(
+                "{score} is too heavy to schedule live; {kept} ({limit})"
+            ));
+        }
     };
     // A callback which fails and keeps the notes stops nothing.
     if let Some(message) = contained.or(failed.filter(|_| haps.is_empty())) {
