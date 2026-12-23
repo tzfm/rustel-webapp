@@ -231,6 +231,8 @@ suite in headless Chrome.
   A promoted standby starts with empty callback tables.
 - A promoted standby holds the last good score only. Names registered by an
   earlier score that are not in the current score are not preserved.
+- The renderer plays 128 voices at once. It has 256 slots for them, for the
+  voices that fade out and for the notes to come.
 - Sample memory in the renderer is capped at 512 MiB via LRU eviction, with a
   64 MiB limit for each sound. A device with less than 8 GiB of memory gets
   64 MiB for each GiB.
