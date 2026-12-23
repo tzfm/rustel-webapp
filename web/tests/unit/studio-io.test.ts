@@ -721,6 +721,11 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         [6000, lpf, undefined, undefined],
       ],
     );
+    // A save that names no earlier one has no score to play.
+    for (const ref of [7, -1, "0", true, null]) {
+      const corrupt = lines.map((line) => JSON.stringify("ref" in line ? { ...line, ref } : line));
+      assert.throws(() => parseImportedTape(corrupt.join("\n")), /Line 10 /, `${ref}`);
+    }
   });
 
   test("a replay is silent before its first save, plays its last state on, and gives the lanes back", (t) => {

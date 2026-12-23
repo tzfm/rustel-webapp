@@ -145,10 +145,11 @@ export function readSession(
       return;
     }
     if (item.kind !== "save") return;
+    const earlier = typeof item.ref === "number" ? texts[item.ref] : undefined;
     const source =
       typeof item.source === "string"
         ? new TextDecoder().decode(fromBase64(item.source)).replace(/\r\n?/g, "\n")
-        : texts[Number(item.ref)];
+        : earlier;
     if (source === undefined) throw new Error(`Line ${index + 2} names a save that is not there.`);
     texts.push(source);
     if (item.status === "rejected") return;
