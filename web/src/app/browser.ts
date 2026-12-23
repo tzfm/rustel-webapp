@@ -62,6 +62,8 @@ export interface RefItem {
   noAutocomplete?: boolean;
   /** The entry sets a control of the sound, such as `lpf`. */
   control?: boolean;
+  /** How many arguments, from the first, take a number that moves while the score plays. */
+  live?: number;
   options?: RefOption[];
 }
 

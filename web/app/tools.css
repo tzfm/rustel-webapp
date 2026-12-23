@@ -3032,6 +3032,21 @@
   text-transform: uppercase;
 }
 
+.knob-add {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  background: transparent;
+  border: 1px solid var(--rule);
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.knob-add:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .knob-val {
   background: transparent;
   border: 1px solid transparent;
@@ -3063,6 +3078,15 @@
   border: 1px solid var(--accent);
   color: var(--muted);
   font-size: 11px;
+}
+
+.knob-options {
+  display: flex;
+  flex-direction: column;
+}
+
+.knob-options .browser-list {
+  max-height: 180px;
 }
 
 .knob-val-input {
@@ -4099,6 +4123,7 @@ button.metric-chip {
     touch-action: manipulation;
   }
   .knob-val,
+  .knob-add,
   .knob-fine-ind {
     min-width: 28px;
     min-height: 28px;

@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Prints what rustel documents, for the Docs list of the page"
 
 [dependencies]
+rustel-audio.workspace = true
 rustel-core.workspace = true
 rustel-ext.workspace = true
 rustel-jsruntime = { workspace = true, features = ["hydra"] }

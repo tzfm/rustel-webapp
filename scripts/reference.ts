@@ -25,6 +25,7 @@ interface NativeTables extends NativeNumbers {
   hydra: NativeEntry[];
   sounds: NativeEntry[];
   controls: string[];
+  patterns: Record<string, number>;
 }
 
 /** What only native rustel plays or draws. */
@@ -205,7 +206,13 @@ export function buildReferenceJson(root: string): RefItem[] {
     if (NATIVE_ONLY.has(name) || entry.tags.includes("hydra") || functions.has(name)) continue;
     item.options = filled(numbers.options(name, paramDocs));
     for (const param of paramDocs) param.range = numbers.travel(name, param.name);
-    if ([name, ...synonyms].some((name) => controls.has(name))) item.control = true;
+    const names = [name, ...synonyms];
+    if (names.some((name) => controls.has(name))) item.control = true;
+    // A control reads its value as a pattern.
+    const live = Math.max(
+      ...names.map((name) => tables.patterns[name] ?? Number(controls.has(name))),
+    );
+    if (live > 0) item.live = live;
     // The editor would offer `fmh2` to `fmh8` before the names that most scores use.
     if (entry.tags.includes("fm") && /\d$/.test(name)) item.noAutocomplete = true;
     functions.set(name, item);

@@ -1014,6 +1014,7 @@ const KEY_HELP: [string, string][] = [
   ["Browser: Alt+A / Alt+Up / Alt+Down", "Auto-play on or off / preview level"],
   ["Knobs: Enter / r / f / Home / End", "Value and range / put it back / fine steps / the ends"],
   ["Knobs: Delete, or Left at the low end", "Take an option out of the score. Right puts it back"],
+  ["Knobs: a", "Search the options of the call, such as sync of lfo(), and add one"],
   ["Mixer: 0 / m / c / b", "Unity / mute / limiter character / limiter on or off"],
   ["Outline: Enter / m / s", "Go to the code / mute / solo"],
   ["Pane tab: Shift+Left / Alt+arrow", "Reorder / move to the pane on that side"],

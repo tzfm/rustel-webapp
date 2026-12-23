@@ -1,5 +1,6 @@
 // The Knobs panel: a rail for each number of the score, beside the score.
 
+import type { RefOption } from "./browser.ts";
 import {
   type InlineSliderManager,
   railStepped,
@@ -17,6 +18,7 @@ import {
   withEntry,
   withoutEntry,
 } from "./knob-calls.ts";
+import { optionList } from "./knob-options.ts";
 import {
   type AbsentOption,
   extractAllKnobs,
@@ -24,10 +26,10 @@ import {
   type KnobSource,
   type ParsedKnob,
 } from "./knob-rails.ts";
-import { type Travel, widened } from "./knob-ranges.ts";
-import { numbersThatPlay, withMovedNumbers } from "./live-numbers.ts";
+import { isOption, startOf, type Travel, widened } from "./knob-ranges.ts";
+import { movesLive, numbersThatPlay, withMovedNumbers } from "./live-numbers.ts";
 import { arrowNames, keepFocus, listKey } from "./panel-keys.ts";
-import type { ScoreNames } from "./score-names.ts";
+import { namesAt, type ScoreNames } from "./score-names.ts";
 import { placeAfter, textEdits } from "./score-text.ts";
 
 export type KnobsScope = "cursor" | "all";
@@ -92,6 +94,10 @@ interface Row {
   update(knob: ParsedKnob, state: "live" | "not live" | ""): void;
 }
 
+/** What a row shows next to its rail: its name, whether its line is with it, and whether it is the
+ * first of a call that takes options, with a button to add one. */
+type Head = [title: string, line: boolean, adds: boolean];
+
 /** The positions of a rail. The one below them takes an option out of the score. */
 const TRAVEL = 1000;
 const OFF_STOP = -20;
@@ -146,7 +152,7 @@ export class KnobsPanel {
   /** The scene and its text, as the grips know them. */
   private scene = "";
   private text = "";
-  /** The text that only rails made of the score that plays. */
+  /** The text that only rails made of the score that plays, with moves that play too. */
   private own: { playing: string; text: string } | undefined;
   private readonly host: KnobsHost;
   private readonly frame: KnobsFrame;
@@ -231,7 +237,7 @@ export class KnobsPanel {
     return this.host.isPlayingActiveScene?.() ? this.host.playingScore() : undefined;
   }
 
-  /** Whether nothing but rails changed the score since it was evaluated. */
+  /** Whether the score is the one that plays, but for a move that is on its way. */
   private isClean(): boolean {
     const playing = this.playing();
     const text = this.host.getText();
@@ -326,6 +332,11 @@ export class KnobsPanel {
     return written !== undefined && written === this.text.slice(from, to);
   }
 
+  /** Whether a move of a number is an update of its own. */
+  private plays(call: ScoreCall, number: CallNumber): boolean {
+    return this.host.getPrefs().autoEvaluate || movesLive(this.text, this.names, call, number);
+  }
+
   /** What an evaluation takes after a move: the score, or, when it has other edits that nobody
    * evaluated, the score that plays with the moved numbers. */
   private nextScore(): string | undefined {
@@ -336,7 +347,7 @@ export class KnobsPanel {
     if (!this.isClean()) {
       const moved = readCalls(score).flatMap((call) =>
         call.numbers
-          .filter((number) => this.isMoved(call, number))
+          .filter((number) => this.isMoved(call, number) && this.plays(call, number))
           .map((number) => ({ call, number })),
       );
       score = withMovedNumbers(playing, score, moved);
@@ -344,13 +355,15 @@ export class KnobsPanel {
     return score === playing ? undefined : score;
   }
 
-  /** Tells which rails wait for the next update: the score that plays has another number there, or
-   * none. Undefined when each edit is an update. */
+  /** Tells which rails wait for the next update: their moves play only then, or the score that
+   * plays has another number there, or none. Undefined when each edit is an update. */
   private waiting(): ((knob: ParsedKnob) => boolean) | undefined {
     const playing = this.playing();
-    if (playing === undefined || this.host.getPrefs().autoEvaluate || this.isClean()) return;
-    const find = numbersThatPlay(playing, this.text);
+    if (playing === undefined || this.host.getPrefs().autoEvaluate) return;
+    const find = this.isClean() ? undefined : numbersThatPlay(playing, this.text);
     return ({ call, place, number }) => {
+      if (number && !this.plays(call, number)) return true;
+      if (find === undefined) return false;
       const there = find(call, place, number);
       // The number of a move is on its way.
       if (there && number) return there.value !== number.value && !this.isMoved(call, number);
@@ -361,7 +374,7 @@ export class KnobsPanel {
   // ── The moves ──────────────────────────────────────────────────────────────
 
   /** Runs an edit of the hand on a rail. The sound of a pill changes with it. Any other edit
-   * needs an evaluation. */
+   * needs an evaluation: now, or with the next update of the score. */
   private write(knob: ParsedKnob, edit: () => void, isPill = false): void {
     const { host } = this;
     const grip = this.gripOf(knob);
@@ -375,13 +388,16 @@ export class KnobsPanel {
     } finally {
       this.writing = false;
     }
-    const playing = this.playing();
-    if (clean && playing !== undefined) this.own = { playing, text: host.getText() };
     const { knobs, note } = this.read();
     const now = knobs.find((other) => this.gripOf(other) === grip);
     grip.written = now?.number && this.text.slice(now.from, now.to);
+    // An option that comes or goes changes the score, and no number of it.
+    const moved = knob.number && now?.number;
+    const plays = isPill || (moved ? this.plays(now.call, moved) : host.getPrefs().autoEvaluate);
+    const playing = this.playing();
+    if (plays && clean && playing !== undefined) this.own = { playing, text: this.text };
     if (!this.update(knobs, note)) this.render(true);
-    if (isPill) return;
+    if (isPill || !plays) return;
     clearTimeout(this.evalTimer);
     this.evalTimer = setTimeout(() => host.onEvaluate(() => this.nextScore()), 50);
   }
@@ -489,6 +505,33 @@ export class KnobsPanel {
     else this.slide(knob, fine ? value + dir * step : railStepped(knob, log, dir));
   }
 
+  /** The options that a call can take. */
+  private optionsOf({ name, from }: ScoreCall): readonly RefOption[] {
+    return (this.names && namesAt(this.text, from, this.names).get(name)?.options) ?? [];
+  }
+
+  /** Puts an option into the call of a row, and gives its rail the keys. */
+  private addOption(row: Row, option: RefOption): void {
+    const knob = this.knobOf(row);
+    if (!knob) {
+      this.render(true);
+      return;
+    }
+    const { call } = knob;
+    const isIt = (key: number | string) => typeof key === "string" && isOption(option, key);
+    const find = () =>
+      this.rows.find((other) => other.knob.call.from === call.from && isIt(other.knob.place));
+    if (call.options?.keys.some(isIt)) {
+      this.host.onToast(`${option.key} is in the score already`);
+    } else {
+      const [min, max, step] = option.range;
+      const place = { place: option.key, label: option.key, number: undefined };
+      const off = find()?.knob ?? { ...knob, ...place, min, max, step, value: startOf(option) };
+      this.put(off, off.value);
+    }
+    (find() ?? row).range.focus();
+  }
+
   /** Lets go of an option that the hand took out. */
   private forget(knob: ParsedKnob): void {
     delete this.gripOf(knob).taken;
@@ -513,19 +556,23 @@ export class KnobsPanel {
     keepFocus(this.frame.body(), () => this.build(knobs, note));
   }
 
-  /** The names of the rows, and which of them need their line. */
-  private titlesOf(knobs: readonly ParsedKnob[], note: string): [title: string, line: boolean][] {
+  private headsOf(knobs: readonly ParsedKnob[], note: string): Head[] {
     const titles = knobs.map(({ context, label }) => (context ? `${context} · ${label}` : label));
     const counts = new Map<string, number>();
     for (const title of titles) counts.set(title, (counts.get(title) ?? 0) + 1);
     const everywhere = this.scope === "all" || note !== "";
-    return titles.map((title) => [title, everywhere || counts.get(title) !== 1]);
+    return titles.map((title, i) => {
+      const { call } = knobs[i];
+      const isFirst = call.from !== knobs[i - 1]?.call.from;
+      const adds = isFirst && this.optionsOf(call).length > 0;
+      return [title, everywhere || counts.get(title) !== 1, adds];
+    });
   }
 
   /** Brings the rows of the page to the numbers of now. They keep the focus and the scroll place.
    * False when the page has other rows. */
   private update(knobs: readonly ParsedKnob[], note: string): boolean {
-    const layout = JSON.stringify([this.scope, note, this.titlesOf(knobs, note)]);
+    const layout = JSON.stringify([this.scope, note, this.headsOf(knobs, note)]);
     if (layout !== this.layout || this.barEl?.parentElement !== this.frame.body()) return false;
     const sliders = this.playing() === undefined ? null : this.host.liveSliders();
     const waiting = this.waiting();
@@ -541,12 +588,12 @@ export class KnobsPanel {
   }
 
   private hint(knobs: readonly ParsedKnob[], anyWaits: boolean): string {
-    if (anyWaits) return "not live: plays after the next update of the score";
     const [move, left, right] = arrowNames();
     const off = knobs.some(({ place }) => typeof place === "string");
-    return this.frame.isMobile()
+    const keys = this.frame.isMobile()
       ? `drag${off ? ", far left is off" : ""} · double-tap reset · tap the value to type it`
-      : `drag, wheel or ${left} ${right} · ${move} next · Shift/f fine · Enter value and range · r or dbl-click reset${off ? " · ⌫ off" : ""} · Esc score`;
+      : `drag, wheel or ${left} ${right} · ${move} next · Shift/f fine · Enter value and range · r or dbl-click reset${off ? " · a add · ⌫ off" : ""} · Esc score`;
+    return anyWaits ? `not live: plays after the next update of the score · ${keys}` : keys;
   }
 
   private build(knobs: readonly ParsedKnob[], note: string): void {
@@ -578,9 +625,9 @@ export class KnobsPanel {
     const parts: HTMLElement[] = [this.barEl];
     if (note) parts.push(make("div", "knob-note", note));
 
-    const titles = this.titlesOf(knobs, note);
+    const heads = this.headsOf(knobs, note);
     this.rows = knobs.map((knob, i) => {
-      const [el, row] = this.buildRow(knob, ...titles[i]);
+      const [el, row] = this.buildRow(knob, heads[i]);
       parts.push(el);
       return row;
     });
@@ -595,7 +642,7 @@ export class KnobsPanel {
       parts.push(make("p", "panel-muted", empty));
     }
     body.replaceChildren(...parts);
-    this.layout = JSON.stringify([this.scope, note, titles]);
+    this.layout = JSON.stringify([this.scope, note, heads]);
     this.update(knobs, note);
   }
 
@@ -605,7 +652,7 @@ export class KnobsPanel {
     this.syncFineIndicator();
   }
 
-  private buildRow(first: ParsedKnob, title: string, withLine: boolean): [HTMLElement, Row] {
+  private buildRow(first: ParsedKnob, [title, withLine, adds]: Head): [HTMLElement, Row] {
     const el = make("div", "knob-row");
     const head = make("div", "knob-head");
     const names = make("span", "knob-name-wrap");
@@ -618,6 +665,13 @@ export class KnobsPanel {
     );
     name.dataset.tabOnly = value.dataset.tabOnly = "";
     names.append(name, badge);
+    if (adds) {
+      const tip = `Add an option of ${first.call.name} (a)`;
+      const add = button("knob-add", "+", tip, () => this.openOptions(el, row));
+      add.setAttribute("aria-label", tip);
+      add.dataset.tabOnly = "";
+      names.append(add);
+    }
     head.append(names, value);
 
     const range = make("input", "knob-range");
@@ -739,6 +793,7 @@ export class KnobsPanel {
       const act = this.keyAct(key, isFine(e));
       if (act) move(act);
       else if (key === "f" || key === "F") this.toggleFine();
+      else if (key === "a" || key === "A") this.openOptions(el, row);
       else if (/^(?:Enter|e|E)$/.test(key)) this.openForm(el, row, title);
       else if (/^[\d.-]$/.test(key)) this.openForm(el, row, title, key);
       else return;
@@ -774,6 +829,49 @@ export class KnobsPanel {
     }
   }
 
+  /** Puts a part below a row until its `leave` runs. The rows wait for it. Gives what closes it,
+   * with the keys back on the rail or not. */
+  private openPart(
+    el: HTMLElement,
+    row: Row,
+    part: HTMLElement,
+    leave: () => void,
+  ): (toRail: boolean) => void {
+    el.append(part);
+    this.leaveForm = leave;
+    this.editing = true;
+    part.addEventListener("focusout", (e) => {
+      if (this.leaveForm === leave && !part.contains(e.relatedTarget as Node | null)) leave();
+    });
+    return (toRail) => {
+      this.letGo();
+      if (toRail) this.rows.find(({ grip }) => grip === row.grip)?.range.focus();
+      part.remove();
+      this.render(false);
+    };
+  }
+
+  /** Opens the list of the options that the call of a row takes. */
+  private openOptions(el: HTMLElement, row: Row): void {
+    this.leaveForm?.();
+    if (!el.isConnected) return;
+    const { call } = row.knob;
+    const options = this.optionsOf(call);
+    if (options.length === 0) {
+      this.host.onToast(`${call.name} has no options to add`);
+      return;
+    }
+    const list = optionList(call.name, options, (option) => {
+      close(option === undefined);
+      if (option) this.addOption(row, option);
+    });
+    const close = this.openPart(el, row, list, () => close(false));
+    // A finger would open the keyboard of the screen.
+    const first = matchMedia("(pointer:coarse)").matches ? "[role=listbox]" : "input";
+    list.querySelector<HTMLElement>(first)?.focus();
+    list.scrollIntoView({ block: "nearest" });
+  }
+
   /** Opens fields for the value, the ends and the step of a rail. */
   private openForm(el: HTMLElement, row: Row, title: string, typed?: string): void {
     this.leaveForm?.();
@@ -798,7 +896,6 @@ export class KnobsPanel {
     const problem = make("p", "knob-form-problem");
     problem.setAttribute("role", "alert");
     form.append(problem);
-    el.append(form);
 
     const refuse = (text: string, field = 0): false => {
       problem.textContent = text;
@@ -827,19 +924,11 @@ export class KnobsPanel {
       this.put(knob, to, isNew ? bounds : undefined);
       return true;
     };
-    const close = (toRail: boolean): void => {
-      this.letGo();
-      if (toRail) this.rows.find(({ grip }) => grip === row.grip)?.range.focus();
-      form.remove();
-      this.render(false);
-    };
-    /** Whoever leaves the form keeps what is right in it. */
-    const leave = (): void => {
+    // Whoever leaves the form keeps what is right in it.
+    const close = this.openPart(el, row, form, () => {
       if (fields.some((field, i) => field.value.trim() !== start[i])) apply();
       close(false);
-    };
-    this.leaveForm = leave;
-    this.editing = true;
+    });
     fields[0].focus();
     if (typed === undefined) fields[0].select();
     form.scrollIntoView({ block: "nearest" });
@@ -856,9 +945,6 @@ export class KnobsPanel {
       else if (e.key !== "Enter") return;
       else if (apply()) close(true);
       e.preventDefault();
-    });
-    form.addEventListener("focusout", (e) => {
-      if (this.leaveForm === leave && !form.contains(e.relatedTarget as Node | null)) leave();
     });
   }
 }

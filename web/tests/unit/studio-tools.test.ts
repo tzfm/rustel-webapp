@@ -8,7 +8,7 @@ import { type FileIngestHost, ingestFilesIntoStudio, ingestSamples } from "../..
 import { InlineVizManager } from "../../src/app/inline-viz.ts";
 import { readCalls, withEntry, withoutEntry } from "../../src/app/knob-calls.ts";
 import { extractAllKnobs, extractKnobsAtCaret } from "../../src/app/knob-rails.ts";
-import { numbersThatPlay, withMovedNumbers } from "../../src/app/live-numbers.ts";
+import { movesLive, numbersThatPlay, withMovedNumbers } from "../../src/app/live-numbers.ts";
 import {
   dbToLinear,
   dbToTravel,
@@ -52,9 +52,10 @@ const REFERENCE = new Map<string, RefItem>(
       name: "lpf",
       summary: "",
       control: true,
+      live: 1,
       paramDocs: [{ name: "frequency", range: [20, 20000, 1] as const }],
     },
-    { name: "chop", summary: "", paramDocs: [{ name: "n", range: [1, 64, 1] as const }] },
+    { name: "chop", summary: "", live: 1, paramDocs: [{ name: "n", range: [1, 64, 1] as const }] },
     {
       name: "_pianoroll",
       summary: "",
@@ -177,6 +178,20 @@ test("a moved number plays without the edits that nobody evaluated", () => {
   const find = numbersThatPlay(playing, text);
   const plays = (name: string) => find(moved(name).call, 0, moved(name).number)?.value;
   assert.deepEqual([plays("room"), plays("pan")], [0.38, undefined]);
+});
+
+test("a number moves live where the engine reads a pattern", () => {
+  const live = (score: string) =>
+    readCalls(score).flatMap((call) =>
+      call.numbers
+        .filter((number) => movesLive(score, { refByName: REFERENCE }, call, number))
+        .map(({ value }) => value),
+    );
+  const score =
+    '$: s("saw").lpf(900, 3).chop(4).boost(2)._pianoroll({ cycles: 5 }).pan(slider(0.6))';
+  assert.deepEqual(live(score), [900, 4, 0.6]);
+  // The score has a chop of its own, which takes its number as it is.
+  assert.deepEqual(live(`register("chop", (n, pat) => pat.fast(n))\n${score}`), [900, 0.6]);
 });
 
 test("extractOutline builds statement and method call tree", () => {

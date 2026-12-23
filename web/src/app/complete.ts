@@ -547,7 +547,7 @@ let cachedLocalResult: { reg: string[]; decl: string[]; all: string[] } = {
 
 /** Extracts score-local `register('name', ...)`, `register(['name', 'synonym'], ...)` and
  * un-commented `const/let/function` definitions. */
-function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: string[] } {
+export function extractLocalNames(text: string): { reg: string[]; decl: string[]; all: string[] } {
   if (text === cachedLocalText) return cachedLocalResult;
   const clean =
     text.includes("//") || text.includes("/*")

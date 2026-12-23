@@ -1,8 +1,25 @@
 // The numbers of a score in the score that plays. A rail moves a number there and leaves the other
 // edits of the text out, until the text is evaluated.
 
+import { extractLocalNames } from "./complete.ts";
 import { type CallNumber, readCalls, type ScoreCall, type Slice } from "./knob-calls.ts";
+import { namesAt, type ScoreNames } from "./score-names.ts";
 import { placeBefore, textEdits } from "./score-text.ts";
+
+/** Whether a move of a number plays while auto-evaluate is off, as in native rustel: a slider, the
+ * value of a control, or an argument that a function reads as a pattern. A number in an object, in
+ * Hydra code, or of a function that the score defines waits for the next update. */
+export function movesLive(
+  text: string,
+  names: ScoreNames | undefined,
+  { name, from }: ScoreCall,
+  { place, slider }: CallNumber,
+): boolean {
+  if (slider) return true;
+  if (typeof place === "string" || names === undefined) return false;
+  const live = namesAt(text, from, names).get(name)?.live ?? 0;
+  return place < live && !extractLocalNames(text).all.includes(name);
+}
 
 /** Finds what the score that plays has in the place of a number of `text`, or of an option that
  * `text` leaves out. The call reads the same there up to it. */

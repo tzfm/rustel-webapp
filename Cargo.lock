@@ -833,6 +833,7 @@ dependencies = [
 name = "rustel-web-reference"
 version = "0.0.0"
 dependencies = [
+ "rustel-audio",
  "rustel-core",
  "rustel-ext",
  "rustel-jsruntime",
