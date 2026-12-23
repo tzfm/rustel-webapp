@@ -1,6 +1,9 @@
-//! The score formatter of native rustel. The host makes an instance for each run.
+//! The score formatter of native rustel, and its copy of a score with the prebakes. The host makes
+//! an instance for each run.
 //!
 //! The page counts a score in UTF-16 units, so the ranges here do too.
+
+mod prebakes;
 
 use std::cell::{Cell, RefCell};
 
@@ -14,15 +17,20 @@ thread_local! {
     static REPLY: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// The host fills these bytes before it calls `run`. The first line holds the
-/// start and the end of the range, the spaces of an indent or `tabs`, the width
-/// of a line, and the keys of `ChainStyle` and `LaneSpacing`. The score follows.
+/// The host fills these bytes before it calls `run` or `copy`. For `run`, the
+/// first line holds the start and the end of the range, the spaces of an indent
+/// or `tabs`, the width of a line, and the keys of `ChainStyle` and
+/// `LaneSpacing`. The score follows.
 #[unsafe(no_mangle)]
 extern "C" fn input(len: usize) -> *mut u8 {
     let mut input = vec![0; len];
     let ptr = input.as_mut_ptr();
     INPUT.set(input);
     ptr
+}
+
+fn take_input() -> String {
+    String::from_utf8(INPUT.take()).unwrap_or_default()
 }
 
 fn byte_offset(score: &str, units: usize) -> usize {
@@ -65,8 +73,7 @@ fn format(input: &str) -> Result<String, ParseDiagnostic> {
 /// that the reply is the reason why the score cannot be formatted.
 #[unsafe(no_mangle)]
 extern "C" fn run() -> i32 {
-    let input = String::from_utf8(INPUT.take()).unwrap_or_default();
-    let (reply, sign) = match format(&input) {
+    let (reply, sign) = match format(&take_input()) {
         Ok(reply) => (reply, 1),
         Err(diagnostic) => (diagnostic.message, -1),
     };
@@ -75,7 +82,17 @@ extern "C" fn run() -> i32 {
     len
 }
 
-/// Remains valid until the next call to `run`.
+/// Puts what a score uses from its prebakes in front of it. Returns the byte
+/// length of the reply.
+#[unsafe(no_mangle)]
+extern "C" fn copy() -> i32 {
+    let reply = on_caller_stack(|| prebakes::copy(&take_input()));
+    let len = reply.len() as i32;
+    REPLY.set(reply);
+    len
+}
+
+/// Remains valid until the next call to `run` or `copy`.
 #[unsafe(no_mangle)]
 extern "C" fn reply() -> *const u8 {
     REPLY.with_borrow(|reply| reply.as_ptr())

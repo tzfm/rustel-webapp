@@ -826,7 +826,9 @@ dependencies = [
 name = "rustel-web-format"
 version = "0.0.0"
 dependencies = [
+ "rustel-ext",
  "rustel-transpiler",
+ "serde_json",
 ]
 
 [[package]]

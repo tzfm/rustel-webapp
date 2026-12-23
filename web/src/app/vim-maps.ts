@@ -107,7 +107,7 @@ export const VIM_ACTIONS: Record<string, [label: string, action: string]> = {
   undo: ["undo", "edit:undo"],
   redo: ["redo", "edit:redo"],
   copy: ["copy", "edit:copy"],
-  "copy-with-prebakes": ["copy with prebakes", "edit:copy"],
+  "copy-with-prebakes": ["copy with prebakes", "edit:copy-prebakes"],
   cut: ["cut", "edit:cut"],
   paste: ["paste", "edit:paste"],
   "select-all": ["select all", "edit:select-all"],

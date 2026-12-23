@@ -2,7 +2,7 @@
 // set, and the local one belongs to its set. A prebake opens in a tab and runs with the update key,
 // but it is no score: it keeps its name, and it does not play.
 
-import type { FromFrame, Refusal } from "../protocol.ts";
+import type { FromFrame, Refusal, ScoreCopy } from "../protocol.ts";
 import type { AskFrameFn } from "./ingest.ts";
 import type { SceneItem } from "./share.ts";
 
@@ -58,6 +58,21 @@ export function refusalOf(name: string, action: string): string {
     lang: `${name} is always Strudel`,
   };
   return refusals[action.startsWith("lang:") ? "lang" : action] ?? "";
+}
+
+/** What a copy of a score has from its prebakes, in the words of the terminal. */
+export function noteOf({ count, badScore, badPrebake, dynamic }: ScoreCopy): string {
+  if (badScore) return "copied score as-is - score has a syntax error";
+  if (count === 0) {
+    if (badPrebake) return "copied score as-is - a prebake has a syntax error";
+    return dynamic
+      ? "copied score - no static prebake helpers used (prebake has dynamic definitions)"
+      : "copied score - no prebake helpers used";
+  }
+  let more = "";
+  if (badPrebake) more = " (another prebake has a syntax error)";
+  else if (dynamic) more = " (prebake also has dynamic definitions)";
+  return `copied score with ${count} prebake definition${count === 1 ? "" : "s"}${more}`;
 }
 
 const read = (key: string): string => {
@@ -229,6 +244,14 @@ export class Prebakes {
     return this.start(texts).then((failure) => {
       if (failure) throw new Error(this.describeFailure(failure));
     });
+  }
+
+  /** A score with the definitions that it uses from the prebakes, and a note about them. */
+  async copyOf(text: string): Promise<{ source: string; note: string }> {
+    const prebakes: Texts = [this.textOf(0), this.textOf(1)];
+    const reply = await this.host.askFrame((id) => ({ type: "copyScore", id, text, prebakes }));
+    if (reply.type === "scoreCopy") return { source: reply.source, note: noteOf(reply) };
+    throw new Error(this.host.describeFailure(reply));
   }
 
   private holds([global, local]: Texts): boolean {
