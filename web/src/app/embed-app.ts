@@ -22,6 +22,8 @@ const APP_ORIGIN = __APP_ORIGIN__;
 const ENGINE_ORIGIN = __ENGINE_ORIGIN__;
 const ANSWER_MS = 20_000;
 const AUTO_EVAL_MS = 350;
+/** The number of `tp_lint` that compares two scores. */
+const COMPARE = 4;
 const DEFAULT_CODE = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth")';
 const HAS_WIDGET_RE =
   /\b(?:slider|_(?:scope|tscope|fscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)|scope|tscope|fscope|spectrum|pianoroll|punchcard|spiral|pitchwheel|wordfall)\s*\(/;
@@ -101,6 +103,11 @@ function setStatus(kind: EmbedPhase, text: string, fullTitle?: string): void {
   else statusEl.removeAttribute("title");
   evalBtn.classList.toggle("is-playing", playing);
   stopBtn.disabled = !playing && kind !== "loading";
+}
+
+function showPlaying(): void {
+  setStatus("playing", "playing");
+  postToParent({ type: "rustel-embed:playing" });
 }
 
 // ── Lazy Cross-Origin Engine Frame (0 RAM / 0 Workers until first Eval) ─────
@@ -298,17 +305,25 @@ function syncEditorWidgets(): void {
   scheduleResize();
 }
 
-/** Takes the widgets of a score, and moves them with the edits of its text since then. */
+/** Takes the widgets of a score, now or when their code is here. */
 function placeWidgets(widgets: WidgetInfo[], score: string): void {
-  sliders?.setWidgets(widgets, score);
-  inlineViz?.setWidgets(widgets, score);
+  if (sliders !== null && inlineViz !== null) {
+    sliders.setWidgets(widgets, score);
+    inlineViz.setWidgets(widgets, score);
+  } else {
+    pendingWidgets = { widgets, text: score };
+    if (widgets.length > 0) void ensureWidgetsLoaded();
+  }
   rebind(editor?.text() ?? score);
   renderTouchSliders(widgets);
 }
 
-/** Puts the marks, the sliders and the visuals of the last evaluation where `text` has them. */
+/** Puts what the last evaluation gave where `text` has it. */
 function rebind(text: string): void {
   for (const it of [highlights, sliders, inlineViz]) it?.rebind(text);
+  editor?.setMiniLocations(findPlainStringsFromBytes(lastGoodCode, miniLocations, text));
+  syncEditorWidgets();
+  syncVisualSubscriptions();
 }
 
 function ensureWidgetsLoaded(): Promise<void> {
@@ -337,8 +352,6 @@ function ensureWidgetsLoaded(): Promise<void> {
         placeWidgets(pendingWidgets.widgets, pendingWidgets.text);
         pendingWidgets = null;
       }
-      syncEditorWidgets();
-      syncVisualSubscriptions();
     })
     .catch(() => {
       widgetsLoading = null;
@@ -417,8 +430,12 @@ function scheduleResize(): void {
 // ── Evaluation & Debounced Auto-Eval ─────────────────────────────────────────
 
 let evalSeq = 0;
+/** The last evaluation, when it is not on its way any more. */
+let endedSeq = 0;
 let autoEvalTimer: ReturnType<typeof setTimeout> | undefined;
 let lastGoodCode = "";
+/** The byte ranges of the mini-notation in `lastGoodCode`. */
+let miniLocations: [number, number][] | undefined;
 let onSoundsReady: (() => void) | undefined;
 const pointer = new PointerFeed();
 const gamepad = new GamepadFeed();
@@ -430,7 +447,40 @@ function clearAutoEval(): void {
 
 function scheduleAutoEval(): void {
   clearAutoEval();
-  autoEvalTimer = setTimeout(() => void runEval(true), AUTO_EVAL_MS);
+  autoEvalTimer = setTimeout(() => void runAutoEval(), AUTO_EVAL_MS);
+}
+
+/** Whether a text holds the instructions of the score that plays, and no other one. */
+async function playsAlready(code: string): Promise<boolean> {
+  const last = sliders?.playingText() || lastGoodCode;
+  if (code === last) return true;
+  const text = `${last}\0${code}`;
+  const reply = await askEngine((id) => ({ type: "lint", id, text, lang: COMPARE })).catch(
+    () => null,
+  );
+  return reply?.type === "linted" && reply.diags.length > 0;
+}
+
+/** Evaluates the score after a pause in the typing. One without a new instruction, as a new line
+ * or half a label, changes nothing: a `oneshot` lane does not play once more. */
+async function runAutoEval(): Promise<void> {
+  if (editor === null) return;
+  const code = editor.text();
+  const seq = evalSeq;
+  const isSilent = seq === endedSeq && (await playsAlready(code));
+  if (seq !== evalSeq || !playing || !autoEvalEnabled) return;
+  if (editor.text() !== code) {
+    scheduleAutoEval();
+    return;
+  }
+  if (!isSilent) {
+    await runEval(true);
+    return;
+  }
+  // An edit can have broken a call or a note, and the next one mended it.
+  rebind(code);
+  editor.clearMark();
+  if (statusEl.classList.contains("is-error")) showPlaying();
 }
 
 function failureOf(reply: FromFrame): Refusal {
@@ -461,7 +511,6 @@ async function runEval(
     }
   }
   clearAutoEval();
-  if (isAuto && code === lastGoodCode) return;
   const seq = ++evalSeq;
   const mode: "play" | "set" = playing ? "set" : "play";
   if (!playing) {
@@ -488,25 +537,12 @@ async function runEval(
       inlineViz?.setCps(reply.cps);
     }
     highlights.setGeneration(reply.generation, code);
-    highlights.rebind(editor.text());
-    editor.setMiniLocations(findPlainStringsFromBytes(code, reply.miniLocations, editor.text()));
-    if (reply.widgets !== undefined) {
-      if (sliders !== null && inlineViz !== null) {
-        placeWidgets(reply.widgets, code);
-        syncEditorWidgets();
-      } else if (reply.widgets.length > 0) {
-        pendingWidgets = { widgets: reply.widgets, text: code };
-        void ensureWidgetsLoaded();
-      } else {
-        renderTouchSliders([]);
-      }
-    }
-    syncVisualSubscriptions();
+    miniLocations = reply.miniLocations;
+    placeWidgets(reply.widgets ?? [], code);
     if (!isAuto) editor.flashEval("flash");
     // The sliders that moved play already.
     if (autoEvalEnabled && editor.text() !== (sliders?.playingText() ?? code)) scheduleAutoEval();
-    setStatus("playing", "playing");
-    postToParent({ type: "rustel-embed:playing" });
+    showPlaying();
     if (mode === "play") {
       clearTimeout(unlockBannerTimer);
       unlockBannerTimer = setTimeout(() => {
@@ -526,6 +562,8 @@ async function runEval(
     // Keep last good score playing on syntax/eval error when already playing.
     setStatus("error", msg, ref.message);
     postToParent({ type: "rustel-embed:error", message: msg });
+  } finally {
+    if (seq === evalSeq) endedSeq = seq;
   }
 }
 
@@ -676,6 +714,7 @@ addEventListener("message", (event: MessageEvent) => {
       if (typeof msg.code === "string" && editor !== null) {
         editor.setText(msg.code);
         editor.clearMark();
+        rebind(editor.text());
         updateOpenLink(msg.code, true);
         if (HAS_WIDGET_RE.test(msg.code) && sliders === null) {
           void ensureWidgetsLoaded();

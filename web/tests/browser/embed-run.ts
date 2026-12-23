@@ -17,7 +17,9 @@ export interface EmbedSessionResult {
     e1HasInlineSlider: boolean;
     e1HasInlineScope: boolean;
     e1GrewForScope: boolean;
+    e1KeptOnSilentPause: boolean;
     e1SyntaxErrored: boolean;
+    e1BackWithoutUpdate: boolean;
     e1RecoveredByAutoEval: boolean;
     e2PlayedAndStoppedE1: boolean;
     e2StoppedCleanly: boolean;
@@ -33,6 +35,10 @@ interface EmbedElement extends HTMLElement {
   setCode(code: string): void;
   setAutoEval(enabled: boolean): void;
 }
+
+/** The score of `e1`. */
+const SCORE = `setcps(0.5)
+note("c3 e3 g3").s("sawtooth").lpf(slider(900, 200, 4000))._scope()`;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -160,25 +166,48 @@ async function run(): Promise<void> {
 
   const e1HasEngineAfterEval = d1?.getElementById("engine") !== null;
   const e1EdRoot = d1?.getElementById("embed-editor")?.shadowRoot;
-  const e1HasInlineSlider = Boolean(e1EdRoot?.querySelector(".ed-inline-slot"));
-  const e1HasInlineScope = Boolean(e1EdRoot?.querySelector(".ed-viz-slot"));
+  const e1Has = (slot: string) => Boolean(e1EdRoot?.querySelector(slot));
+  const e1Is = (status: string) =>
+    d1?.getElementById("embed-status")?.classList.contains(status) === true;
+  const e1HasInlineSlider = e1Has(".ed-inline-slot");
+  const e1HasInlineScope = e1Has(".ed-viz-slot");
   const e1WithScope = e1.contentHeight;
   const e1GrewForScope = e1WithScope >= e1Initial + 50;
 
-  // 3. Auto-eval: syntax error fires error while keeping last good score playing; valid edit auto-recovers
+  // 3. Auto-eval: a text without a new instruction updates nothing
+  let updates = 0;
+  const onUpdate = () => {
+    updates += 1;
+  };
+  e1.addEventListener("rustel-playing", onUpdate);
+  e1.setCode(`${SCORE}\n$:`);
+  await sleep(1000);
+  e1.removeEventListener("rustel-playing", onUpdate);
+  const e1KeptOnSilentPause =
+    updates === 0 && e1Is("is-playing") && e1Has(".ed-inline-slot") && e1Has(".ed-viz-slot");
+
+  // 4. Auto-eval: syntax error fires error while keeping last good score playing. Its text takes
+  // the place of the error, and a valid edit auto-recovers
   const e1ErrP = waitForEvent(e1, "rustel-error");
   e1.setCode('setcps(0.5)\nnote("c3');
   await e1ErrP;
-  const e1SyntaxErrored =
-    d1?.getElementById("embed-status")?.classList.contains("is-error") === true;
+  const e1SyntaxErrored = e1Is("is-error") && !e1Has(".ed-inline-slot") && !e1Has(".ed-viz-slot");
 
+  const e1BackP = waitForEvent(e1, "rustel-playing");
+  e1.setCode(SCORE);
+  await e1BackP;
+  const e1BackWithoutUpdate =
+    e1Is("is-playing") && e1Has(".ed-inline-slot") && e1Has(".ed-viz-slot");
+
+  const e1ErrAgainP = waitForEvent(e1, "rustel-error");
+  e1.setCode('setcps(0.5)\nnote("c3');
+  await e1ErrAgainP;
   const e1RecoverP = waitForEvent(e1, "rustel-playing");
   e1.setCode('setcps(0.75)\nnote("c3 g3").s("sawtooth")');
   await e1RecoverP;
-  const e1RecoveredByAutoEval =
-    d1?.getElementById("embed-status")?.classList.contains("is-playing") === true;
+  const e1RecoveredByAutoEval = e1Is("is-playing");
 
-  // 4. Multi-embed coordination: starting e2 automatically stops e1
+  // 5. Multi-embed coordination: starting e2 automatically stops e1
   const e2PlayP = waitForEvent(e2, "rustel-playing");
   const e1StopP = waitForEvent(e1, "rustel-stopped");
   e2.eval();
@@ -186,7 +215,7 @@ async function run(): Promise<void> {
   const e2PlayedAndStoppedE1 =
     e2.getAttribute("data-playing") === "true" && e1.getAttribute("data-playing") === null;
 
-  // 5. Explicit Stop on e2
+  // 6. Explicit Stop on e2
   const e2StopP = waitForEvent(e2, "rustel-stopped");
   e2.stop();
   await e2StopP;
@@ -207,7 +236,9 @@ async function run(): Promise<void> {
       e1HasInlineSlider,
       e1HasInlineScope,
       e1GrewForScope,
+      e1KeptOnSilentPause,
       e1SyntaxErrored,
+      e1BackWithoutUpdate,
       e1RecoveredByAutoEval,
       e2PlayedAndStoppedE1,
       e2StoppedCleanly,
