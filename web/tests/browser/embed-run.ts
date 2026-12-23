@@ -2,6 +2,7 @@
 // Runs inside the `embed` session of `scripts/browser-test.ts`.
 
 import { clocksPerPicture } from "./clock.ts";
+import { leavesKeyboard } from "./frame-keys.ts";
 
 export interface EmbedSessionResult {
   error?: string;
@@ -16,6 +17,7 @@ export interface EmbedSessionResult {
     embedInlineStyles: number;
     e1Played: boolean;
     e1HasEngineAfterEval: boolean;
+    e1FrameLeavesKeyboard: boolean;
     e1HasInlineSlider: boolean;
     e1HasInlineScope: boolean;
     e1GrewForScope: boolean;
@@ -178,6 +180,7 @@ async function run(): Promise<void> {
   const e1WithScope = e1.contentHeight;
   const e1GrewForScope = e1WithScope >= e1Initial + 50;
   const e1ClocksPerPicture = f1?.contentWindow ? await clocksPerPicture(f1.contentWindow) : 0;
+  const e1FrameLeavesKeyboard = f1?.contentWindow ? leavesKeyboard(f1.contentWindow) : false;
 
   // 3. Auto-eval: a text without a new instruction updates nothing
   let updates = 0;
@@ -261,6 +264,7 @@ async function run(): Promise<void> {
       embedInlineStyles,
       e1Played: true,
       e1HasEngineAfterEval,
+      e1FrameLeavesKeyboard,
       e1HasInlineSlider,
       e1HasInlineScope,
       e1GrewForScope,

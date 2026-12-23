@@ -309,6 +309,7 @@ frame.title = "audio engine";
 frame.allow = "cross-origin-isolated; autoplay; speaker-selection";
 frame.src = frameUrl;
 frame.className = "engine-parked";
+frame.tabIndex = -1;
 let frameLoaded = false;
 const engineArmed = signal(false);
 let markFrameLoaded!: () => void;
@@ -342,15 +343,20 @@ function syncEngineFramePlacement(): void {
   const isPlaying = phase.get() === "playing";
   // Never reparent the iframe (HTML spec reloads cross-origin iframes on DOM move);
   // switch CSS positioning class only. Keep parked until frame.js has loaded its click handler.
+  // Tab skips the frame, unless the frame shows its button. A parked frame lets go of the
+  // keyboard, which a click on its button gave it.
+  frame.tabIndex = -1;
   if (!frameLoaded || st === "running") {
     showUnlockBanner = false;
     clearTimeout(bannerTimer);
     frame.className = "engine-parked";
+    frame.blur();
     return;
   }
   workstationInstance?.syncEngineOverlay();
   if (showUnlockBanner || (isPlaying && st === "interrupted")) {
     frame.className = "engine-wake";
+    frame.tabIndex = 0;
     return;
   }
   frame.className = "engine-cover";

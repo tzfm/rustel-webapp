@@ -19,6 +19,7 @@ import type {
 } from "../../src/protocol.ts";
 import browserNames from "../conformance/firefox-worker-names.json";
 import { clocksPerPicture } from "./clock.ts";
+import { leavesKeyboard } from "./frame-keys.ts";
 
 /** A refused score: its message, and its place in the score text. */
 export interface Refused {
@@ -576,6 +577,7 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
     return done();
   };
   const on = (selector: string) => focused().matches(selector);
+  check("the hidden engine frame leaves the keyboard to the page", leavesKeyboard(window));
   const input = root.querySelector(".ed-input") as HTMLTextAreaElement;
   input.value = '$: s("sawtooth").lpf(800)';
   input.setSelectionRange(0, 0);
