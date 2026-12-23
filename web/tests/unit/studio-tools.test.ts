@@ -936,13 +936,22 @@ test("MasterDockMeter paints batched L/R zones and renderOrbitChips updates acti
     fills.length = 0;
     const tap = new Float32Array(128);
     for (let i = 0; i < tap.length; i += 1) tap[i] = Math.sin(i * 0.2) * 0.5;
-    meter.update(0.8, 0.8, 0.25, -14.2, tap, true);
+    meter.update(0.8, 0.8, 0.25, -14.2, tap, true, true);
     // Top L channel (y = 0, h = 6) and bottom R channel (y = 7, h = 7) both painted.
     assert.ok(fills.some((f) => f.y === 0 && f.h === 6 && f.style === "#70d98b"));
     assert.ok(fills.some((f) => f.y === 7 && f.h === 7 && f.style === "#70d98b"));
     // High zone (-6..0 dB) only reached by L (0.8 ~= -1.9 dB), not R (0.25 ~= -12 dB).
     assert.ok(fills.some((f) => f.y === 0 && f.h === 6 && f.style === "#ffca28"));
     assert.ok(!fills.some((f) => f.y === 7 && f.h === 7 && f.style === "#ffca28"));
+    assert.equal(pkEl.textContent, "pk -1.9");
+    // A stop clears the peak, also when the next reading is older than the stop.
+    for (const old of [0.8, 0]) {
+      meter.update(old, old, old, undefined, undefined, false);
+      assert.equal(pkEl.textContent, "pk --");
+    }
+    // A sound of the browser shows its level while no score plays.
+    meter.update(0.5, 0.5, 0.5, undefined, undefined, false);
+    assert.equal(pkEl.textContent, "pk -6.0");
     meter.toggleMute();
     assert.equal(meter.getGain(), 0);
     assert.equal(notifiedGain, 0);
