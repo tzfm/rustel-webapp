@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 
 import type { RefItem, RefParamDoc } from "../web/src/app/browser.ts";
+import { hasKind } from "../web/src/app/reference-kinds.ts";
 import { type NativeNumbers, readReferenceNumbers } from "./reference-numbers.ts";
 
 /** An entry of a table of rustel. A list or a text can be empty. */
@@ -213,8 +214,8 @@ export function buildReferenceJson(root: string): RefItem[] {
       ...names.map((name) => tables.patterns[name] ?? Number(controls.has(name))),
     );
     if (live > 0) item.live = live;
-    // The editor would offer `fmh2` to `fmh8` before the names that most scores use.
-    if (entry.tags.includes("fm") && /\d$/.test(name)) item.noAutocomplete = true;
+    // The editor offers a kind until the settings hide it.
+    if (hasKind(item)) item.noAutocomplete = undefined;
     functions.set(name, item);
   }
   for (const { name } of tables.painters) {

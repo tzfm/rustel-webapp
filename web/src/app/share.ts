@@ -73,6 +73,8 @@ export interface UserPrefs {
   /** What native rustel does by default is not set. With `onSave`, an update and a save format the
    * score first. */
   format: Partial<FormatOptions & { onSave: boolean }>;
+  /** The kinds of reference entries that the docs and the suggestions leave out. */
+  hiddenKinds: string[];
   syncNameFromTitle: boolean;
   highlights: boolean;
   highlightFadeMs: 90 | 300 | 700 | 1500;
@@ -138,6 +140,7 @@ const DEFAULT_PREFS: UserPrefs = {
   typingPauseMs: 500,
   launch: 0,
   format: {},
+  hiddenKinds: [],
   syncNameFromTitle: true,
   highlights: true,
   highlightFadeMs: 90,

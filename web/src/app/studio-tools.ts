@@ -86,6 +86,7 @@ import { createEditorMinimap } from "./minimap.ts";
 import { focusBack, keepFocus, listKey, useVimLists, wirePanelKeys } from "./panel-keys.ts";
 import { PointerFeed } from "./pointer.ts";
 import { formatRecDuration, type RecordedTake, StudioRecorder } from "./recorder.ts";
+import { KINDS } from "./reference-kinds.ts";
 import {
   deleteLocalSampleBank,
   formatBytes,
@@ -1606,6 +1607,7 @@ export class StudioTools {
       onAudition: sendAud,
       onAuditionStop: stopAud,
       onAuditionGain: (gain) => host.sendFrame((id) => ({ type: "auditionGain", id, gain })),
+      hiddenKinds: () => host.getPrefs().hiddenKinds,
       onRemoveSample: (sound, variant) => void this.removeLocalSample(sound, variant),
       onLoadCatalog: () =>
         this.ensureIntelligenceCatalogAsync().then((cat) => ({
@@ -2543,6 +2545,7 @@ export class StudioTools {
         complete: {
           refs,
           ...scoreNames(refs),
+          hiddenKinds: () => this.host.getPrefs().hiddenKinds,
           library: this.library,
           sounds: this.library.entries,
           banks: [...this.library.banks.values()],
@@ -6062,6 +6065,24 @@ export class StudioTools {
 
       startTab("samples", "Samples");
       this.buildSamplesSettingsTab(curPanel);
+
+      startTab("reference", "Reference");
+      addTitle("Listed in Docs and the suggestions");
+      const hiddenKinds = () => this.host.getPrefs().hiddenKinds;
+      for (const { tag, label, hint } of KINDS) {
+        addRow(
+          label,
+          hint,
+          makeToggle(
+            () => !hiddenKinds().includes(tag),
+            (on) => {
+              const others = hiddenKinds().filter((kind) => kind !== tag);
+              this.host.onUpdatePrefs({ hiddenKinds: on ? others : [...others, tag] });
+              this.browser.refreshDocs();
+            },
+          ),
+        );
+      }
 
       const initialTab = tabDefs.some((t) => t.id === this.settingsTab)
         ? this.settingsTab

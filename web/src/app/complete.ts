@@ -13,6 +13,7 @@ import { editDistance } from "./edit-distance.ts";
 import type { EditorHoverTip } from "./editor.ts";
 import { writtenChord } from "./insert.ts";
 import type { LintDiagnostic } from "./lint.ts";
+import { isHidden } from "./reference-kinds.ts";
 import { readLastScaleName } from "./scale-name.ts";
 import { isMethod, namesAt, type Reference, type ScoreNames } from "./score-names.ts";
 import {
@@ -42,6 +43,8 @@ export interface CompletionResult {
 }
 
 export interface CompletionCatalog extends ScoreNames {
+  /** The kinds of entries that the settings leave out of the suggestions. */
+  hiddenKinds?: () => readonly string[];
   library?: SoundLibrary;
   refs: readonly RefItem[];
   sounds: readonly SoundChoice[];
@@ -338,6 +341,8 @@ function charMask(s: string): number {
 const EXACT_MATCH = 1050;
 const MAX_LOOSE_SCORE = 300;
 const LOCAL_BONUS = 40;
+/** Puts `fmh2` to `fmh8` behind `fmattack` and the other names that most scores use. */
+const OPERATOR_PENALTY = 40;
 
 // Keep spelling suggestions above loose subsequences and below direct matches.
 function spellingScore(query: string, name: string): number {
@@ -878,8 +883,11 @@ export function computeCompletions(
       : { label: name, insert: `${name}()`, cursorBack: 1, kind, detail };
 
   const names = namesAt(text, caret, catalog);
+  const hidden = catalog.hiddenKinds?.() ?? [];
   if (names !== catalog.refByName) {
-    const entries = [...new Set(names.values())].filter((ref) => isMethod(ref) === afterDot);
+    const entries = [...new Set(names.values())].filter(
+      (ref) => isMethod(ref) === afterDot && !isHidden(ref, hidden),
+    );
     const itemFor = (ref: RefItem) =>
       makeCodeItem(ref.name, "fn", shortSummary(ref), ref.valueOnly);
     return finishTopK(
@@ -954,6 +962,7 @@ export function computeCompletions(
       }
       if (score <= 0) return;
       score += adjustment;
+      if (ref?.tags?.includes("fm") && /\d$/.test(name)) score -= OPERATOR_PENALTY;
       if (!canEnterTopK(top, maxItems, score, name, true) || seen.has(name)) return;
       seen.add(name);
       const detail = !ref ? "score" : alias ? `alias of ${ref.name}` : shortSummary(ref);
@@ -963,8 +972,8 @@ export function computeCompletions(
 
     for (const name of locals) consider(name, name.toLowerCase());
     for (let i = 0; i < catalog.refs.length; i += 1) {
-      if (cache.excluded[i]) continue;
       const ref = catalog.refs[i];
+      if (cache.excluded[i] || isHidden(ref, hidden)) continue;
       consider(ref.name, cache.names[i], ref, cache.nameMasks[i]);
       const syns = cache.syns[i];
       const masks = cache.synMasks[i];
