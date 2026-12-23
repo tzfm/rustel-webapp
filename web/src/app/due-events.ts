@@ -20,8 +20,8 @@ function sends({ p, b }: MidiTrace): string {
 export interface DueHost {
   /** A hidden page sleeps, for up to a minute at a time. */
   hidden(): boolean;
-  /** How many seconds the offsets of the ports move a message, to the front and to the back. */
-  offsets(): [early: number, late: number];
+  /** How many seconds a message for a port waits past its time. A negative number sends it early. */
+  offset(port: string): number;
   /** Sends the MIDI messages of events. `frame` is the time of now on the audio clock. */
   onMidi(events: readonly TraceEvent[], frame: number, sampleRate: number): void;
   /** An event with a log line or a lane starts. */
@@ -39,6 +39,16 @@ export class DueEvents {
 
   constructor(host: DueHost) {
     this.host = host;
+  }
+
+  /** The frame of the audio clock at a time of the page. */
+  private frameAt({ frame, sampleRate, ms: then }: Clock & { ms: number }, ms: number): number {
+    return frame + ((ms - then) * sampleRate) / 1000;
+  }
+
+  /** The frame at which the port of an event plays it. */
+  private portFrame({ f, m }: TraceEvent, sampleRate: number): number {
+    return f + this.host.offset(m?.p ?? "") * sampleRate;
   }
 
   /** Takes the time of the audio clock, and hands out what is due. */
@@ -73,22 +83,25 @@ export class DueEvents {
     this.sent = [];
   }
 
-  /** How many seconds a message that went to its port can wait there. */
-  inPort(): number {
-    const [early, late] = this.host.offsets();
-    return MIDI_LEAD + early + late;
+  /** How many seconds the last note that went out waits at its port. */
+  inPort(ms = performance.now()): number {
+    if (this.clock === null) return 0;
+    const { sampleRate } = this.clock;
+    const now = this.frameAt(this.clock, ms);
+    const last = Math.max(now, ...this.sent.map((event) => this.portFrame(event, sampleRate)));
+    return (last - now) / sampleRate;
   }
 
   /** Hands out what is due. A hidden page sends all its MIDI, as it can miss the time of a note. */
   flush(ms = performance.now()): void {
     if (this.clock === null) return;
     const { sampleRate } = this.clock;
-    const now = this.clock.frame + ((ms - this.clock.ms) * sampleRate) / 1000;
-    const lead = this.host.hidden() ? Number.POSITIVE_INFINITY : MIDI_LEAD + this.host.offsets()[0];
-    const until = now + lead * sampleRate;
-    const midi = this.midi.filter((event) => event.f <= until);
+    const now = this.frameAt(this.clock, ms);
+    const until = this.host.hidden() ? Number.POSITIVE_INFINITY : now + MIDI_LEAD * sampleRate;
+    const waits = (event: TraceEvent) => this.portFrame(event, sampleRate) > until;
+    const midi = this.midi.filter((event) => !waits(event));
     if (midi.length > 0) {
-      this.midi = this.midi.filter((event) => event.f > until);
+      this.midi = this.midi.filter(waits);
       this.sent = this.sent.filter((event) => event.f > now - SENT_SECS * sampleRate);
       const fresh = midi.filter((event) => !this.wentOut(event, SAME_START * sampleRate));
       this.sent.push(...fresh);

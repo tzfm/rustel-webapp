@@ -7,19 +7,19 @@ import { noteOut } from "./midi-fixture.ts";
 
 const RATE = 48_000;
 /** A MIDI note, 0.2 s long. The start is in seconds. */
-const note = (at: number, key: number, g = 1): TraceEvent => ({
+const note = (at: number, key: number, g = 1, port = "0"): TraceEvent => ({
   f: at * RATE,
   d: 0.2 * RATE,
   g,
-  m: noteOut("0", key),
+  m: noteOut(port, key),
 });
 
 /** A queue on a clock that starts at zero, and what comes out of it. */
-function queue(hidden = false, early = 0) {
+function queue(hidden = false, offsets: Record<string, number> = {}) {
   const page = { hidden, midi: [] as string[], starts: [] as string[] };
   const due = new DueEvents({
     hidden: () => page.hidden,
-    offsets: () => [early, 0],
+    offset: (port) => offsets[port] ?? 0,
     onMidi: (events, frame) => {
       for (const { f, m } of events)
         page.midi.push(`${m?.b[0][2] ?? "start"} in ${(f - frame) / RATE}`);
@@ -42,10 +42,17 @@ test("a note goes to the port shortly before it sounds", () => {
   assert.deepEqual(page.midi, ["48 in 0.125", "50 in 0.125"]);
 });
 
-test("a note of a port with an offset to the front goes out that much earlier", () => {
-  const { due, page } = queue(false, 0.5);
-  due.push([note(0.625, 48), note(0.75, 50)], 0);
+test("each note goes out at the offset of its own port, and the last one tells when all are out", () => {
+  const { due, page, at } = queue(false, { early: -0.5, late: 0.25 });
+  due.push([note(0.625, 48, 1, "early"), note(0.625, 50), note(0.625, 52, 1, "late")], 0);
   assert.deepEqual(page.midi, ["48 in 0.625"]);
+  assert.equal(due.inPort(0), 0.125);
+  at(0.5);
+  assert.deepEqual(page.midi.splice(1), ["50 in 0.125"]);
+  at(0.75);
+  assert.deepEqual(page.midi.splice(1), ["52 in -0.125"]);
+  assert.equal(due.inPort(750), 0.125);
+  assert.equal(due.inPort(1000), 0);
 });
 
 test("an update takes back the notes it replaces, and a stop takes back all", () => {

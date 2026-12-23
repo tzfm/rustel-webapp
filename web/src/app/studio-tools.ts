@@ -1684,7 +1684,7 @@ export class StudioTools {
 
     this.due = new DueEvents({
       hidden: () => document.hidden,
-      offsets: () => this.midi.offsetSecs(),
+      offset: (port) => this.midi.offsetSecs(port),
       onMidi: (events, frame, sampleRate) => {
         clearTimeout(this.lastPanic);
         this.midi.scheduleTraces(events, frame, sampleRate);
@@ -3332,11 +3332,11 @@ export class StudioTools {
   }
 
   midiPanic(log = false): void {
-    this.due.clear();
-    this.midi.panic();
     // A note that went to the port early starts after this.
     clearTimeout(this.lastPanic);
     this.lastPanic = setTimeout(() => this.midi.panic(), this.due.inPort() * 1000);
+    this.due.clear();
+    this.midi.panic();
     if (log) this.host.onLog("Sent MIDI All Notes Off.");
   }
 

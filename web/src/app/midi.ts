@@ -14,7 +14,7 @@ const CLOCK_AHEAD_MS = 60;
 /** Pulses this late stay out: the page slept. Later ones go out at once, so the hardware
  * keeps its place. */
 const CLOCK_LOST_MS = 1000;
-/** An event this late does not play, as in native rustel. */
+/** An event this late does not play, as in native rustel. An offset is not longer than this. */
 const LATE_MS = 500;
 
 export interface MidiDeviceInfo {
@@ -167,10 +167,10 @@ export class MidiBridge {
     this.portOffsets = new Map(Object.entries(ports));
   }
 
-  /** How many seconds the offsets move a message at most, to the front and to the back. */
-  offsetSecs(): [early: number, late: number] {
-    const all = [0, this.offsetMs, ...this.portOffsets.values()];
-    return [-Math.min(...all) / 1000, Math.max(...all) / 1000];
+  /** How many seconds a message waits past its time at the port that a score names. */
+  offsetSecs(port: string): number {
+    const out = this.outputList.length === 0 ? null : this.resolveOutput(port);
+    return out === null ? 0 : this.offsetOf(out) / 1000;
   }
 
   private offsetOf(out: MIDIOutput): number {
@@ -427,7 +427,7 @@ export class MidiBridge {
 
   private sendWaiting(): void {
     const now = performance.now();
-    const waiting = this.waiting.filter(({ due }) => due > now - LATE_MS);
+    const waiting = this.waiting.filter(({ due }) => due > now - 2 * LATE_MS);
     const opening = this.state === "idle";
     this.waiting = opening ? waiting : [];
     if (opening || waiting.length === 0) return;
@@ -443,7 +443,9 @@ export class MidiBridge {
     for (const { m, due, frameMs } of waiting) {
       const out = this.resolveOutput(m.p);
       if (out === null) continue;
-      const start = Math.max(now, due + this.offsetOf(out));
+      const time = due + this.offsetOf(out);
+      if (time <= now - LATE_MS) continue;
+      const start = Math.max(now, time);
       try {
         for (const [at, ...bytes] of m.b) out.send(bytes, start + at * frameMs);
         this.lastOutActivity = now;

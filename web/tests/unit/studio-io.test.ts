@@ -417,9 +417,9 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       // A note plays earlier or later by the offset of its port, or by the one of all ports.
       const note: TraceEvent[] = [{ f: 48_000, d: 4800, g: 1, m: noteOut("0") }];
       for (const [all, own, expected] of [
+        [-1400, {}, 0],
         [30, {}, 1030],
         [30, { KeyStep: -200 }, 800],
-        [-2000, {}, 0],
       ] as const) {
         bridge.setOffsets(all, own);
         const start = performance.now();
