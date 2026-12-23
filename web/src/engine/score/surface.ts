@@ -154,9 +154,12 @@ export function installSurface(binding: Binding): Surface {
           });
         }
         if (row.flags & GLOBAL) {
-          // Default second param preserves native `length === 1` while supporting Strudel `gain(0.5, pat)`.
-          const free: ScoreFunction = (first: unknown, pat = undefined) =>
-            binding.callControl(index, null, pat ? [first, pat] : [first], true);
+          // `gain(0.5, pattern)` sets the control of the pattern.
+          const free: ScoreFunction = (...args) => {
+            if (args.length === 0) throw new TypeError(`${name}() needs a value`);
+            return binding.callControl(index, null, args.slice(0, args[1] ? 2 : 1), true);
+          };
+          setLength(free, name, 1);
           scope[name] = free;
         }
         break;

@@ -42,6 +42,10 @@ describe("a registered combinator", () => {
       name: "TypeError",
       message: /does not accept a function/,
     });
+    assert.throws(() => (scope.note as () => unknown)(), {
+      name: "TypeError",
+      message: "note() needs a value",
+    });
   });
 
   test("a time which is no number is an error of the query", async () => {
