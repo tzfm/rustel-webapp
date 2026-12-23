@@ -191,7 +191,7 @@ pub extern "C" fn bind_call_combinator(index: u32, receiver: u32, cells: u32, fr
         Some(receiver) if free == 0 => {
             rules::combinator_method(registration, name, receiver.clone(), args)
         }
-        _ => rules::combinator_free(registration, args),
+        _ => rules::combinator_free(registration, name, args),
     })
 }
 

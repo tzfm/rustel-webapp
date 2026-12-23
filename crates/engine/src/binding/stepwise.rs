@@ -11,9 +11,12 @@ use crate::binding::install::{GLOBAL, METHOD, PLAIN_CURRY};
 use crate::binding::natives::{Call, Native, Phase, ValueNative, js_number, stepcat, stepcat_args};
 use crate::binding::reify::{reify_direct, value_of};
 use crate::binding::tape::Arg;
+use rustel_core::combinators::{self, nothing};
+use rustel_core::ops::PatOps;
+use rustel_core::register::{CombinatorFn, time, timed};
 use rustel_core::{
     Pattern, QueryLimit, Value, charge_stepwise_entries, fastcat, mark_stepwise_refusal,
-    query_limit_pattern, silence, stack,
+    native_combinator, query_limit_pattern, silence, stack,
 };
 use rustel_fraction::Fraction;
 
@@ -357,17 +360,28 @@ fn shrinklist(args: &[Arg], reverse: bool) -> Result<Value, String> {
         ),
         amount => (amount, steps.to_f64()),
     };
-    let segment = amount
-        .fraction()?
-        .checked_div(steps)
-        .ok_or("Division by Zero")?;
-    if times == 0.0 {
-        return Ok(list(vec![pattern.clone()]));
+    let mut parts = shrinking(pattern, steps, amount.fraction()?, times)?;
+    if reverse {
+        parts.reverse();
     }
-    let mut entries = Vec::new();
-    while (entries.len() as f64) < times {
+    Ok(list(parts))
+}
+
+/// The parts of `shrinklist` for an amount and a number of parts.
+fn shrinking<P: PatOps>(
+    pattern: &P,
+    steps: Fraction,
+    amount: Fraction,
+    times: f64,
+) -> Result<Vec<P>, String> {
+    let segment = amount.checked_div(steps).ok_or("Division by Zero")?;
+    if times == 0.0 {
+        return Ok(vec![pattern.clone()]);
+    }
+    let mut parts = Vec::new();
+    while (parts.len() as f64) < times {
         let offset = segment
-            .checked_mul(Fraction::int(entries.len() as i128))
+            .checked_mul(Fraction::int(parts.len() as i128))
             .ok_or("shrinklist exceeds the native fraction range")?;
         let (begin, end) = if segment > Fraction::ZERO {
             (offset, Fraction::ONE)
@@ -378,14 +392,46 @@ fn shrinklist(args: &[Arg], reverse: bool) -> Result<Value, String> {
             break;
         }
         if let Err(limit) = charge_stepwise_entries("shrinklist", 1) {
-            return Ok(list(vec![query_limit_pattern(limit)]));
+            return Ok(vec![P::pat_query_limit(limit)]);
         }
-        entries.push(pattern.zoom(begin, end));
+        // An empty part has no steps.
+        parts.push(if begin == end {
+            nothing()
+        } else {
+            pattern.zoom(begin, end)
+        });
     }
-    if reverse {
-        entries.reverse();
-    }
-    Ok(list(entries))
+    Ok(parts)
+}
+
+/// `shrink("1:4")` takes one step off each time and stops after four parts.
+/// The body in the registry reads the amount only.
+///
+/// Source: `canonical_body` (`install/foundation/stepwise.rs`).
+pub fn shrink() -> CombinatorFn {
+    native_combinator!(|args, pat| timed("shrink", || shrunk(&pat, args.first())))
+}
+
+fn shrunk<P: PatOps>(pattern: &P, amount: Option<&Value>) -> Result<P, String> {
+    let Some(steps) = pattern.pat_steps() else {
+        return Ok(nothing());
+    };
+    let Some(Value::List(pair)) = amount else {
+        return Ok(combinators::shrink(pattern, time(amount)?));
+    };
+    let times = pair
+        .get(1)
+        .and_then(|times| rustel_core::util::parse_numeral(times).ok())
+        .unwrap_or(f64::NAN);
+    let parts: Vec<(Option<Fraction>, P)> = shrinking(pattern, steps, time(pair.first())?, times)?
+        .into_iter()
+        .map(|part| (part.pat_steps(), part))
+        .collect();
+    let steps = parts
+        .iter()
+        .filter_map(|(steps, _)| *steps)
+        .fold(Fraction::ZERO, Fraction::add);
+    Ok(combinators::stepcat(&parts).set_steps(Some(steps)))
 }
 
 macro_rules! native {

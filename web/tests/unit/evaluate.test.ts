@@ -800,6 +800,7 @@ describe("a Hydra sketch", () => {
       "time = 0\n$: note('c3').lpf(time.mul(200).add(400)).s('sawtooth')",
       "bpm = 120\n$: s('bd').gain(bpm / 240)",
       "bpm = (beats) => setcpm(beats / 4)\nbpm(60)",
+      "prev().scale(1.01).blend(osc(10), 0.1).out()",
       "setFunction({ name: 'mine', type: 'src', glsl: '' }); mine().out()",
       "setFunction({ name: 'tint', type: 'color', glsl: '' }); osc(10).tint().out()",
     ]) {

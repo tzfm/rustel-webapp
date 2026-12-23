@@ -8,10 +8,11 @@ use crate::binding::tape::Arg;
 use rustel_core::compose::{Alignment, ComposeOp, compose};
 use rustel_core::ops::PatOps;
 use rustel_core::reference::ReferenceEntry;
-use rustel_core::register::{CombinatorFn, DeclaredIn, FunctionArgument, JoinKind, Registration};
+use rustel_core::register::{
+    CombinatorFn, DeclaredIn, FunctionArgument, JoinKind, Registration, time, timed,
+};
 use rustel_core::value::FunctionRef;
 use rustel_core::{Pattern, TimeSpan, Value, native_combinator, pure, query_error_pattern};
-use rustel_fraction::Fraction;
 use std::sync::Arc;
 
 /// A body which takes every argument as a pattern, the receiver last.
@@ -71,12 +72,6 @@ const BLANK: ReferenceEntry = ReferenceEntry {
     deprecated: false,
     origin: "rustel",
 };
-
-fn fraction(args: &[Value], index: usize) -> Fraction {
-    args.get(index)
-        .and_then(rustel_core::register::value_to_fraction)
-        .unwrap_or(Fraction::ZERO)
-}
 
 fn number(args: &[Value], index: usize) -> f64 {
     args.get(index)
@@ -193,17 +188,21 @@ pub fn registrations() -> Vec<Extra> {
             &["plyWith", "plywith"],
             3,
             true,
-            native_combinator!(|args, pat| {
-                rustel_core::combinators::ply_with(&pat, fraction(args, 0), function(args, 1))
-            }),
+            native_combinator!(|args, pat| timed("plyWith", || Ok(
+                rustel_core::combinators::ply_with(&pat, time(args.first())?, function(args, 1))
+            ))),
         ),
         registered(
             &["plyForEach", "plyforeach"],
             3,
             true,
-            native_combinator!(|args, pat| {
-                rustel_core::combinators::ply_for_each(&pat, fraction(args, 0), function(args, 1))
-            }),
+            native_combinator!(|args, pat| timed("plyForEach", || Ok(
+                rustel_core::combinators::ply_for_each(
+                    &pat,
+                    time(args.first())?,
+                    function(args, 1)
+                )
+            ))),
         ),
         body(
             "slice",
@@ -219,7 +218,10 @@ pub fn registrations() -> Vec<Extra> {
             &["loopAt", "loopat"],
             2,
             false,
-            native_combinator!(|args, pat| pat.loop_at(fraction(args, 0))),
+            native_combinator!(|args, pat| timed(
+                "loopAt",
+                || Ok(pat.loop_at(time(args.first())?))
+            )),
         ),
         registered(
             &["fit"],

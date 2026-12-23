@@ -106,6 +106,20 @@ pub fn reify_bridged(arg: &Arg) -> Result<Pattern, String> {
     }
 }
 
+/// `reify_xen_array` (`pattern/reify.rs`): each degree of a scale that `xen`
+/// takes as an array is a pattern of its own, so `"3:2"` is a ratio. Any other
+/// argument answers `None`, and so does an array of numbers.
+pub fn xen_degrees(name: &str, scale: &Arg) -> Option<Result<Vec<Pattern>, String>> {
+    match scale {
+        Arg::List(degrees)
+            if name == "xen" && !degrees.iter().all(|degree| matches!(degree, Arg::Num(_))) =>
+        {
+            Some(degrees.iter().map(reify_bridged).collect())
+        }
+        _ => None,
+    }
+}
+
 /// The reference of a tagged function, else the callback.
 fn function_of(func: &Func) -> FunctionRef {
     reference(func, 0).unwrap_or_else(|| FunctionRef::js(func.id as usize))
@@ -125,6 +139,13 @@ fn reference(func: &Func, depth: usize) -> Option<FunctionRef> {
     let registration: Registration = registry().get(name)?.clone();
     // A tag which binds as many arguments as the arity is forged.
     if bound.len() >= registration.arity {
+        return None;
+    }
+    // Each degree of a scale becomes a pattern when the call runs.
+    if bound
+        .first()
+        .is_some_and(|scale| xen_degrees(name, scale).is_some())
+    {
         return None;
     }
     let mut args = Vec::with_capacity(bound.len());
