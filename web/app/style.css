@@ -864,14 +864,15 @@ input:focus-visible {
   opacity: 0.001;
 }
 
-/* Parked 2x2 frame inside viewport once audio is unlocked so rAF stays unthrottled. */
+/* Parked 2x2 frame once audio is unlocked. A browser slows down a frame that is out of view or
+   that it does not draw, so this one is in view and not quite transparent. */
 #engine.engine-parked {
   width: 2px;
   height: 2px;
   right: 0;
   bottom: 0;
   z-index: 1;
-  opacity: 0;
+  opacity: 0.001;
   pointer-events: none;
 }
 

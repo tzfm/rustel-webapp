@@ -323,16 +323,18 @@ body {
   --editor-gutter-bg: transparent;
 }
 
-/* Cross-origin engine iframe placement (zero inline styles; never reparented) */
+/* Cross-origin engine iframe placement (zero inline styles; never reparented). A browser slows
+   down a frame that is out of view or that it does not draw. So the parked frame is as high as
+   the player and not quite transparent. */
 .engine-parked {
   position: fixed;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
+  top: 0;
+  left: 0;
+  width: 2px;
+  height: 100%;
+  opacity: 0.001;
   border: 0;
   pointer-events: none;
-  left: -9999px;
-  top: 0;
 }
 
 .engine-cover {
