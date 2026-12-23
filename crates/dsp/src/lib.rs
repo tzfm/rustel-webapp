@@ -2086,18 +2086,26 @@ mod tests {
 
     /// Renders as the worklet does, from `first`, and gives the last peak.
     fn render_with_rooms(layout: &DspLayout, first: u64, quanta: u64, events: &[WireEvent]) -> f32 {
-        let inbox = layout.inbox.cast::<WireEvent>();
+        let inbox = ptr::NonNull::new(layout.inbox).expect("inbox allocated");
+        let need = ptr::NonNull::new(layout.reverb_need.cast_mut()).expect("need allocated");
+        let meters = ptr::NonNull::new(layout.meters.cast_mut()).expect("meters allocated");
         for (index, event) in events.iter().enumerate() {
-            unsafe { inbox.add(index).write(*event) };
+            unsafe { inbox.cast::<WireEvent>().add(index).write(*event) };
         }
         for quantum in first..first + quanta {
             let records = if quantum == first { events.len() } else { 0 };
             dsp_render((quantum * QUANTUM as u64) as f64, records as u32);
-            if unsafe { *layout.reverb_need } != 0 {
+            if unsafe { need.read() } != 0 {
                 dsp_service_reverb();
             }
         }
-        unsafe { *layout.meters }
+        unsafe { meters.read() }
+    }
+
+    /// Writes a cell of the control block, as the page does.
+    fn set_control(layout: &DspLayout, cell: usize, value: u32) {
+        let control = ptr::NonNull::new(layout.control).expect("control allocated");
+        unsafe { control.add(cell).write(value) };
     }
 
     /// The generation, the orbit, the size of the room, and the first quantum.
@@ -2153,13 +2161,12 @@ mod tests {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (note, rings) in [(room_note as RoomNote, true), (stage_note, false)] {
             let layout = unsafe { dsp_init(8_000, 8).as_ref() }.expect("the renderer starts");
-            let control = layout.control;
-            unsafe { *control = 1 };
+            set_control(layout, 0, 1);
             render_with_rooms(layout, 0, 20, &[note(1, 3, 1.5, 0)]);
             assert!(dsp_reverb_bytes() > 0, "the note has its room");
 
             // A score with no room takes over.
-            unsafe { *control = 2 };
+            set_control(layout, 0, 2);
             let tail = render_with_rooms(layout, 20, 30, &[]);
             assert_eq!(tail > 0.0, rings, "only an orbit rings out");
             assert!(dsp_reverb_bytes() > 0);
@@ -2168,7 +2175,7 @@ mod tests {
 
             render_with_rooms(layout, 750, 20, &[note(2, 3, 1.5, 750)]);
             assert!(dsp_reverb_bytes() > 0);
-            unsafe { *control.add(8) = 1 };
+            set_control(layout, 8, 1);
             render_with_rooms(layout, 770, 5, &[]);
             assert_eq!(dsp_reverb_bytes(), 0, "a stop leaves no room");
         }
@@ -2178,9 +2185,9 @@ mod tests {
     fn a_stop_can_let_the_sound_ring_out() {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let layout = unsafe { dsp_init(8_000, 8).as_ref() }.expect("the renderer starts");
-        unsafe { *layout.control = 1 };
+        set_control(layout, 0, 1);
         render_with_rooms(layout, 0, 20, &[room_note(1, 3, 1.5, 0)]);
-        unsafe { *layout.control.add(8) = 2 };
+        set_control(layout, 8, 2);
         // A note which arrives now is after the stop.
         let tail = render_with_rooms(layout, 20, 30, &[room_note(1, 3, 1.5, 20)]);
         assert!(
@@ -2205,11 +2212,11 @@ mod tests {
         let score = |generation, size, first| {
             [1, 2, 3].map(|orbit| room_note(generation, orbit, size, first))
         };
-        unsafe { *layout.control = 1 };
+        set_control(layout, 0, 1);
         render_with_rooms(layout, 0, 10, &score(1, 6.0, 0));
         assert_eq!(sizes(), [6.0; 3]);
         // The rooms of the first score fill the budget. An edit replaces them.
-        unsafe { *layout.control = 2 };
+        set_control(layout, 0, 2);
         render_with_rooms(layout, 10, 10, &score(2, 5.0, 10));
         assert_eq!(sizes(), [5.0; 3]);
     }
