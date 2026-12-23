@@ -199,10 +199,14 @@ function createRenderer(
   let dspLoad = 0;
   let windowDspPeak = 0;
   let lastDspPeak = 0;
-  let dateAccMs = 0;
-  let dateAccQuanta = 0;
+  let loadMs = 0;
+  let loadQuanta = 0;
   const invBudget = (100 * sampleRate) / (QUANTUM * 1000);
-  const hasPerfClock = typeof performance !== "undefined" && typeof performance.now === "function";
+  // `Date` counts whole milliseconds, so with it the load is a mean over more quanta.
+  const fineClock = typeof performance !== "undefined" && typeof performance.now === "function";
+  const clock = fineClock ? performance : Date;
+  const loadWindow = fineClock ? 1 : 128;
+  const loadKept = fineClock ? 0.92 : 0.7;
   let stagingPtr = 0;
   let stagingId = 0;
   let stagingLen = 0;
@@ -228,15 +232,14 @@ function createRenderer(
         reply({ type: "a", count: dsp.dsp_allocations() });
         break;
       case "sb": {
-        const ptr = dsp.dsp_sample_begin(message.id, message.sr, message.ch, message.n);
+        stagingPtr = dsp.dsp_sample_begin(message.id, message.sr, message.ch, message.n);
         ensureViews();
-        stagingPtr = ptr;
-        stagingId = ptr ? message.id : 0;
-        stagingLen = ptr ? message.n : 0;
+        stagingId = stagingPtr && message.id;
+        stagingLen = message.n;
         break;
       }
       case "sc": {
-        if (stagingPtr === 0 || stagingId !== message.id) break;
+        if (stagingId !== message.id) break;
         const end = message.o + message.d.length;
         if (message.o >= 0 && end <= stagingLen) {
           vF32.set(message.d, (stagingPtr >>> 2) + message.o);
@@ -365,44 +368,32 @@ function createRenderer(
     prevStopped = stopped;
     if (stopping) stopping = stopped !== 0 && dsp.dsp_is_idle_stopped() === 0;
     const inboxWordBase = inboxBase >>> 2;
+    if (controlOk && !stopping) {
+      const pending = ringPending(bridge, tail);
+      const rHead = Atomics.load(words, RING_HEAD);
+      let consumed = 0;
+      for (; consumed < pending; consumed += 1) {
+        const uBase = ((rHead + consumed) & (RING_SLOTS - 1)) * recordWords;
+        // An audition plays at once, also while the score is stopped.
+        if (stopped !== 0 || (ringU32[uBase + visHiW] & 0x8000_0000) !== 0) {
+          if (records >= INBOX_RECORDS) break;
+          copyWords(ringU32, uBase, vU32, inboxWordBase + records * recordWords, recordWords);
+          records += 1;
+        } else {
+          const evGen = wordsValue(ringU32, uBase + genW);
+          const evFrame = wordsValue(ringU32, uBase + frameW);
+          if (evGen === curGen || evFrame < curTakeover) {
+            if (stage.room() === 0) break;
+            stage.add(ringU32, uBase, evGen, evFrame);
+          }
+        }
+      }
+      if (consumed > 0) ringRelease(bridge, consumed);
+    }
     if (stopped !== 0) {
       stage.clear();
-      if (controlOk && !stopping) {
-        records = Math.min(ringPending(bridge, tail), INBOX_RECORDS);
-        if (records > 0) {
-          const rHead = Atomics.load(words, RING_HEAD);
-          for (let i = 0; i < records; i += 1) {
-            const sWord = ((rHead + i) & (RING_SLOTS - 1)) * recordWords;
-            copyWords(ringU32, sWord, vU32, inboxWordBase + i * recordWords, recordWords);
-          }
-          ringRelease(bridge, records);
-        }
-      }
       if (records > 0) auditionGrace = 160;
     } else {
-      if (controlOk) {
-        const pending = ringPending(bridge, tail);
-        if (pending > 0) {
-          const rHead = Atomics.load(words, RING_HEAD);
-          let consumed = 0;
-          for (; consumed < pending; consumed += 1) {
-            const uBase = ((rHead + consumed) & (RING_SLOTS - 1)) * recordWords;
-            if ((ringU32[uBase + visHiW] & 0x8000_0000) !== 0) {
-              if (records >= INBOX_RECORDS) break;
-              copyWords(ringU32, uBase, vU32, inboxWordBase + records * recordWords, recordWords);
-              records += 1;
-            } else {
-              const evGen = wordsValue(ringU32, uBase + genW);
-              const evFrame = wordsValue(ringU32, uBase + frameW);
-              if (evGen === curGen || evFrame < curTakeover) {
-                if (stage.room() === 0) break;
-                stage.add(ringU32, uBase, evGen, evFrame);
-              }
-            }
-          }
-          if (consumed > 0) ringRelease(bridge, consumed);
-        }
-      }
       records = stage.take(quanta * QUANTUM, vU32, inboxWordBase, records);
     }
 
@@ -416,23 +407,15 @@ function createRenderer(
       dspLoad = 0;
       Atomics.compareExchange(words, STOP, 2, 1);
     } else {
-      const t0 = hasPerfClock ? performance.now() : Date.now();
+      const t0 = clock.now();
       dsp.dsp_render(quanta * QUANTUM, records);
-      if (hasPerfClock) {
-        const pct = (performance.now() - t0) * invBudget;
-        dspLoad = dspLoad * 0.92 + pct * 0.08;
-        if (pct > windowDspPeak) windowDspPeak = pct;
-      } else {
-        const dt = Date.now() - t0;
-        if (dt > 0) dateAccMs += dt;
-        dateAccQuanta += 1;
-        if (dateAccQuanta >= 128) {
-          const pct = (dateAccMs * invBudget) / dateAccQuanta;
-          dspLoad = dspLoad * 0.7 + pct * 0.3;
-          if (pct > windowDspPeak) windowDspPeak = pct;
-          dateAccMs = 0;
-          dateAccQuanta = 0;
-        }
+      loadMs += Math.max(0, clock.now() - t0);
+      loadQuanta += 1;
+      if (loadQuanta === loadWindow) {
+        const pct = (loadMs * invBudget) / loadWindow;
+        dspLoad = dspLoad * loadKept + pct * (1 - loadKept);
+        windowDspPeak = Math.max(windowDspPeak, pct);
+        loadMs = loadQuanta = 0;
       }
       // Native bulk memcpy of planar output computed inside dsp_render (zero JS sample loop!).
       outputs[0][0].set(vOutL);

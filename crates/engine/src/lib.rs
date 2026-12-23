@@ -1119,11 +1119,6 @@ pub extern "C" fn engine_register_sample(
     variant: u32,
     id: u32,
     duration_secs: f32,
-    transpose: f32,
-    loop_start: f32,
-    loop_end: f32,
-    has_loop: u32,
-    soundfont: u32,
     preview_begin: f32,
 ) {
     let Some(engine) = engine() else { return };
@@ -1138,14 +1133,10 @@ pub extern "C" fn engine_register_sample(
             0.0
         },
         duration_secs: samples::sanitize_duration_secs(f64::from(duration_secs)),
-        transpose: if transpose.is_finite() {
-            f64::from(transpose)
-        } else {
-            0.0
-        },
-        loop_secs: (has_loop != 0).then_some((f64::from(loop_start), f64::from(loop_end))),
+        transpose: 0.0,
+        loop_secs: None,
         envelope_peak: 1.0,
-        soundfont: soundfont != 0,
+        soundfont: false,
     };
     engine.catalog.register_ready(name, variant, meta);
     engine.needs_fill = true;
@@ -2005,7 +1996,7 @@ mod tests {
         let name = b"click";
         let ptr = engine_scratch(name.len() as u32);
         unsafe { ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len()) };
-        engine_register_sample(name.len() as u32, 0, 5, 0.002, 0.0, 0.0, 0.0, 0, 0, 0.0);
+        engine_register_sample(name.len() as u32, 0, 5, 0.002, 0.0);
         let eng = engine().unwrap();
         assert!(matches!(
             rustel_voice::SampleLookup::resolve(&eng.catalog, "click", 0.0, 36.0),

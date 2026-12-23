@@ -189,11 +189,6 @@ interface EngineExports {
     variant: number,
     id: number,
     durationSecs: number,
-    transpose: number,
-    loopStart: number,
-    loopEnd: number,
-    hasLoop: number,
-    soundfont: number,
     previewBegin: number,
   ): void;
   engine_register_stretched_sample(
@@ -264,7 +259,7 @@ interface OfflineDspExports {
 
 // Captured at module load before lockdown removes globals.
 const scope = globalThis;
-const post = postMessage.bind(scope) as (message: unknown, transfer?: Transferable[]) => void;
+const send = postMessage.bind(scope) as (message: FromWorker, transfer?: Transferable[]) => void;
 const every = setInterval.bind(scope);
 const stopEvery = clearInterval.bind(scope);
 const encoder = new TextEncoder();
@@ -297,18 +292,11 @@ let owner = 0;
 let scoreHost: ScoreHost;
 let transpilerModule: WebAssembly.Module;
 let transpilerInstance: Transpiler | undefined;
-let evaluator: ReturnType<typeof createEvaluator> | undefined;
-let silence: PatternObject;
-let silenceHandle = 0;
+let evaluator: ReturnType<typeof createEvaluator>;
 let turning: ReturnType<typeof every> | undefined;
 let policy = false;
 let stops = 0;
 let lastGen = 0;
-
-function send(message: FromWorker, transfer?: Transferable[]): void {
-  if (transfer) post(message, transfer);
-  else post(message);
-}
 
 async function policyHolds(): Promise<boolean> {
   try {
@@ -375,14 +363,15 @@ const makePlayer = (eng: EngineExports): Player => ({
 const ensureTranspiler = (): Transpiler =>
   (transpilerInstance ??= createTranspiler(transpilerModule));
 
-async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void> {
-  await secured;
-  transpilerModule = message.t;
-  scoreHost = await openScoreHost(message.e, ensureTranspiler);
-  silence = scoreHost.surface.scope.silence as PatternObject;
-  silenceHandle = scoreHost.binding.handleOf(silence);
+/** Opens the score host with its engine, and finds the fields that the engine shares. */
+async function openEngine(
+  { e, t }: { e: WebAssembly.Module; t: WebAssembly.Module },
+  sampleRate: number,
+): Promise<void> {
+  transpilerModule = t;
+  scoreHost = await openScoreHost(e, ensureTranspiler);
   engine = scoreHost.binding.exports as unknown as EngineExports;
-  const address = engine.engine_init(message.sr);
+  const address = engine.engine_init(sampleRate);
   if (address === 0) {
     throw new Error("the engine refused the sample rate");
   }
@@ -393,6 +382,11 @@ async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void>
   recBytes = fields[5];
   ctrlPtr = fields[7];
   posPtr = fields[9];
+}
+
+async function init(message: Extract<ToWorker, { type: "init" }>): Promise<void> {
+  await secured;
+  await openEngine(message, message.sr);
   evaluator = createEvaluator({
     transpiler: ensureTranspiler,
     host: scoreHost,
@@ -471,16 +465,12 @@ let pendingAudition: PendingAudition | null = null;
 
 function runAudition(msg: PendingAudition): void {
   if (phase !== "active") return;
-  const sBytes = encoder.encode(msg.sound);
-  const nBytes = encoder.encode(msg.notes?.join(",") ?? "");
-  const ptr = engine.engine_scratch(sBytes.length + nBytes.length);
-  ensureEngineViews();
-  engBytes.set(sBytes, ptr);
-  engBytes.set(nBytes, ptr + sBytes.length);
+  const soundLen = writeScratchStr(msg.sound);
+  const bothLen = writeScratchStr(msg.sound + (msg.notes?.join(",") ?? ""));
   const variant = msg.variant === undefined ? 0xffff_ffff : Math.max(0, msg.variant | 0);
   const rc = engine.engine_audition(
-    sBytes.length,
-    nBytes.length,
+    soundLen,
+    bothLen - soundLen,
     variant,
     msg.stepMs ?? 0,
     msg.durationMs ?? 520,
@@ -488,12 +478,8 @@ function runAudition(msg: PendingAudition): void {
     msg.choke === false ? 0 : 1,
     audioFrame(bridge),
   );
-  if (rc === 2) {
-    pendingAudition = msg;
-    drainSampleRequests();
-  } else {
-    pendingAudition = null;
-  }
+  pendingAudition = rc === 2 ? msg : null;
+  if (pendingAudition) drainSampleRequests();
   turn();
 }
 
@@ -521,8 +507,8 @@ async function evaluate(
   before: number,
 ): Promise<void> {
   const reason = refusal();
-  if (reason !== null || evaluator === undefined) {
-    fail(message.id, reason ?? NO_POLICY);
+  if (reason !== null) {
+    fail(message.id, reason);
     return;
   }
   if (message.type === "play" && stops !== before) {
@@ -559,8 +545,8 @@ async function evaluate(
 
 async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
   const reason = refusal();
-  if (reason !== null || evaluator === undefined) {
-    send({ type: "hl", id: message.id, error: reason ?? NO_POLICY });
+  if (reason !== null) {
+    send({ type: "hl", id: message.id, error: reason });
     return;
   }
   const outcome = await evaluator(message.text, message.tp);
@@ -569,7 +555,9 @@ async function hold(message: Extract<ToWorker, { type: "hd" }>): Promise<void> {
 
 function promote(message: Extract<ToWorker, { type: "pr" }>): void {
   const frame = audioFrame(bridge);
-  if (message.s && engine.engine_set_score(silenceHandle, frame) < 0) {
+  const { binding, surface } = scoreHost;
+  const silence = binding.handleOf(surface.scope.silence as PatternObject);
+  if (message.s && engine.engine_set_score(silence, frame) < 0) {
     throw new Error(engineError());
   }
   const words = new Int32Array(POSITION_WORDS);
@@ -604,26 +592,13 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   }
   const sr = Math.min(96000, Math.max(8000, message.sr | 0 || 48000));
   const { length } = message;
-  const tp = createTranspiler(message.t);
-  const host = await openScoreHost(message.e, () => tp);
-  engine = host.binding.exports as unknown as EngineExports;
-  const engAddr = engine.engine_init(sr);
-  if (engAddr === 0) throw new Error("engine init failed");
+  await openEngine(message, sr);
   // No page follows the notes of a file.
   engine.engine_set_traces(0);
   if (message.sj) engine.engine_install_scales(writeScratchStr(message.sj));
-  const ef = new Uint32Array(engine.memory.buffer, engAddr, 10);
-  errPtr = ef[2];
-  errLenPtr = engAddr + 12;
-  const engRecords = ef[4];
-  const recordBytes = ef[5];
-  ctrlPtr = ef[7];
-  posPtr = ef[9];
-  engMemBuf = null;
-
   const evalFn = createEvaluator({
-    transpiler: tp,
-    host,
+    transpiler: ensureTranspiler,
+    host: scoreHost,
     player: makePlayer(engine),
     frame: () => 0,
   });
@@ -798,7 +773,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   syncDsp();
 
   engine.engine_set_end(first + frames);
-  const recordWords = recordBytes >>> 2;
+  const recordWords = recBytes >>> 2;
   const stage = createStage(recordWords, sr);
   let more = false;
   for (let q = 0; q * 256 < lead + totalSamples; q += 1) {
@@ -810,7 +785,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
       ensureEngineViews();
       ctrlDst.set(engCtrlView, 0);
       ctrlDst[CONTROL_WORDS] = 0;
-      const sent = new Uint32Array(engine.memory.buffer, engRecords, count * recordWords);
+      const sent = new Uint32Array(engine.memory.buffer, recPtr, count * recordWords);
       for (let at = 0; at < sent.length; at += recordWords) {
         stage.add(sent, at, 0, wordsValue(sent, at + recordFrame));
       }
@@ -832,11 +807,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
 }
 
 function retryAudition(sound: string): void {
-  if (pendingAudition !== null && pendingAudition.sound === sound) {
-    const retry = pendingAudition;
-    pendingAudition = null;
-    runAudition(retry);
-  }
+  if (pendingAudition?.sound === sound) runAudition(pendingAudition);
 }
 
 function crash(error: unknown): void {
@@ -914,11 +885,6 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
         m.variant,
         m.id,
         m.ds,
-        0,
-        0,
-        0,
-        0,
-        0,
         m.previewBegin,
       );
       retryAudition(m.sound);
@@ -938,18 +904,16 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
       retryAudition(m.sound);
       break;
     }
-    case "xs2": {
-      const code = message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0;
+    case "xs2":
       engine.engine_set_stretched_state(
         writeScratchStr(message.sound),
         message.variant,
         message.ratio,
         message.begin,
         message.end,
-        code,
+        message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0,
       );
       break;
-    }
     case "fr": {
       const f = message.m;
       engine.engine_begin_font();
@@ -960,11 +924,13 @@ async function handle(message: ToWorker, queuedStops = stops): Promise<void> {
       retryAudition(f.sound);
       break;
     }
-    case "ss": {
-      const code = message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0;
-      engine.engine_set_sample_state(writeScratchStr(message.sound), message.variant, code);
+    case "ss":
+      engine.engine_set_sample_state(
+        writeScratchStr(message.sound),
+        message.variant,
+        message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0,
+      );
       break;
-    }
     case "cs":
       engine.engine_clear_samples();
       if (phase === "active") turn();

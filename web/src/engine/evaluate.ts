@@ -11,6 +11,9 @@ import type { Place, Transpiled, Transpiler } from "./transpiler.ts";
 /** Lines the `Function` constructor puts before the body: `function anonymous(` and `) {`. */
 const FUNCTION_LINES = 2;
 
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
 export interface Player {
   /** Why the score may not play. A score which gets a reason changes no tempo and no sound. */
   check?(handle: number, cps?: number): string | null;
@@ -51,25 +54,6 @@ function messageOf(error: unknown): string {
   }
 }
 
-export function placeOfByte(text: string, offset: number): Place {
-  let line = 0;
-  let column = 0;
-  let bytes = 0;
-  for (let at = 0; at < text.length && bytes < offset; ) {
-    const code = text.codePointAt(at) as number;
-    const units = code > 0xffff ? 2 : 1;
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
-    at += units;
-    if (code === 10) {
-      line += 1;
-      column = 0;
-    } else {
-      column += units;
-    }
-  }
-  return { line, column };
-}
-
 function offsetOf(text: string, place: Place): number {
   let start = 0;
   for (let line = 0; line < place.line; line += 1) {
@@ -84,6 +68,12 @@ function offsetOf(text: string, place: Place): number {
 function placeOf(text: string, offset: number): Place {
   const before = text.slice(0, offset);
   return { line: before.split("\n").length - 1, column: offset - (before.lastIndexOf("\n") + 1) };
+}
+
+/** The place of a byte offset, which counts the UTF-8 form of `text`. */
+export function placeOfByte(text: string, offset: number): Place {
+  const before = decoder.decode(encoder.encode(text).subarray(0, offset));
+  return placeOf(before, before.length);
 }
 
 function outputPlace(transpiled: Transpiled, place: Place): Place | undefined {
@@ -105,8 +95,8 @@ interface Located {
   stack?: unknown;
 }
 
-/** Matches V8/Chromium dynamic Function frames: `    at ... (<anonymous>:line:col)` or `    at <anonymous>:line:col`. */
-const V8_FRAME = /^\s*at\s.*<anonymous>:(\d+):(\d+)/;
+/** A frame of V8 in a dynamic Function: `    at ... (<anonymous>:line:col)` or `    at <anonymous>:line:col`. */
+const V8_FRAME = /^ +at .*<anonymous>:(\d+):(\d+)/m;
 
 /**
  * The place in the score text of an error from score code, or undefined.
@@ -118,40 +108,25 @@ export function errorPlace(
   transpiled: Transpiled,
   transpiler: Transpiler,
 ): Place | undefined {
-  let found: Located;
+  let line = 0;
+  let column = 0;
   try {
     const { fileName, lineNumber, columnNumber, stack } = error as Located;
-    found = { fileName, lineNumber, columnNumber, stack };
+    const frame = V8_FRAME.exec(String(stack));
+    const [atLine, atColumn] = String(fileName).endsWith("> Function")
+      ? [lineNumber, columnNumber]
+      : [frame?.[1], frame?.[2]];
+    line = Number(atLine);
+    column = Number(atColumn);
   } catch {
     return undefined;
   }
-  let rawLine: number | undefined;
-  let rawCol: number | undefined;
-
-  if (
-    typeof found.fileName === "string" &&
-    found.fileName.endsWith("> Function") &&
-    typeof found.lineNumber === "number" &&
-    typeof found.columnNumber === "number"
-  ) {
-    rawLine = found.lineNumber;
-    rawCol = found.columnNumber;
-  } else if (typeof found.stack === "string") {
-    for (const line of found.stack.split("\n")) {
-      const m = V8_FRAME.exec(line);
-      if (m !== null) {
-        rawLine = Number(m[1]);
-        rawCol = Number(m[2]);
-        break;
-      }
-    }
-  }
-
-  if (rawLine === undefined || rawCol === undefined) {
-    return undefined;
-  }
-  const line = rawLine - 1 - FUNCTION_LINES - WRAPPER_LINES;
-  const printed = outputPlace(transpiled, { line, column: Math.max(0, rawCol - 1) });
+  // Without a place, the numbers are NaN.
+  if (!(line > 0 && column >= 0)) return undefined;
+  const printed = outputPlace(transpiled, {
+    line: line - 1 - FUNCTION_LINES - WRAPPER_LINES,
+    column: Math.max(0, column - 1),
+  });
   return printed && transpiler.original(printed.line, printed.column);
 }
 
