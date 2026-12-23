@@ -21,6 +21,7 @@ const METHOD = 2;
 const GLOBAL = 4;
 const PLAIN_CURRY = 8;
 const WAITS = 16;
+export const STAND_IN = 32;
 
 /** What a score sees: the names of the global scope and the pattern class. */
 export interface Surface {
@@ -219,12 +220,11 @@ export function installSurface(binding: Binding): Surface {
         break;
     }
   }
-  // The raw methods: `_fast` is `fast`, for each method which takes an
-  // argument. A name which is there already keeps its method.
+  // The raw methods: `_fast` is `fast`, for each hand-written method and each
+  // combinator which takes an argument. A name which is there keeps its method.
   // Source: `install_aliases` (`install/compat/strudel_surface.rs`).
   for (const { kind, name, arity, flags } of rows) {
-    const takes =
-      kind === COMPOSER || (kind === COMBINATOR && arity > 1) || (kind === NATIVE && arity > 0);
+    const takes = kind === COMPOSER || kind >= NATIVE || (kind === COMBINATOR && arity > 1);
     if (takes && flags & METHOD && name[0] !== "_" && !(`_${name}` in proto)) {
       const found = Object.getOwnPropertyDescriptor(proto, name) as PropertyDescriptor;
       Object.defineProperty(proto, `_${name}`, found);

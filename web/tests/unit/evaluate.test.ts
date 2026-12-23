@@ -414,6 +414,21 @@ describe("a score which plays", () => {
     }
   });
 
+  test("plays with the names of another host, and logs each one time", async () => {
+    const said = (name: string) => `[warn] ${name} is not supported in rustel`;
+    for (const [score, same, names] of [
+      ['note("c3").x(0).y(0).x(1)._y(1).zoomIn(0.5)', 'note("c3")', ["x", "y"]],
+      ['stack(x(0.2).y(0.3), superdough(), note("c3"))', 'note("c3")', ["x", "y", "superdough"]],
+      ['stack(note("c3"), note("e3").pan(accX.range(0, 1)))', 'note("c3")', ["accX"]],
+      ["register('ratchet', (pat) => pat.fast(2))\nnote('c3').ratchet()", 'note("c3*2")', []],
+      ['const x = 0.5\nnote("c3 e3").gain(x)', 'note("c3 e3")', []],
+    ] as const) {
+      const { events, log } = await played(score);
+      assert.equal(events, (await played(same)).events, score);
+      assert.deepEqual(log, names.map(said), score);
+    }
+  });
+
   test("logs a chord which nothing can voice", async () => {
     const { log } = await played("chord('CmM7').voicing()");
     assert.deepEqual(log, ['[query error] unknown chord "CmM7" in the ireal voicings']);

@@ -15,6 +15,7 @@ use crate::binding::extensions;
 use crate::binding::extras::{self, Callable};
 use crate::binding::natives::{self, Phase};
 use crate::binding::reify::registry;
+use crate::binding::standins;
 use rustel_core::compose::{Alignment, ComposeOp};
 use rustel_core::controls::{ControlSpec, default_control_registry};
 use rustel_core::register::DeclaredIn;
@@ -52,6 +53,8 @@ pub const PLAIN_CURRY: u32 = 8;
 /// The free form waits for its pattern: with no pattern as first argument the
 /// call answers the function itself, as in `all(pianoroll({ labels: 1 }))`.
 pub const WAITS: u32 = 16;
+/// The name does nothing. A score which registers it replaces no built-in.
+pub const STAND_IN: u32 = 32;
 
 static REGISTRY_LEN: LazyLock<usize> = LazyLock::new(|| registry().names().len());
 static EXTRAS: LazyLock<Vec<extras::Extra>> = LazyLock::new(extras::registrations);
@@ -158,6 +161,7 @@ pub static READS: LazyLock<Vec<(&'static str, Pattern)>> = LazyLock::new(|| {
     for name in ["cyclesPer", "per", "perCycle", "perx"] {
         reads.push((name, span_signal(name)));
     }
+    reads.extend(standins::sensors());
     reads
 });
 
@@ -169,6 +173,7 @@ const FALLBACKS: &[(&str, u32)] = &[
     ("struct", 2),
     ("superimpose", 2),
     ("bite", 3),
+    ("dough", 1),
     ("withValue", 2),
     ("bind", 2),
     ("innerBind", 2),

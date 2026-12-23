@@ -31,6 +31,8 @@ pub enum Phase {
 
 /// What a call hands to a native.
 pub struct Call<'a> {
+    /// The name which is called.
+    pub name: &'a str,
     /// The pattern a method is called on.
     pub this: Option<&'a Pattern>,
     pub args: &'a [Arg],
@@ -87,6 +89,7 @@ pub static TABLE: LazyLock<Vec<Native>> = LazyLock::new(|| {
         crate::binding::languages::TABLE,
         crate::binding::inputs::TABLE,
         crate::binding::native_only::TABLE,
+        &crate::binding::standins::TABLE,
     ]
     .concat()
 });
@@ -210,7 +213,7 @@ const BASE: &[Native] = &[
     native!("_fscope", METHOD, 0, Late, visual),
     // The page has no widget for `_print`, so the log gets its text.
     native!("_print", METHOD, 0, Late, print),
-    native!("_video", METHOD, 0, Late, |call| undrawn(call, VIDEO)),
+    native!("_video", METHOD, 0, Late, undrawn),
     native!("scope", BOTH | WAITS, 0, Late, visual),
     native!("tscope", BOTH | WAITS, 0, Late, visual),
     native!("pianoroll", BOTH | WAITS, 0, Late, visual),
@@ -220,19 +223,7 @@ const BASE: &[Native] = &[
     native!("pitchwheel", BOTH | WAITS, 0, Late, visual),
     native!("spectrum", BOTH | WAITS, 0, Late, visual),
     native!("fscope", BOTH | WAITS, 0, Late, visual),
-    native!("video", BOTH | WAITS, 0, Late, |call| undrawn(call, VIDEO)),
-    native!("animate", METHOD, 0, Late, |call| undrawn(
-        call,
-        "animate is not supported in rustel"
-    )),
-    native!("draw", METHOD, 0, Late, |call| undrawn(
-        call,
-        "draw is not supported in rustel"
-    )),
-    native!("onPaint", METHOD, 0, Late, |call| undrawn(
-        call,
-        "onPaint is not supported in rustel"
-    )),
+    native!("video", BOTH | WAITS, 0, Late, undrawn),
     native!("webaudio", METHOD, 0, Late, same),
     native!("tone", METHOD, 0, Late, same),
     native!("webdirt", METHOD, 0, Late, same),
@@ -464,12 +455,10 @@ fn same(call: &Call) -> Result<Pattern, String> {
     Ok(call.receiver()?.clone())
 }
 
-const VIDEO: &str = "video() draws only in native rustel: the web app plays no video clip.";
-
-/// A picture which the page does not draw. The pattern plays, and the log says
+/// A video, which the page does not draw. The pattern plays, and the log says
 /// why nothing is drawn.
-fn undrawn(call: &Call, reason: &str) -> Result<Pattern, String> {
-    log_once(format!("[warn] {reason}"));
+fn undrawn(call: &Call) -> Result<Pattern, String> {
+    log_once("[warn] video() draws only in native rustel: the web app plays no video clip.".into());
     Ok(drawn(call)?.clone())
 }
 
@@ -1268,6 +1257,7 @@ mod tests {
     fn visual_accepts_slot_62_and_rejects_reserved_slot_63() {
         let base = pure(Value::F64(1.0));
         let ok = visual(&Call {
+            name: "scope",
             this: Some(&base),
             args: &[Arg::Undefined, Arg::Num(62.0)],
         })
@@ -1277,6 +1267,7 @@ mod tests {
         assert_eq!(h62[0].ui_visuals_context(), 1u64 << 62);
 
         let reserved = visual(&Call {
+            name: "scope",
             this: Some(&base),
             args: &[Arg::Undefined, Arg::Num(63.0)],
         })

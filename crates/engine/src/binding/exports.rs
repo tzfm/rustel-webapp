@@ -266,8 +266,10 @@ pub extern "C" fn bind_read(index: u32) -> u32 {
 pub extern "C" fn bind_call_native(index: u32, receiver: u32, cells: u32) -> u32 {
     let index = index as usize;
     call(cells, receiver, |this, args| {
-        let call = Call { this, args };
-        match natives::TABLE.get(index) {
+        let native = natives::TABLE.get(index);
+        let name = native.map_or("", |native| native.name);
+        let call = Call { name, this, args };
+        match native {
             Some(native) => (native.run)(&call),
             None => extensions::call(index - natives::TABLE.len(), &call),
         }

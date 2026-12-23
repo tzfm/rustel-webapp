@@ -10,7 +10,7 @@
 // (`install/compat/patterns.rs`).
 
 import type { Binding, PatternObject } from "./binding.ts";
-import { curry, define, type Surface } from "./surface.ts";
+import { curry, define, STAND_IN, type Surface } from "./surface.ts";
 import { isScoreFunction, type ScoreFunction } from "./tape.ts";
 
 /** The options of `register`, after the defaults. */
@@ -47,6 +47,7 @@ export function installRegister(binding: Binding, surface: Surface): Registratio
   const { proto, scope } = surface;
   const builtin = new Set(Object.getOwnPropertyNames(proto));
   const unnoticed = new Set(builtin);
+  for (const { name, flags } of surface.rows) if (flags & STAND_IN) unnoticed.delete(name);
   // Engine descriptors replaced by the last committed score, restored before the next score.
   const displaced = new Map<string, PropertyDescriptor | undefined>();
   // Any descriptors touched during the in-progress score before commit.

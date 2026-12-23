@@ -1,7 +1,11 @@
 // The names of the surface, the callbacks and the install list.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { describe, test } from "node:test";
+import { STAND_IN } from "../../src/engine/score/surface.ts";
 import { open, type Pattern } from "./score-fixture.ts";
 
 describe("a registered combinator", () => {
@@ -275,6 +279,45 @@ describe("a score start", () => {
     const untouched = await result("return n(m('0 1', 0)).add(n(m('10 20 30', 0)));");
     await result("setDefaultJoin('out'); return silence;");
     assert.equal(await result("return n(m('0 1', 0)).add(n(m('10 20 30', 0)));"), untouched);
+  });
+});
+
+describe("a name of another host", () => {
+  /** The names of one list of the pinned engine, which cargo holds. */
+  function listed(file: string): string[] {
+    const { packages } = JSON.parse(
+      execFileSync("cargo", ["metadata", "--format-version", "1"], {
+        encoding: "utf8",
+        maxBuffer: 2 ** 28,
+      }),
+    ) as { packages: { name: string; manifest_path: string }[] };
+    const core = packages.find((entry) => entry.name === "rustel-core")?.manifest_path ?? "";
+    const text = readFileSync(resolve(dirname(core), "../jsruntime/assets", file), "utf8");
+    return text.split(/\r?\n/).filter((line) => line !== "" && !line.startsWith("#"));
+  }
+
+  test("is there when native rustel accepts the name", async () => {
+    const { host, binding } = await open();
+    const globals = listed("strudel-globals.txt");
+    assert.ok(globals.length > 300, `${globals.length} names`);
+    assert.deepEqual(
+      globals.filter((name) => !host.defines(name)),
+      [],
+    );
+    assert.deepEqual(
+      listed("strudel-methods.txt").filter((name) => !(name in binding.Pattern.prototype)),
+      [],
+    );
+  });
+
+  test("hides no name of the engine", async () => {
+    const { rows } = (await open()).host.surface;
+    const standins = rows.filter((row) => row.flags & STAND_IN);
+    assert.ok(standins.length > 200, `${standins.length} names`);
+    for (const { name, flags } of standins) {
+      const same = rows.filter((row) => row.name === name && row.flags & flags & ~STAND_IN);
+      assert.equal(same.length, 1, name);
+    }
   });
 });
 

@@ -28,6 +28,7 @@
 //! | `inputs.rs` | What a player does by hand: `midin`, `midikeys`, `gamepad`. |
 //! | `modulators.rs` | `lfo`, `env`, `bmod`, `modulate`. |
 //! | `native_only.rs` | The names which refuse: they run only in native rustel. |
+//! | `standins.rs` | The names of other hosts, which do nothing. |
 //! | `host.rs` | The callback host and the import. |
 //! | `hooks.rs` | The functions a score puts on its events. |
 //! | `exports.rs` | The `extern "C"` exports. |
@@ -50,6 +51,7 @@ pub mod pick;
 pub mod registered;
 pub mod reify;
 pub mod rules;
+pub mod standins;
 pub mod state;
 pub mod stepwise;
 pub mod table;
