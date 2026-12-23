@@ -38,6 +38,7 @@ import {
   VisualEngine,
 } from "../../src/app/visuals.ts";
 import {
+  quietBank,
   type ReadySampleMeta,
   type ReadyStretchMeta,
   SampleManager,
@@ -1619,7 +1620,33 @@ describe("SampleManager waveform preview", () => {
     }
   });
 
-  test("SampleManager.offline replays local samples repeatedly, dedupes, clears, and caps RAM", async () => {
+  test("all the recordings of a piano stay loaded", async () => {
+    const pcm = new Float32Array(1_400_000);
+    const recording = {
+      length: pcm.length,
+      numberOfChannels: 1,
+      sampleRate: 48_000,
+      duration: pcm.length / 48_000,
+      getChannelData: () => pcm,
+    } as unknown as AudioBuffer;
+    const evicted: number[] = [];
+    const mgr = new SampleManager({
+      ...quietBank(
+        async () => recording,
+        () => {},
+      ),
+      evictFromWorklet: (id) => evicted.push(id),
+    });
+    for (let i = 0; i < 29; i += 1) {
+      await mgr.installLocalFile("piano", i, new Uint8Array([1, 2, 3, 4]).buffer);
+    }
+    assert.deepEqual(evicted, []);
+  });
+
+  test("SampleManager.offline replays local samples repeatedly, dedupes, clears, and caps RAM", async (t) => {
+    // A device with 1 GiB of memory holds 64 MiB of sounds.
+    Object.defineProperty(navigator, "deviceMemory", { value: 1, configurable: true });
+    t.after(() => Reflect.deleteProperty(navigator, "deviceMemory"));
     let decodeCalls = 0;
     let fakeFrames = 128;
     const mgr = new SampleManager({

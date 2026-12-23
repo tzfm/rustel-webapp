@@ -261,7 +261,10 @@ describe("Studio sample parity", () => {
     }
   });
 
-  test("stretch exceeding resident budget with parent fails cleanly without evicting parent", async () => {
+  test("stretch exceeding resident budget with parent fails cleanly without evicting parent", async (t) => {
+    // A device with 1 GiB of memory holds 64 MiB of sounds.
+    Object.defineProperty(navigator, "deviceMemory", { value: 1, configurable: true });
+    t.after(() => Reflect.deleteProperty(navigator, "deviceMemory"));
     const evicted: number[] = [];
     const stretchStates: string[] = [];
     const statusEvents: { stretch?: boolean; state: string }[] = [];

@@ -3208,15 +3208,15 @@ export class StudioTools {
       // dspMemBytes (wasm linear memory) already includes resident samples and reverb spectra.
       setText(m.total, `${wasmMb.toFixed(1)} MiB`);
 
-      const wg = asciiGauge(wasmMb, 128);
+      const wg = asciiGauge(wasmMb, 640);
       setText(m.wasmGauge, wg.text);
       if (m.wasmGauge.className !== wg.cls) m.wasmGauge.className = wg.cls;
       setText(m.wasmVal, `${wasmMb.toFixed(1)} MiB`);
 
-      const sg = asciiGauge(smpMb, 64);
+      const sg = asciiGauge(smpMb, 512);
       setText(m.sampleGauge, sg.text);
       if (m.sampleGauge.className !== sg.cls) m.sampleGauge.className = sg.cls;
-      setText(m.sampleVal, `${smpMb.toFixed(2)} / 64 MiB`);
+      setText(m.sampleVal, `${smpMb.toFixed(2)} MiB`);
 
       const rg = asciiGauge(revMb, 128);
       setText(m.reverbGauge, rg.text);
@@ -4239,7 +4239,7 @@ export class StudioTools {
     const samples = makeRow(
       "Samples & GM Fonts",
       true,
-      "Decoded PCM audio currently resident inside dsp.wasm memory (64 MiB cap).",
+      "Decoded PCM audio currently resident inside dsp.wasm memory (512 MiB cap, less on a small device).",
     );
     const reverb = makeRow(
       "Convolution Reverbs",

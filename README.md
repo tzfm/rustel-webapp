@@ -67,7 +67,7 @@ MP3, MIDI, stems, and a length that runs until silence are in native rustel only
   mini-notation highlights, bracket matching, autocomplete, undo and redo, and
   Vim modal editing.
 - On-demand HTTPS sample packs (`samples(...)`, default drum banks) and local
-  drag-and-drop audio files with a strict 64 MiB resident memory cap, a 64 MiB per-local-sample limit, and a 16 MiB per-download limit.
+  drag-and-drop audio files with a 512 MiB resident memory cap, a 64 MiB per-local-sample limit, and a 16 MiB per-download limit.
 - Partitioned FFT convolution reverb (`room`, `roomsize`, `roomfade`, `roomlp`,
   `roomdim`) generated on demand outside the audio callback hot path.
 - Lazy-loaded Tune.js microtonal scale table (3,304 scales in `scales.json.gz`,
