@@ -497,18 +497,11 @@ export class StudioBrowser {
     }
     this.chords = chords;
     this.chordSymLower = chords.map((c) => c.symbol.toLowerCase());
-    this.chordUniquePcs = chords.map((c) => {
-      const seen = new Uint8Array(12);
-      const out: number[] = [];
-      for (let i = 0; i < c.semis.length; i += 1) {
-        const pc = ((c.semis[i] % 12) + 12) % 12;
-        if (seen[pc] === 0) {
-          seen[pc] = 1;
-          out.push(pc);
-        }
-      }
-      return out;
-    });
+    // The root, the third, the fifth, the seventh, and then the ninth.
+    const place = (pc: number): number => (pc === 0 ? 0 : 1 + ((pc + 9) % 12));
+    this.chordUniquePcs = chords.map((c) =>
+      [...new Set(c.semis.map((step) => step % 12))].sort((a, b) => place(a) - place(b)),
+    );
     this.theoryLoaded = true;
   }
 

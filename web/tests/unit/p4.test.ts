@@ -678,6 +678,18 @@ describe("P4 context-aware fuzzy autocomplete and signature docs", () => {
     assert.equal(colonScaleRes?.items[0].label, "minor:pentatonic");
     assert.equal(colonScaleRes?.items[0].insert, "minor:pentatonic");
 
+    // The default voicings read `+` and `mM7` only in another spelling.
+    const chords = ["+", "mM7", "M"].map((symbol) => ({ symbol, semis: [0] }));
+    for (const [typed, written] of [
+      ["C+", "Caug"],
+      ["CmM", "Cm^7"],
+      ["CM", "CM"],
+    ]) {
+      const text = `chord("${typed}`;
+      const match = computeCompletions(text, text.length, { ...catalog, chords });
+      assert.equal(text.slice(0, match?.replaceFrom) + match?.items[0].insert, `chord("${written}`);
+    }
+
     // Empty chord("") inserts root + quality ("Cm"), not quality alone.
     const emptyChord = 'chord("")';
     const emptyRes = computeCompletions(emptyChord, emptyChord.indexOf('")'), mwCatalog);

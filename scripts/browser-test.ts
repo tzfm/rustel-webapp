@@ -294,6 +294,19 @@ function editorChecks(result: Result): Check[] {
         editor?.enterInsertedScale === true,
     ],
     [
+      "the Chords list shows the notes which the default voicings play",
+      [
+        "C: C E G",
+        "C7: C E G A#",
+        "Cm7: C D# G A#",
+        "Cm6: C D# G A",
+        "C69: C E G A D",
+        "Caug: C E G#",
+        "C7#11: C E F# A#",
+        "CmM7: C D# G B",
+      ].every((row) => editor?.chordRows.includes(row)),
+    ],
+    [
       "inline _scope/_punchcard widgets paint and vectorscope/events/hydra tabs work with 0 inline styles",
       editor?.p3InlineVizPainted === true &&
         editor?.p3VisualTabsReady === true &&
