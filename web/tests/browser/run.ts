@@ -1258,8 +1258,9 @@ async function scores(result: Result): Promise<void> {
   await sleep(80);
 
   // P3 checks: inline _scope/_punchcard + Hydra score, vectorscope/events/hydra sub-tabs, zero inline styles.
+  // The lanes are synths, since a start waits for the network when it needs samples.
   const P3_VIZ =
-    'await initHydra()\nosc(10, 0.1, 0.8).kaleid(4).out()\n$: note("c3 e3 g3 c4").s("sawtooth").o(1)._punchcard()._scope()\n\n$: s("bd sd hh sd").o(2)._scope()';
+    'await initHydra()\nosc(10, 0.1, 0.8).kaleid(4).out()\n$: note("c3 e3 g3 c4").s("sawtooth").o(1)._punchcard()._scope()\n\n$: s("triangle*4").o(2)._scope()';
   await playFromSilence(P3_VIZ);
   await sleep(300);
   let p3InlineVizPainted = false;
