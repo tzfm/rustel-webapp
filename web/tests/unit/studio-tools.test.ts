@@ -25,6 +25,7 @@ import { extractOutline, scanTextOrbitMask } from "../../src/app/studio-tools.ts
 import { VisualEngine } from "../../src/app/visuals.ts";
 import { answer } from "../../src/engine/on-demand.ts";
 import type { ToFrame, TraceEvent, WidgetInfo } from "../../src/protocol.ts";
+import { noteOut } from "./midi-fixture.ts";
 
 const MIDI = new WebAssembly.Module(
   readFileSync(
@@ -425,13 +426,20 @@ test("MidiBridge schedules note and CC messages from trace m payload", () => {
   };
   bridge.setSelectedOutput("out-0");
   bridge.scheduleTraces(
-    [{ f: 48000, d: 12000, g: 1, m: { ch: 2, p: "0", n: [60, 95], cc: [74, 64] } }],
+    [
+      {
+        f: 48000,
+        d: 12000,
+        g: 1,
+        m: { p: "0", b: [[0, 0xb1, 74, 64], ...noteOut("0", 60, 0x91).b] },
+      },
+    ],
     48000,
     48000,
   );
   assert.equal(sent.length, 3);
   assert.deepEqual(sent[0], [0xb1, 74, 64]);
-  assert.deepEqual(sent[1], [0x91, 60, 95]);
+  assert.deepEqual(sent[1], [0x91, 60, 102]);
   assert.deepEqual(sent[2], [0x81, 60, 0]);
 });
 
@@ -465,9 +473,9 @@ test("MidiBridge caches port selector lookups and invalidates on selection chang
   bridge.setSelectedOutput("a");
   bridge.scheduleTraces(
     [
-      { f: 48000, d: 4800, g: 1, m: { ch: 1, n: [60, 64], p: "digitakt" } },
-      { f: 48000, d: 4800, g: 1, m: { ch: 1, n: [64, 64], p: "1" } },
-      { f: 48000, d: 4800, g: 1, m: { ch: 1, p: "0", n: [67, 64] } },
+      { f: 48000, d: 4800, g: 1, m: noteOut("digitakt") },
+      { f: 48000, d: 4800, g: 1, m: noteOut("1", 64) },
+      { f: 48000, d: 4800, g: 1, m: noteOut("0", 67) },
     ],
     48000,
     48000,
@@ -475,11 +483,7 @@ test("MidiBridge caches port selector lookups and invalidates on selection chang
   assert.equal(sentB.length, 4);
   assert.equal(sentA.length, 2);
   bridge.setSelectedOutput("b");
-  bridge.scheduleTraces(
-    [{ f: 48000, d: 4800, g: 1, m: { ch: 1, p: "0", n: [72, 64] } }],
-    48000,
-    48000,
-  );
+  bridge.scheduleTraces([{ f: 48000, d: 4800, g: 1, m: noteOut("0", 72) }], 48000, 48000);
   assert.equal(sentB.length, 6);
   bridge.panic();
   assert.equal(sentA.length, 18);
@@ -546,11 +550,7 @@ test("extractOutline ignores comments/strings, parseHydra handles nested parens,
     onstatechange: () => {},
   };
   bridge.setSelectedOutput("dead");
-  bridge.scheduleTraces(
-    [{ f: 48000, d: 4800, g: 1, m: { ch: 1, p: "0", n: [60, 64] } }],
-    48000,
-    48000,
-  );
+  bridge.scheduleTraces([{ f: 48000, d: 4800, g: 1, m: noteOut("0") }], 48000, 48000);
   bridge.panic();
   assert.ok(calls > 0);
   assert.equal(cleared, 1);

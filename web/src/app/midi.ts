@@ -393,7 +393,7 @@ export class MidiBridge {
   }
 
   /**
-   * Schedules MIDI note/CC messages from a batch of engine trace events. The
+   * Sends the MIDI messages of engine trace events, each one with its time. The
    * first one asks for the ports, as native rustel opens a port on first use.
    */
   scheduleTraces(events: readonly TraceEvent[], nowFrame: number, sampleRate: number): void {
@@ -409,41 +409,16 @@ export class MidiBridge {
     }
     if (this.outputList.length === 0) return;
     const nowMs = performance.now();
-    const invSrMs = 1000 / sampleRate;
-    const msg = this.msg3;
-    for (let i = 0; i < events.length; i += 1) {
-      const ev = events[i];
-      const midi = ev.m;
-      if (midi === undefined) continue;
-      const out = this.resolveOutput(midi.p);
-      if (out === null) continue;
-      const ch = midi.ch - 1;
-      const onTime = nowMs + Math.max(0, (ev.f - nowFrame) * invSrMs + this.offsetOf(out));
-      if (midi.cc !== undefined) {
-        msg[0] = 0xb0 | ch;
-        msg.set(midi.cc, 1);
-        try {
-          out.send(msg, onTime);
-          this.lastOutActivity = nowMs;
-        } catch {
-          // Ignore disconnected or invalid-timestamp device errors.
-        }
-      }
-      if (midi.n !== undefined) {
-        // The end leaves room for the next start of the same note.
-        const gateMs = ev.d * invSrMs;
-        const durMs = gateMs - Math.min(1, gateMs / 2);
-        try {
-          msg[0] = 0x90 | ch;
-          msg.set(midi.n, 1);
-          out.send(msg, onTime);
-          msg[0] = 0x80 | ch;
-          msg[2] = 0;
-          out.send(msg, onTime + durMs);
-          this.lastOutActivity = nowMs;
-        } catch {
-          // Ignore disconnected device errors during live playback.
-        }
+    const frameMs = 1000 / sampleRate;
+    for (const { f, m } of events) {
+      const out = m && this.resolveOutput(m.p);
+      if (!out) continue;
+      const start = nowMs + Math.max(0, (f - nowFrame) * frameMs + this.offsetOf(out));
+      try {
+        for (const [at, ...bytes] of m.b) out.send(bytes, start + at * frameMs);
+        this.lastOutActivity = nowMs;
+      } catch {
+        // Ignore disconnected or invalid-timestamp device errors.
       }
     }
   }

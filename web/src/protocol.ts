@@ -28,16 +28,12 @@ export interface WidgetInfo {
   frequency?: boolean;
 }
 
-/** The MIDI output of an event. The numbers of `n` and `cc` are MIDI data bytes. */
+/** The MIDI output of an event. */
 export interface MidiTrace {
-  /** The channel, from 1. */
-  ch: number;
   /** The name or the number of the port, as the score gives it. */
   p: string;
-  /** The note and its velocity. */
-  n?: [number, number];
-  /** The controller and its value. */
-  cc?: [number, number];
+  /** The bytes of each message, after its time in frames from the start of the event. */
+  b: [at: number, ...bytes: number[]][];
 }
 
 /** Compact scheduled hap trace from the engine Worker. */

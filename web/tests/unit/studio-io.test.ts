@@ -31,6 +31,7 @@ import { parseScoreLanes, pictureStrength } from "../../src/app/workstation.ts";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
 import { createTranspiler } from "../../src/engine/transpiler.ts";
 import type { TraceEvent } from "../../src/protocol.ts";
+import { noteOut } from "./midi-fixture.ts";
 import { open } from "./score-fixture.ts";
 
 const TRANSPILER = new URL(
@@ -232,7 +233,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
         onInput() {},
         onSilent: (reason) => unsent.push(reason),
       });
-      const note: TraceEvent[] = [{ f: 0, d: 4800, g: 1, m: { ch: 1, p: "0", n: [60, 102] } }];
+      const note: TraceEvent[] = [{ f: 0, d: 4800, g: 1, m: noteOut("0") }];
       const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
       bridge.scheduleTraces([{ f: 0, d: 4800, g: 1 }], 0, 48_000);
       assert.equal(asked, 0, "a score with no MIDI must not ask for the ports");
@@ -405,7 +406,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
       }
 
       // A note plays earlier or later by the offset of its port, or by the one of all ports.
-      const note: TraceEvent[] = [{ f: 48_000, d: 4800, g: 1, m: { ch: 1, p: "0", n: [60, 102] } }];
+      const note: TraceEvent[] = [{ f: 48_000, d: 4800, g: 1, m: noteOut("0") }];
       for (const [all, own, expected] of [
         [30, {}, 1030],
         [30, { KeyStep: -200 }, 800],
@@ -421,7 +422,7 @@ describe("MIDI port gating, clock sync, Hydra webcam, and I/O prefs", () => {
 
       // A port has a number, a name or a part of a name. Port 0 is the one that the panel names.
       const portOf = (p: string) => {
-        bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: { ch: 1, n: [60, 102], p } }], 0, 48_000);
+        bridge.scheduleTraces([{ f: 0, d: 4800, g: 1, m: noteOut(p) }], 0, 48_000);
         return sentOut.splice(0)[1]?.port;
       };
       for (const [name, port] of [

@@ -2,6 +2,7 @@
 
 pub mod binding;
 mod frames;
+mod midi;
 mod outlet;
 mod requery;
 pub mod samples;

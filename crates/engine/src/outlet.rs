@@ -20,8 +20,8 @@ use rustel_voice::{
 };
 
 use crate::binding::host::HOST;
+use crate::midi;
 use crate::samples::{Awaited, SampleCatalog, Wanted};
-use crate::trace::{extract_midi, refused_controller};
 
 /// More events than this in one cycle are not checked. The scheduler plays
 /// the score in short slices, and reports the slice which is too heavy.
@@ -49,17 +49,17 @@ pub fn of(value: &Value) -> Outlet {
         );
     }
     let updates_group = value.get("dough").and_then(Value::as_str) == Some("update_group");
-    let to_midi = match value.get("midiport") {
-        Some(Value::Str(_)) => !updates_group,
-        Some(Value::F64(port)) => !updates_group && port.is_finite(),
-        _ => false,
-    };
-    if !to_midi {
-        Outlet::Voice
-    } else if extract_midi(value).is_some() {
-        Outlet::Midi
-    } else {
-        Outlet::Closed("midi() has no message to send: the web app sends a note, or ccn with ccv.")
+    match midi::output(value) {
+        Some(output) if !updates_group => {
+            if rustel_midi::has_output(&output.controls) {
+                Outlet::Midi
+            } else {
+                Outlet::Closed(
+                    "midi() has no message to send: an event needs a note or a MIDI control, such as ccn with ccv.",
+                )
+            }
+        }
+        _ => Outlet::Voice,
     }
 }
 
@@ -71,7 +71,7 @@ pub fn unsent(value: &Value) -> Option<Cow<'static, str>> {
     } else if asks("serialport") {
         Some("serial() sends only in native rustel: the web app opens no serial port.".into())
     } else {
-        refused_controller(value).map(Cow::Owned)
+        midi::refused(value).map(Cow::Owned)
     }
 }
 
