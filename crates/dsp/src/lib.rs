@@ -1941,8 +1941,10 @@ mod tests {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: layout stays live until next init.
         let layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        let inbox = ptr::NonNull::new(layout.inbox).expect("inbox allocated");
+        let control = ptr::NonNull::new(layout.control).expect("control allocated");
         // SAFETY: the control block is live until next init. The first word is the generation.
-        unsafe { *layout.control = 1 };
+        unsafe { *control.as_ptr() = 1 };
         let mut event = canonical_event();
         event.generation = 1;
         event.sample = None;
@@ -1956,7 +1958,7 @@ mod tests {
             unsafe {
                 ptr::copy_nonoverlapping(
                     ptr::from_ref(&event).cast::<u8>(),
-                    layout.inbox.add(id as usize * layout.record_bytes),
+                    inbox.as_ptr().add(id as usize * layout.record_bytes),
                     layout.record_bytes,
                 );
             }
