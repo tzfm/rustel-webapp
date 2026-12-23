@@ -490,15 +490,15 @@ impl Dsp {
         u64::from(self.control[index]) | (u64::from(self.control[index + 1]) << 32)
     }
 
-    fn adopt_control(&self) {
+    fn adopt_control(&mut self) {
         self.takeover_frame
             .store(self.control_value(2), Ordering::Release);
-        self.takeover_cut
-            .store(self.control_value(4), Ordering::Release);
-        self.line_arm
-            .store(self.control_value(6), Ordering::Release);
         self.generation
             .store(self.control_value(0), Ordering::Release);
+        // The limit holds until a score sets another one.
+        if self.control[4] > 0 {
+            self.live.set_max_polyphony(self.control[4] as usize);
+        }
     }
 
     /// Whether the transport is at a stop. The stop word is 0 in play and 1 at
@@ -986,8 +986,9 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         return ptr::null();
     }
     let _ = rustel_audio::set_sample_pcm_ceiling(MAX_SAMPLE_FLOATS * size_of::<f32>());
-    // The notes to come and the voices that fade out take slots too.
-    let slots = (voice_capacity as usize).max(2 * DEFAULT_WEB_POLYPHONY);
+    // The notes to come and the voices that fade out take slots too, and a score
+    // can ask for twice the voices.
+    let slots = (voice_capacity as usize).max(4 * DEFAULT_WEB_POLYPHONY);
     let Ok(mut live) = LiveScalarBackend::new(sample_rate, slots) else {
         return ptr::null();
     };
@@ -1698,13 +1699,6 @@ pub extern "C" fn dsp_set_live_control(binding_lo: u32, binding_hi: u32, value: 
         value,
         smooth: smooth != 0,
     });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn dsp_set_max_polyphony(limit: u32) {
-    if let Some(dsp) = dsp() {
-        dsp.live.set_max_polyphony(limit.clamp(1, 256) as usize);
-    }
 }
 
 #[inline]

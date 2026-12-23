@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use rustel_audio::{AudioEvent, ModTarget, OscillatorControls, SampleHold, SampleId};
 use rustel_core::controls::{ControlSpec, default_control_registry};
-use rustel_core::{OrderedMap, Pattern, Value, pure, silence};
+use rustel_core::{OrderedMap, Pattern, Value, pure, settings, silence};
 use rustel_fraction::Fraction;
 use rustel_scheduler::{Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock};
 use rustel_voice::{VoiceError, resolve_hap_value, with_diagnostic_policy};
@@ -735,7 +735,8 @@ impl Engine {
             high(generation),
             low(takeover),
             high(takeover),
-            0,
+            // The limit of `setMaxPolyphony`, or 0.
+            settings::max_polyphony().unwrap_or(0) as u32,
             0,
             0,
             0,
