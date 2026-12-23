@@ -986,7 +986,9 @@ pub extern "C" fn dsp_init(sample_rate: u32, voice_capacity: u32) -> *const DspL
         return ptr::null();
     }
     let _ = rustel_audio::set_sample_pcm_ceiling(MAX_SAMPLE_FLOATS * size_of::<f32>());
-    let Ok(mut live) = LiveScalarBackend::new(sample_rate, voice_capacity as usize) else {
+    // The notes to come and the voices that fade out take slots too.
+    let slots = (voice_capacity as usize).max(2 * DEFAULT_WEB_POLYPHONY);
+    let Ok(mut live) = LiveScalarBackend::new(sample_rate, slots) else {
         return ptr::null();
     };
     live.set_max_polyphony((voice_capacity as usize).min(DEFAULT_WEB_POLYPHONY));
@@ -1932,6 +1934,34 @@ mod tests {
         event.cut = None;
         copy(&event);
         assert_eq!(dsp_canonical_matches(), 0);
+    }
+
+    #[test]
+    fn a_burst_can_have_more_notes_than_the_polyphony() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: layout stays live until next init.
+        let layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        // SAFETY: the control block is live until next init. The first word is the generation.
+        unsafe { *layout.control = 1 };
+        let mut event = canonical_event();
+        event.generation = 1;
+        event.sample = None;
+        event.synth = None;
+        event.controls.reverb = None;
+        event.controls.delay = None;
+        event.target_frame = QUANTUM as u64;
+        for id in 0..32 {
+            event.onset_id = id + 1;
+            // SAFETY: the inbox holds 64 records.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ptr::from_ref(&event).cast::<u8>(),
+                    layout.inbox.add(id as usize * layout.record_bytes),
+                    layout.record_bytes,
+                );
+            }
+        }
+        assert_eq!(dsp_render(0.0, 32), 32, "each note is accepted");
     }
 
     #[test]
