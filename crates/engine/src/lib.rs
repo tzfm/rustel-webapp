@@ -206,6 +206,7 @@ fn audio_event(
         &event.value,
         event.duration.to_f64() / event_cps,
         event.target_time,
+        event.whole_begin.to_f64(),
         sample_rate,
         event_cps,
         catalog,

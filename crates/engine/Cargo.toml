@@ -19,6 +19,7 @@ rustel-mini.workspace = true
 rustel-scheduler.workspace = true
 rustel-voice.workspace = true
 rustel-web-wire.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 rustel-web-dsp.workspace = true
