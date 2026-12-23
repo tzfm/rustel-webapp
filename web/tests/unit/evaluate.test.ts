@@ -851,6 +851,52 @@ describe("a sample source", () => {
   });
 });
 
+describe("an update which is refused, or waits for its sounds", () => {
+  // A score, and an update which writes something that the score still reads.
+  const UPDATES: [writes: string, score: string, update: string][] = [
+    ["the default chords", "chord('C^7').voicing()", "setDefaultVoicings('lefthand')"],
+    [
+      "a dictionary of chords",
+      "addVoicings('mine', { '^7': ['0 4 7'] })\nchord('C^7').dict('mine').voicing()",
+      "addVoicings('mine', { '^7': ['0 5 7'] })",
+    ],
+    ["the random numbers", "note(irand(24).segment(4))", "useRNG('precise')"],
+    [
+      "the default join",
+      "setDefaultJoin('mix')\npure(40).bind((v) => note(v).add(note(\"0 12\")))",
+      "",
+    ],
+    ["a slider", "note(sliderWithID('key', 48, 0, 99))", "sliderWithID('key', 60, 0, 99)"],
+    ["the MIDI map of all lanes", "note('c3').lpf(500).midi('a')", "defaultmidimap({ lpf: 74 })"],
+    [
+      "a MIDI map with a name",
+      "midimaps({ lead: { lpf: 74 } })\nnote('c3').lpf(500).midi('a').midimap('lead')",
+      "midimaps({ lead: { lpf: 20 } })",
+    ],
+  ];
+
+  for (const [writes, score, update] of UPDATES) {
+    test(`leaves ${writes} of the score that plays`, async () => {
+      const { evaluate, binding, handle } = await setup();
+      const { engine, turn } = stage(binding);
+      /** The first events of a new start. */
+      const start = () => {
+        engine.engine_play(0);
+        return turn(0).traces.map(({ g, ...event }) => event);
+      };
+      assert.equal((await evaluate(score)).ok, true);
+      engine.engine_set_score(handle(), 0);
+      const plays = start();
+      assert.notEqual(plays.length, 0);
+      refusal(await evaluate(`${update}\nnothing()`));
+      assert.deepEqual(start(), plays, "refused");
+      const waiting = await evaluate(`${update}\n${score}`, undefined, () => true);
+      assert.equal(waiting.ok && waiting.waits, true);
+      assert.deepEqual(start(), plays, "waits");
+    });
+  }
+});
+
 describe("a score which no voice can play", () => {
   test("is refused before the tempo and the sound change", async () => {
     const transpiler = createTranspiler(module);

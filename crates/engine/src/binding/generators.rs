@@ -11,21 +11,38 @@ use crate::binding::reify::{registry, reify_bridged, reify_list_element, sequenc
 use crate::binding::tape::Arg;
 use rustel_core::compose::{ComposeOp, compose, default_alignment};
 use rustel_core::ops::PatOps;
+use rustel_core::settings::RuntimeSettings;
 use rustel_core::value::FunctionRef;
 use rustel_core::{Pattern, QueryLimit, Value, pure, query_error_pattern};
 use rustel_fraction::Fraction;
+use std::cell::RefCell;
 
 thread_local! {
     /// The offsets of `timeline`. A new start of the music drops them.
     static TIMELINE: rustel_core::TimelineState = rustel_core::TimelineState::default();
+    /// The settings of the score that plays, while a new score runs.
+    static LAST_GOOD: RefCell<Option<RuntimeSettings>> = const { RefCell::new(None) };
 }
 
 /// Start a score: the default alignment goes back to its start.
 /// Source: `execute_score` (`runtime/evaluation.rs`).
 pub fn begin_score() {
+    LAST_GOOD.with_borrow_mut(|kept| {
+        kept.get_or_insert_with(RuntimeSettings::snapshot_current);
+    });
     crate::sliders::begin_score();
     crate::binding::state::begin_score();
     rustel_core::compose::set_default_alignment(rustel_core::compose::Alignment::In);
+}
+
+/// End a score. After one that does not play, the settings of the score that
+/// plays come back.
+pub fn end_score(plays: bool) {
+    if let Some(last) = LAST_GOOD.take()
+        && !plays
+    {
+        RuntimeSettings::ambient().replace_with(&last);
+    }
 }
 
 fn combinator(name: &str) -> Result<&'static rustel_core::register::Registration, String> {

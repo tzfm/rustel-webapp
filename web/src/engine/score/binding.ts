@@ -63,6 +63,7 @@ interface Exports {
   bind_call_effect: (index: number, cells: number) => number;
   bind_call_value: (index: number, cells: number) => number;
   bind_begin_score: () => void;
+  bind_end_score: (plays: number) => void;
   bind_reclaim_gen: (gen: number) => void;
   bind_live_bodies: () => number;
   bind_query: (handle: number, begin: number, end: number) => number;
@@ -463,6 +464,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
       pendingPins.push(name);
     },
     endScore(commit) {
+      guarded(() => wasm.bind_end_score(commit ? 1 : 0));
       if (commit) {
         committed = [...committed.slice(-1), { gen: currentGen, refs: new Set(currentRefs) }];
         for (const name of pendingPins) pinnedNames.set(name, currentGen);

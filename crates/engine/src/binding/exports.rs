@@ -415,7 +415,14 @@ fn answered(
 pub extern "C" fn bind_begin_score() {
     crate::binding::generators::begin_score();
     crate::binding::host::begin_score();
-    crate::sliders::begin_score();
+}
+
+/// End a score. `plays` is 0 for a score that is refused or waits: the score
+/// that plays then keeps its settings and its sliders.
+#[unsafe(no_mangle)]
+pub extern "C" fn bind_end_score(plays: u32) {
+    crate::binding::generators::end_score(plays != 0);
+    crate::sliders::end_score(plays != 0);
 }
 
 /// Releases registered bodies allocated during `generation` once no longer reachable.
