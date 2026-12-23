@@ -1,24 +1,25 @@
-// The modules that the frame loads with this file on their first use: the MIDI file importer and the
-// score formatter of native rustel.
+// The modules that the frame loads with this file on their first use: the MIDI file importer of
+// native rustel, and its score formatter with the copy of a score with its prebakes.
 
-import type { FormatEdit, FromFrame, MidiScore, ToFrame } from "../protocol.ts";
+import type { FormatEdit, FromFrame, MidiScore, ScoreCopy, ToFrame } from "../protocol.ts";
 
-export type OnDemandRequest = Extract<ToFrame, { type: "importMidi" | "format" }>;
+export type OnDemandRequest = Extract<ToFrame, { type: "importMidi" | "format" | "copyScore" }>;
 
 interface OnDemandExports {
   memory: WebAssembly.Memory;
   input: (bytes: number) => number;
   run: () => number;
+  copy: () => number;
   reply: () => number;
 }
 
-/** Runs a module on `input`. Returns its reply, or throws the reason in it. */
-function run(module: WebAssembly.Module, input: Uint8Array): string {
+/** Runs a call of a module on `input`. Returns its reply, or throws the reason in it. */
+function run(module: WebAssembly.Module, input: Uint8Array, call: "run" | "copy" = "run"): string {
   const tool = new WebAssembly.Instance(module).exports as unknown as OnDemandExports;
   // A call can grow the memory, so each view is new.
   const at = tool.input(input.length);
   new Uint8Array(tool.memory.buffer, at).set(input);
-  const length = tool.run();
+  const length = tool[call]();
   const reply = new TextDecoder().decode(
     new Uint8Array(tool.memory.buffer, tool.reply(), Math.abs(length)),
   );
@@ -47,6 +48,21 @@ function formatScore(
   return { from: start, to: stop, text: reply.slice(end + 1) };
 }
 
+/** Puts what a score uses from its prebakes in front of it. */
+function copyScore(
+  module: WebAssembly.Module,
+  { text, prebakes }: Extract<ToFrame, { type: "copyScore" }>,
+): ScoreCopy {
+  const encoder = new TextEncoder();
+  const [score, global] = [text, prebakes[0]].map((part) => encoder.encode(part).length);
+  const input = `${score} ${global}\n${text}${prebakes.join("")}`;
+  const reply = run(module, encoder.encode(input), "copy");
+  const end = reply.indexOf("\n");
+  const [count, ...flags] = reply.slice(0, end).split(" ").map(Number);
+  const [badScore, badPrebake, dynamic] = flags.map((flag) => flag === 1);
+  return { source: reply.slice(end + 1), count, badScore, badPrebake, dynamic };
+}
+
 /** Answers `request` with the module that it needs, or throws the reason of the module. */
 export async function answer(
   request: OnDemandRequest,
@@ -55,6 +71,9 @@ export async function answer(
   const { id } = request;
   if (request.type === "format") {
     return { type: "formatted", id, edit: formatScore(await load("format.wasm"), request) };
+  }
+  if (request.type === "copyScore") {
+    return { type: "scoreCopy", id, ...copyScore(await load("format.wasm"), request) };
   }
   return { type: "midiScore", id, ...importMidi(await load("midi.wasm"), request.bytes) };
 }

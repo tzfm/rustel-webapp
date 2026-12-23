@@ -754,6 +754,16 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   type("tune()");
   check("a score plays with a helper of the prebake", await plays());
   await bench.stop();
+  let copied = "";
+  navigator.clipboard.write = async ([item]) => {
+    copied = await (await item.getType("text/plain")).text();
+  };
+  await key("/", { altKey: true });
+  await keys("ArrowRight", "ArrowDown", "ArrowDown", "Enter");
+  check(
+    "a copy of the score has the helper",
+    await until(() => copied.startsWith("globalThis.tune = ") && copied.endsWith("\ntune()")),
+  );
   await keys(" ", "P");
   type("");
   await key("w", { altKey: true });

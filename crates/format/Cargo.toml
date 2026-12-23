@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "On-demand score formatter for the web app"
+description = "On-demand score formatter, and copy with prebakes, for the web app"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 rustel-transpiler.workspace = true
+
+[dev-dependencies]
+rustel-ext.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true

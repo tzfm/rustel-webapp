@@ -117,7 +117,7 @@ import type {
   ThemeId,
   UserPrefs,
 } from "./share.ts";
-import { shareScore } from "./share-link.ts";
+import { copyLater, shareScore } from "./share-link.ts";
 import { SoundLibrary } from "./sound-library.ts";
 import { VisualEngine, type VisualMode } from "./visuals.ts";
 import type { Workstation } from "./workstation.ts";
@@ -2337,9 +2337,26 @@ export class StudioTools {
     return `viz · ${short[m] ?? m}`;
   }
 
-  /** Copies a link to the score with the focus, or saves it or the whole set to a file. */
+  /** Copies the score with the focus and the definitions that it uses from its prebakes. */
+  private async copyWithPrebakes(): Promise<void> {
+    const copy = this.host.workstation()?.prebakes.copyOf(this.host.getText());
+    if (!copy) return;
+    try {
+      const copied = await copyLater(copy.then(({ source }) => source));
+      if (!copied) throw new Error("the browser refuses");
+      this.host.onToast((await copy).note);
+    } catch (error) {
+      this.host.onToast(`could not copy score: ${(error as Error).message}`);
+    }
+  }
+
+  /** Copies the score with the focus or a link to it, or saves it or the whole set to a file. */
   run(action: string): void {
     const { host } = this;
+    if (action === "edit:copy-prebakes") {
+      void this.copyWithPrebakes();
+      return;
+    }
     if (action === "file:share" || action === "file:share-md") {
       const title = host.workstation()?.titleOf(host.activeScene()) ?? "";
       void shareScore(host.getScore(), title, action === "file:share-md").then((note) =>

@@ -37,9 +37,10 @@ hands `engine.wasm` and `transpiler.wasm` to the Workers. The engine module also
 holds the score binding behind one import, `host_call`. The frame loads a
 fourth module, `stretch.wasm`, on the first sample stretch. Live playback
 runs it in a separate Worker. WAV export runs it in the export Worker.
-Two more modules hold a tool of native rustel each: `midi.wasm` the MIDI file
-importer, and `format.wasm` the score formatter. The frame loads each on its
-first use. Both read their input with `input`, `run` and `reply`.
+Two more modules hold tools of native rustel: `midi.wasm` the MIDI file importer,
+and `format.wasm` the score formatter and the copy of a score with its prebakes.
+The frame loads each on its first use. Both read their input with `input`, `run`
+and `reply`. The copy has `copy` in place of `run`.
 
 The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
 is strictly `Copy` and verified at compile time to carry no owned heap pointers

@@ -123,3 +123,33 @@ test("another set brings its own local prebake", async () => {
   await setup.before();
   assert.deepEqual(runs, ["one | two", "half | "]);
 });
+
+test("a copy takes the prebakes with their edits, and says what the score uses", async () => {
+  const copy = { source: "", count: 0, badScore: false, badPrebake: false, dynamic: false };
+  let sent: string[] = [];
+  const setup = new Prebakes({
+    askFrame: async (build) => {
+      const message = build(1);
+      assert.ok(message.type === "copyScore");
+      sent = [message.text, ...message.prebakes];
+      return { type: "scoreCopy", id: 1, ...copy };
+    },
+    describeFailure: () => "",
+    onLog: () => {},
+    playAgain: async () => {},
+  });
+  const note = async (part: Partial<typeof copy>) => {
+    Object.assign(copy, { count: 0, badScore: false, badPrebake: false, dynamic: false }, part);
+    return (await setup.copyOf("score")).note;
+  };
+  assert.equal(await note({}), "copied score - no prebake helpers used");
+  assert.deepEqual(sent, ["score", "", ""]);
+  setup.open(1).text = "edited";
+  assert.equal(await note({ count: 1 }), "copied score with 1 prebake definition");
+  assert.deepEqual(sent, ["score", "", "edited"]);
+  assert.match(await note({ count: 2, badPrebake: true }), /2 prebake definitions \(another/);
+  assert.match(await note({ count: 2, dynamic: true }), /definitions \(prebake also has dynamic/);
+  assert.match(await note({ dynamic: true }), /no static prebake helpers/);
+  assert.match(await note({ badPrebake: true }), /as-is - a prebake has a syntax error/);
+  assert.match(await note({ badScore: true }), /as-is - score has a syntax error/);
+});

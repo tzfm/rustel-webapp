@@ -730,6 +730,7 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         return;
       case "importMidi":
       case "format":
+      case "copyScore":
         send(await (await import("./on-demand.ts")).answer(message, getMod));
         return;
       case "exportWav":

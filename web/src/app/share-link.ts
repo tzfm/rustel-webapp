@@ -78,6 +78,19 @@ export async function shareScore(text: string, label: string, asMarkdown = false
   }
 }
 
+/** Copies a text that is not there yet. The browser lets a page copy only soon after a key or a
+ * click, and some take a promise only in this way. */
+export async function copyLater(text: Promise<string>): Promise<boolean> {
+  const plain = "text/plain";
+  try {
+    const blob = text.then((text) => new Blob([text], { type: plain }));
+    await navigator.clipboard.write([new ClipboardItem({ [plain]: blob })]);
+    return true;
+  } catch {
+    return copyTextReliable(await text);
+  }
+}
+
 export async function copyTextReliable(payload: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {

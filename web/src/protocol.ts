@@ -176,6 +176,19 @@ export interface FormatEdit {
  */
 export type SoundWait = "wait" | "load" | "came";
 
+/** A score with the definitions that it uses from its prebakes. */
+export interface ScoreCopy {
+  source: string;
+  /** The number of definitions in front of the score. */
+  count: number;
+  /** The score has a syntax error, so it stays as it is. */
+  badScore: boolean;
+  /** A prebake has a syntax error, so none of its definitions are in the copy. */
+  badPrebake: boolean;
+  /** A prebake has definitions that only a run shows. */
+  dynamic: boolean;
+}
+
 /** App page to frame. Each request carries an id. */
 export type ToFrame =
   /** With `line`, the score that plays goes on until that cycle. The next lines come each `unit`
@@ -252,6 +265,7 @@ export type ToFrame =
       mix: Mix;
     }
   | { type: "importMidi"; id: number; bytes: ArrayBuffer }
+  | { type: "copyScore"; id: number; text: string; prebakes: [global: string, local: string] }
   | { type: "rec"; id: number; on: boolean }
   | { type: "sink"; id: number; sinkId: string }
   | { type: "cps"; id: number; cps: number }
@@ -369,6 +383,7 @@ export type FromFrame =
   | ({ type: "midiScore"; id: number } & MidiScore)
   /** Without an edit, the range holds no code. */
   | { type: "formatted"; id: number; edit?: FormatEdit }
+  | ({ type: "scoreCopy"; id: number } & ScoreCopy)
   | { type: "recChunk"; pcm: Float32Array; sampleRate: number }
   | { type: "audioGesture"; state: string; tapped?: boolean; reset?: boolean; preview?: boolean }
   | { type: "frameReady" }

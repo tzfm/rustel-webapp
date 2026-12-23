@@ -89,6 +89,7 @@ const MENUS: MenuGroup[] = [
       { id: "edit:undo", label: "Undo", key: "Ctrl+Z" },
       { id: "edit:redo", label: "Redo", key: "Ctrl+Y" },
       { sep: true },
+      { id: "edit:copy-prebakes", label: "Copy with Prebakes" },
       { id: "edit:comment", label: "Toggle Comment", key: "Ctrl+/" },
       { id: "edit:format", label: "Format Score", key: "Shift+Alt+F" },
       { id: "edit:find", label: "Find...", key: "Ctrl+F" },
