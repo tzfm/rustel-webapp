@@ -83,6 +83,7 @@ pub const TABLE: &[Native] = &[
         Arg::Func(function) => call.receiver()?.try_step_bind_js(function.id as usize),
         _ => bound(call, |pattern, _| pattern.clone()),
     }),
+    native!("polyJoin", 0, |call| Ok(call.receiver()?.poly_join())),
     native!("stepJoin", 0, |call| call.receiver()?.try_step_join()),
     native!("appLeft", 1, |call| apply(
         call,
