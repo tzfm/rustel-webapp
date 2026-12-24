@@ -112,6 +112,13 @@ const applied = new RegExp(
   `^\\s*\\)(?:${link})*\\s*\\.bank\\s*\\(\\s*(["'\x60])([^"'\x60\\\\]*)\\1\\s*\\)`,
 );
 
+const numbered = new RegExp(String.raw`^\s*\)(?:${link}|\s*\.bank\s*\([^()]*\))*\s*\.n\s*\(`);
+
+/** A later n() on this chain sets the sample number for every sound. */
+export function replacesSampleNumber(text: string, afterQuote: number): boolean {
+  return numbered.test(text.slice(afterQuote));
+}
+
 export function receiverPattern(text: string, beforeQuote: number): string {
   const match = receiver.exec(text.slice(0, beforeQuote));
   if (!match || match[2].includes("${") || match[2].includes("..")) return "";

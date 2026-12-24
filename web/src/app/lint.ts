@@ -14,7 +14,7 @@ import type { RawLintDiag, SampleCatalogEntry } from "../protocol.ts";
 import { editDistance } from "./edit-distance.ts";
 import type { OverlayMetrics } from "./editor.ts";
 import { readScaleName, readScaleNames } from "./scale-name.ts";
-import { appliedBanks, type SoundLibrary } from "./sound-library.ts";
+import { appliedBanks, replacesSampleNumber, type SoundLibrary } from "./sound-library.ts";
 
 export type DiagnosticSeverity = "error" | "warning";
 
@@ -69,6 +69,8 @@ const MINI_CALLEES = new Set([
 // A dash belongs to the symbol, as in `C-7`, so `F-mM7` is checked whole.
 const CHORD_TOKEN_RE = /\b([A-Ga-g][#b]?)([^\s<>[\](),*@!/~]*)/g;
 const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+const TAKE_RE = /:[\w#.^-]+/y;
+const SAMPLE_NUMBER_RE = /^-?(?:\d+|\d*\.\d+)$/;
 /** What stands between the operators of mini-notation. */
 const MINI_WORD_RE = /[^\s<>[\]{}(),|*/!?@%~]+/g;
 const NOTE_RE = /^[a-gA-G][#bsf]*-?\d*$/;
@@ -579,9 +581,9 @@ function forEachMiniWord(
       } else break;
     }
     const wordEnd = i;
-    if (text.charCodeAt(i) === 58 && isIdentCont(text.charCodeAt(i + 1))) {
-      i += 1;
-      while (isIdentCont(text.charCodeAt(i))) i += 1;
+    if (text.charCodeAt(i) === 58) {
+      TAKE_RE.lastIndex = i;
+      if (TAKE_RE.test(text)) i = TAKE_RE.lastIndex;
     }
     if (!hasLetter) continue;
     const wLen = wordEnd - start;
@@ -656,8 +658,8 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
     const isNote = callee === "note";
     if (!isSoleArg || !(isNote || SHAPE_CALLEES.has(callee))) continue;
     for (const { 0: found, index } of text.slice(contentStart, contentEnd).matchAll(MINI_WORD_RE)) {
-      const [word] = found.split(":");
-      if (/^[-_.]+$|\.\.|[^\w#.-]/.test(word) || !Number.isNaN(Number(word))) continue;
+      const word = isNote ? found.split(":")[0] : found;
+      if (/^[-_.]+$|\.\.|[^\w#.:-]|^:|:$/.test(word) || !Number.isNaN(Number(word))) continue;
       if (isNote ? NOTE_RE.test(word) : SHAPES.includes(word)) continue;
       const shapes = `use ${SHAPES.slice(1).join(", ")} or a number`;
       const from = contentStart + index;
@@ -686,14 +688,17 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
   // After its last sample a sound starts again at 0. A pitched sample goes by the note, and the
   // number of a General MIDI sound picks a font.
   const checkTake = (word: string, from: number, take: string, sound?: SampleCatalogEntry) => {
-    if (!sound || take === "") return;
+    if (!sound || take === "" || take === "-" || take.includes("..")) return;
     const { name, count, kind, pitched } = sound;
     const to = from + word.length + 1 + take.length;
-    if (!NUM_LITERAL_RE.test(take)) {
+    const n = Number(take);
+    if (!SAMPLE_NUMBER_RE.test(take) || !Number.isFinite(n)) {
       warn(`"${take}" is not a sample number: ${word}:0, ${word}:1 …`, from, to);
-    } else if ((kind === "gm" || !pitched) && Number(take) >= count) {
+    } else if ((kind === "gm" || !pitched) && count > 0) {
+      const index = ((Math.round(n) % count) + count) % count;
+      if (index === n) return;
       const has = count > 1 ? `${count} samples: ${name}:0 … ${name}:${count - 1}` : "1 sample";
-      const plays = `${name}:${Number(take) % count}`;
+      const plays = `${name}:${index}`;
       warn(`${word}:${take} plays ${plays} ("${name}" has ${has})`, from, to);
     }
   };
@@ -710,6 +715,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
 
     if (checkSoundsBase && (callee === "s" || callee === "sound")) {
       const banks = appliedBanks(text, contentEnd + 1);
+      const replaced = replacesSampleNumber(text, contentEnd + 1);
       const library = catalog.library;
       if (banks.length && library) {
         if (text.slice(contentStart, contentEnd).includes("..")) continue;
@@ -719,7 +725,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
             if (!catalog.banks.has(bank.toLowerCase())) continue;
             const sound = library.sound(bank, word);
             if (sound) {
-              checkTake(word, from, take, sound);
+              if (!replaced) checkTake(word, from, take, sound);
               continue;
             }
             const { line, col } = offsetToLineCol(starts, from);
@@ -740,7 +746,7 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       forEachMiniWord(text, contentStart, contentEnd, (word, from, to, take) => {
         const low = word.toLowerCase();
         if (catalog.sounds.has(low)) {
-          checkTake(word, from, take, library?.sound("", low));
+          if (!replaced) checkTake(word, from, take, library?.sound("", low));
           return;
         }
         const hint = cachedSuggest("s", low, catalog.soundList);
