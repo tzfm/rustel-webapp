@@ -71,8 +71,13 @@ export function placeOfByte(text: string, offset: number): Place {
   return placeOf(before, before.length);
 }
 
-/** A place in the body as a place in the output, with the name that starts there. */
-function outputPlace(transpiled: Transpiled, place: Place): (Place & { name: string }) | undefined {
+/** Where a word stands in a text. */
+function placesOfWord(text: string, word: string): number[] {
+  return [...text.matchAll(/[\w$]+/g)].filter(([w]) => w === word).map(({ index }) => index);
+}
+
+/** A place in the body as an offset in the output. */
+function outputOffset(transpiled: Transpiled, place: Place): number | undefined {
   const { output, body } = transpiled;
   const added = body.length - output.length;
   let start = output.length;
@@ -81,8 +86,7 @@ function outputPlace(transpiled: Transpiled, place: Place): (Place & { name: str
   if (added < 0 || body.slice(0, start) !== output.slice(0, start)) return undefined;
   const offset = offsetOf(body, place);
   if (offset < 0) return undefined;
-  const at = offset < start ? offset : Math.max(start, offset - added);
-  return { ...placeOf(output, at), name: output.slice(at).replace(/[^\w$].*/s, "") };
+  return offset < start ? offset : Math.max(start, offset - added);
 }
 
 interface Located {
@@ -109,15 +113,15 @@ export function errorPlace(
   transpiler: Transpiler,
   skipped = 0,
 ): Place | undefined {
-  let printed: ReturnType<typeof outputPlace>;
+  let at: number | undefined;
   try {
     const { fileName, lineNumber, columnNumber, stack } = error as Located;
     const places = `${fileName}:${lineNumber}:${columnNumber}\n${stack}`.matchAll(FRAME);
     for (const [, line, column] of places) {
-      const at = Number(line) - skipped;
-      if (at > 0 && at < PREBAKE_LINES) {
-        printed = outputPlace(transpiled, {
-          line: at - 1 - FUNCTION_LINES - WRAPPER_LINES,
+      const row = Number(line) - skipped;
+      if (row > 0 && row < PREBAKE_LINES) {
+        at = outputOffset(transpiled, {
+          line: row - 1 - FUNCTION_LINES - WRAPPER_LINES,
           column: Math.max(0, Number(column) - 1),
         });
         break;
@@ -126,12 +130,22 @@ export function errorPlace(
   } catch {
     // A score can throw a value which has no text.
   }
-  const place = printed && transpiler.original(printed.line, printed.column);
-  if (!printed || !place) return undefined;
-  const { line, column } = place;
-  // The columns do not count the label of a line, so the name can stand further right.
-  const at = (text.split("\n")[line] ?? "").indexOf(printed.name, column);
-  return { line, column: Math.max(at, column) };
+  if (at === undefined) return undefined;
+  const { output } = transpiled;
+  const original = (offset: number) => {
+    const { line, column } = placeOf(output, offset);
+    return transpiler.original(line, column);
+  };
+  const place = original(at);
+  if (!place) return undefined;
+  // The columns of the map are those of the text after its rewrite, which moves them. So the word
+  // is counted among its equals of the line.
+  const word = output.slice(at).replace(/[^\w$].*/s, "");
+  const nth = placesOfWord(output.slice(0, at), word).filter(
+    (offset) => original(offset)?.line === place.line,
+  ).length;
+  const column = placesOfWord(text.split("\n")[place.line] ?? "", word)[nth];
+  return column === undefined ? place : { ...place, column };
 }
 
 /** Runs the prebakes when their texts are new, and then the score. Without a text, the prebakes
