@@ -715,6 +715,11 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("Enter goes to the next match", found() === "2400");
   await key("Escape");
   check("Escape closes the bar", focused() === input);
+  root.querySelector<HTMLElement>(".ed-inline-slot")?.focus();
+  await key("ArrowRight");
+  check("a slider that has the keyboard takes the arrows", on(".ed-inline-slot"));
+  await key("x");
+  check("and leaves the letters to the score", focused() === input);
   document.getElementById("vim-toggle")?.click();
 
   const whole = input.value;

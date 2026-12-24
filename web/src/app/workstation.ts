@@ -740,6 +740,22 @@ export class Workstation {
         else this.focusScore();
       });
     });
+    // A slider of the score keeps its own keys. What else types goes to the text.
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        const [from] = e.composedPath();
+        const chord = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState("AltGraph");
+        if (e.key.length !== 1 || chord || !(from instanceof Element)) return;
+        if (!from.matches(".ed-inline-slot")) return;
+        const vim = document.getElementById("vim-badge");
+        const types = vim?.hidden ? /[^-.\d]/.test(e.key) : vim?.textContent === "VIM INSERT";
+        if (!types) return;
+        e.stopPropagation();
+        this.focusScore();
+      },
+      true,
+    );
   }
 
   /** Tab skips the engine frame, unless the frame shows its button. A parked frame lets go of the
