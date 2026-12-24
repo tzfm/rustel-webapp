@@ -102,10 +102,21 @@ export interface QueryResult {
   thrown: string;
 }
 
-/** The text of what a score threw. */
+/** Code without what its parentheses hold. */
+function short(code: string): string {
+  let now = code;
+  for (let old = ""; old !== now; now = now.replace(/\([^()]*\)/g, "\0")) old = now;
+  return now.replaceAll("\0", "(...)");
+}
+
+/** The text of what a score threw. WebKit quotes the code, which is the text after its rewrite. So
+ * its messages get the short words of V8. */
 export function messageOf(error: unknown): string {
   try {
-    return String((error as Error | undefined)?.message ?? error);
+    return String((error as Error | undefined)?.message ?? error)
+      .replace(/^Can't find variable: (.*)/, "$1 is not defined")
+      .replace(/^(.*)( is not a function)\. \(In .*/s, (_, code, end) => short(code) + end)
+      .replace(/\((evaluating|near) '(.*)'\)$/s, (_, how, code) => `(${how} '${short(code)}')`);
   } catch {
     return "The score threw a value which has no text.";
   }

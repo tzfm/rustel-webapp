@@ -14,7 +14,7 @@ import {
   type Player,
   placeOfByte,
 } from "../../src/engine/evaluate.ts";
-import type { Binding } from "../../src/engine/score/binding.ts";
+import { type Binding, messageOf } from "../../src/engine/score/binding.ts";
 import { createTranspiler, type Exports } from "../../src/engine/transpiler.ts";
 import type { TraceEvent } from "../../src/protocol.ts";
 import { open } from "./score-fixture.ts";
@@ -148,6 +148,36 @@ describe("the position of an exception", () => {
     const v8 = new Error("v8 fail");
     v8.stack = "Error: ignore <anonymous>:99:99 in message\n    at eval (<anonymous>:5:13)";
     assert.deepEqual(errorPlace(v8, text, transpiled, transpiler), { line: 0, column: 5 });
+  });
+
+  test("reads the place and the words of WebKit", async () => {
+    const { transpiler } = await setup();
+    const text = 's("bd")\nnote(\'c3(3,8)\').s("bd").foo(1).gain(1)';
+    const transpiled = transpiler.run(text);
+    const last = transpiled.body.split("\n").length - 1;
+    const callee = "note('c3(3,8)').s(m('bd', 27)).foo";
+    const end = (transpiled.body.split("\n")[last] ?? "").indexOf(".foo") + ".foo".length;
+    const inScore = {
+      message: `${callee} is not a function. (In '${callee}(1)', '${callee}' is undefined)`,
+      line: last + 5,
+      column: end + 1,
+      stack: "@\n@https://app.example/worker.js:5:374",
+    };
+    assert.deepEqual(errorPlace(inScore, text, transpiled, transpiler), { line: 1, column: 24 });
+    const inGlue = { ...inScore, sourceURL: "https://app.example/worker.js" };
+    assert.equal(errorPlace(inGlue, text, transpiled, transpiler), undefined);
+    for (const [message, words] of [
+      [inScore.message, "note(...).s(...).foo is not a function"],
+      ["Can't find variable: kit", "kit is not defined"],
+      [
+        `undefined is not an object (evaluating '${callee}.x')`,
+        "undefined is not an object (evaluating 'note(...).s(...).foo.x')",
+      ],
+      ["f is not a function", "f is not a function"],
+      ["boom (at the end)", "boom (at the end)"],
+    ]) {
+      assert.equal(messageOf({ message }), words);
+    }
   });
 
   test("is the place of the name that fails, in a line with a label too", async () => {

@@ -93,6 +93,9 @@ interface Located {
   fileName?: unknown;
   lineNumber?: unknown;
   columnNumber?: unknown;
+  line?: unknown;
+  column?: unknown;
+  sourceURL?: unknown;
   stack?: unknown;
 }
 
@@ -103,7 +106,8 @@ const FRAME = /^(?: +at .*<anonymous>|.*> Function):(\d+):(\d+)/gm;
 /**
  * The place in the score text of an error from score code, or undefined.
  * Reads Firefox `fileName`/`lineNumber`/`columnNumber` first, then the frames
- * of the stack. The code starts after `skipped` lines. An error in a helper of
+ * of the stack. WebKit gives `line` and `column`, with a `sourceURL` for an error
+ * of a file only. The code starts after `skipped` lines. An error in a helper of
  * a prebake has the place of the call in the score.
  */
 export function errorPlace(
@@ -115,14 +119,15 @@ export function errorPlace(
 ): Place | undefined {
   let at: number | undefined;
   try {
-    const { fileName, lineNumber, columnNumber, stack } = error as Located;
-    const places = `${fileName}:${lineNumber}:${columnNumber}\n${stack}`.matchAll(FRAME);
-    for (const [, line, column] of places) {
-      const row = Number(line) - skipped;
+    const { fileName, lineNumber, columnNumber, line, column, sourceURL, stack } = error as Located;
+    const own = sourceURL === undefined ? `> Function:${line}:${column}` : "";
+    const places = `${fileName}:${lineNumber}:${columnNumber}\n${own}\n${stack}`;
+    for (const [, printedLine, printedColumn] of places.matchAll(FRAME)) {
+      const row = Number(printedLine) - skipped;
       if (row > 0 && row < PREBAKE_LINES) {
         at = outputOffset(transpiled, {
           line: row - 1 - FUNCTION_LINES - WRAPPER_LINES,
-          column: Math.max(0, Number(column) - 1),
+          column: Math.max(0, Number(printedColumn) - 1),
         });
         break;
       }
@@ -132,6 +137,8 @@ export function errorPlace(
   }
   if (at === undefined) return undefined;
   const { output } = transpiled;
+  // WebKit gives the end of a word.
+  at = output.slice(0, at).search(/[\w$]*$/);
   const original = (offset: number) => {
     const { line, column } = placeOf(output, offset);
     return transpiler.original(line, column);
