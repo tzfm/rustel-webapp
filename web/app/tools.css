@@ -4321,16 +4321,19 @@ button.metric-chip {
   }
 }
 
-/* A small phone has room for the badge and the tempo. */
-@media (max-width: 385px) {
+/* A phone has room for the badge and the tempo, also with the wide letters of an iPhone. */
+@media (max-width: 410px) {
   .brand {
     display: none;
   }
 }
 
-@media (max-width: 345px) {
+@media (max-width: 359px) {
+  .hdr-left {
+    gap: 3px;
+  }
   .header-row .tui-tag {
-    padding: 0 6px;
+    padding: 0 5px;
   }
 }
 
