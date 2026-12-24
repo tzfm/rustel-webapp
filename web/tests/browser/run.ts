@@ -209,6 +209,8 @@ export interface Result {
   generationAfterSyntax?: number;
   /** The score which throws. */
   thrown?: Refused;
+  /** The refusal of a score whose callback throws. */
+  thrownInside?: Refused;
   peakAfterThrown?: number;
   generationAfterThrown?: number;
   /** The peak of a score which uses `register`, and of one which runs a function at query time. */
@@ -854,6 +856,7 @@ const UPDATE = 'note("c3 g3").s("sawtooth")';
 // Double quotes make mini-notation in a score, so an ordinary string uses single quotes.
 const SYNTAX = 'note("c3 e3")\n  .s("sawtooth"';
 const THROWS = "note(\"c3 e3\")\nthrow new Error('boom');";
+const THROWS_INSIDE = "note('c3')\n  .every(2, (x) => x.foo(1));";
 // `register` with a patterned argument runs the body in the query.
 const REGISTER =
   'register(\'twice\', (n, pat) => pat.fast(n))\nnote("c3 e3 g3").s("sawtooth").twice("<2 4>")';
@@ -1163,6 +1166,7 @@ async function scores(result: Result): Promise<void> {
   const markAfterEdit = markAt(root);
   result.peakAfterSyntax = await peakOver(500);
   result.generationAfterSyntax = bench.telemetry()?.generation;
+  result.thrownInside = await refusalOf(THROWS_INSIDE);
   result.thrown = await refusalOf(THROWS);
   const thrownMark = markAt(root);
   const keywordColour = tokenColour(root, "throw");

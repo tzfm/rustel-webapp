@@ -199,6 +199,8 @@ export interface Binding {
   poisoned: () => boolean;
   /** The message of the last failed call, or of the panic behind a trap. */
   lastError: () => string;
+  /** What a callback threw behind the error of a failed call, or undefined. */
+  originOf: (error: unknown) => unknown;
 }
 
 /** Compile the module bytes once. Many instances share the result. */
@@ -225,6 +227,12 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   let poisoned = false;
   let crossings = 0;
   let firstThrow: string | undefined;
+  /** How many callbacks run, each inside the one before. */
+  let depth = 0;
+  /** What the first failed callback of the outermost call threw. */
+  let thrown: { error: unknown; message: string } | undefined;
+  /** The same, by the error of a failed call. Score code cannot forge an entry. */
+  const origins = new WeakMap<Error, unknown>();
   let tape: Tape;
   let wasm: Exports;
 
@@ -302,6 +310,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   // bytes of message at `address`.
   function hostCall(kind: number, id: number, address: number, cells: number): number {
     crossings += 1;
+    depth += 1;
     try {
       const argument = tape.read(address, cells);
       const fn = hooks.functionAt(id);
@@ -313,15 +322,16 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
       return tape.write(result);
     } catch (error) {
       if (poisoned || error instanceof Wasm.RuntimeError) throw error;
-      let message = "thrown";
+      const message = messageOf(error);
+      thrown ??= { error, message };
       try {
-        const e = error as { name?: unknown; message?: unknown } | undefined;
-        message = String(e?.message ?? error);
-        firstThrow ??= `${e?.name ?? "Error"}: ${message}`;
+        firstThrow ??= `${(error as Error | undefined)?.name ?? "Error"}: ${message}`;
       } catch {
         firstThrow ??= `Error: ${message}`;
       }
       return -(tape.writeMessage(address, message) + 1);
+    } finally {
+      depth -= 1;
     }
   }
 
@@ -333,6 +343,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   // Every call into the module goes through here. An exception which comes
   // out of an export is a trap or a stack overflow, never a throw of ours.
   function guarded<T>(call: () => T): T {
+    if (depth === 0) thrown = undefined;
     try {
       return call();
     } catch (error) {
@@ -345,9 +356,17 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     return tape.scratchText(wasm.bind_last_error());
   }
 
+  /** The error of a failed call. The engine puts words of its own before those of a callback. */
+  function failure(): TypeError {
+    const message = lastError();
+    const error = new TypeError(message);
+    if (thrown && message.endsWith(thrown.message)) origins.set(error, thrown.error);
+    return error;
+  }
+
   function made(handle: number): PatternObject {
     const unsigned = handle >>> 0;
-    if (unsigned === FAILED) throw new TypeError(lastError());
+    if (unsigned === FAILED) throw failure();
     return new Pattern(unsigned);
   }
 
@@ -358,7 +377,7 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
   const callPat = (call: () => number) => made(guarded(call));
   const readBack = (call: () => number) => {
     const back = guarded(call) >>> 0;
-    if (back === FAILED) throw new TypeError(lastError());
+    if (back === FAILED) throw failure();
     return tape.read(tape.address, back);
   };
 
@@ -489,12 +508,11 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     liveCallbacks: () => ids.size,
     callEffect(index, args) {
       const cells = tape.write(args);
-      if (guarded(() => wasm.bind_call_effect(index, cells)) >>> 0 === FAILED)
-        throw new TypeError(lastError());
+      if (guarded(() => wasm.bind_call_effect(index, cells)) >>> 0 === FAILED) throw failure();
     },
     query(pattern, begin, end) {
       const count = guarded(() => wasm.bind_query(rawHandleOf(pattern), begin, end)) >>> 0;
-      if (count === FAILED) throw new TypeError(lastError());
+      if (count === FAILED) throw failure();
       // Copy the lines first: the message of a throw shares the scratch buffer.
       const bytes = tape.scratchBytes(wasm.bind_scratch_len()).slice();
       const context = wasm.bind_query_context();
@@ -510,5 +528,6 @@ export async function openBinding(module: WebAssembly.Module): Promise<Binding> 
     firstThrow: () => firstThrow,
     poisoned: () => poisoned,
     lastError,
+    originOf: (error) => origins.get(error as Error),
   };
 }

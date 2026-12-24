@@ -188,10 +188,25 @@ describe("the position of an exception", () => {
       ["$: s('bd').foo()", 1, 12],
       ["hats: stack(s('hh'), s('sd').foo())", 1, 30],
       ['note("c3 e3").foo(1).gain("0.1 0.2")', 1, 15],
-      // A callback that fails has the place of its call.
-      ['setcps(1)\nnote("c3").lpf("400 800").every(2, (x) => x.foo("a")).gain(1)', 2, 27],
       ['note("c3")\n  .lpf("400 800").foo("a")', 2, 19],
       ['stack(s("foo"), s("bd")).foo("a b")', 1, 26],
+    ] as const) {
+      assert.deepEqual(refusal(await evaluate(text)).position, { line, column }, text);
+    }
+  });
+
+  test("is the one inside a callback that fails", async () => {
+    const { evaluate } = await setup();
+    for (const [text, line, column] of [
+      ['setcps(1)\nnote("c3").lpf("400 800").every(2, (x) => x.foo("a")).gain(1)', 2, 45],
+      ["note('c3')\n  .every(2, (x) => x\n    .fast(2)\n    .foo(1))\n  .gain(1)", 4, 6],
+      ["const up = (x) => {\n  return x.foo(1);\n};\nnote('c3').every(2, up)", 2, 12],
+      ["register('up', (n, pat) => {\n  return pat.foo(n);\n});\nnote('c3').up(1)", 2, 14],
+      ["note('c3').every(2,\n  (x) => x.lpf(kit))", 2, 16],
+      ["note('c3').every(2, (x) =>\n  x.superimpose((y) =>\n    y.foo(2)))", 3, 7],
+      ["note('c3').superimpose(\n  (x) => x.foo(1),\n  (x) => x.fast(2).bar(1))", 2, 12],
+      // A value which has no place of its own.
+      ["note('c3')\n  .every(2, () => {\n    throw 'mine';\n  })", 2, 4],
     ] as const) {
       assert.deepEqual(refusal(await evaluate(text)).position, { line, column }, text);
     }

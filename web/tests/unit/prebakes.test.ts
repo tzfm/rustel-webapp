@@ -247,6 +247,9 @@ describe("a helper of a prebake", () => {
     const outcome = (await evaluate('note("c")\n  wrong()', [helper])) as Refused;
     assert.equal(outcome.error, "missing is not defined");
     assert.deepEqual([outcome.prebake, outcome.position], [undefined, { line: 2, column: 3 }]);
+    const method = "register('wrong', (n, pat) => pat.missing(n))";
+    const { position } = (await evaluate('note("c")\n  .wrong(1)', [method])) as Refused;
+    assert.deepEqual(position, { line: 2, column: 4 });
   });
 
   test("leaves no callbacks when the prebakes change", async () => {
