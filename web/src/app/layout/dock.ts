@@ -775,6 +775,8 @@ export class SplitDock {
         const sid = tab.sceneId;
         tabEl.addEventListener("dblclick", () => {
           this.host.onActivateScene(sid);
+          // The dialog gives the keyboard back to what has it now.
+          this.giveKeyboard();
           this.host.onRenameScene(sid);
         });
       }
