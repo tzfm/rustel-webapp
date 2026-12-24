@@ -895,6 +895,10 @@ pub fn pattern_list(arg: &Arg) -> Result<Pattern, String> {
     let Arg::List(items) = arg else {
         return reify_bridged(arg);
     };
+    // A constant wave needs one pattern. A call per partial can exhaust the wasm stack.
+    if items.iter().all(|item| matches!(item, Arg::Num(_))) {
+        return Ok(pure_of(arg));
+    }
     let mut result = pure(Value::List(Vec::new().into()));
     for item in items {
         result = result.app_both_with(reify_bridged(item)?, append_value);

@@ -169,7 +169,7 @@ test("partials and the n of a synth set the wave of a voice", async () => {
   assert.ok(differs(first, flipped) <= 2);
   // Only the first partial of the second record sounds.
   const last = await sound(
-    'freq(2000 / 129).s("user").partials(Array.from({ length: 129 }, (_, at) => Number(at === 128)))',
+    'freq(2000 / 129).s("user").partials(Array.from({ length: 256 }, (_, at) => Number(at === 128)))',
   );
   assert.ok(differs(last, sine) < 50, `${differs(last, sine)}`);
 });
