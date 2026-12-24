@@ -662,6 +662,24 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await key("Escape");
   check("Escape closes the settings", focused() === input);
 
+  const click = (selector: string) => {
+    const button = document.querySelector(selector) as HTMLElement;
+    const how = { bubbles: true, cancelable: true, detail: 1 };
+    // The browser focuses the button under the mouse, for a trusted event only.
+    if (button.dispatchEvent(new MouseEvent("mousedown", how))) button.focus();
+    button.dispatchEvent(new MouseEvent("click", how));
+  };
+  click("#play");
+  check("after a click on Play the score has the keyboard", focused() === input);
+  const word = () => document.getElementById("state-word")?.textContent;
+  check("the click plays", await until(() => word() === "PLAYING"));
+  await bench.stop();
+  const browser = '[data-rail="reference"]';
+  click(browser);
+  check("a click on the rail goes to the browser", await until(() => on(".browser-list")));
+  click(browser);
+  check("a click that closes it goes to the score", await until(() => focused() === input));
+
   const find = { ctrlKey: true, shiftKey: true };
   const found = () => input.value.slice(input.selectionStart, input.selectionEnd);
   await key("Y", find);
