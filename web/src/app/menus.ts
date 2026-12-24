@@ -507,7 +507,9 @@ export class StudioMenuBar {
     if (/^(?:Shift|Control|Alt|Meta|AltGraph|CapsLock)$/.test(key)) return;
     const chord = key === e.key && (e.ctrlKey || e.altKey || e.metaKey);
     if (chord || key === "Tab" || /^F\d+$/.test(key)) {
-      const toggle = e.altKey && !e.ctrlKey && !e.metaKey && e.key === "/";
+      // On a Mac, this key types another character.
+      const slash = e.key === "/" || e.code === "Slash";
+      const toggle = slash && e.altKey && !e.ctrlKey && !e.metaKey;
       this.close(toggle);
       if (toggle) e.preventDefault();
       return;

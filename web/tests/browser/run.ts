@@ -614,6 +614,11 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   await key("r", { altKey: true });
   check("Alt+R twice closes the browser", document.getElementById("side-dock")?.hidden === true);
 
+  const onMac = { altKey: true, code: "Slash" };
+  await key("÷", onMac);
+  check("Option+/ of a Mac opens the menus", on(".menu-item"));
+  await key("÷", onMac);
+  check("Option+/ closes them", focused() === input);
   await key("/", { altKey: true });
   check("Alt+/ opens the first menu", on(".menu-item") && focused().textContent !== "");
   await keys("ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight");
