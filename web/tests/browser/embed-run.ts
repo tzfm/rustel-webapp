@@ -22,6 +22,8 @@ export interface EmbedSessionResult {
     e1HasInlineScope: boolean;
     e1GrewForScope: boolean;
     e1ClocksPerPicture: number;
+    e1KeepsKeyboard: boolean;
+    e1SliderLeavesLetters: boolean;
     e1KeptOnSilentPause: boolean;
     e1SyntaxErrored: boolean;
     e1BackWithoutUpdate: boolean;
@@ -182,6 +184,21 @@ async function run(): Promise<void> {
   const e1ClocksPerPicture = f1?.contentWindow ? await clocksPerPicture(f1.contentWindow) : 0;
   const e1FrameLeavesKeyboard = f1?.contentWindow ? leavesKeyboard(f1.contentWindow) : false;
 
+  const e1Input = e1EdRoot?.querySelector("textarea");
+  e1Input?.focus();
+  for (const part of [d1?.getElementById("embed-eval"), e1EdRoot?.querySelector(".ed-gutters")]) {
+    const how = { bubbles: true, cancelable: true, composed: true };
+    // The browser moves the focus to what is under the mouse, for a trusted event only.
+    if (part?.dispatchEvent(new PointerEvent("pointerdown", how))) e1Input?.blur();
+  }
+  const e1Focus = () => e1EdRoot?.activeElement ?? "nothing";
+  const e1KeepsKeyboard = e1Focus() === e1Input;
+  const e1Slot = e1EdRoot?.querySelector<HTMLElement>(".ed-inline-slot");
+  e1Slot?.focus();
+  const e1SliderHadKeyboard = e1Focus() === e1Slot;
+  e1Slot?.dispatchEvent(new KeyboardEvent("keydown", { key: "x", bubbles: true, composed: true }));
+  const e1SliderLeavesLetters = e1SliderHadKeyboard && e1Focus() === e1Input;
+
   // 3. Auto-eval: a text without a new instruction updates nothing
   let updates = 0;
   const onUpdate = () => {
@@ -269,6 +286,8 @@ async function run(): Promise<void> {
       e1HasInlineScope,
       e1GrewForScope,
       e1ClocksPerPicture,
+      e1KeepsKeyboard,
+      e1SliderLeavesLetters,
       e1KeptOnSilentPause,
       e1SyntaxErrored,
       e1BackWithoutUpdate,
