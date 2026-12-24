@@ -338,6 +338,7 @@ describe("a name of the reference", () => {
       "0/1 → 1/1 | n:0 label:true 7:10 0.4 cut 9",
     ],
     ['n("0 2").bind(v => pure(v.n + 1))', "0/1 → 1/2 | 1", "1/2 → 1/1 | 3"],
+    ['"0 1 2".fmap(x => "3 4").polyJoin()', "0/1 → 1/3 | 3", "1/3 → 2/3 | 4", "2/3 → 1/1 | 3"],
     ["fastcat(x => x + 1, x => x * 2).appLeft(pure(7))", "0/1 → 1/2 | 8", "1/2 → 1/1 | 14"],
     ["fold(2, n(0))", "0/1 → 1/1 | n:0 distort:2 distortvol:1 distorttype:fold"],
     ["const { knob } = createParams('knob')\nn(0).knob(3)", "0/1 → 1/1 | n:0 knob:3"],
