@@ -466,6 +466,8 @@ function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
     ],
     ["the page gets the clock of the engine with each picture", num(em?.e1ClocksPerPicture) > 0.6],
     ["the hidden engine frame leaves the keyboard to the page", em?.e1FrameLeavesKeyboard === true],
+    ["a click beside the text leaves the keyboard in it", em?.e1KeepsKeyboard === true],
+    ["a slider leaves the letters to the text", em?.e1SliderLeavesLetters === true],
     ["auto-eval sends no update without a new instruction", em?.e1KeptOnSilentPause === true],
     [
       "auto-eval reports syntax error without stopping and recovers on valid edit",

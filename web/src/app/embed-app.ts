@@ -765,6 +765,33 @@ autoEvalBox.addEventListener("change", () => {
   if (!autoEvalEnabled) clearAutoEval();
 });
 
+// A click beside the text does not take the keyboard from it. A finger closes the on-screen one.
+window.addEventListener("pointerdown", (event) => {
+  const [at] = event.composedPath();
+  if (event.pointerType === "touch" || document.activeElement !== editorHost) return;
+  if (at instanceof Element && at.closest(".embed-bar,.ed-gutters")) event.preventDefault();
+});
+
+// A label gives the keyboard to its box.
+autoEvalBox.parentElement?.addEventListener("click", (event) => {
+  if (event.target === autoEvalBox) return;
+  event.preventDefault();
+  autoEvalBox.click();
+});
+
+// A slider of the score keeps its own keys. What else types goes to the text.
+window.addEventListener(
+  "keydown",
+  (event) => {
+    const [at] = event.composedPath();
+    const chord = event.ctrlKey || event.metaKey || event.altKey;
+    if (event.key.length !== 1 || /[-.\d]/.test(event.key)) return;
+    if (chord && !event.getModifierState("AltGraph")) return;
+    if (at instanceof Element && at.matches(".ed-inline-slot")) editor?.focus();
+  },
+  true,
+);
+
 window.addEventListener("keydown", (event) => {
   if (event.defaultPrevented) return;
   const mod = event.ctrlKey || event.metaKey || event.altKey;
