@@ -111,10 +111,9 @@ with native rustel to use them.
 
 Other calls do not stop the score. An event with `.superdirt()` is silent, and
 so is the live input `s("in")`. An event with `.osc()` or `.serial()` plays in
-the app and sends nothing. A synth with `partials()`, `phases()` or `n` plays
-its plain wave. A `video()` clip does not show. The log gives the reason one
-time. In Hydra, `initImage()` and `initVideo()` stay empty, and the editor marks
-them.
+the app and sends nothing. A `video()` clip does not show. The log gives the
+reason one time. In Hydra, `initImage()` and `initVideo()` stay empty, and the
+editor marks them.
 
 ## How the page is built
 

@@ -42,9 +42,10 @@ and `format.wasm` the score formatter and the copy of a score with its prebakes.
 The frame loads each on its first use. Both read their input with `input`, `run`
 and `reply`. The copy has `copy` in place of `run`.
 
-The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
-is strictly `Copy` and verified at compile time to carry no owned heap pointers
-across separate wasm memories.
+The wire contract in `crates/wire` defines `WireEvent`: an `AudioEvent<()>` and
+up to 128 partials of its wave. It is strictly `Copy` and verified at compile time
+to carry no owned heap pointers across separate wasm memories. A longer list of
+partials takes more records, and the last one starts the voice.
 
 The scheduler gives an event up to two seconds before its sound. The functions
 a score puts on its events (`onSchedule`, `onTrigger`, `onTriggerTime`) wait in

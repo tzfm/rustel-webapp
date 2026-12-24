@@ -23,7 +23,7 @@ use rustel_scheduler::{
     Clock, Event, ScheduleTraceEvent, Scheduler, TickStatus, Transport, VirtualClock,
 };
 use rustel_voice::{VoiceError, resolve_hap_value, with_diagnostic_policy};
-use rustel_web_wire::{CONTROL_WORDS, WireEvent, canonical_event, pack};
+use rustel_web_wire::{CONTROL_WORDS, PackedVoice, WireEvent, canonical_event, pack};
 
 use binding::inputs;
 use frames::{before_the_start, onset_frame_at, onset_frame_edge};
@@ -105,12 +105,12 @@ struct Engine {
     state: PlaybackState,
     generation: u64,
     generation_base: u64,
-    pending: VecDeque<WireEvent>,
+    pending: VecDeque<PackedVoice>,
     pending_dirty: bool,
     hooks: binding::hooks::Hooks,
     /// The generation with which the score took over. Its sliders bring newer ones.
     score_generation: u64,
-    audition_pending: VecDeque<WireEvent>,
+    audition_pending: VecDeque<PackedVoice>,
     audition_epoch: u64,
     audition_onset_id: u64,
     held: Vec<(u64, u64)>,
@@ -208,7 +208,7 @@ fn audio_event(
     cps: f64,
     generation_base: u64,
     catalog: &SampleCatalog,
-) -> Result<(WireEvent, Option<&'static str>), VoiceError> {
+) -> Result<(AudioEvent, Option<&'static str>), VoiceError> {
     let event_cps = event
         .cps
         .filter(|c| c.is_finite() && *c > 0.0)
@@ -239,7 +239,7 @@ fn audio_event(
         cut: onset.cut,
     };
     bind_live_controls(&mut record, event.live_controls);
-    Ok((pack(record), left_out))
+    Ok((record, left_out))
 }
 
 fn voice_end(event: &WireEvent, sample_rate: u32) -> u64 {
@@ -445,8 +445,10 @@ impl Engine {
         self.pending_dirty = false;
         if !self.pending.is_empty() {
             let (generation, takeover) = (self.engine_generation(), self.state.takeover_frame());
-            self.pending
-                .retain(|event| event.generation == generation || event.target_frame < takeover);
+            self.pending.retain(|records| {
+                let event = records.voice();
+                event.generation == generation || event.target_frame < takeover
+            });
         }
     }
 
@@ -477,28 +479,41 @@ impl Engine {
         }
     }
 
-    fn drain_queued(&mut self, max_out: usize) -> usize {
-        if max_out == 0 {
-            return 0;
+    fn send_records(&mut self, records: &mut PackedVoice, written: &mut usize, max_out: usize) {
+        let controls = &records.voice().controls;
+        let held = controls.group_update.is_none() && !controls.piano;
+        let mut room = max_out - *written;
+        if held {
+            room = room.min(SEND_BUDGET.saturating_sub(self.held.len()));
         }
+        for record in records.by_ref().take(room) {
+            if held {
+                self.held
+                    .push((record.target_frame, voice_end(&record, self.sample_rate)));
+            }
+            self.records[*written].write(record);
+            *written += 1;
+        }
+    }
+
+    fn drain_queued(&mut self, max_out: usize) -> usize {
         let mut written = 0usize;
         while written < max_out {
-            let Some(event) = self.audition_pending.pop_front() else {
+            let Some(mut records) = self
+                .audition_pending
+                .pop_front()
+                .or_else(|| self.pending.pop_front())
+            else {
                 break;
             };
-            self.records[written].write(event);
-            written += 1;
-        }
-        if !self.pending.is_empty() && written < max_out {
-            let room = SEND_BUDGET.saturating_sub(self.held.len());
-            let score_count = (max_out - written).min(room).min(self.pending.len());
-            for event in self.pending.drain(..score_count) {
-                if event.controls.group_update.is_none() {
-                    self.held
-                        .push((event.target_frame, voice_end(&event, self.sample_rate)));
+            self.send_records(&mut records, &mut written, max_out);
+            if !records.complete() {
+                if records.voice().controls.piano {
+                    self.audition_pending.push_front(records);
+                } else {
+                    self.pending.push_front(records);
                 }
-                self.records[written].write(event);
-                written += 1;
+                break;
             }
         }
         written
@@ -672,22 +687,16 @@ impl Engine {
                 }
             }
             match voice {
-                Ok((record, left_out)) => {
-                    gains[at] = Some(record.gain);
+                Ok((voice, left_out)) => {
+                    gains[at] = Some(voice.gain);
                     if let Some(reason) = left_out {
                         self.tell(frame, "voice notice", reason);
                     }
-                    if self.pending.is_empty()
-                        && *written < max_out
-                        && (record.controls.group_update.is_some() || self.held.len() < SEND_BUDGET)
-                    {
-                        if record.controls.group_update.is_none() {
-                            self.held
-                                .push((record.target_frame, voice_end(&record, self.sample_rate)));
-                        }
-                        self.records[*written].write(record);
-                        *written += 1;
-                    } else {
+                    let mut records = pack(voice);
+                    if self.pending.is_empty() {
+                        self.send_records(&mut records, written, max_out);
+                    }
+                    if !records.complete() {
                         if !reserved_overflow {
                             reserved_overflow = true;
                             let needed = events.len() - at;
@@ -697,7 +706,7 @@ impl Engine {
                                 self.pending.reserve_exact(needed);
                             }
                         }
-                        self.pending.push_back(record);
+                        self.pending.push_back(records);
                     }
                 }
                 Err(
@@ -796,7 +805,7 @@ impl Engine {
             PlaybackState::Playing { covered, .. } => self
                 .pending
                 .front()
-                .map_or(covered, |event| event.target_frame.min(covered)),
+                .map_or(covered, |records| records.voice().target_frame.min(covered)),
             PlaybackState::Stopped => 0,
         };
         let low = |value: u64| value as u32;
@@ -1722,7 +1731,6 @@ mod tests {
             "midi() has no message to send",
             "superdirt() runs only in native rustel",
             "gain must be a finite number",
-            "[voice notice] partials() and the n of a synth",
             "plays only in native rustel: the web app gives a score no audio input",
             "ccn 200 is not a controller number from 0 to 127",
         ] {
