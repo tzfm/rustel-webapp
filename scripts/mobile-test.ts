@@ -254,6 +254,7 @@ async function runMobileProfile(
             fmtBtn?.getAttribute("aria-label") === "Format score",
         ),
         audioChipVis: Boolean(audioChipEl && !audioChipEl.hidden),
+        badgeRight: document.getElementById("problem-badge")?.getBoundingClientRect().right ?? 999,
         noPullRefresh:
           htmlCs.overscrollBehaviorY === "none" &&
           bodyCs.overscrollBehaviorY === "none" &&
@@ -289,6 +290,7 @@ async function runMobileProfile(
         noPullRefresh: boot.noPullRefresh,
       }),
     );
+    check("the header shows the whole badge", boot.badgeRight <= boot.vw, `${boot.badgeRight}`);
     if (boot.vw <= 640 || boot.vh <= 480) {
       check(
         "small phones hide desktop split-pane buttons in tabbar and rail",
