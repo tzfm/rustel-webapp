@@ -63,8 +63,8 @@ MP3, MIDI, stems, and a length that runs until silence are in native rustel only
 
 ## Features
 
-- Full rustel v0.1.10 pattern engine with `register`, callbacks, modulators,
-  supersaw, 8-operator FM, wavetables, ZzFX, bytebeat, and speech synthesis.
+- The pattern engine of rustel with `register`, callbacks, modulators,
+  supersaw, 8-operator FM, wavetables, ZzFX, and bytebeat.
 - Zero-dependency shadow-DOM code editor with syntax highlighting, active
   mini-notation highlights, bracket matching, autocomplete, undo and redo, and
   Vim modal editing.
@@ -76,14 +76,16 @@ MP3, MIDI, stems, and a length that runs until silence are in native rustel only
   fetched only when a score calls `tune(...)`).
 - Interactive live sliders (`slider(...)`) with 5 ms click-free DSP ramping over
   a lock-free SharedArrayBuffer ring.
-- Seven Canvas 2D visualizers (`pianoroll`, `punchcard`, `scope`, `spectrum`,
-  `spiral`, `pitchwheel`, `wordfall`) in docked or translucent backdrop mode.
+- Nine Canvas 2D visualizers (`pianoroll`, `punchcard`, `scope`, `spectrum`,
+  `vectorscope`, `spiral`, `pitchwheel`, `wordfall`, `events`) in docked or
+  translucent backdrop mode.
+- Hydra pictures from the score, with the camera as an input (`initCam()`).
 - 16-orbit mixer with live VU meters, mute, solo, and master gain.
 - Web MIDI output (`.midi()`), and input from the controls (`midin()`) and the
   keys (`midikeys()`) of a MIDI device.
 - Buttons and sticks of up to four gamepads (`gamepad()`), and the keys that you
   hold (`whenKey()`, `keyDown()`).
-- Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
+- Compressed URL sharing (`#z=...`), local auto-save, 17 themes, curated
   examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
 - Works offline: the app, the engine and each played sample stay in the browser. A
   reload applies an update.
@@ -104,12 +106,15 @@ with native rustel to use them.
 | `K()`, `worklet()` | The web app has no KabelSalat graph engine. |
 | `talkit()`, `speak()` | The web app has no talkit voice. |
 | `loadSoundfont()` | The web app reads no `.sf2` file. |
+| `import()` | The web app loads no script. |
 | `websocket()`, `.mqtt()`, `.robot()` | The score Worker opens no socket. Its policy is `default-src 'none'`. |
 
 Other calls do not stop the score. An event with `.superdirt()` is silent, and
 so is the live input `s("in")`. An event with `.osc()` or `.serial()` plays in
 the app and sends nothing. A synth with `partials()`, `phases()` or `n` plays
-its plain wave. The log gives the reason one time.
+its plain wave. A `video()` clip does not show. The log gives the reason one
+time. In Hydra, `initImage()` and `initVideo()` stay empty, and the editor marks
+them.
 
 ## How the page is built
 
