@@ -466,11 +466,16 @@ export function installNames(surface: Surface, binding?: Binding, lengthOf?: Len
   function shapeGain(result: unknown, curve: (gain: unknown) => unknown): unknown {
     const pattern = result as { withValue?: (map: (value: unknown) => unknown) => unknown };
     if (!pattern || typeof pattern.withValue !== "function") return result;
+    // A curve that a notation writes, such as `(# mul 0.5)`, answers with a pattern of the level.
+    const level = (gain: unknown): unknown => {
+      const shaped = curve(gain) as { firstCycleValues?: unknown[] } | undefined;
+      return shaped?.firstCycleValues?.[0] ?? shaped;
+    };
     return pattern.withValue((value) => {
       if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
       const members = value as Record<string, unknown>;
-      const shaped: Record<string, unknown> = { ...members, gain: curve(members.gain ?? 0.8) };
-      if (members.velocity !== undefined) shaped.velocity = curve(members.velocity);
+      const shaped: Record<string, unknown> = { ...members, gain: level(members.gain ?? 0.8) };
+      if (members.velocity !== undefined) shaped.velocity = level(members.velocity);
       return shaped;
     });
   }
