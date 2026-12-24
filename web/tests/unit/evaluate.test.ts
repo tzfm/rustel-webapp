@@ -157,6 +157,11 @@ describe("the position of an exception", () => {
       ["setcps(1)\n$: s('bd')\n  .gain(kit())", 3, 9],
       ["$: s('bd').foo()", 1, 12],
       ["hats: stack(s('hh'), s('sd').foo())", 1, 30],
+      ['note("c3 e3").foo(1).gain("0.1 0.2")', 1, 15],
+      // A callback that fails has the place of its call.
+      ['setcps(1)\nnote("c3").lpf("400 800").every(2, (x) => x.foo("a")).gain(1)', 2, 27],
+      ['note("c3")\n  .lpf("400 800").foo("a")', 2, 19],
+      ['stack(s("foo"), s("bd")).foo("a b")', 1, 26],
     ] as const) {
       assert.deepEqual(refusal(await evaluate(text)).position, { line, column }, text);
     }
