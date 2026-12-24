@@ -239,6 +239,7 @@ describe("a Mondo score", () => {
         "$ (setDefaultVoicings lefthand)\n$ (chord Cm7 # voicing)",
         "setDefaultVoicings('lefthand')\nchord(\"Cm7\").voicing()",
       ],
+      ["$ (setGainCurve (# mul 0.5))\n$ (note c3 # gain 0.5)", 'note("c3").gain(0.25)'],
     ]));
 
   test("reads the value of a constant condition", () =>
