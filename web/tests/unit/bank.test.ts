@@ -9,6 +9,8 @@ const library = new SoundLibrary([
   { name: "Big_Kit_bd", kind: "sample", category: "drums", count: 3 },
   { name: "Big_Kit_cp", kind: "sample", category: "drums", count: 1 },
   { name: "blue", kind: "synth", category: "synth", count: 1 },
+  { name: "hh", kind: "sample", category: "drums", count: 3 },
+  { name: "piano", kind: "sample", category: "piano", count: 1, pitched: true },
 ]);
 const complete = {
   library,
@@ -53,6 +55,32 @@ test("only the missing sound in the selected bank gets an error", () => {
   const wrapped = lintScore('s("bd:3").bank("Kit")', lint);
   assert.equal(wrapped[0].severity, "warning");
   assert.match(wrapped[0].message, /bd:0/);
+});
+
+const hints = (score: string) => lintScore(score, lint).map((d) => `${d.from} ${d.message}`);
+
+test("a sample number that the sound does not have gets a hint", () => {
+  assert.deepEqual(hints('s("hh:2 hh:5 piano:7 blue:3")'), [
+    '8 hh:5 plays hh:2 ("hh" has 3 samples: hh:0 … hh:2)',
+  ]);
+  assert.deepEqual(hints('s("hh:1x")'), ['3 "1x" is not a sample number: hh:0, hh:1 …']);
+});
+
+test("the bank of one lane does not stop the check of the next lane", () => {
+  assert.deepEqual(hints('$: s("hh").bank(machine)\n$: s("nosuch")'), [
+    '31 unknown sound "nosuch"',
+  ]);
+});
+
+test("a word that is no note or no LFO shape gets a hint", () => {
+  assert.deepEqual(hints('note("c3 h3 [eb-1, -.5]@2 ~ - _ f#4? 3#")'), [
+    '9 not a note: "h3"',
+    '37 not a note: "3#"',
+  ]);
+  assert.deepEqual(hints('note("<a h>".pick(tunes)).lpshape("<tri 2>")'), []);
+  assert.deepEqual(hints('s("hh").lpshape("sin")'), [
+    '17 unknown lpshape "sin": use triangle, sine, ramp, saw, square or a number',
+  ]);
 });
 
 const scales = ["major", "minor", "dorian", "minor pentatonic", "messiaen's mode #6"];

@@ -31,6 +31,7 @@ export class SoundLibrary {
   readonly names = new Set<string>();
   readonly synths = new Set<string>(["saw", "sqr", "tri", "one", "bus"]);
   readonly banks = new Map<string, string>();
+  /** The sounds of each bank. The bank "" has each sample by its whole name. */
   private readonly members = new Map<string, Map<string, SampleCatalogEntry>>();
 
   constructor(entries: SampleCatalogEntry[]) {
@@ -40,6 +41,8 @@ export class SoundLibrary {
         +(b.kind === "synth") - +(a.kind === "synth") ||
         compare(a.name, b.name),
     );
+    const plain = new Map<string, SampleCatalogEntry>();
+    this.members.set("", plain);
     for (const item of entries) {
       const name = item.name.toLowerCase();
       this.names.add(name);
@@ -47,6 +50,7 @@ export class SoundLibrary {
         this.synths.add(name);
         continue;
       }
+      plain.set(name, item);
       // Either side of the separator can itself contain underscores.
       for (let i = name.indexOf("_"); i > 0; i = name.indexOf("_", i + 1)) {
         const key = name.slice(0, i);

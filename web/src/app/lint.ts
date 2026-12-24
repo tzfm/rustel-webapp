@@ -6,10 +6,11 @@
 // - Unbalanced mini-notation brackets ([], <>, ()) inside pattern strings
 // - Unknown sound & bank names with closest-name suggestions (Levenshtein, #366 parity)
 // - Unknown scale & chord names with closest-name suggestions
+// - Sample numbers that a sound does not have, words that are no note, unknown LFO shapes
 // - Invalid slider(val, min, max, step) bounds/step & out-of-range orbit() literals
 // - Hydra pictures that the web app does not load
 
-import type { RawLintDiag } from "../protocol.ts";
+import type { RawLintDiag, SampleCatalogEntry } from "../protocol.ts";
 import { editDistance } from "./edit-distance.ts";
 import type { OverlayMetrics } from "./editor.ts";
 import { readScaleName, readScaleNames } from "./scale-name.ts";
@@ -40,6 +41,10 @@ export interface LintCatalog {
   chordList: readonly string[];
 }
 
+/** The LFO shapes of a filter and of a wavetable. A number picks a shape too. */
+const SHAPE_CALLEES = new Set(["lpshape", "hpshape", "bpshape", "wtshape", "warpshape"]);
+const SHAPES = ["tri", "triangle", "sine", "ramp", "saw", "square"];
+
 const MINI_CALLEES = new Set([
   "s",
   "sound",
@@ -59,10 +64,16 @@ const MINI_CALLEES = new Set([
   "speed",
   "cut",
   "orbit",
+  ...SHAPE_CALLEES,
 ]);
 // A dash belongs to the symbol, as in `C-7`, so `F-mM7` is checked whole.
 const CHORD_TOKEN_RE = /\b([A-Ga-g][#b]?)([^\s<>[\](),*@!/~]*)/g;
 const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+/** What stands between the operators of mini-notation. */
+const MINI_WORD_RE = /[^\s<>[\]{}(),|*/!?@%~]+/g;
+const NOTE_RE = /^[a-gA-G][#bsf]*-?\d*$/;
+/** The name of a lane, before its colon. */
+const LABEL_RE = /^\s*[\w$]+\s*$/;
 
 /** Hydra input that stays empty here, with the reason. The score plays on. */
 const NATIVE_HYDRA_INPUT = new Map([
@@ -455,7 +466,8 @@ function scanScore(text: string, diags: LintDiagnostic[]): ScanResult {
       }
       regexAllowed = false;
     } else {
-      if (c === 59 && stack.length === 0) stmtId += 1;
+      const isLabel = c === 58 && LABEL_RE.test(text.slice(starts[starts.length - 1], i));
+      if ((c === 59 || isLabel) && stack.length === 0) stmtId += 1;
       regexAllowed =
         c === 61 ||
         c === 44 ||
@@ -541,12 +553,13 @@ function checkMiniBalance(
   }
 }
 
-/** Visits clean word tokens in `text[contentStart..contentEnd]` without regex allocations. */
+/** Visits clean word tokens in `text[contentStart..contentEnd]` without regex allocations.
+ * `take` is what follows the word and a colon, as the 3 of `bd:3`. */
 function forEachMiniWord(
   text: string,
   contentStart: number,
   contentEnd: number,
-  fn: (word: string, from: number, to: number) => void,
+  fn: (word: string, from: number, to: number, take: string) => void,
 ): void {
   let i = contentStart;
   while (i < contentEnd) {
@@ -566,18 +579,16 @@ function forEachMiniWord(
       } else break;
     }
     const wordEnd = i;
-    // Skip optional `:variant` digits
-    if (i < contentEnd && text.charCodeAt(i) === 58) {
-      let d = i + 1;
-      while (d < contentEnd && text.charCodeAt(d) >= 48 && text.charCodeAt(d) <= 57) d += 1;
-      if (d > i + 1) i = d;
+    if (text.charCodeAt(i) === 58 && isIdentCont(text.charCodeAt(i + 1))) {
+      i += 1;
+      while (isIdentCont(text.charCodeAt(i))) i += 1;
     }
     if (!hasLetter) continue;
     const wLen = wordEnd - start;
     if (wLen === 1) {
       if (c === 95 || c === 120 || c === 111) continue;
     }
-    fn(text.slice(start, wordEnd), start, wordEnd);
+    fn(text.slice(start, wordEnd), start, wordEnd, text.slice(wordEnd + 1, i));
   }
 }
 
@@ -590,6 +601,10 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
     text,
     diags,
   );
+  const warn = (message: string, from: number, to: number) => {
+    const { line, col } = offsetToLineCol(starts, from);
+    diags.push({ severity: "warning", message, line, column: col, from, to, source: "lint" });
+  };
 
   // Mini-notation balance
   for (let i = 0; i < stringCalls.length; i += 1) {
@@ -607,31 +622,13 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       const min = Number(args[1]);
       const max = Number(args[2]);
       if (Number.isFinite(min) && Number.isFinite(max) && min >= max) {
-        const lc = offsetToLineCol(starts, sc.start);
-        diags.push({
-          severity: "warning",
-          message: `slider min (${min}) must be less than max (${max})`,
-          line: lc.line,
-          column: lc.col,
-          from: sc.start,
-          to: sc.end,
-          source: "lint",
-        });
+        warn(`slider min (${min}) must be less than max (${max})`, sc.start, sc.end);
       }
     }
     if (args.length >= 4 && args[3] !== "") {
       const step = Number(args[3]);
       if (Number.isFinite(step) && step <= 0) {
-        const lc = offsetToLineCol(starts, sc.start);
-        diags.push({
-          severity: "warning",
-          message: `slider step (${step}) must be greater than 0`,
-          line: lc.line,
-          column: lc.col,
-          from: sc.start,
-          to: sc.end,
-          source: "lint",
-        });
+        warn(`slider step (${step}) must be greater than 0`, sc.start, sc.end);
       }
     }
   }
@@ -654,6 +651,24 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
     }
   }
 
+  // The words of a note and of an LFO shape
+  for (const { callee, isSoleArg, contentStart, contentEnd } of stringCalls) {
+    const isNote = callee === "note";
+    if (!isSoleArg || !(isNote || SHAPE_CALLEES.has(callee))) continue;
+    for (const { 0: found, index } of text.slice(contentStart, contentEnd).matchAll(MINI_WORD_RE)) {
+      const [word] = found.split(":");
+      if (/^[-_.]+$|\.\.|[^\w#.-]/.test(word) || !Number.isNaN(Number(word))) continue;
+      if (isNote ? NOTE_RE.test(word) : SHAPES.includes(word)) continue;
+      const shapes = `use ${SHAPES.slice(1).join(", ")} or a number`;
+      const from = contentStart + index;
+      warn(
+        isNote ? `not a note: "${word}"` : `unknown ${callee} "${word}": ${shapes}`,
+        from,
+        from + word.length,
+      );
+    }
+  }
+
   if (catalog === null) return diags;
 
   // Deduplicate fuzzy suggestion lookups when the same typo repeats across lanes.
@@ -666,6 +681,21 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       hintCache.set(key, hit);
     }
     return hit;
+  };
+
+  // After its last sample a sound starts again at 0. A pitched sample goes by the note, and the
+  // number of a General MIDI sound picks a font.
+  const checkTake = (word: string, from: number, take: string, sound?: SampleCatalogEntry) => {
+    if (!sound || take === "") return;
+    const { name, count, kind, pitched } = sound;
+    const to = from + word.length + 1 + take.length;
+    if (!NUM_LITERAL_RE.test(take)) {
+      warn(`"${take}" is not a sample number: ${word}:0, ${word}:1 …`, from, to);
+    } else if ((kind === "gm" || !pitched) && Number(take) >= count) {
+      const has = count > 1 ? `${count} samples: ${name}:0 … ${name}:${count - 1}` : "1 sample";
+      const plays = `${name}:${Number(take) % count}`;
+      warn(`${word}:${take} plays ${plays} ("${name}" has ${has})`, from, to);
+    }
   };
 
   const checkSoundsBase = !hasCustomSamples && catalog.sounds.size > 0;
@@ -683,19 +713,19 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
       const library = catalog.library;
       if (banks.length && library) {
         if (text.slice(contentStart, contentEnd).includes("..")) continue;
-        forEachMiniWord(text, contentStart, contentEnd, (word, from, to) => {
+        forEachMiniWord(text, contentStart, contentEnd, (word, from, to, take) => {
           if (library.synths.has(word.toLowerCase())) return;
           for (const bank of banks) {
             if (!catalog.banks.has(bank.toLowerCase())) continue;
-            const entry = library.sound(bank, word);
-            const index = /^:(\d+)/.exec(text.slice(to, contentEnd))?.[1];
-            if (entry && (index === undefined || Number(index) < entry.count)) continue;
+            const sound = library.sound(bank, word);
+            if (sound) {
+              checkTake(word, from, take, sound);
+              continue;
+            }
             const { line, col } = offsetToLineCol(starts, from);
             diags.push({
-              severity: entry ? "warning" : "error",
-              message: entry
-                ? `${bank} plays ${word}:${Number(index) % entry.count} for ${word}:${index}`
-                : `bank "${bank}" has no sample "${word}"`,
+              severity: "error",
+              message: `bank "${bank}" has no sample "${word}"`,
               line,
               column: col,
               from,
@@ -707,60 +737,37 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
         continue;
       }
       if (bankStmts.has(stmtId)) continue;
-      forEachMiniWord(text, contentStart, contentEnd, (word, from, to) => {
+      forEachMiniWord(text, contentStart, contentEnd, (word, from, to, take) => {
         const low = word.toLowerCase();
-        if (catalog.sounds.has(low)) return;
+        if (catalog.sounds.has(low)) {
+          checkTake(word, from, take, library?.sound("", low));
+          return;
+        }
         const hint = cachedSuggest("s", low, catalog.soundList);
-        const lc = offsetToLineCol(starts, from);
-        diags.push({
-          severity: "warning",
-          message: hint
-            ? `unknown sound "${word}" — did you mean "${hint}"?`
-            : `unknown sound "${word}"`,
-          line: lc.line,
-          column: lc.col,
+        warn(
+          hint ? `unknown sound "${word}" — did you mean "${hint}"?` : `unknown sound "${word}"`,
           from,
           to,
-          source: "lint",
-        });
+        );
       });
     } else if (checkBanks && isMethod && callee === "bank") {
       forEachMiniWord(text, contentStart, contentEnd, (word, from, to) => {
         const low = word.toLowerCase();
         if (catalog.banks.has(low)) return;
         const hint = cachedSuggest("b", low, catalog.bankList);
-        const lc = offsetToLineCol(starts, from);
-        diags.push({
-          severity: "warning",
-          message: hint
-            ? `unknown bank "${word}" — did you mean "${hint}"?`
-            : `unknown bank "${word}"`,
-          line: lc.line,
-          column: lc.col,
+        warn(
+          hint ? `unknown bank "${word}" — did you mean "${hint}"?` : `unknown bank "${word}"`,
           from,
           to,
-          source: "lint",
-        });
+        );
       });
     } else if (checkScales && isMethod && callee === "scale") {
       const content = text.slice(contentStart, contentEnd);
       const plain = text[contentStart - 1] === "'";
-      const warn = (message: string, from: number, to: number) => {
-        const lc = offsetToLineCol(starts, contentStart + from);
-        diags.push({
-          severity: "warning",
-          message,
-          line: lc.line,
-          column: lc.col,
-          from: contentStart + from,
-          to: contentStart + to,
-          source: "lint",
-        });
-      };
       const spaced = content.trim();
       const joined = spaced.replace(/\s+/g, ":");
       if (!plain && joined !== spaced && catalog.scales.has(readScaleName(joined).name)) {
-        const from = content.indexOf(spaced);
+        const from = contentStart + content.indexOf(spaced);
         warn(
           `scale name "${spaced}" cannot contain spaces — use "${joined}"`,
           from,
@@ -776,8 +783,8 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
           hint
             ? `unknown scale "${written}" — did you mean "${hint.replaceAll(" ", ":")}"?`
             : `unknown scale "${written}"`,
-          from,
-          to,
+          contentStart + from,
+          contentStart + to,
         );
       }
     } else if (checkChords && callee === "chord") {
@@ -788,19 +795,13 @@ export function lintScore(text: string, catalog: LintCatalog | null): LintDiagno
         if (quality === "" || catalog.chords.has(quality)) continue;
         const hint = cachedSuggest("ch", quality, catalog.chordList);
         const from = contentStart + (cm.index ?? 0);
-        const to = from + cm[0].length;
-        const lc = offsetToLineCol(starts, from);
-        diags.push({
-          severity: "warning",
-          message: hint
+        warn(
+          hint
             ? `unknown chord "${cm[0]}" — did you mean "${cm[1]}${hint}"?`
             : `unknown chord "${cm[0]}"`,
-          line: lc.line,
-          column: lc.col,
           from,
-          to,
-          source: "lint",
-        });
+          from + cm[0].length,
+        );
       }
     }
   }
