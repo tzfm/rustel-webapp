@@ -26,7 +26,7 @@ export interface EmbedSessionResult {
     e1SliderLeavesLetters: boolean;
     e1KeptOnSilentPause: boolean;
     e1SyntaxErrored: boolean;
-    e1ErrorIsWhole: boolean;
+    e1ErrorCutLines: number;
     e1BackWithoutUpdate: boolean;
     e1RecoveredByAutoEval: boolean;
     e1ReadsKeys: boolean;
@@ -68,6 +68,17 @@ function waitForEvent(
     };
     target.addEventListener(type, onEvent);
   });
+}
+
+/** The lines of a text that its box hides. The middle of a line counts, because the height of a
+ * letter depends on the font. */
+function cutLines(box: HTMLElement): number {
+  const { right, bottom } = box.getBoundingClientRect();
+  const words = box.ownerDocument.createRange();
+  words.selectNodeContents(box);
+  return [...words.getClientRects()].filter(
+    (line) => line.right > right + 1 || (line.top + line.bottom) / 2 > bottom,
+  ).length;
 }
 
 async function run(): Promise<void> {
@@ -231,12 +242,8 @@ async function run(): Promise<void> {
   e1.style.width = "320px";
   await sleep(200);
   const e1Words = d1?.getElementById("embed-status-text");
-  const e1ErrorIsWhole =
-    e1Words !== null &&
-    e1Words !== undefined &&
-    e1Words.scrollWidth <= e1Words.clientWidth &&
-    e1Words.scrollHeight <= e1Words.clientHeight &&
-    e1Words.ownerDocument.body.clientWidth <= 320;
+  const e1ErrorCutLines =
+    e1Words && e1Words.ownerDocument.body.clientWidth <= 320 ? cutLines(e1Words) : -1;
   e1.style.width = "";
   const e1RecoverP = waitForEvent(e1, "rustel-playing");
   e1.setCode('setcps(0.75)\nnote("c3 g3").s("sawtooth")');
@@ -301,7 +308,7 @@ async function run(): Promise<void> {
       e1SliderLeavesLetters,
       e1KeptOnSilentPause,
       e1SyntaxErrored,
-      e1ErrorIsWhole,
+      e1ErrorCutLines,
       e1BackWithoutUpdate,
       e1RecoveredByAutoEval,
       e1ReadsKeys,
