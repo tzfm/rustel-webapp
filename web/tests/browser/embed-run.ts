@@ -26,6 +26,7 @@ export interface EmbedSessionResult {
     e1SliderLeavesLetters: boolean;
     e1KeptOnSilentPause: boolean;
     e1SyntaxErrored: boolean;
+    e1ErrorIsWhole: boolean;
     e1BackWithoutUpdate: boolean;
     e1RecoveredByAutoEval: boolean;
     e1ReadsKeys: boolean;
@@ -227,6 +228,16 @@ async function run(): Promise<void> {
   const e1ErrAgainP = waitForEvent(e1, "rustel-error");
   e1.setCode('setcps(0.5)\nnote("c3');
   await e1ErrAgainP;
+  e1.style.width = "320px";
+  await sleep(200);
+  const e1Words = d1?.getElementById("embed-status-text");
+  const e1ErrorIsWhole =
+    e1Words !== null &&
+    e1Words !== undefined &&
+    e1Words.scrollWidth <= e1Words.clientWidth &&
+    e1Words.scrollHeight <= e1Words.clientHeight &&
+    e1Words.ownerDocument.body.clientWidth <= 320;
+  e1.style.width = "";
   const e1RecoverP = waitForEvent(e1, "rustel-playing");
   e1.setCode('setcps(0.75)\nnote("c3 g3").s("sawtooth")');
   await e1RecoverP;
@@ -290,6 +301,7 @@ async function run(): Promise<void> {
       e1SliderLeavesLetters,
       e1KeptOnSilentPause,
       e1SyntaxErrored,
+      e1ErrorIsWhole,
       e1BackWithoutUpdate,
       e1RecoveredByAutoEval,
       e1ReadsKeys,

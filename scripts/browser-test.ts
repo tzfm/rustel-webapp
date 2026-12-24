@@ -473,6 +473,7 @@ function embedChecks(result: Result & Partial<EmbedSessionResult>): Check[] {
       "auto-eval reports syntax error without stopping and recovers on valid edit",
       em?.e1SyntaxErrored === true && em?.e1RecoveredByAutoEval === true,
     ],
+    ["a narrow player shows every word of an error", em?.e1ErrorIsWhole === true],
     ["the text that plays takes the place of an error", em?.e1BackWithoutUpdate === true],
     ["a score reads the keys that are held", em?.e1ReadsKeys === true],
     [

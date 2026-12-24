@@ -267,6 +267,17 @@ body {
   white-space: nowrap;
 }
 
+/* The words of an error can take two lines of the bar, or three of the higher one for a finger. */
+.embed-status.is-error .embed-status-text {
+  display: -webkit-box;
+  max-width: none;
+  line-height: 12px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 .embed-open {
   flex: 0 0 auto;
   font-size: 11px;
@@ -490,6 +501,9 @@ body {
     width: 15px;
     height: 15px;
   }
+  .embed-status.is-error .embed-status-text {
+    -webkit-line-clamp: 3;
+  }
   .engine-banner {
     top: 40px;
     height: 36px;
@@ -509,5 +523,13 @@ body {
   }
   .embed-status-text {
     max-width: 72px;
+  }
+  /* An error takes the room of the words beside it. */
+  .embed-bar:has(.is-error) :is(.embed-check span, .embed-open) {
+    font-size: 0;
+  }
+  .embed-bar:has(.is-error) .embed-open::after {
+    content: "↗";
+    font-size: 14px;
   }
 }
