@@ -4328,6 +4328,12 @@ button.metric-chip {
   }
 }
 
+@media (max-width: 345px) {
+  .header-row .tui-tag {
+    padding: 0 6px;
+  }
+}
+
 /* ── Header Recording & Camera Privacy Indicators ────────────────────────── */
 
 /* The countdown to a launch line. The name gives way before the number does. */
