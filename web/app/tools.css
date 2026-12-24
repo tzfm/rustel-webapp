@@ -4314,6 +4314,24 @@ button.metric-chip {
   .go-chip span {
     display: none;
   }
+
+  /* Nothing scrolls the page sideways. */
+  .app {
+    overflow: clip;
+  }
+}
+
+/* A small phone has room for the badge and the tempo. */
+@media (max-width: 385px) {
+  .brand {
+    display: none;
+  }
+}
+
+@media (max-width: 345px) {
+  .header-row .tui-tag {
+    padding: 0 6px;
+  }
 }
 
 /* ── Header Recording & Camera Privacy Indicators ────────────────────────── */

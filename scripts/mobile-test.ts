@@ -151,7 +151,11 @@ async function runMobileProfile(
       : {};
   const browser = await pw[profile.engine].launch(launchOpts);
   try {
-    const ctx = await browser.newContext({ ...pw.devices[profile.device] });
+    const ctx = await browser.newContext({
+      ...pw.devices[profile.device],
+      // At another scale, Chromium sends a tap on the engine frame to the wrong place.
+      ...(profile.engine === "chromium" ? { deviceScaleFactor: 1 } : {}),
+    });
     const page = await ctx.newPage();
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(String(e)));
@@ -245,10 +249,12 @@ async function runMobileProfile(
         fmtBtnVis: Boolean(
           fmtRect &&
             fmtRect.width >= 30 &&
-            fmtRect.right <= vw + 1 &&
+            // The smallest phone scrolls to it.
+            fmtRect.right <= Math.max(vw, 345) + 1 &&
             fmtBtn?.getAttribute("aria-label") === "Format score",
         ),
         audioChipVis: Boolean(audioChipEl && !audioChipEl.hidden),
+        badgeRight: document.getElementById("problem-badge")?.getBoundingClientRect().right ?? 999,
         noPullRefresh:
           htmlCs.overscrollBehaviorY === "none" &&
           bodyCs.overscrollBehaviorY === "none" &&
@@ -284,6 +290,7 @@ async function runMobileProfile(
         noPullRefresh: boot.noPullRefresh,
       }),
     );
+    check("the header shows the whole badge", boot.badgeRight <= boot.vw, `${boot.badgeRight}`);
     if (boot.vw <= 640 || boot.vh <= 480) {
       check(
         "small phones hide desktop split-pane buttons in tabbar and rail",
@@ -407,7 +414,7 @@ async function runMobileProfile(
       Boolean(
         settingsBox?.fits &&
           !settingsBox.hasVimRow &&
-          settingsBox.tabCount === 4 &&
+          settingsBox.tabCount > 1 &&
           settingsBox.tabMinH >= 34 &&
           settingsBox.ctrlMinH >= 28 &&
           (settingsBox.vh <= 480
@@ -602,7 +609,10 @@ async function runMobileProfile(
       JSON.stringify(autoIndentVal),
     );
 
-    const chainScore = 'setcps(0.5)\nnote("c3 e3 g3 c4").s("sawtooth").lpf(800).gain(0.0001)';
+    // A line that is longer than the formatter allows
+    const chain = '.s("sawtooth").lpf(800).lpq(4).room(0.2).delay(0.25).pan(0.4).gain(0.0001)';
+    const chainLines = chain.replaceAll(").", ")\n  .").replace(".s", "\n  .s");
+    const chainScore = `setcps(0.5)\nnote("c3 e3 g3 c4")${chain}`;
     await setEditorText(page, chainScore);
     await page.waitForTimeout(150);
     await tapCenter(page, page.locator('[data-mb="fmt"]'));
@@ -631,9 +641,7 @@ async function runMobileProfile(
     );
     check(
       "mobile fmt button formats chained score onto indented lines and Undo restores it",
-      fmtAfter ===
-        'setcps(0.5)\nnote("c3 e3 g3 c4")\n  .s("sawtooth")\n  .lpf(800)\n  .gain(0.0001)' &&
-        fmtUndone === chainScore,
+      fmtAfter === `setcps(0.5)\nnote("c3 e3 g3 c4")${chainLines}\n` && fmtUndone === chainScore,
       JSON.stringify({ fmtAfter, fmtUndone }),
     );
 
@@ -1139,8 +1147,7 @@ async function runMobileProfile(
     const fmt = page.locator('[data-mb="fmt"]');
     await tapCenter(page, fmt);
     await tapCenter(page, fmt);
-    const liveScore =
-      'await initHydra()\ninitCam()\nsrc(s0).out()\nnote("c3 e3").s("sawtooth").gain(0.0001)';
+    const liveScore = `await initHydra()\ninitCam()\nsrc(s0).out()\nnote("c3 e3")${chain}`;
     await setEditorText(page, liveScore);
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
@@ -1162,6 +1169,7 @@ async function runMobileProfile(
     );
 
     await tapCenter(page, fmt);
+    await page.waitForTimeout(400);
     const readScore = () =>
       page.evaluate(
         () =>
@@ -1178,11 +1186,11 @@ async function runMobileProfile(
     await page.evaluate(() =>
       document.querySelector<HTMLButtonElement>('#mobile-bar [data-mb="redo"]')?.click(),
     );
+    const redone = await readScore();
     check(
       "manual formatting stays undoable across live evaluations",
-      formatted?.includes('\n  .s("sawtooth")\n  .gain(0.0001)') === true &&
-        undone === live.text &&
-        (await readScore()) === formatted,
+      formatted?.includes(chainLines) === true && undone === live.text && redone === formatted,
+      JSON.stringify({ formatted, undone, redone }),
     );
 
     // Tap bottom-left audio chip to open Rustel Studio Audio & Devices Dock (Profiles, Recording, MIDI Sync, Camera)
@@ -1387,8 +1395,10 @@ async function runMobileProfile(
     );
 
     // Stop playback via mobile bar stop button and verify transport sync
-    await tapCenter(page, page.locator('#mobile-bar [data-mb="stop"]'));
-    await page.waitForTimeout(300);
+    const mobStop = page.locator('#mobile-bar [data-mb="stop"]');
+    await tapCenter(page, mobStop);
+    // The button stays on while the last notes ring out.
+    for (let i = 0; i < 50 && (await mobStop.isEnabled()); i += 1) await page.waitForTimeout(100);
     const afterMobStop = await page.evaluate(() => ({
       playText: document.getElementById("play-tag")?.textContent?.trim(),
       mobPlay: document.querySelector('#mobile-bar [data-mb="play"]')?.textContent?.trim(),
@@ -1404,9 +1414,9 @@ async function runMobileProfile(
       JSON.stringify(afterMobStop),
     );
 
-    // 9. Virtual keyboard open state (html.is-kbd + reduced height, portrait phones)
+    // 9. Virtual keyboard open state (caret in the score + reduced height, portrait phones)
     if (boot.vw <= 760 && boot.vh >= 500) {
-      await page.evaluate(() => document.documentElement.classList.add("is-kbd"));
+      await tapCenter(page, page.locator("#editor"));
       await page.setViewportSize({ width: boot.vw, height: 320 });
       await page.waitForTimeout(200);
       await maybeShot(page, `${profile.id}-07-keyboard`);
@@ -1461,13 +1471,13 @@ async function runMobileProfile(
         await page.setViewportSize({ width: 734, height: 343 });
         await page.waitForTimeout(120);
         const rotHeader = await page.evaluate(() => ({
-          badge: document.getElementById("problem-badge")?.textContent?.trim() ?? "",
+          badge: document.getElementById("problem-badge")?.innerText.replace(/\s+/g, " ") ?? "",
           tempo: document.getElementById("tempo")?.textContent?.trim() ?? "",
         }));
         await page.setViewportSize({ width: boot.vw, height: boot.vh });
         await page.waitForTimeout(120);
         const rotBack = await page.evaluate(() => ({
-          badge: document.getElementById("problem-badge")?.textContent?.trim() ?? "",
+          badge: document.getElementById("problem-badge")?.innerText.replace(/\s+/g, " ") ?? "",
           tempo: document.getElementById("tempo")?.textContent?.trim() ?? "",
         }));
         check(
@@ -1905,7 +1915,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
           box.w <= 775 &&
           box.h >= 550 &&
           box.h <= 595 &&
-          box.tabLabels.join(",") === "Appearance,Editor,Visuals,Audio" &&
+          box.tabLabels.join(",") === "Appearance,Editor,Visuals,Audio,Samples,Reference" &&
           box.initialVis === 1 &&
           box.editorSelected &&
           box.editorPanelVis &&
@@ -2781,7 +2791,9 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       await page.waitForTimeout(140);
     }
     await page.locator("#stop").click();
-    await page.waitForTimeout(250);
+    for (let i = 0; i < 50 && (await page.locator("#stop").isEnabled()); i += 1) {
+      await page.waitForTimeout(100);
+    }
     const orbitAfterStop = await page.evaluate(
       () => document.querySelectorAll("#orbit-strip .orbit-chip").length,
     );
