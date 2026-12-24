@@ -291,6 +291,26 @@ async function runMobileProfile(
       }),
     );
     check("the header shows the whole badge", boot.badgeRight <= boot.vw, `${boot.badgeRight}`);
+    // A letter of an iPhone is 0.618 em wide. The test computer can have a narrower font.
+    const tempo = await page.evaluate(() => {
+      const pen = document.createElement("canvas").getContext("2d") as CanvasRenderingContext2D;
+      pen.font = `100px ${getComputedStyle(document.body).fontFamily}`;
+      const more = 0.618 - pen.measureText("m").width / 100;
+      const wide = new CSSStyleSheet();
+      wide.replaceSync(`* { letter-spacing: ${more}em !important; }`);
+      const sheets = [...document.adoptedStyleSheets];
+      document.adoptedStyleSheets = [...sheets, wide];
+      const { clientWidth, scrollWidth } = document.getElementById("tempo") as HTMLElement;
+      document.adoptedStyleSheets = sheets;
+      return { has: clientWidth, needs: scrollWidth };
+    });
+    if (boot.vw < 520) {
+      check(
+        "the header shows the whole tempo, also with the letters of an iPhone",
+        tempo.needs <= tempo.has,
+        JSON.stringify(tempo),
+      );
+    }
     if (boot.vw <= 640 || boot.vh <= 480) {
       check(
         "small phones hide desktop split-pane buttons in tabbar and rail",
