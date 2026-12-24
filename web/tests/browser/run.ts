@@ -663,11 +663,15 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("Escape closes the settings", focused() === input);
 
   const click = (selector: string) => {
-    const button = document.querySelector(selector) as HTMLElement;
+    const hit = document.querySelector(selector) as HTMLElement;
     const how = { bubbles: true, cancelable: true, detail: 1 };
-    // The browser focuses the button under the mouse, for a trusted event only.
-    if (button.dispatchEvent(new MouseEvent("mousedown", how))) button.focus();
-    button.dispatchEvent(new MouseEvent("click", how));
+    // The browser moves the focus to what is under the mouse, for a trusted event only.
+    if (hit.dispatchEvent(new MouseEvent("mousedown", how))) {
+      (focused() as HTMLElement).blur();
+      hit.closest<HTMLElement>("button,[tabindex]")?.focus();
+    }
+    hit.dispatchEvent(new PointerEvent("pointerup", how));
+    hit.dispatchEvent(new MouseEvent("click", how));
   };
   click("#play");
   check("after a click on Play the score has the keyboard", focused() === input);
@@ -679,6 +683,19 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("a click on the rail goes to the browser", await until(() => on(".browser-list")));
   click(browser);
   check("a click that closes it goes to the score", await until(() => focused() === input));
+  for (const part of ["#tempo", ".pane-tab.is-active", ".pane-bar", "#status"]) {
+    click(part);
+    check(`a click on ${part} goes to the score`, await until(() => focused() === input));
+  }
+  click("#problems-chip");
+  check("a click on the chip goes to the problems", await until(() => on(".bottom-dock *")));
+  await key("Escape");
+  click("#bottom-title");
+  check("a click on a panel goes to the panel", await until(() => on(".bottom-dock *")));
+  click("#problems-chip");
+  const shut = () => document.getElementById("bottom-dock")?.hidden === true;
+  check("the chip closes the problems", await until(shut));
+  check("the score has the keyboard after that", focused() === input);
 
   const find = { ctrlKey: true, shiftKey: true };
   const found = () => input.value.slice(input.selectionStart, input.selectionEnd);
@@ -698,6 +715,11 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   check("Enter goes to the next match", found() === "2400");
   await key("Escape");
   check("Escape closes the bar", focused() === input);
+  root.querySelector<HTMLElement>(".ed-inline-slot")?.focus();
+  await key("ArrowRight");
+  check("a slider that has the keyboard takes the arrows", on(".ed-inline-slot"));
+  await key("x");
+  check("and leaves the letters to the score", focused() === input);
   document.getElementById("vim-toggle")?.click();
 
   const whole = input.value;

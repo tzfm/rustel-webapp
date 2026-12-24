@@ -361,7 +361,7 @@ export class Workstation {
     this.wireDockDragHandles();
     this.wireActivityRail();
     this.wirePresetBar();
-    this.wireTransport();
+    this.followClicks();
     this.wireMasterKeys();
     this.mountMobileBar();
     this.mountLaneBar();
@@ -651,12 +651,11 @@ export class Workstation {
         this.host.onOpenSettings();
         return;
       }
-      // The panel that opens gets the keyboard. A click that closes one gives it to the score.
+      // The panel that opens gets the keyboard.
       const key = e.detail === 0;
       const enter = (): void => {
         const opened = this.panelEl(target);
         if (opened && (key || !isTouch())) focusPanel(opened);
-        else if (!key) this.focusScore();
       };
       if (target === "visuals") {
         this.toggleVisualsPane(e.shiftKey);
@@ -676,7 +675,6 @@ export class Workstation {
         // If panel is already open as a split-tree tab, toggle it closed; else toggle in side dock.
         if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
           this.dock.removePanelTab(target);
-          enter();
         } else {
           if (this.host.getSidePanel() !== target) closeVizOnPhone();
           void Promise.resolve(this.host.onToggleSide(target as PersistedSidePanel)).then(enter);
@@ -686,7 +684,6 @@ export class Workstation {
       if (BOTTOM_PANELS.has(target)) {
         if (findTab(this.dock.getTree(), `panel:${target}`) !== null) {
           this.dock.removePanelTab(target);
-          enter();
         } else {
           if (this.host.getBottomPanel() !== target) closeVizOnPhone();
           void Promise.resolve(
@@ -705,19 +702,60 @@ export class Workstation {
       if (!btn) return;
       const preset = btn.dataset.preset as LayoutPresetId | undefined;
       if (preset) this.applyPreset(preset);
-      if (e.detail > 0) this.focusScore();
     });
   }
 
-  /** As in the terminal, a click on the transport gives the keyboard to the score. */
-  private wireTransport(): void {
-    for (const id of ["play", "stop", "rewind", "rec-btn", "vim-toggle"]) {
-      document.getElementById(id)?.addEventListener("mousedown", (e) => {
-        if (isTouch()) return;
-        e.preventDefault();
-        this.focusScore();
-      });
+  /** As in the terminal, the keyboard follows a click: to the panel under it or the one that it
+   * opens, else to the score. */
+  private followClicks(): void {
+    for (const [id, panel] of Object.entries({
+      "warn-badge": "log",
+      "hud-stats": "memory",
+      "problems-chip": "problems",
+      "orbit-strip": "mixer",
+    })) {
+      const chip = document.getElementById(id);
+      chip?.addEventListener("click", () => this.run(`panel:${panel}`, true));
     }
+    // Nothing in these strips keeps the keyboard. The pane tabs need the press, for a drag.
+    const strips =
+      ".header-row,.preset-bar,.activity-rail,.studio-footer,.lane-bar,.pane-act,.pane-tab-close";
+    document.addEventListener("mousedown", (e) => {
+      if (isTouch() || !(e.target instanceof Element && e.target.closest(strips))) return;
+      e.preventDefault();
+      this.focusScore();
+    });
+    document.addEventListener("pointerup", (e) => {
+      if (isTouch() || e.pointerType === "touch" || !(e.target instanceof Element)) return;
+      const part = e.target.closest<HTMLElement>(".side-dock,.bottom-dock,.pane-leaf");
+      const spot = e.target.closest(".dock-body,.pane-body") ? e : undefined;
+      // The click comes first: it can open or close a part of the page.
+      setTimeout(() => {
+        const at = document.activeElement;
+        // Selected text of the page stays, to copy it.
+        const none = at?.matches(spot ? "body,.pane-body,.dock-body" : "body");
+        if (!(none && getSelection()?.isCollapsed) && !at?.matches(".pane-tab")) return;
+        const score = part?.querySelector(".pane-tab.is-active:not(.is-panel-tab)");
+        if (part?.getClientRects().length && !score) focusPanel(part, spot);
+        else this.focusScore();
+      });
+    });
+    // A slider of the score keeps its own keys. What else types goes to the text.
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        const [from] = e.composedPath();
+        const chord = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState("AltGraph");
+        if (e.key.length !== 1 || chord || !(from instanceof Element)) return;
+        if (!from.matches(".ed-inline-slot")) return;
+        const vim = document.getElementById("vim-badge");
+        const types = vim?.hidden ? /[^-.\d]/.test(e.key) : vim?.textContent === "VIM INSERT";
+        if (!types) return;
+        e.stopPropagation();
+        this.focusScore();
+      },
+      true,
+    );
   }
 
   /** Tab skips the engine frame, unless the frame shows its button. A parked frame lets go of the
@@ -2157,8 +2195,9 @@ function pageCaret(
   return true;
 }
 
-/** Gives the keyboard to a panel: to its list, or to its first control. */
-function focusPanel(panel: HTMLElement): void {
+/** Gives the keyboard to a panel: to the control next to a click in it, else to its list or to its
+ * first control. */
+function focusPanel(panel: HTMLElement, click?: MouseEvent): void {
   const body =
     panel.querySelector<HTMLElement>(".pane-panel-scroll") ??
     panel.querySelector<HTMLElement>(".pane-body, .dock-body") ??
@@ -2167,10 +2206,22 @@ function focusPanel(panel: HTMLElement): void {
   const shown = [...body.querySelectorAll<HTMLElement>(controls)].filter(
     (el) => el.getClientRects().length > 0 && !el.hasAttribute("disabled"),
   );
-  const target = shown.find((el) => el.dataset.keys !== undefined) ?? shown[0];
+  let near = shown.find((el) => el.dataset.keys !== undefined) ?? shown[0];
+  if (click) {
+    const { clientX: x, clientY: y } = click;
+    // The same row is nearer than the next one.
+    const gap = (el: HTMLElement): number => {
+      const { left, right, top, bottom } = el.getBoundingClientRect();
+      return Math.hypot(Math.max(left - x, x - right, 0) / 4, Math.max(top - y, y - bottom, 0));
+    };
+    shown.sort((a, b) => gap(a) - gap(b));
+    near = shown[0]?.closest<HTMLElement>("[data-keys]") ?? shown[0];
+  }
+  const tabs = near?.matches(".sub-tab") ? near.parentElement : null;
+  const target = tabs?.querySelector<HTMLElement>('[aria-pressed="true"]') ?? near;
   // A panel without a control yet keeps the keyboard for the first one it gets.
   if (!target) body.tabIndex = -1;
-  (target ?? body).focus();
+  (target ?? body).focus({ preventScroll: click !== undefined });
 }
 
 export function createWorkstation(host: WorkstationHost): Workstation {
