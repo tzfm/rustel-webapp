@@ -198,10 +198,12 @@ export function createEvaluator(parts: Parts): Evaluator {
       // The place that a browser gives is the call around a name that nothing defines.
       const unknown = transpiled.reads.find(([name]) => message === `${name} is not defined`);
       if (unknown) return refused(message, placeOfByte(text, unknown[1]));
-      return refused(
-        message,
-        pre ? undefined : errorPlace(error, text, transpiled, getTp(), skipped),
-      );
+      let place: Place | undefined;
+      // The place inside a callback that failed comes before the place of the call around it.
+      for (let at = error; at !== undefined && !pre; at = host.binding.originOf(at)) {
+        place = errorPlace(at, text, transpiled, getTp(), skipped) ?? place;
+      }
+      return refused(message, place);
     }
   }
 

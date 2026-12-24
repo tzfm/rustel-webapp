@@ -178,6 +178,12 @@ function scoreChecks(result: Result): Check[] {
         result.thrown.position?.line === 2 &&
         result.thrown.position.column === 7,
     ],
+    [
+      "a callback which throws gives the place inside it",
+      says(result.thrownInside, "x.foo is not a function") &&
+        result.thrownInside?.position?.line === 2 &&
+        result.thrownInside.position.column === 22,
+    ],
     ["the sound goes on after a throw", num(result.peakAfterThrown) > 0],
     ["the generation stays after a throw", result.generationAfterThrown === result.generationAfter],
     ["a score with register plays", num(result.peakRegister) > 0],
