@@ -473,7 +473,9 @@ export interface ToolsHost extends ExportHost, FindHost {
   onJumpOffset(offset: number, selectEnd?: number, focus?: boolean): void;
   onInsertSnippet(snippet: string): void;
   onInsertItem(item: InsertPayload, keepFocus: boolean): void;
-  onPreview(code: string | null, isHydra?: boolean): void;
+  isLoading(): boolean;
+  onPreview(state: "loading" | "playing" | null): void;
+  onHydraPreview(code: string | null): void;
   onMixerChange(master: number, orbits: number[], muted: boolean[], solo: number): void;
   onUploadFiles(files: FileList): void;
   onClearSamples(): void;
@@ -1467,10 +1469,16 @@ export class StudioTools {
   private exSection = "all";
   private exAsStack = false;
   private exPreviewId: string | null = null;
-  private exPreviewBase: string | null = null;
   private exPreviewTitle = "";
-  private exPreviewKind: "music" | "hydra" = "music";
-  private exPreviewStartGen = 0;
+  private exMusic: {
+    code: string;
+    base: string | null;
+    ready: boolean;
+    sent: boolean;
+    generation?: number;
+    takeoverFrame?: number;
+    cps?: number;
+  } | null = null;
   private readonly exLoadingSamples = new Set<string>();
   private readonly exLoadedSamples = new Set<string>();
   private readonly exFailedSamples = new Set<string>();
@@ -2989,8 +2997,8 @@ export class StudioTools {
       if (panelId === "set") this.setPanel.unmount(scroll);
       if (panelId === "problems" && this.bottomPanel !== "problems") this.lastProblemsSig = "";
       if (panelId === "examples" && this.bottomPanel !== "examples") {
-        this.exPreviewBarEl = this.exListEl = null;
         this.stopExamplePreview();
+        this.exPreviewBarEl = this.exListEl = null;
       }
       scroll.remove();
     };
@@ -3105,6 +3113,7 @@ export class StudioTools {
   }
 
   onGeneration(generation: number, takeoverFrame: number): void {
+    if (this.exMusic?.generation === generation) this.exMusic.takeoverFrame = takeoverFrame;
     this.due.replace(generation, takeoverFrame);
     for (let i = 0; i < this.detachedVisuals.length; i += 1) {
       this.detachedVisuals[i].engine.pruneFuture(generation, takeoverFrame);
@@ -3173,8 +3182,8 @@ export class StudioTools {
     if (!this.detachedHosts.has("log")) this.logListEl = null;
     if (!this.detachedHosts.has("problems")) this.lastProblemsSig = "";
     if (id !== "examples" && !this.detachedHosts.has("examples")) {
-      this.exPreviewBarEl = this.exListEl = null;
       this.stopExamplePreview();
+      this.exPreviewBarEl = this.exListEl = null;
     }
     if (id === "closed") return;
     this.renderBottom();
@@ -4444,7 +4453,7 @@ export class StudioTools {
     const { sound, variant, state } = status;
     this.readiness.onSampleStatus(status);
     this.completionMenu.onSampleStatus(sound, variant, state);
-    if (this.exPreviewId === null || this.exPreviewKind !== "music") return;
+    if (!this.exMusic) return;
     const key = `${sound}:${variant}`;
     if (state === "loading") {
       this.exLoadingSamples.add(key);
@@ -4462,7 +4471,6 @@ export class StudioTools {
   private resetExampleProgressTracking(): void {
     cancelAnimationFrame(this.exProgRaf);
     this.exProgRaf = 0;
-    this.exPreviewStartGen = this.host.getTelemetry()?.generation ?? 0;
     this.exLoadingSamples.clear();
     this.exLoadedSamples.clear();
     this.exFailedSamples.clear();
@@ -4537,22 +4545,28 @@ export class StudioTools {
   private syncExampleProgress(t: Telemetry | null, nowMs = performance.now()): void {
     if (this.exPreviewId === null) return;
     const prog = computePreviewProgress({
-      kind: this.exPreviewKind,
-      layered: this.exPreviewBase !== null,
+      kind: this.exMusic ? "music" : "hydra",
+      layered: Boolean(this.exMusic?.base),
       audio: t?.audio ?? null,
       playing: t?.playing === true,
       generation: t?.generation ?? 0,
-      startGen: this.exPreviewStartGen,
+      previewGeneration: this.exMusic?.generation,
+      frame: t?.frame ?? 0,
+      takeoverFrame: this.exMusic?.takeoverFrame,
+      ready: this.exMusic?.ready ?? false,
       cycle: t?.cycle ?? null,
       loadingSamples: [...this.exLoadingSamples],
       loadedCount: this.exLoadedSamples.size,
       failedCount: this.exFailedSamples.size,
     });
+    if (prog.phase === "playing" && this.exLastProg?.phase !== "playing") {
+      this.host.onPreview("playing");
+    }
     this.exLastProg = prog;
 
     if (this.exProgBarLabelEl !== null) {
       const icon = prog.phase === "playing" || prog.phase === "hydra" ? "▶" : "◌";
-      const text = `${icon} ${this.exPreviewTitle} · ${prog.label}`;
+      const text = `${icon} ${prog.label} · ${this.exPreviewTitle}`;
       if (this.exProgBarLabelEl.textContent !== text) this.exProgBarLabelEl.textContent = text;
     }
     this.paintProgressCanvas(this.exProgBarCanvas, prog, nowMs);
@@ -4586,36 +4600,84 @@ export class StudioTools {
     pre.append(frag);
   }
 
+  get previewCps(): number | undefined {
+    return this.exMusic?.base === null ? this.exMusic.cps : undefined;
+  }
+
+  /** Keep the current sound under Stop until the editor successfully replaces it. */
+  cancelPendingPreview(): void {
+    if (this.exMusic && this.exMusic.generation === undefined) this.stopExamplePreview();
+  }
+
   clearExamplePreview(): void {
     if (this.exPreviewId === null) return;
+    if (this.exMusic) {
+      this.launch.cancelPreview();
+      this.exMusic = null;
+      this.host.onPreview(null);
+    } else {
+      this.host.onHydraPreview(null);
+    }
     this.exPreviewId = null;
-    this.exPreviewBase = null;
     this.exPreviewTitle = "";
     this.resetExampleProgressTracking();
     this.syncExamplePreviewUi();
   }
 
   private stopExamplePreview(restoreHost = true): void {
-    if (this.exPreviewId === null) return;
-    const wasHydra = this.exPreviewKind === "hydra";
-    const base = this.exPreviewBase;
-    this.exPreviewId = null;
-    this.exPreviewBase = null;
-    this.exPreviewTitle = "";
-    this.resetExampleProgressTracking();
-    if (restoreHost) {
-      if (wasHydra) {
-        this.host.onPreview(null, true);
-      } else {
-        this.host.onPreview(null, false);
-        if (this.host.isPlaying() && base) {
-          this.host.sendFrame((id) => ({ type: "set", id, text: base }));
-        } else if (!this.host.isPlaying()) {
-          this.host.sendFrame((id) => ({ type: "stop", id }));
-        }
-      }
+    const music = this.exMusic;
+    this.clearExamplePreview();
+    if (!restoreHost || !music?.sent) return;
+    const { base } = music;
+    if (this.host.isPlaying() && base) {
+      this.host.sendFrame((id) => ({ type: "set", id, text: base }));
+    } else if (!this.host.isPlaying()) {
+      this.host.sendFrame((id) => ({ type: "stop", id }));
     }
-    this.syncExamplePreviewUi();
+  }
+
+  /** A reset of the audio device loses both its clock and the loaded samples. */
+  resumeExamplePreview(): void {
+    if (this.exMusic) this.startExamplePreview(this.exMusic.code, this.exMusic.base);
+  }
+
+  private startExamplePreview(code: string, base: string | null): void {
+    const previous = this.exMusic;
+    const music: NonNullable<typeof this.exMusic> = {
+      code,
+      base,
+      ready: false,
+      sent: previous?.sent ?? false,
+      cps: previous?.cps,
+    };
+    this.resetExampleProgressTracking();
+    this.exMusic = music;
+    this.host.onPreview("loading");
+    this.launch.preview(
+      code,
+      async (text, { sounds, line, unit } = {}) => {
+        const type = line === undefined ? "play" : "set";
+        if (sounds === "came") music.sent = true;
+        try {
+          const reply = await this.host.askFrame((id) => ({ type, id, text, sounds, line, unit }));
+          if (this.exMusic !== music) return;
+          if (reply.type === "waits") return;
+          if (reply.type !== "done") throw new Error(this.host.describeFailure(reply));
+          music.generation = reply.generation;
+          music.cps = reply.cps;
+          this.scheduleExampleProgress();
+        } catch (error) {
+          if (this.exMusic !== music) return;
+          this.stopExamplePreview();
+          this.host.onToast(error instanceof Error ? error.message : String(error));
+        }
+      },
+      () => {
+        music.ready = true;
+        this.scheduleExampleProgress();
+      },
+      base ? undefined : music.cps,
+    );
   }
 
   private toggleExamplePreview(ex: ExampleEntry): void {
@@ -4624,33 +4686,26 @@ export class StudioTools {
       return;
     }
     if (ex.kind === "hydra") {
-      if (this.exPreviewId !== null && this.exPreviewKind !== "hydra") {
-        this.stopExamplePreview(true);
-      }
+      if (this.exMusic) this.stopExamplePreview();
       this.resetExampleProgressTracking();
       this.exPreviewId = ex.id;
       this.exPreviewTitle = ex.title;
-      this.exPreviewKind = "hydra";
-      this.host.onPreview(ex.code, true);
+      this.host.onHydraPreview(ex.code);
     } else {
-      if (this.exPreviewId === null || this.exPreviewKind === "hydra") {
-        if (this.exPreviewKind === "hydra" && this.exPreviewId !== null) {
-          this.host.onPreview(null, true);
-        }
-        this.exPreviewBase = this.host.isPlaying() ? (this.host.getPlaying()?.code ?? null) : null;
+      if (this.host.isLoading()) {
+        this.host.onToast("Wait for the score to start or press Stop");
+        return;
       }
-      const composite = composeExamplePreview(this.exPreviewBase, ex.code, ex.bpm);
+      const base = this.host.isPlaying() ? (this.host.getPlaying()?.code ?? null) : null;
+      const composite = composeExamplePreview(base, ex.code, ex.bpm);
       if (!composite) {
         this.host.onToast("Nothing to preview");
         return;
       }
-      this.resetExampleProgressTracking();
+      if (!this.exMusic && this.exPreviewId !== null) this.clearExamplePreview();
       this.exPreviewId = ex.id;
       this.exPreviewTitle = ex.title;
-      this.exPreviewKind = "music";
-      const type = this.host.isPlaying() ? "set" : "play";
-      this.host.sendFrame((id) => ({ type, id, text: composite }));
-      this.host.onPreview(composite, false);
+      this.startExamplePreview(composite, base);
     }
     this.syncExamplePreviewUi();
   }
@@ -4658,7 +4713,7 @@ export class StudioTools {
   private insertExample(ex: ExampleEntry): void {
     const wasPlaying = this.host.isPlaying();
     const playingActive = this.host.isPlayingActiveScene?.() ?? wasPlaying;
-    const restoreOld = !playingActive || ex.kind === "hydra" || this.exPreviewKind === "hydra";
+    const restoreOld = !playingActive || ex.kind === "hydra" || !this.exMusic;
     this.stopExamplePreview(restoreOld);
     const cur = this.host.getText();
     const res = insertExampleIntoScore(cur, this.host.getCaret(), ex.code, {
@@ -4683,12 +4738,13 @@ export class StudioTools {
           ? (this.examples.find((e) => e.id === this.exPreviewId) ?? null)
           : null;
       bar.hidden = active === null;
+      bar.replaceChildren();
       if (active !== null) {
-        bar.replaceChildren();
         const row = document.createElement("div");
         row.className = "ex-pv-row";
         const label = document.createElement("span");
         label.className = "ex-pv-label";
+        label.setAttribute("role", "status");
         this.exProgBarLabelEl = label;
         const stopBtn = document.createElement("button");
         stopBtn.type = "button";

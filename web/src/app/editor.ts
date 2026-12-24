@@ -2410,7 +2410,7 @@ export function createEditor(options: EditorOptions): Editor {
     }
     if ((mod || alt) && (key === "." || code === "Period")) {
       event.preventDefault();
-      options.onStop();
+      if (!event.repeat) options.onStop();
       return;
     }
     if (

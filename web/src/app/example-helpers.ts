@@ -698,7 +698,7 @@ export function tokenizeExampleCode(code: string): ExampleCodeSpan[] {
 
 // ── Live Example Preview Progress (Loading, Samples, Cycle Bar) ─────
 
-export type PreviewPhase = "loading" | "audio-locked" | "samples" | "playing" | "hydra";
+export type PreviewPhase = "loading" | "audio-locked" | "samples" | "queued" | "playing" | "hydra";
 
 export interface PreviewProgressInput {
   kind: "music" | "hydra";
@@ -706,7 +706,10 @@ export interface PreviewProgressInput {
   audio: string | null;
   playing: boolean;
   generation: number;
-  startGen: number;
+  previewGeneration?: number;
+  frame: number;
+  takeoverFrame?: number;
+  ready: boolean;
   cycle: number | null;
   loadingSamples: readonly string[];
   loadedCount: number;
@@ -742,17 +745,30 @@ export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgre
       beatPos: -1,
     };
   }
-  // The audio renderer changes generation at takeover, even in the middle of a cycle.
-  const playing = inp.playing && inp.generation !== inp.startGen;
+  // The renderer can accept a new generation several frames before its beat.
+  const playing =
+    inp.playing &&
+    inp.generation === inp.previewGeneration &&
+    inp.takeoverFrame !== undefined &&
+    inp.frame >= inp.takeoverFrame;
   const loadingCount = inp.loadingSamples.length;
-  if (!playing && loadingCount > 0) {
+  if (!playing && inp.ready && inp.playing) {
+    return {
+      phase: "queued",
+      label: "on next beat",
+      btnText: "◷ queued",
+      fraction: -1,
+      beatPos: -1,
+    };
+  }
+  if (!playing && !inp.ready && loadingCount > 0) {
     const total = inp.loadedCount + loadingCount;
     const rawName = inp.loadingSamples[0] ?? "";
     const shortName = rawName.split(":")[0] || rawName;
     const label =
       total > 1
-        ? `loading ${inp.loadedCount}/${total} (${shortName})…`
-        : `loading ${shortName || "sample"}…`;
+        ? `loading samples ${inp.loadedCount}/${total} · ${shortName}…`
+        : `loading sample · ${shortName}…`;
     const btnText =
       total > 1 && inp.loadedCount > 0 ? `◌ ${inp.loadedCount}/${total}` : "◌ loading…";
     const fraction =
@@ -769,7 +785,7 @@ export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgre
   if (!playing) {
     return {
       phase: "loading",
-      label: inp.layered ? "queuing over score…" : "starting preview…",
+      label: inp.ready ? "starting preview…" : "loading samples…",
       btnText: "◌ loading…",
       fraction: -1,
       beatPos: -1,
@@ -777,7 +793,10 @@ export function computePreviewProgress(inp: PreviewProgressInput): PreviewProgre
   }
 
   const beatPos = inp.cycle !== null && Number.isFinite(inp.cycle) ? ((inp.cycle % 1) + 1) % 1 : -1;
-  const failPrefix = inp.failedCount > 0 ? `${inp.failedCount} sound failed · ` : "";
+  const failPrefix =
+    inp.failedCount > 0
+      ? `${inp.failedCount} ${inp.failedCount === 1 ? "sample" : "samples"} failed · `
+      : "";
   const mode = inp.layered ? "playing over score" : "playing";
   return {
     phase: "playing",

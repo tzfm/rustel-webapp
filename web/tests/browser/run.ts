@@ -376,6 +376,11 @@ function snapshot(): Telemetry {
   return telemetry;
 }
 
+async function until(done: () => boolean, timeout = 5000): Promise<boolean> {
+  for (let waited = 0; waited < timeout && !done(); waited += 50) await sleep(50);
+  return done();
+}
+
 /** The first telemetry object. The frame sends one for each animation frame,
  * so the first one arrives a moment after the engine starts. Waits 2 s at most. */
 async function firstSnapshot(): Promise<Telemetry> {
@@ -482,12 +487,17 @@ function markInView(root: ShadowRoot): boolean {
 }
 
 /** Sends one key event to the editor, as a key press would. */
-function press(root: ShadowRoot, key: string, modifier: "ctrlKey" | "metaKey" | null): void {
+function press(
+  root: ShadowRoot,
+  key: string,
+  modifier: "ctrlKey" | "metaKey" | null,
+  repeat = false,
+): void {
   const content = root.querySelector(".ed-input");
   if (content === null) throw new Error("The editor has no content element.");
   const modifiers = modifier === null ? {} : { [modifier]: true };
   content.dispatchEvent(
-    new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }),
+    new KeyboardEvent("keydown", { key, repeat, bubbles: true, cancelable: true, ...modifiers }),
   );
 }
 
@@ -573,10 +583,6 @@ async function withoutMouse(root: ShadowRoot): Promise<string[]> {
   };
   const keys = async (...names: string[]) => {
     for (const name of names) await key(name);
-  };
-  const until = async (done: () => boolean) => {
-    for (let waited = 0; waited < 5000 && !done(); waited += 50) await sleep(50);
-    return done();
   };
   const on = (selector: string) => focused().matches(selector);
   check("the hidden engine frame leaves the keyboard to the page", leavesKeyboard(window));
@@ -1359,8 +1365,27 @@ async function scores(result: Result): Promise<void> {
   );
   await sleep(60);
   const p4InlineSliderStepped = inputP4.value.includes("slider(1210, 200, 4000, 10)");
-  await bench.stop();
-  await sleep(400);
+  const stop = document.querySelector<HTMLButtonElement>("#stop");
+  if (!stop) throw new Error("Missing Stop button");
+  const idle = () => stop.disabled && !snapshot().stopping && snapshot().peak === 0;
+  press(root, ".", "ctrlKey");
+  if (!(await until(() => snapshot().stopping === true && snapshot().peak > 0, 1000))) {
+    throw new Error("Stop did not let the reverb ring out");
+  }
+  press(root, ".", "ctrlKey", true);
+  await Promise.resolve();
+  if (stop.disabled || !/cut/i.test(stop.innerText) || !/cut/i.test(stop.ariaLabel ?? "")) {
+    throw new Error("Holding Stop should keep Cut available during the reverb tail");
+  }
+  stop.click();
+  if (!(await until(idle, 1000))) throw new Error("Cut did not silence the reverb");
+
+  // Two clicks can reach the page before the engine answers the first.
+  await bench.play();
+  if (!(await peakWhenSounding(2000))) throw new Error("Play after Cut was silent");
+  stop.click();
+  stop.click();
+  if (!(await until(idle, 1000))) throw new Error("A double Stop left the reverb playing");
 
   // P4 background linter + Problems dock + context-aware fuzzy autocomplete
   inputP4.value = 's("gm_synth_bass").orbit(16)';

@@ -4,9 +4,10 @@
 
 import { focusBack, listKey } from "./panel-keys.ts";
 import type { ScoreLanguage, ThemeId } from "./share.ts";
+import type { StopAction } from "./stop.ts";
 
 export interface MenuState {
-  playing: boolean;
+  stopAction: StopAction;
   vim: boolean;
   vizMode: string;
   vizBackdrop: boolean;
@@ -160,12 +161,7 @@ const MENUS: MenuGroup[] = [
     items: [
       { id: "transport:play", label: "Play / Update", key: "Ctrl+Enter" },
       { id: "transport:rewind", label: "Rewind Update (Cycle 0)", key: "Ctrl+Shift+S" },
-      {
-        id: "transport:stop",
-        label: "Stop",
-        key: "Ctrl+.",
-        disabled: (s) => !s.playing,
-      },
+      { id: "transport:stop", label: "Stop", key: "Ctrl+." },
       { sep: true },
       {
         id: "transport:rec-perf",
@@ -393,6 +389,7 @@ export class StudioMenuBar {
   private openedScrollLeft = 0;
   private readonly triggers: HTMLButtonElement[] = [];
   private popup: HTMLDivElement | null = null;
+  private stopItem?: { item: HTMLButtonElement; label: HTMLSpanElement };
   private readonly popupSheet: CSSStyleSheet | null = null;
 
   constructor(
@@ -548,6 +545,14 @@ export class StudioMenuBar {
     return this.openIndex >= 0;
   }
 
+  syncStop(action: StopAction): void {
+    if (!this.stopItem) return;
+    const { item, label } = this.stopItem;
+    if (action === "idle" && document.activeElement === item) this.items()[0]?.focus();
+    item.disabled = action === "idle";
+    label.textContent = action === "cut" ? "Cut tail" : "Stop";
+  }
+
   /** Closes the menu. The keyboard goes back to what had it, if the menu had it. */
   close(back = this.popup?.contains(document.activeElement) ?? false): void {
     if (this.openIndex < 0) return;
@@ -555,6 +560,7 @@ export class StudioMenuBar {
     this.triggers[this.openIndex]?.classList.remove("is-open");
     this.popup?.remove();
     this.popup = null;
+    this.stopItem = undefined;
     this.openIndex = -1;
     this.onPreviewTheme(null);
     const from = this.from;
@@ -602,8 +608,7 @@ export class StudioMenuBar {
       if (entry.checked) item.setAttribute("aria-checked", String(entry.checked(state)));
       item.tabIndex = -1;
       item.dataset.action = entry.id;
-      const disabled = entry.disabled?.(state) ?? false;
-      item.disabled = disabled;
+      item.disabled = entry.disabled?.(state) ?? false;
 
       const check = document.createElement("span");
       check.className = "menu-check";
@@ -612,6 +617,10 @@ export class StudioMenuBar {
       const label = document.createElement("span");
       label.className = "menu-label";
       label.textContent = entry.label;
+      if (entry.id === "transport:stop") {
+        this.stopItem = { item, label };
+        this.syncStop(state.stopAction);
+      }
 
       const key = document.createElement("span");
       key.className = "menu-key";
@@ -622,7 +631,7 @@ export class StudioMenuBar {
         item.addEventListener(on, () => this.onPreviewTheme(entry.previewTheme ?? null));
       let fired = false;
       const runItem = () => {
-        if (disabled || fired) return;
+        if (item.disabled || fired) return;
         fired = true;
         this.close();
         this.onAction(entry.id, true);

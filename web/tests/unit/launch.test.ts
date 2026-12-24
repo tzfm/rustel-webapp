@@ -26,7 +26,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
   const make = (id: number, name: string) => ({ id, name, text: "", savedText: "" });
   const intro = make(1, "intro");
   const clock = { playing: true, cycle: 0.5 as number | null };
-  const set = { active: intro, scenes: [intro, make(2, "drop")], evaluations: 0 };
+  const set = { active: intro, scenes: [intro, make(2, "drop")], evaluations: 0, playing: true };
   const playing = { name: "intro", text: "s('bd')" };
   const sent: Turn[] = [];
   const loads: Turn[] = [];
@@ -40,7 +40,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
       getPrefs: () => prefs,
       getCps: () => 1,
       getTelemetry: () => clock,
-      isPlaying: () => clock.playing,
+      isPlaying: () => set.playing && clock.playing,
       activeScene: () => set.active,
       hasScene: (scene) => set.scenes.some((it) => it === scene),
       evaluations: () => set.evaluations,
@@ -86,6 +86,7 @@ function studio(launch: UserPrefs["launch"], loadMode: UserPrefs["loadMode"] = "
     actions,
     marked,
     held,
+    send,
     /** Presses play. `rewind` restarts the score. */
     hold: (name: string, text = "lpf(500)", rewind = false) =>
       held.hold(scene(name), text, send, rewind),
@@ -274,6 +275,102 @@ test("a score without a line plays as soon as its sounds are here", () => {
   prefs.loadMode = "async";
   play(0.1);
   assert.deepEqual(sent, [{ sounds: "came" }]);
+});
+
+test("an idle preview waits for its sounds even with asynchronous loading", async () => {
+  const { clock, held, send, loads, sent, play } = studio(4);
+  clock.playing = false;
+  clock.cycle = null;
+  let ready = 0;
+  held.preview("first", send, () => ready++);
+  await Promise.resolve();
+  play(1);
+  assert.deepEqual(loads, [{ sounds: "load" }]);
+  assert.equal(sent.length, 0);
+  held.arrived();
+  held.arrived();
+  assert.equal(ready, 1);
+  assert.deepEqual(sent, [{ sounds: "came" }]);
+});
+
+test("a preview just after Stop ignores a stale playing clock", async () => {
+  const { clock, set, held, send, loads, sent } = studio(0);
+  set.playing = false;
+  held.preview("first", send, () => {});
+  await Promise.resolve();
+  clock.playing = false;
+  held.arrived();
+  assert.deepEqual(loads, [{ sounds: "load" }]);
+  assert.deepEqual(sent, [{ sounds: "came" }]);
+});
+
+test("a standalone preview follows its own tempo and skips beats while loading", async () => {
+  const { clock, set, held, send, loads, sent, shown } = studio(0);
+  set.playing = false;
+  let ready = false;
+  held.preview(
+    "second",
+    send,
+    () => {
+      ready = true;
+    },
+    0.5,
+  );
+  await Promise.resolve();
+  assert.deepEqual(loads, [{ sounds: "load", line: 0.75, unit: 0.25 }]);
+  assert.equal(shown(), "");
+  clock.cycle = 0.7;
+  held.arrived();
+  assert.equal(ready, true);
+  assert.equal(sent.length, 0);
+  clock.cycle = 0.86;
+  held.tick();
+  assert.deepEqual(sent, [{ sounds: "came", line: 1, unit: 0.25 }]);
+});
+
+test("only the latest preview reaches the beat, and cancelling leaves editor updates alone", async () => {
+  const { held, send, texts, sent, play, hold } = studio(2);
+  const ready: string[] = [];
+  const preview = (name: string) => held.preview(name, send, () => ready.push(name));
+  preview("first");
+  preview("second");
+  await Promise.resolve();
+  held.arrived();
+  preview("third");
+  await Promise.resolve();
+  held.arrived();
+  play(0.5);
+  assert.deepEqual(ready, ["second", "third"]);
+  assert.deepEqual(texts, ["third"]);
+  assert.equal(sent[0].line, 1);
+
+  preview("cancelled");
+  held.cancelPreview();
+  await Promise.resolve();
+  held.arrived();
+  await hold("intro", "editor");
+  held.cancelPreview();
+  play(1);
+  assert.deepEqual(ready, ["second", "third"]);
+  assert.deepEqual(texts, ["third", "editor"]);
+  assert.equal(sent[1].line, 2);
+});
+
+test("a refusal or a stop ends a preview that waits", async () => {
+  const { set, held, send, refuse, play, sent } = studio(1);
+  let ready = 0;
+  refuse("invalid");
+  held.preview("invalid", send, () => ready++);
+  await Promise.resolve();
+  held.arrived();
+  held.preview("valid", send, () => ready++);
+  await Promise.resolve();
+  set.evaluations += 1;
+  held.arrived();
+  play(1);
+  assert.equal(ready, 0);
+  assert.equal(held.loads, false);
+  assert.deepEqual(sent, []);
 });
 
 test("a start whose scene is gone stops", () => {

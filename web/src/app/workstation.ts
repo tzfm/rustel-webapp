@@ -61,6 +61,7 @@ import {
   setScores,
 } from "./set-scores.ts";
 import type { SceneItem, ScoreLanguage, StoredSet, UserPrefs } from "./share.ts";
+import { type StopAction, syncStop } from "./stop.ts";
 
 export { linkName } from "./set-scores.ts";
 export type { LayoutPresetId, PanelTabId };
@@ -108,6 +109,7 @@ export interface SetView {
 }
 
 export interface WorkstationHost {
+  stopBtn: HTMLButtonElement;
   splitRoot: HTMLElement;
   stageWrap: HTMLElement;
   vizCanvas: HTMLCanvasElement;
@@ -1370,12 +1372,31 @@ export class Workstation {
     }
   }
 
-  syncTransport(playing: boolean, unavailable = false, sounds = playing): void {
+  syncTransport(playing: boolean, unavailable: boolean, action: StopAction, phase: string): void {
+    const state = document.getElementById("state-word");
+    if (state) {
+      state.className = action === "idle" ? "state-word" : `state-word ${phase}`;
+      state.textContent =
+        action !== "idle"
+          ? phase.toUpperCase()
+          : phase === "broken"
+            ? "ERROR"
+            : unavailable
+              ? "BOOT"
+              : "STOPPED";
+    }
+    const tag = document.getElementById("play-tag");
+    if (tag) tag.textContent = playing ? "▶ eval" : "▶ play";
+    syncStop(this.host.stopBtn, action);
+    this.syncMobileTransport(playing, unavailable, action);
+  }
+
+  private syncMobileTransport(playing: boolean, unavailable: boolean, action: StopAction): void {
     if (this.mobilePlayBtn === null || this.mobileStopBtn === null) return;
     this.mobilePlayBtn.textContent = playing ? "▶ eval" : "▶ play";
     this.mobilePlayBtn.classList.toggle("is-live", playing);
     this.mobilePlayBtn.disabled = unavailable;
-    this.mobileStopBtn.disabled = unavailable || !sounds;
+    syncStop(this.mobileStopBtn, unavailable ? "idle" : action, true);
   }
 
   syncAutoEval(on: boolean): void {
@@ -1731,9 +1752,11 @@ export class Workstation {
     });
     this.mobilePlayBtn = playBtn;
     this.mobileStopBtn = stopBtn;
-    this.syncTransport(
+    const action = this.host.stopBtn.dataset.stop;
+    this.syncMobileTransport(
       this.host.isPlaying(),
       document.getElementById("play")?.hasAttribute("disabled") ?? false,
+      action === "stop" || action === "cut" ? action : "idle",
     );
     transport.append(playBtn, stopBtn);
 
@@ -2118,6 +2141,7 @@ export class Workstation {
       const action = chords.get(mods ? `${mods}+${k}` : k);
       if (action !== undefined) {
         event.preventDefault();
+        if (action === "transport:stop" && event.repeat) return;
         if (altKey) this.host.onCloseMenu?.();
         this.host.onAction?.(action);
       }

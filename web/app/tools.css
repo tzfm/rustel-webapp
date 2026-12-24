@@ -1619,6 +1619,15 @@
   color: var(--muted);
 }
 
+.tui-tag.is-stop {
+  min-width: calc(6ch + 12px);
+  justify-content: center;
+}
+
+button[data-stop="cut"] {
+  --error: var(--warn);
+}
+
 .ex-panel {
   display: flex;
   flex-direction: column;
@@ -1672,6 +1681,9 @@
 }
 
 .ex-preview-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -3764,6 +3776,7 @@ html.is-kbd .lane-bar,
   }
 
   .mb-btn.mb-stop {
+    min-width: 42px;
     padding: 0 7px;
     color: var(--error);
     border-color: var(--error);

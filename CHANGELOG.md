@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Example previews show which samples are loading. If music is playing, the preview joins on the next available beat. Tap Stop to let notes ring out, then Cut to silence them.
 - `partials()`, `phases()` and `n()` now set the waveform of a synth.
 - Write setup code that runs before your scores, as in the terminal Studio: Options > Global Prebake is for every set, and Options > Local Prebake is for one set. A score can use its helpers, methods, samples and banks. WAV exports run it too, and the file of a set holds the local one. Edit > Copy with Prebakes copies a score together with the helpers that it uses.
 - An update can wait for the next beat, the next cycle, or a line of two, four or eight cycles: Settings > Editor > Launch. The header counts the cycles to it. Before, each update played at once.

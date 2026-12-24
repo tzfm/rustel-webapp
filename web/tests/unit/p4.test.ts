@@ -3555,7 +3555,7 @@ describe("SampleManager waveform preview", () => {
     };
     try {
       const state: MenuState = {
-        playing: false,
+        stopAction: "idle",
         vim: false,
         vizMode: "pianoroll",
         vizBackdrop: false,
@@ -3619,6 +3619,16 @@ describe("SampleManager waveform preview", () => {
       assert.equal(bar.isOpen(), true);
       firstBtn.fire("click", { preventDefault() {} });
       assert.equal(bar.isOpen(), false, "second click/tap toggles menu popup closed");
+
+      bar.open(3); // Transport
+      const popup = body.children.at(-1);
+      const stop = popup?.children.find((n) => n.dataset.action === "transport:stop");
+      assert.ok(stop?.disabled);
+      bar.syncStop("cut");
+      const label = stop.children.find((n) => n.className === "menu-label");
+      assert.equal(label?.textContent, "Cut tail");
+      stop.fire("click", { preventDefault() {} });
+      assert.equal(bar.isOpen(), false, "a newly enabled Stop runs while the menu is open");
     } finally {
       g.window = origWin;
       g.document = origDoc;

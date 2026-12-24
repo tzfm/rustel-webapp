@@ -158,7 +158,10 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
       audio: "running",
       playing: true,
       generation: 5,
-      startGen: 5,
+      previewGeneration: 7,
+      frame: 84_992,
+      takeoverFrame: 96_896,
+      ready: false,
       cycle: 1.25,
       loadingSamples: [] as string[],
       loadedCount: 0,
@@ -177,14 +180,29 @@ describe("Rustel Studio example preview & non-destructive insert helpers", () =>
     assert.ok(samples.label.includes("1/3"));
     assert.ok(samples.fraction > 0.2 && samples.fraction < 0.5);
 
+    const queued = computePreviewProgress({ ...base, ready: true, generation: 6 });
+    assert.equal(queued.phase, "queued");
+    assert.equal(queued.beatPos, -1);
+    assert.equal(computePreviewProgress({ ...base, generation: 6 }).phase, "loading");
+    assert.equal(computePreviewProgress({ ...base, ready: true, generation: 7 }).phase, "queued");
+
     const playing = computePreviewProgress({
       ...base,
-      generation: 6,
+      generation: 7,
+      frame: base.takeoverFrame,
+      ready: true,
       loadingSamples: ["RolandTR909_cp:0"],
     });
     assert.equal(playing.phase, "playing");
     assert.equal(playing.btnText, "■ stop");
     assert.ok(Math.abs(playing.beatPos - 0.25) < 1e-6);
+    const failed = computePreviewProgress({
+      ...base,
+      generation: 7,
+      frame: base.takeoverFrame,
+      failedCount: 2,
+    });
+    assert.match(failed.label, /2 samples failed/);
 
     const locked = computePreviewProgress({ ...base, audio: "suspended" });
     assert.equal(locked.phase, "audio-locked");

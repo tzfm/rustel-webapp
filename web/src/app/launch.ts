@@ -8,10 +8,12 @@ import type { PlayedScore } from "./session-tape.ts";
 import type { SceneItem, UserPrefs } from "./share.ts";
 import type { Workstation } from "./workstation.ts";
 
+const BEAT = 0.25;
+
 /** The settings, in cycles from line to line. */
 export const LAUNCH_UNITS: readonly [UserPrefs["launch"], string][] = [
   [0, "off"],
-  [0.25, "beat"],
+  [BEAT, "beat"],
   [1, "cycle"],
   [2, "2 cycles"],
   [4, "4 cycles"],
@@ -61,18 +63,17 @@ export interface LaunchHost {
   onAction(action: string): void;
 }
 
-interface Held {
-  scene: Scene;
+type Request = { scene: Scene; rewind: boolean } | { scene: null; ready: () => void; cps?: number };
+
+type Held = Request & {
   text: string;
   send: Send;
-  /** Whether the score plays from its first cycle. */
-  rewind: boolean;
   /** The engine still reads the score, its sounds are on their way, or they are here. */
   sounds: "asked" | "coming" | "here";
   /** The cycles from line to line, or 0 for a score that needs no line. */
   unit: number;
   line: number;
-}
+};
 
 export class Launch {
   private readonly host: LaunchHost;
@@ -113,6 +114,7 @@ export class Launch {
    * typing does not. */
   hold(scene: Scene, text: string, send: Send, rewind?: boolean): Promise<unknown> | undefined {
     if (rewind === undefined) return this.type(scene, text, send);
+    this.cancelPreview();
     // One that is due still makes its line.
     this.tick();
     const { host } = this;
@@ -129,8 +131,29 @@ export class Launch {
     const last = this.queue.at(-1) ?? this.sent;
     const isSame = last?.scene === scene && last.text === text && last.rewind === rewind;
     if (isSame && cycle !== null && last.unit === launch) return undefined;
-    const place = cycle === null ? {} : { line: this.lineAfter(cycle, launch), unit: launch };
-    const held: Held = { scene, text, send, rewind, sounds: "asked", unit: 0, line: 0, ...place };
+    return this.load({ scene, rewind }, text, send, cycle, launch);
+  }
+
+  /** A preview follows the beat of the sound, even when the editor has no playing scene. */
+  preview(text: string, send: Send, ready: () => void, cps?: number): void {
+    this.cancelPreview();
+    this.tick();
+    this.after = this.host.evaluations();
+    // After Stop the last clock can still describe the score that just ended.
+    const cycle = this.host.isPlaying() || cps !== undefined ? this.cycle() : null;
+    void this.load({ scene: null, ready, cps }, text, send, cycle, BEAT);
+  }
+
+  cancelPreview(): void {
+    if (this.queue.some((held) => held.scene === null)) {
+      this.wait(this.queue.filter((held) => held.scene !== null));
+    }
+  }
+
+  private load(who: Request, text: string, send: Send, cycle: number | null, unit: number) {
+    const cps = who.scene === null ? who.cps : undefined;
+    const place = cycle === null ? {} : { line: this.lineAfter(cycle, unit, cps), unit };
+    const held: Held = { ...who, text, send, sounds: "asked", unit: 0, line: 0, ...place };
     this.wait([...this.queue, held]);
     const task = send(text, { sounds: "load", ...place });
     task.then(
@@ -140,7 +163,9 @@ export class Launch {
         held.sounds = "coming";
         this.wait(this.queue.slice(at));
       },
-      () => this.wait(this.queue.filter((it) => it !== held)),
+      () => {
+        if (this.queue.includes(held)) this.wait(this.queue.filter((it) => it !== held));
+      },
     );
     return task;
   }
@@ -200,7 +225,14 @@ export class Launch {
   /** Tells that the sounds of the last score that waits are here. */
   arrived(): void {
     if (!this.loads) return;
-    this.queue[0].sounds = "here";
+    const [held] = this.queue;
+    if (held.scene === null) {
+      // A beat can get too close between the last tick and the sounds arriving.
+      this.tick();
+      if (this.queue[0] !== held) return;
+    }
+    held.sounds = "here";
+    if (held.scene === null) held.ready();
     this.wait(this.queue);
   }
 
@@ -226,31 +258,38 @@ export class Launch {
       this.wait([]);
       return;
     }
-    if (!host.hasScene(scene)) {
+    if (scene !== null && !host.hasScene(scene)) {
       this.wait(queue.slice(1));
       // It was a start.
       if (!host.isPlaying()) host.onAction("transport:stop");
       return;
     }
-    const cps = host.getCps();
+    const cps = scene === null && held.cps !== undefined ? held.cps : host.getCps();
     const turn: Turn = { sounds: "came" };
     let secs = 0;
     let isHere = held.sounds === "here";
-    if (held.sounds === "coming") isHere = host.getPrefs().loadMode === "async";
+    if (scene !== null && held.sounds === "coming") isHere = host.getPrefs().loadMode === "async";
     if (cycle !== null && unit > 0) {
-      const next = this.lineAfter(cycle, unit);
+      const next = this.lineAfter(cycle, unit, cps);
       const isDue = cycle < held.line && held.line < next;
       // A line passes while the sounds are on their way. A restart sets the clock back.
       if (!isDue || !isHere) held.line = next;
       this.count.textContent = `in ${(held.line - cycle).toFixed(1)}`;
-      if (!isDue) return;
+      if (!isDue || !isHere) return;
       secs = (held.line - cycle) / cps;
       turn.line = held.line;
-      turn.reached = new Promise((done) => {
-        setTimeout(done, secs * 1000);
-      });
+      if (scene === null) turn.unit = unit;
+      else turn.reached = new Promise((done) => setTimeout(done, secs * 1000));
     }
     if (!isHere) return;
+
+    if (scene === null) {
+      this.sent = null;
+      this.wait(queue.slice(1));
+      // The caller reports preview errors.
+      void held.send(text, turn).catch(() => {});
+      return;
+    }
 
     this.sent = held;
     void held.send(text, turn);
@@ -274,9 +313,9 @@ export class Launch {
     clearInterval(this.timer);
     this.queue = queue;
     const [first] = queue;
-    this.chip.hidden = !first?.unit;
+    this.chip.hidden = !first?.unit || first.scene === null;
     if (first) {
-      this.name.textContent = `» ${first.scene.name}`;
+      if (first.scene !== null) this.name.textContent = `» ${first.scene.name}`;
       this.timer = setInterval(() => this.tick(), TICK_MS);
     }
     this.onWait();
@@ -289,7 +328,7 @@ export class Launch {
   }
 
   /** The first line that leaves the engine its time. */
-  private lineAfter(cycle: number, unit: number): number {
-    return (Math.floor((cycle + LEAD_SECS * this.host.getCps()) / unit) + 1) * unit;
+  private lineAfter(cycle: number, unit: number, cps = this.host.getCps()): number {
+    return (Math.floor((cycle + LEAD_SECS * cps) / unit) + 1) * unit;
   }
 }

@@ -48,6 +48,7 @@ interface PwPage {
   goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
   reload(opts?: Record<string, unknown>): Promise<unknown>;
   waitForTimeout(ms: number): Promise<void>;
+  waitForFunction(fn: () => boolean, arg: undefined, opts: { timeout: number }): Promise<unknown>;
   screenshot(opts: { path: string }): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   locator(sel: string, opts?: Record<string, unknown>): PwLocator;
@@ -90,6 +91,9 @@ interface CheckResult {
   ok: boolean;
   detail?: string;
 }
+
+// A built-in synth with reverb keeps this test independent of sample downloads.
+const EXAMPLE = '[data-ex-preview="music-parts-basslines-detuned"]';
 
 const { values } = parseArgs({
   options: {
@@ -1434,6 +1438,61 @@ async function runMobileProfile(
       JSON.stringify(afterMobStop),
     );
 
+    // The preview starts from silence. Mute the test page before tapping a full-level example.
+    const toggleMute = async () => {
+      await page.locator('.menu-trigger:has-text("Transport")').tap();
+      await page.locator('.menu-item:has-text("Mute Master")').tap();
+    };
+    await toggleMute();
+    await page.locator('[data-rail="examples"]').tap();
+    // A warm synth can finish loading before the next animation frame.
+    const [loading] = await Promise.all([
+      page.evaluate(
+        () =>
+          new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => resolve(false), 5000);
+            document.addEventListener(
+              "click",
+              () => {
+                clearTimeout(timer);
+                resolve(/loading/i.test(document.querySelector(".ex-pv-label")?.textContent ?? ""));
+              },
+              { once: true },
+            );
+          }),
+      ),
+      page.locator(EXAMPLE).tap({ timeout: 5000 }),
+    ]);
+    await page.waitForFunction(
+      () =>
+        window.__rustelBench.telemetry()?.playing === true &&
+        /playing/i.test(document.querySelector(".ex-pv-label")?.textContent ?? ""),
+      undefined,
+      { timeout: 5000 },
+    );
+    check(
+      "a tapped example shows loading, plays and enables Stop",
+      loading && (await mobStop.isEnabled()),
+    );
+    await tapCenter(page, mobStop);
+    await page
+      .locator('#mobile-bar [data-mb="stop"][aria-label*="cut" i]:enabled:has-text("cut")')
+      .tap({ timeout: 2000 });
+    await page.waitForFunction(
+      () => {
+        const t = window.__rustelBench.telemetry();
+        return !!t && !t.playing && !t.stopping && t.peak === 0;
+      },
+      undefined,
+      { timeout: 2000 },
+    );
+    check(
+      "Cut clears the example and disables Stop",
+      !(await mobStop.isEnabled()) && (await page.locator(".ex-card.is-previewing").count()) === 0,
+    );
+    await page.locator('[data-rail="examples"]').tap();
+    await toggleMute();
+
     // 9. Virtual keyboard open state (caret in the score + reduced height, portrait phones)
     if (boot.vw <= 760 && boot.vh >= 500) {
       await tapCenter(page, page.locator("#editor"));
@@ -2579,8 +2638,12 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       fnTokens: document.querySelectorAll(".ex-card .ex-code .tok-function").length,
       inlineStyles: document.querySelectorAll('[style]:not(input[type="file"])').length,
     }));
-    await page.locator("[data-ex-preview]").first().click();
-    await page.waitForTimeout(300);
+    await page.locator(EXAMPLE).click();
+    await page.waitForFunction(
+      () => /playing over score/.test(document.querySelector(".ex-pv-label")?.textContent ?? ""),
+      undefined,
+      { timeout: 5000 },
+    );
     const exPreviewing = await page.evaluate(() => {
       const barCv = document.querySelector<HTMLCanvasElement>(".ex-preview-bar .ex-prog-cv");
       const cardCv = document.querySelector<HTMLCanvasElement>(
@@ -2638,7 +2701,7 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
         exLoaded.fnTokens > 5 &&
         exLoaded.inlineStyles === 0 &&
         exPreviewing.barVisible &&
-        /(queuing over score|loading |playing over score)/.test(exPreviewing.barText) &&
+        exPreviewing.barText.includes("playing over score") &&
         exPreviewing.barProgW > 0 &&
         exPreviewing.cardProgW > 0 &&
         exPreviewing.edVal === scoreBeforeEx &&

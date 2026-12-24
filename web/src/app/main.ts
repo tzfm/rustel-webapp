@@ -36,6 +36,7 @@ import {
   wrapScoreLanguage,
 } from "./share.ts";
 import { effect, signal } from "./signals.ts";
+import type { StopAction } from "./stop.ts";
 import type {
   BottomPanelId,
   CompletionCatalog,
@@ -90,8 +91,6 @@ const recBtn = el<HTMLButtonElement>("rec-btn");
 const vimToggleBtn = el<HTMLButtonElement>("vim-toggle");
 
 const stateDot = el("state-dot");
-const stateWord = el("state-word");
-const playTag = el("play-tag");
 const warnBadge = el<HTMLButtonElement>("warn-badge");
 const tempoEl = el("tempo");
 const hudStats = el("hud-stats");
@@ -347,7 +346,7 @@ function syncEngineFramePlacement(): void {
     showUnlockBanner = false;
     clearTimeout(bannerTimer);
   } else {
-    const blocked = phase.get() === "playing" && st === "interrupted";
+    const blocked = preview.get() !== null || (phase.get() === "playing" && st === "interrupted");
     place = showUnlockBanner || blocked ? "wake" : "cover";
   }
   frame.className = `engine-${place}`;
@@ -446,7 +445,7 @@ let activeWebcamVideo: HTMLVideoElement | null = null;
 let menuBarInstance: StudioMenuBar | null = null;
 const pendingTraces: TraceEvent[] = [];
 let scoreHasHydra = false;
-let previewScore: string | null = null;
+const preview = signal<"loading" | "playing" | null>(null);
 let previewHydra: string | null = null;
 let vizMode: VisualMode = (prefs.vizMode as VisualMode) || "pianoroll";
 if (vizMode === "hydra") {
@@ -583,10 +582,18 @@ function syncHoverAndDoc(hoverOffset: number | null): void {
   }
 }
 
+/** Preview audio shares the transport but does not make the editor's score live. */
+function transportPhase(): AppPhase {
+  const p = phase.get();
+  return p === "ready" ? (preview.get() ?? p) : p;
+}
+
+let stopAction: StopAction = "idle";
+
 function buildMenuState(): MenuState {
   return {
     ...prefs,
-    playing: phase.get() === "playing",
+    stopAction,
     vizMode,
     sidePanel: toolsInstance?.getSidePanel() ?? "closed",
     bottomPanel: toolsInstance?.getBottomPanel() ?? "closed",
@@ -751,18 +758,16 @@ function ensureTools(): Promise<StudioTools> {
           getPlaying: () => nowPlaying,
           show,
           rebind,
-          onPreview(code, isHydra) {
-            if (isHydra) {
-              previewHydra = code;
-              stageHydra?.syncScore(hydraSrc());
-              syncVizVisibility();
-              return stageHydra?.render();
-            }
-            previewScore = code;
-            showUnlockBanner = Boolean(
-              code && phase.get() !== "playing" && audioState.get() !== "running",
-            );
-            syncEngineFramePlacement();
+          isLoading: () => phase.get() === "loading",
+          onHydraPreview(code) {
+            previewHydra = code;
+            stageHydra?.syncScore(hydraSrc());
+            syncVizVisibility();
+            stageHydra?.render();
+          },
+          onPreview(state) {
+            preview.set(state);
+            if (state && phase.get() === "stopping") phase.set("ready");
           },
           onMixerChange(master, orbits, muted, solo) {
             for (let i = 0; i < 16; i += 1) {
@@ -898,6 +903,7 @@ async function initWorkstation(): Promise<void> {
     toolsCssBoot,
   ]);
   workstationInstance = createWorkstation({
+    stopBtn,
     splitRoot,
     stageWrap,
     vizCanvas,
@@ -1199,7 +1205,7 @@ function updateHud(t: Telemetry): void {
     syncEngineFramePlacement();
   }
   if (document.hidden) return;
-  const p = phase.get();
+  const p = transportPhase();
   const isPlaying = p === "playing";
   const sounds = isPlaying || p === "stopping";
   const clockPlaying = isPlaying && t.playing === true;
@@ -1207,9 +1213,9 @@ function updateHud(t: Telemetry): void {
   const hudDue = now - lastStatMs >= 160 || p !== lastHudPhase;
   masterDock.update(t.peak, t.peakL, t.peakR, t.lufs, t.audioTap, sounds, hudDue);
   if (!isNarrow.get()) renderOrbitChips(orbitStrip, t.orbitPeaks, sounds);
-  toolsInstance?.onTelemetry(t, isPlaying);
+  toolsInstance?.onTelemetry(t, phase.get() === "playing");
 
-  const cps = currentCps.get();
+  const cps = toolsInstance?.previewCps ?? currentCps.get();
   const cycle = clockPlaying && t.cycle != null ? Math.max(0, t.cycle) : 0;
 
   if (clockPlaying) {
@@ -1270,8 +1276,9 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       if (data.tapped) {
         void editorReady.then(() => {
           const p = phase.get();
-          if (previewScore && p !== "playing") {
-            return sendFireAndForget((id) => ({ type: "play", id, text: previewScore as string }));
+          if (preview.get()) {
+            if (data.reset) toolsInstance?.resumeExamplePreview();
+            return;
           }
           if (
             p === "playing"
@@ -1292,7 +1299,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       hasTelemetry = true;
       latest.set(data);
       toolsInstance?.onClock(data);
-      if (phase.get() === "stopping" && !data.stopping) phase.set("ready");
+      if (phase.get() === "stopping" && !data.playing && !data.stopping) phase.set("ready");
       updateHud(data);
       if (phase.get() === "playing" && !document.hidden) {
         const { frame: f, sampleRate: sr, audioTap, audioTapL, audioTapR, slotTaps } = data;
@@ -1346,6 +1353,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
         toolsInstance?.greetMidi();
       } else {
         playingSceneId = null;
+        toolsInstance?.clearExamplePreview();
         phase.set("ready");
       }
       recovered.set(data);
@@ -1358,6 +1366,7 @@ addEventListener("message", (event: MessageEvent<FromFrame>) => {
       clearTimeout(bannerTimer);
       showUnlockBanner = false;
       broken.set(data.error);
+      toolsInstance?.clearExamplePreview();
       phase.set("broken");
       setError(data.error);
       syncEngineFramePlacement();
@@ -1472,7 +1481,7 @@ async function runScore(
   { sounds, line, unit, reached } = firstTurn(targetId),
 ): Promise<number> {
   clearAutoEval();
-  previewScore = previewHydra = null;
+  toolsInstance?.cancelPendingPreview();
   // The score that plays stays the last evaluation while an update loads its sounds.
   const seq = sounds === "load" ? evalSeq : ++evalSeq;
   const myStop = stopSeq;
@@ -1612,31 +1621,30 @@ function armUnlockBanner(): void {
 
 /** The first stop of a score lets its sound ring out, and the next one cuts it. */
 async function stop(): Promise<void> {
-  const tail = phase.get() === "playing" && audioState.get() === "running";
+  const tail = transportPhase() === "playing" && audioState.get() === "running";
   clearAutoEval();
-  previewScore = previewHydra = null;
   evalSeq += 1;
-  stopSeq += 1;
+  const seq = ++stopSeq;
   nowPlaying = null;
   clearTimeout(bannerTimer);
   showUnlockBanner = false;
-  try {
-    handleDone(await ask((id) => ({ type: "stop", id, tail })));
-  } finally {
-    playingSceneId = null;
-    scoreHasHydra = false;
-    if (phase.get() !== "broken") phase.set(tail ? "stopping" : "ready");
-    pendingTraces.length = 0;
-    highlightTracker?.clear();
-    forViz((v) => v.clear());
-    editor?.setHighlights([]);
-    toolsInstance?.onPerfStop();
-    lastDotClass = "";
-    lastTempoText = formatTempoText(currentCps.get(), 0);
-    tempoEl.textContent = lastTempoText;
-    syncEngineFramePlacement();
-    renderSceneTabs();
-  }
+  const stopped = ask((id) => ({ type: "stop", id, tail }));
+  // A second tap can arrive before the frame answers the first.
+  playingSceneId = null;
+  scoreHasHydra = false;
+  if (phase.get() !== "broken") phase.set(tail ? "stopping" : "ready");
+  pendingTraces.length = 0;
+  highlightTracker?.clear();
+  forViz((v) => v.clear());
+  editor?.setHighlights([]);
+  toolsInstance?.onPerfStop();
+  lastDotClass = "";
+  lastTempoText = formatTempoText(currentCps.get(), 0);
+  tempoEl.textContent = lastTempoText;
+  syncEngineFramePlacement();
+  renderSceneTabs();
+  const reply = await stopped;
+  if (seq === stopSeq) handleDone(reply);
 }
 
 async function allocations(): Promise<number> {
@@ -2215,7 +2223,7 @@ effect(() => {
 let hasTelemetry = false;
 
 effect(() => {
-  const p = phase.get();
+  const p = transportPhase();
   const a = audioState.get();
   if (!hasTelemetry) {
     setStatusText(isNarrow.get() ? "tap ▶ play" : "Alt+Enter play · Alt+. stop · F1 help");
@@ -2224,7 +2232,7 @@ effect(() => {
   } else if (p !== "playing") {
     setStatusText(statusOf(p));
   }
-  toolsInstance?.syncMetricsPlaying(p === "playing", a);
+  toolsInstance?.syncMetricsPlaying(phase.get() === "playing", a);
 });
 
 effect(() => {
@@ -2236,23 +2244,17 @@ effect(() => {
 });
 
 effect(() => {
-  const p = phase.get();
+  const p = transportPhase();
   const armed = engineArmed.get();
   const unavailable = p === "booting" || !armed;
   playBtn.disabled = unavailable;
   rewindBtn.disabled = unavailable;
   const sounds = !unavailable && /ing$/.test(p);
+  stopAction = !sounds ? "idle" : p === "stopping" ? "cut" : "stop";
+  const editing = phase.get() === "playing";
   stopBtn.disabled = !sounds;
-  workstationInstance?.syncTransport(p === "playing", unavailable, sounds);
-  playTag.textContent = p === "playing" ? "▶ eval" : "▶ play";
-  stateWord.className = sounds ? `state-word ${p}` : "state-word";
-  stateWord.textContent = sounds
-    ? p.toUpperCase()
-    : p === "broken"
-      ? "ERROR"
-      : p === "booting" || !armed
-        ? "BOOT"
-        : "STOPPED";
+  workstationInstance?.syncTransport(editing, unavailable, stopAction, p);
+  menuBarInstance?.syncStop(stopAction);
   if (p !== "playing") {
     stateDot.className = p === "broken" ? "pulse-dot is-broken" : "pulse-dot";
   }
