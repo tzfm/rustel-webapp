@@ -1,6 +1,6 @@
 //! Zero-import audio renderer wasm module.
 //!
-//! Single-threaded render exports. Nothing allocates inside `dsp_render`.
+//! Single-threaded render exports. Wave tables are prepared before the audio scope.
 
 use std::cell::UnsafeCell;
 use std::mem::{MaybeUninit, size_of};
@@ -588,9 +588,13 @@ impl Dsp {
 
     /// Gives the voice of a record to the renderer, once all of its records are here.
     fn push(&mut self, record: WireEvent) {
-        if let Some(event) = self.unpacker.unpack(record)
-            && !self.ring.push(event)
-        {
+        let Some(mut event) = self.unpacker.unpack(record) else {
+            return;
+        };
+        if event.controls.piano {
+            event.generation = self.live.generation();
+        }
+        if !self.ring.push(event) {
             count(&mut self.telemetry[RING_REFUSED], 1);
         }
     }
@@ -1230,7 +1234,6 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
     }
     let sr = f64::from(dsp.live.sample_rate().max(1));
     let frame_u64 = frame as u64;
-    let cur_gen = dsp.live.generation();
     // After skipped idle-stopped quanta, re-align scalar's internal frame clock to `frame_u64`
     // BEFORE pushing new inbox records into `dsp.ring` so fresh audition or score events are
     // never drained/discarded while `always_stopped` is active.
@@ -1274,7 +1277,6 @@ pub extern "C" fn dsp_render(frame: f64, records: u32) -> u32 {
             if !stopped_quiet {
                 continue;
             }
-            event.generation = cur_gen;
             event.ui_visuals |= AUDITION_VISUAL_BIT;
             if event.controls.choke_only || event.gain <= 0.0 {
                 dsp.audition_until_frame = dsp

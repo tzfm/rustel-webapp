@@ -409,6 +409,8 @@ function createRenderer(
     } else {
       const t0 = clock.now();
       dsp.dsp_render(quanta * QUANTUM, records);
+      // A new wave can grow the module's memory and detach the output views.
+      ensureViews();
       loadMs += Math.max(0, clock.now() - t0);
       loadQuanta += 1;
       if (loadQuanta === loadWindow) {

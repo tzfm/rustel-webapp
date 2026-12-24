@@ -16,8 +16,8 @@ pub const MAX_SAMPLE_FLOATS: usize = 16 * 1024 * 1024;
 pub const CONTROL_WORDS: usize = 9;
 pub const MAX_ORBITS: usize = 16;
 
-/// The partials in one record. A longer list takes more records.
-const RECORD_PARTIALS: usize = 32;
+/// Four voices with 4095 partials each fit in one turn of 128 records.
+const RECORD_PARTIALS: usize = 128;
 /// The lists that can wait for their other records. A change of the score can
 /// leave one incomplete.
 const MAX_OPEN_LISTS: usize = 64;
@@ -31,12 +31,23 @@ pub struct WireEvent {
 
 /// Partials of the wave of a voice. The registry of the engine module does not
 /// reach the renderer, so the renderer registers the list again.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WirePartials {
     /// The partials that the list asks for. A voice with no list has 0.
     requested: u32,
     /// Their cosine and sine terms.
-    terms: [[f32; 2]; RECORD_PARTIALS],
+    real: [f32; RECORD_PARTIALS],
+    imag: [f32; RECORD_PARTIALS],
+}
+
+impl Default for WirePartials {
+    fn default() -> Self {
+        Self {
+            requested: 0,
+            real: [0.0; RECORD_PARTIALS],
+            imag: [0.0; RECORD_PARTIALS],
+        }
+    }
 }
 
 const _: () = assert!(!std::mem::needs_drop::<WireEvent>());
@@ -151,54 +162,112 @@ fn remap_event<K, L>(e: AudioEvent<K>) -> AudioEvent<L> {
     }
 }
 
-/// The records of a voice, one after the other. The last one starts it.
-pub fn pack(event: AudioEvent) -> impl Iterator<Item = WireEvent> {
-    let list = event.controls.partials.as_ref().and_then(partials_list);
-    let (requested, real, imag) = list.unwrap_or_default();
-    let voice = remap_event(event);
-    let records = real.len().div_ceil(RECORD_PARTIALS).max(1);
-    (0..records).map(move |record| {
+/// One waiting voice owns its list until the ring takes the last record.
+pub struct PackedVoice {
+    voice: AudioEvent<()>,
+    requested: u32,
+    real: Vec<f32>,
+    imag: Vec<f32>,
+    records: std::ops::Range<usize>,
+}
+
+pub fn pack(event: AudioEvent) -> PackedVoice {
+    let (requested, real, imag) = event
+        .controls
+        .partials
+        .as_ref()
+        .and_then(partials_list)
+        .unwrap_or_default();
+    PackedVoice {
+        voice: remap_event(event),
+        requested: requested as u32,
+        records: 0..real.len().div_ceil(RECORD_PARTIALS).max(1),
+        real,
+        imag,
+    }
+}
+
+impl PackedVoice {
+    pub fn voice(&self) -> &AudioEvent<()> {
+        &self.voice
+    }
+
+    pub fn complete(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+impl Iterator for PackedVoice {
+    type Item = WireEvent;
+
+    fn next(&mut self) -> Option<WireEvent> {
+        let from = self.records.next()? * RECORD_PARTIALS;
         let mut partials = WirePartials {
-            requested: requested as u32,
+            requested: self.requested,
             ..WirePartials::default()
         };
-        let from = record * RECORD_PARTIALS;
-        let list = real.iter().zip(&imag).skip(from);
-        for (term, (cos, sin)) in partials.terms.iter_mut().zip(list) {
-            *term = [*cos, *sin];
-        }
-        WireEvent { voice, partials }
-    })
+        let count = RECORD_PARTIALS.min(self.real.len() - from);
+        partials.real[..count].copy_from_slice(&self.real[from..from + count]);
+        partials.imag[..count].copy_from_slice(&self.imag[from..from + count]);
+        Some(WireEvent {
+            voice: self.voice,
+            partials,
+        })
+    }
 }
 
 /// Makes voices of the records again.
 #[derive(Default)]
 pub struct Unpacker {
-    /// The lists that need more records, by the number of their voice.
-    open: Vec<(u64, Vec<[f32; 2]>)>,
+    /// A replacement worker can reuse onset numbers in a new generation.
+    open: Vec<OpenList>,
+}
+
+struct OpenList {
+    generation: u64,
+    onset_id: u64,
+    real: Vec<f32>,
+    imag: Vec<f32>,
 }
 
 impl Unpacker {
     /// The voice of a record. `None` while more partials of its list come.
     pub fn unpack(&mut self, record: WireEvent) -> Option<AudioEvent> {
-        let mut event = remap_event(record.voice);
-        let requested = record.partials.requested as usize;
+        let WireEvent { voice, partials } = record;
+        let requested = partials.requested as usize;
         let played = played_partials(requested);
-        if played == 0 {
+        if played <= RECORD_PARTIALS {
+            let mut event = remap_event(voice);
+            if played != 0 {
+                event.controls.partials =
+                    Some(register_partials(requested, &partials.real, &partials.imag));
+            }
             return Some(event);
         }
-        let open = self.open.iter().position(|(id, _)| *id == event.onset_id);
-        let mut list = open.map_or_else(Vec::new, |at| self.open.remove(at).1);
-        list.extend(record.partials.terms.iter().take(played - list.len()));
-        if list.len() < played {
+        let open = self.open.iter().position(|list| {
+            list.generation == voice.generation && list.onset_id == voice.onset_id
+        });
+        let mut list = open.map_or_else(
+            || OpenList {
+                generation: voice.generation,
+                onset_id: voice.onset_id,
+                real: Vec::with_capacity(played),
+                imag: Vec::with_capacity(played),
+            },
+            |at| self.open.remove(at),
+        );
+        let count = RECORD_PARTIALS.min(played - list.real.len());
+        list.real.extend_from_slice(&partials.real[..count]);
+        list.imag.extend_from_slice(&partials.imag[..count]);
+        if list.real.len() < played {
             if self.open.len() == MAX_OPEN_LISTS {
                 self.open.remove(0);
             }
-            self.open.push((event.onset_id, list));
+            self.open.push(list);
             return None;
         }
-        let (real, imag): (Vec<_>, Vec<_>) = list.iter().map(|[cos, sin]| (*cos, *sin)).unzip();
-        event.controls.partials = Some(register_partials(requested, &real, &imag));
+        let mut event = remap_event(voice);
+        event.controls.partials = Some(register_partials(requested, &list.real, &list.imag));
         Some(event)
     }
 }
@@ -263,7 +332,8 @@ pub fn canonical_event() -> WireEvent {
         requested: 2,
         ..WirePartials::default()
     };
-    partials.terms[..2].copy_from_slice(&[[0.5, -0.25], [0.125, 1.0]]);
+    partials.real[..2].copy_from_slice(&[0.5, 0.125]);
+    partials.imag[..2].copy_from_slice(&[-0.25, 1.0]);
     WireEvent { voice, partials }
 }
 
@@ -282,9 +352,23 @@ mod tests {
     }
 
     #[test]
+    fn a_new_generation_can_reuse_an_unfinished_onset() {
+        let mut unpacker = Unpacker::default();
+        let first = pack(voice(1, 256)).next().unwrap();
+        assert!(unpacker.unpack(first).is_none());
+        let mut next = voice(1, 160);
+        next.generation += 1;
+        let expected = next.controls.partials;
+        let mut records = pack(next);
+        assert!(unpacker.unpack(records.next().unwrap()).is_none());
+        let event = unpacker.unpack(records.next().unwrap()).unwrap();
+        assert_eq!(event.controls.partials, expected);
+    }
+
+    #[test]
     fn a_voice_keeps_its_wave_through_the_records() {
         let mut unpacker = Unpacker::default();
-        for requested in [1, 32, 33, 200, 2047, 3000, 4096, 5000] {
+        for requested in [1, 128, 129, 200, 2047, 3000, 4096, 5000] {
             // The records of two voices can mix.
             let one: Vec<_> = pack(voice(1, requested)).collect();
             let two: Vec<_> = pack(voice(2, requested + 1)).collect();

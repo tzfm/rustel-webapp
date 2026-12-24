@@ -167,9 +167,9 @@ test("partials and the n of a synth set the wave of a voice", async () => {
   assert.ok(sine.some((sample) => sample > 1000));
   const flipped = sine.map((sample) => -sample);
   assert.ok(differs(first, flipped) <= 2);
-  // A list of 40 partials is longer than a record.
+  // Only the first partial of the second record sounds.
   const last = await sound(
-    'freq(50).s("user").partials(Array.from({ length: 40 }, (_, at) => Number(at === 39)))',
+    'freq(2000 / 129).s("user").partials(Array.from({ length: 129 }, (_, at) => Number(at === 128)))',
   );
   assert.ok(differs(last, sine) < 50, `${differs(last, sine)}`);
 });

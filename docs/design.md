@@ -43,7 +43,7 @@ The frame loads each on its first use. Both read their input with `input`, `run`
 and `reply`. The copy has `copy` in place of `run`.
 
 The wire contract in `crates/wire` defines `WireEvent`: an `AudioEvent<()>` and
-up to 32 partials of its wave. It is strictly `Copy` and verified at compile time
+up to 128 partials of its wave. It is strictly `Copy` and verified at compile time
 to carry no owned heap pointers across separate wasm memories. A longer list of
 partials takes more records, and the last one starts the voice.
 
