@@ -7,8 +7,8 @@
 
 import { focusBack, listKey } from "./panel-keys.ts";
 import { formatRecDuration } from "./recorder.ts";
+import { isWrappedLanguage, type ScoreLanguage } from "./score-language.ts";
 import { readSession } from "./session-file.ts";
-import type { ScoreLanguage } from "./share.ts";
 
 /** A score as an update read it: the name of its scene, its text and its language. */
 export interface PlayedScore {
@@ -110,7 +110,7 @@ function sanitizeCues(rawCues: readonly unknown[]): PerfCue[] {
         kind: "eval",
         scene: typeof c.scene === "string" ? c.scene : "scene",
         text: c.text,
-        ...(c.lang === "mondo" || c.lang === "tidal" ? { lang: c.lang } : {}),
+        ...(isWrappedLanguage(c.lang) ? { lang: c.lang } : {}),
         ...(c.rewind === true ? { rewind: true } : {}),
       });
     } else if (

@@ -102,10 +102,10 @@ test("another window changes the closed scores, and bad data is no score", () =>
 test("another set keeps the scores that it replaces", () => {
   keepClosed([scene(9, "old", "o")]);
   const last = [scene(1, "one", "1"), scene(2, "empty", " \n"), scene(3, "both", "b")];
-  const inFile = [{ name: "file", text: "f\r\ng" }, { name: "both", text: "b" }, "x"];
+  const inFile = [{ name: "file", text: "f\r\ng", lang: "scd" }, { name: "both", text: "b" }, "x"];
   assert.equal(keepForSet(last, [scene(1, "both", "b")], inFile), true);
   assert.deepEqual(names(), ["old", "one", "file"]);
-  assert.equal(closedScores().at(-1)?.text, "f\ng");
+  assert.deepEqual(closedScores().at(-1), { name: "file", text: "f\ng", lang: "scd" });
 });
 
 test("the set lists its scores by name, then by language", () => {

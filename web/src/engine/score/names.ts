@@ -12,6 +12,8 @@ import { define, type Surface } from "./surface.ts";
 export interface SampleSpec {
   source: unknown;
   baseUrl?: string;
+  /** Frame-local synth sounds. No score-provided address is fetched for these. */
+  synths?: { name: string; id: number; play: boolean }[];
 }
 
 /** A pattern: `preload` reads its first cycle, `cps` calls its method. */

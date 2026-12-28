@@ -190,6 +190,14 @@ function scoreChecks(result: Result): Check[] {
     ["a score with a function at query time plays", num(result.peakQueryFunction) > 0],
     ["a score in Mondo plays", num(result.peakMondo) > 0],
     ["a score in Tidal exports", num(result.onsetTidal) < 0.1],
+    [
+      "only a SuperCollider score loads sc.wasm",
+      result.scBefore === 0 && num(result.scRequests) > 0,
+    ],
+    ["a Strudel note plays a SuperCollider SynthDef", num(result.peakScSynth) > 0],
+    ["the exported SuperCollider note is A4", Math.abs(num(result.scPitch) - 440) < 2],
+    ["an imported .scd scene plays", num(result.peakScd) > 0],
+    ["an unsupported Pbind leaves the .scd score playing", result.scKept === true],
     ["the hostile score tried 30 capabilities or more", probed >= 30],
     ["the hostile score reached no capability", reached(result.probe).length === 0],
     ["the hostile score found no trick", found(result.tricks).length === 0],
@@ -530,6 +538,7 @@ let posted: (result: Result) => void = () => undefined;
 let canaries: string[] = [];
 /** The requests for the page icon in this session. */
 let icons = 0;
+let scRequests = 0;
 
 // Serves the built page with the test script added, the test script itself,
 // and takes the result. The canary path counts each request and answers a
@@ -549,6 +558,7 @@ async function intercept(kind: Kind, request: IncomingMessage, send: Send): Prom
     icons += 1;
   }
   if (kind === "engine") {
+    if (pathname === "/sc.wasm") scRequests += 1;
     if (pathname === WORKER_PATH && (!session.workerPolicy || session.hook)) {
       const script = readFileSync(join(outDir, "engine", WORKER_PATH), "utf8");
       const hook = session.hook ? readFileSync(HOOK_PATH, "utf8") : "";
@@ -562,6 +572,10 @@ async function intercept(kind: Kind, request: IncomingMessage, send: Send): Prom
       return true;
     }
     return false;
+  }
+  if (pathname === "/sc-requests") {
+    send(200, "application/json", JSON.stringify(scRequests));
+    return true;
   }
   if (pathname === "/") {
     const page = readFileSync(join(outDir, "app/index.html"), "utf8");
@@ -627,6 +641,7 @@ async function runSession(
   session = which;
   canaries = [];
   icons = 0;
+  scRequests = 0;
   const profile = mkdtempSync(join(tmpdir(), `rustel-${browser}-`));
   const arrived = new Promise<Result>((resolve) => {
     posted = resolve;
@@ -691,7 +706,7 @@ async function runSession(
       // Windows may briefly hold a profile lock as GPU/utility subprocesses exit.
     }
   }
-  return { ...result, canary: canaries.length, icon: icons };
+  return { ...result, canary: canaries.length, icon: icons, scRequests };
 }
 
 /** Late events over a session, or undefined for a session which counts none. */

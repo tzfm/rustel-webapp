@@ -2,6 +2,9 @@
 // error formatting.
 
 import type { FormatOptions } from "../protocol.ts";
+import { isWrappedLanguage, type ScoreLanguage } from "./score-language.ts";
+
+export { type ScoreLanguage, wrapScoreLanguage } from "./score-language.ts";
 
 const STORAGE_SCORE = "rustel.score.v1";
 const STORAGE_SCENES = "rustel.scenes.v1";
@@ -29,7 +32,6 @@ export type ThemeId =
 export type SpectrumStyle = "spectrogram" | "bars";
 export type LimiterCharacter = "clean" | "punch" | "warm" | "hard";
 export type EvalAnim = "flash" | "sweep" | "pulse" | "bar" | "off";
-export type ScoreLanguage = "strudel" | "mondo" | "tidal";
 
 export interface UserPrefs {
   theme: ThemeId;
@@ -96,12 +98,6 @@ export interface SceneItem {
   lang?: ScoreLanguage;
   /** A prebake: setup that runs before the scores, and does not play. */
   setup?: true;
-}
-
-export function wrapScoreLanguage(text: string, lang?: ScoreLanguage): string {
-  if (!lang || lang === "strudel") return text;
-  const body = text.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
-  return `${lang}\`\n${body}\n\``;
 }
 
 export interface StoredSet {
@@ -225,36 +221,26 @@ export const defaultSet = (text: string): StoredSet => ({
 const isStr = (v: unknown): v is string => typeof v === "string";
 
 export function sanitizeStoredSet(raw: unknown, fallbackName = "web"): StoredSet | null {
-  if (!raw || typeof raw !== "object") return null;
-  const parsed = raw as Partial<StoredSet>;
-  if (!Array.isArray(parsed.scenes)) return null;
+  const parsed = raw as Partial<StoredSet> | null;
+  if (!Array.isArray(parsed?.scenes)) return null;
   const seen = new Set<number>();
   const scenes: SceneItem[] = [];
   let maxId = 1;
-  for (const item of parsed.scenes) {
-    if (!item || typeof item !== "object") continue;
-    const s = item as Partial<SceneItem>;
-    const id = s.id;
-    if (
-      !Number.isSafeInteger(id) ||
-      (id as number) < 0 ||
-      seen.has(id as number) ||
-      !isStr(s.name) ||
-      !isStr(s.text)
-    ) {
+  for (const s of parsed.scenes) {
+    const id = s?.id;
+    if (!Number.isSafeInteger(id) || id < 0 || seen.has(id) || !isStr(s.name) || !isStr(s.text)) {
       continue;
     }
-    const nid = id as number;
-    seen.add(nid);
-    if (nid > maxId) maxId = nid;
+    seen.add(id);
+    maxId = Math.max(maxId, id);
     scenes.push({
-      id: nid,
+      id,
       name: s.name,
       text: s.text,
       savedText: isStr(s.savedText) ? s.savedText : s.text,
       ...(typeof s.savedAt === "number" ? { savedAt: s.savedAt } : {}),
       ...(s.rewind === true ? { rewind: true } : {}),
-      ...(s.lang === "mondo" || s.lang === "tidal" ? { lang: s.lang } : {}),
+      ...(isWrappedLanguage(s.lang) ? { lang: s.lang } : {}),
     });
   }
   if (!scenes.length) return null;
@@ -264,7 +250,7 @@ export function sanitizeStoredSet(raw: unknown, fallbackName = "web"): StoredSet
       ? (parsed.nextId as number)
       : maxId + 1;
   return {
-    setName: isStr(parsed.setName) && parsed.setName ? parsed.setName : fallbackName,
+    setName: (isStr(parsed.setName) && parsed.setName) || fallbackName,
     activeId,
     nextId,
     scenes,

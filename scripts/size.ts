@@ -49,6 +49,8 @@ const LAZY = new Set([
   "engine/samples.js",
   "engine/stretch-worker.js",
   "engine/stretch.wasm",
+  "engine/sc-worker.js",
+  "engine/sc.wasm",
 ]);
 const OTHER = "other";
 

@@ -8,6 +8,7 @@ const BUILD = "__BUILD_ID__";
 const PREFIX = "__CACHE_PREFIX__";
 const PAGE = "__PAGE__";
 const FILES = __FILES__;
+const optional = (file) => file === "sc.wasm" || file === "sc-worker.js";
 /** Builds to keep, for the tabs which stay open over some deploys. */
 const KEEP_BUILDS = 4;
 /** A dead link can hold a request for minutes. The cached page answers after this time. */
@@ -32,7 +33,9 @@ async function install() {
   await caches.delete(PREFIX + BUILD);
   const cache = await caches.open(PREFIX + BUILD);
   await Promise.all(
-    FILES.map(async (file) => cache.put(`./${file}`, await get(file, `./${file}?v=${BUILD}`))),
+    FILES.filter((file) => !optional(file)).map(async (file) =>
+      cache.put(`./${file}`, await get(file, `./${file}?v=${BUILD}`)),
+    ),
   );
   // The page goes in last, so a build with a page is complete. A page of
   // another build shows that a deploy ran during the download.
@@ -63,8 +66,17 @@ async function answer(request, file, build) {
     file === PAGE &&
     new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), PAGE_WAIT_MS));
   try {
-    return await (late ? Promise.race([live, late]) : live);
+    const response = await (late ? Promise.race([live, late]) : live);
+    if (optional(file) && build === BUILD && response.ok) {
+      const copy = response.clone();
+      await caches
+        .open(PREFIX + build)
+        .then((cache) => cache.put(`./${file}`, copy))
+        .catch(() => {});
+    }
+    return response;
   } catch {
+    if (optional(file)) return live;
     return (await newest(file)) ?? live;
   }
 }

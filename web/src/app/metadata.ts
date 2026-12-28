@@ -16,6 +16,7 @@ const COMMENTS: Record<ScoreLanguage, Comments> = {
   strudel: { lines: ["//"], blocks: true },
   mondo: { lines: ["//"], blocks: false },
   tidal: { lines: ["--"], blocks: false },
+  scd: { lines: ["//"], blocks: true },
 };
 
 const ANY: Comments = { lines: ["//", "--"], blocks: true };
@@ -116,7 +117,7 @@ export function declaredLanguage(text: string): ScoreLanguage | undefined {
 }
 
 /** The edit that makes the `@lang` field of a score name `language`, in a comment of that
- * language. A field in a block, which only Strudel reads, loses its line for the others. */
+ * language. A field in a block loses its line if the new language has no block comments. */
 export function langFieldEdit(text: string, language: ScoreLanguage): TextEdit | null {
   const field = findField(text, "lang", ANY);
   if (field === undefined) return null;

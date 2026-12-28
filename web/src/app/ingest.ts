@@ -41,6 +41,7 @@ const SCORE_LANGS = new Map<string, ScoreLanguage>([
   ["txt", "strudel"],
   ["mondo", "mondo"],
   ["tidal", "tidal"],
+  ["scd", "scd"],
 ]);
 
 /** The most file names in one message. */

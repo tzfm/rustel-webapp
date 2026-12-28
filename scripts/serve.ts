@@ -98,7 +98,7 @@ export async function serve(
       const set =
         kind === "engine" && SCORE_WORKERS.includes(path)
           ? headers.engineWorker
-          : kind === "engine" && path === "/stretch-worker.js"
+          : kind === "engine" && ["/stretch-worker.js", "/sc-worker.js"].includes(path)
             ? headers.stretchWorker
             : kind === "app" && EMBED_APP_PATH_RE.test(path)
               ? headers.embed

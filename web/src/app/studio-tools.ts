@@ -258,7 +258,7 @@ export function applySmartInsert(
   }
 }
 
-export const LANG_IDS: Record<ScoreLanguage, number> = { strudel: 0, mondo: 1, tidal: 2 };
+const LANG_IDS: Record<Exclude<ScoreLanguage, "scd">, number> = { strudel: 0, mondo: 1, tidal: 2 };
 
 let activeLintSeq = 0;
 
@@ -290,6 +290,8 @@ export function runLintForEditor(
     );
   };
   apply();
+  // The SuperCollider compiler reports errors at evaluation. The linter has no SC parser.
+  if (lang === "scd") return;
   void askFrame((id) => ({ type: "lint", id, text, lang: LANG_IDS[lang] }))
     .then((r) => {
       if (seq !== activeLintSeq || getText() !== text || getLang() !== lang) return;
@@ -2354,7 +2356,7 @@ export class StudioTools {
 
   /** Copies the score with the focus and the definitions that it uses from its prebakes. */
   private async copyWithPrebakes(): Promise<void> {
-    const copy = this.host.workstation()?.prebakes.copyOf(this.host.getText());
+    const copy = this.host.workstation()?.prebakes.copyOf(this.host.getScore());
     if (!copy) return;
     try {
       const copied = await copyLater(copy.then(({ source }) => source));

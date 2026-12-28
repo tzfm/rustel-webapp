@@ -2,7 +2,8 @@
 // player deletes it, the way its file stays in the folder of a set in the terminal Studio.
 
 import { isSceneName, sceneTitle, scoreFields } from "./metadata.ts";
-import type { SceneItem, ScoreLanguage } from "./share.ts";
+import { isWrappedLanguage, type ScoreLanguage } from "./score-language.ts";
+import type { SceneItem } from "./share.ts";
 
 const STORAGE_KEY = "rustel.closed.v1";
 
@@ -35,7 +36,7 @@ export const sameScore = (a: ClosedScore, b: ClosedScore): boolean =>
 const closed = ({ name, text, lang, savedAt }: ClosedScore): ClosedScore => ({
   name,
   text,
-  ...(lang === "mondo" || lang === "tidal" ? { lang } : {}),
+  ...(isWrappedLanguage(lang) ? { lang } : {}),
   ...(typeof savedAt === "number" ? { savedAt } : {}),
 });
 

@@ -93,6 +93,29 @@ MP3, MIDI, stems, and a length that runs until silence are in native rustel only
 - Cross-origin sandbox with Worker CSP `default-src 'none'`, global lockdown,
   and standby Worker recovery on hang, trap, or death.
 
+## SuperCollider
+
+Open a `.scd` file or choose Scene > Language > SuperCollider. Try this in
+an empty scene.
+
+```supercollider
+{ SinOsc.ar(220) * 0.05 }.play;
+```
+
+In a Strudel scene, use a tagged template to keep the backslashes in a
+SuperCollider symbol.
+
+```js
+scd`SynthDef(\bell, { |freq=440| Out.ar(0, SinOsc.ar(freq) * 0.05) }).add;`
+note('a4').scsynth('bell')
+```
+
+The browser downloads the rustel SuperCollider compiler on first use. It
+renders eight seconds of a playing function and repeats it. For a named
+synth it renders three seconds at C4 and shifts the pitch for each note.
+The gate closes after two seconds. Use native rustel for patterns such as
+`Pbind`, longer evolving sounds and live changes to synth parameters.
+
 ## Native rustel only
 
 These calls stop the score with a message that names the reason. Run the score
@@ -101,7 +124,6 @@ with native rustel to use them.
 | Call | Reason |
 | --- | --- |
 | `csound()`, `csoundm()`, `loadCSound()`, `loadOrc()` | The web app has no Csound. |
-| `scsynth()`, `scd()`, `supercollider()`, `loadSuperCollider()` | The web app has no SuperCollider. |
 | `vst()`, `vsti()` | The web app hosts no VST3 plugin. |
 | `K()`, `worklet()` | The web app has no KabelSalat graph engine. |
 | `talkit()`, `speak()` | The web app has no talkit voice. |

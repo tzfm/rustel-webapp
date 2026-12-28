@@ -993,10 +993,16 @@ export function createSampleCatalog(
   };
 
   const applyScoreSpec = async (
-    { source, baseUrl: base }: SampleSpec,
+    { source, baseUrl: base, synths }: SampleSpec,
     fault: (source: string, reason: string) => void,
     banks: Map<string, Bank>,
   ): Promise<void> => {
+    if (synths) {
+      for (const { name, id, play } of synths) {
+        banks.set(name, { urls: [`sc:${id}`], shownCount: 1, noteKeys: play ? undefined : ["C4"] });
+      }
+      return;
+    }
     const refused: string[] = [];
     if (typeof source === "string") {
       try {
