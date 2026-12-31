@@ -288,6 +288,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -890,6 +896,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustel-supercollider"
+version = "0.1.14"
+source = "git+https://github.com/tzfm/rustel?branch=main#e748fb5b6493b99bb92985409db450d286e0a55b"
+dependencies = [
+ "libm",
+ "rustel-core",
+ "rustel-fraction",
+]
+
+[[package]]
 name = "rustel-talkit"
 version = "0.1.2"
 source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.2#7097c90ff8807affe24ffbc2a24c85c6b5130173"
@@ -972,6 +988,14 @@ dependencies = [
  "rustel-ext",
  "rustel-jsruntime",
  "rustel-voice",
+ "serde_json",
+]
+
+[[package]]
+name = "rustel-web-sc"
+version = "0.0.0"
+dependencies = [
+ "rustel-supercollider",
  "serde_json",
 ]
 

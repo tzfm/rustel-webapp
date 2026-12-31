@@ -42,6 +42,14 @@ and `format.wasm` the score formatter and the copy of a score with its prebakes.
 The frame loads each on its first use. Both read their input with `input`, `run`
 and `reply`. The copy has `copy` in place of `run`.
 
+The frame loads `sc.wasm` and `sc-worker.js` on the first SuperCollider
+render. The service worker caches them on use. A separate worker compiles
+the source and renders interleaved stereo at 48 kHz. It has a 64 MiB
+WebAssembly memory limit and a ten second timeout. The score worker receives
+names and IDs. The frame keeps up to two banks of eight sounds. Playback and
+export read the same sounds through the sample manager. No compiler runs in
+the audio worklet.
+
 The wire contract in `crates/wire` defines `WireEvent`: an `AudioEvent<()>` and
 up to 128 partials of its wave. It is strictly `Copy` and verified at compile time
 to carry no owned heap pointers across separate wasm memories. A longer list of

@@ -67,7 +67,7 @@ const MENUS: MenuGroup[] = [
       { id: "scene:new", label: "New Scene", key: "Alt+N" },
       {
         id: "file:import-score",
-        label: "Import Score (.strudel/.mondo/.tidal)...",
+        label: "Import Score (.strudel/.mondo/.tidal/.scd)...",
         key: "Ctrl+O",
       },
       { id: "file:import-midi", label: "Import MIDI (.mid)..." },
@@ -145,6 +145,12 @@ const MENUS: MenuGroup[] = [
         label: "Tidal",
         key: ".tidal",
         checked: (s) => s.sceneLang === "tidal",
+      },
+      {
+        id: "lang:scd",
+        label: "SuperCollider",
+        key: ".scd",
+        checked: (s) => s.sceneLang === "scd",
       },
       { sep: true },
       {

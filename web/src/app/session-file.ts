@@ -5,8 +5,8 @@
 
 import { buildByteToUtf16 } from "./highlights.ts";
 import { parseSlidersFromText } from "./inline-sliders.ts";
+import { isWrappedLanguage, type ScoreLanguage, wrapScoreLanguage } from "./score-language.ts";
 import type { PerformanceTape } from "./session-tape.ts";
-import type { ScoreLanguage } from "./share.ts";
 import { fromBase64, toBase64 } from "./share-codec.ts";
 
 type Item = Record<string, unknown>;
@@ -83,12 +83,12 @@ function parsed(line: string): Item | null {
   }
 }
 
-/** A score of a file as the page plays it. The page says itself that it has no SuperCollider. */
+/** A score of a file as the page plays it. */
 function score(text: string, language: unknown): { text: string; lang?: ScoreLanguage } {
-  if (language === "mondo" || language === "tidal") return { text, lang: language };
-  if (language !== "mini" && language !== "scd") return { text };
+  if (isWrappedLanguage(language)) return { text, lang: language };
+  if (language !== "mini") return { text };
   const quoted = `\`${text.replace(/[`\\$]/g, "\\$&")}\``;
-  return { text: language === "mini" ? `s(${quoted})` : `supercollider${quoted}` };
+  return { text: `s(${quoted})` };
 }
 
 /** `text` after a line that sets the tempo. The score can still set its own. */
@@ -171,6 +171,11 @@ export function readSession(
     sliders = now;
     // The tempo that the set began at, when it was not the usual one.
     if (typeof header.baseline_cps === "number" && cues.every(({ kind }) => kind !== "eval")) {
+      // A SuperCollider score takes the initial tempo from its Strudel host.
+      if (lang === "scd") {
+        text = wrapScoreLanguage(text, lang);
+        lang = undefined;
+      }
       text = atTempo(header.baseline_cps, text, lang);
       sliders = null;
     }

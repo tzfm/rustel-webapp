@@ -22,6 +22,7 @@ import {
   nextRest,
   type SampleCatalog,
 } from "./sample-catalog.ts";
+import { synthSound } from "./sc.ts";
 
 export { setAudioCacheLimit } from "./audio-cache.ts";
 export { liveBank, quietBank } from "./live-bank.ts";
@@ -32,6 +33,7 @@ export {
   resolvePackShorthand,
   type SampleCatalog,
 } from "./sample-catalog.ts";
+export { renderSc } from "./sc.ts";
 
 import type { LengthOf, SampleSpec } from "./score/names.ts";
 
@@ -461,7 +463,7 @@ export class SampleManager {
     const beginLoad = (sound: string, variant: number, url: string): boolean => {
       const key = `${sound}:${variant}`;
       if (states.get(key) === "loading") return false;
-      if (!isAllowedSampleUrl(url)) {
+      if (!url.startsWith("sc:") && !isAllowedSampleUrl(url)) {
         markFailed(sound, variant, key, BLOCKED_URL);
         return false;
       }
@@ -541,16 +543,24 @@ export class SampleManager {
       return n;
     };
 
+    const readSound = async (url: string, sound: string) => {
+      if (url.startsWith("sc:")) return synthSound(url);
+      const bytes = await fetchAudio(url, MAX_SOUND_BYTES);
+      return decodeOne(bytes.buffer as ArrayBuffer, sound);
+    };
+
     const installDecoded = async (
       sound: string,
       variant: number,
-      raw: ArrayBuffer,
+      raw: ArrayBuffer | string,
       myEpoch = epoch,
       current: () => boolean = () => true,
       onInstalled?: () => void,
     ): Promise<void> => {
       const key = `${sound}:${variant}`;
-      const { pcm, ch, sr, ds } = await decodeOne(raw, sound);
+      const { pcm, ch, sr, ds } = await (typeof raw === "string"
+        ? readSound(raw, sound)
+        : decodeOne(raw, sound));
       if (myEpoch !== epoch || !current()) return;
       const bytes = pcm.byteLength;
       const begin = previewBegin(pcm, ch, sr);
@@ -712,10 +722,7 @@ export class SampleManager {
             cb.onStatus(sound, variant, "ready", `${zones.length} zones`);
           });
         } else {
-          const bytes = await fetchAudio(url, MAX_SOUND_BYTES);
-          if (myEpoch === epoch) {
-            await installDecoded(sound, variant, bytes.buffer as ArrayBuffer, myEpoch, current);
-          }
+          await installDecoded(sound, variant, url, myEpoch, current);
         }
       } catch (error) {
         if (myEpoch !== epoch || !current()) return;
@@ -767,18 +774,18 @@ export class SampleManager {
           job = { ch: 1, sr: cb.targetSampleRate ?? 48_000, begin, end, ratio, bundled: true };
         } else {
           const raw = localRaw.get(`${sound}:${variant}`);
-          let data: ArrayBuffer;
+          let data: Awaited<ReturnType<typeof decodeOne>>;
           if (raw === null) throw new Error("the local source is no longer cached");
           if (raw !== undefined) {
-            data = raw.slice(0);
+            data = await decodeOne(raw.slice(0));
           } else {
             const src = await resolveSource(sound, variant);
             if (current()) origins.set(`${sound}:${variant}`, src?.[2]);
             if (!src || src[0]) throw new Error("the source is not available");
-            data = (await fetchAudio(src[2], MAX_SOUND_BYTES)).buffer as ArrayBuffer;
+            data = await readSound(src[2], "");
           }
           if (!current()) return;
-          const { pcm, ch, sr } = await decodeOne(data);
+          const { pcm, ch, sr } = data;
           job = { pcm, ch, sr, begin, end, ratio };
         }
         if (!current()) return;
@@ -913,18 +920,16 @@ export class SampleManager {
         try {
           const raw = localRaw.get(`${sound}:${variant}`);
           if (variant !== BUNDLED_STRETCH_VARIANT && raw !== null) {
-            let bytes: ArrayBuffer | undefined;
             if (raw !== undefined) {
-              bytes = raw.slice(0);
+              sample = { sound, variant, ...(await decodeOne(raw.slice(0), sound)) };
             } else {
               const src = await resolveSource(sound, rawVariant);
-              if (src && isAllowedSampleUrl(src[2])) {
+              if (src && (src[2].startsWith("sc:") || isAllowedSampleUrl(src[2]))) {
                 [font, variant] = src;
                 if (font) zones = await decodeFontUrl(src[2]);
-                else bytes = (await fetchAudio(src[2], MAX_SOUND_BYTES)).buffer as ArrayBuffer;
+                else sample = { sound, variant, ...(await readSound(src[2], sound)) };
               }
             }
-            if (bytes) sample = { sound, variant, ...(await decodeOne(bytes, sound)) };
           }
         } catch {
           // The export can still stretch a source installed in an earlier pass.

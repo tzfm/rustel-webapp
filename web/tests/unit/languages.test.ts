@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { createEvaluator, type Player } from "../../src/engine/evaluate.ts";
+import { openLanguages } from "../../src/engine/score/languages.ts";
 import { openScoreHost, type ScoreHost } from "../../src/engine/score/score.ts";
 import { createTranspiler } from "../../src/engine/transpiler.ts";
 import { compiled, open } from "./score-fixture.ts";
@@ -36,6 +37,28 @@ function player(host: ScoreHost) {
 }
 
 const run = player((await open(() => transpiler)).host);
+
+test("scd preserves symbols and scopes named synths to the current score", async () => {
+  const renders: string[] = [];
+  const host = await openScoreHost(
+    await compiled,
+    () => transpiler,
+    undefined,
+    async () => openLanguages,
+    async (source) => {
+      renders.push(source);
+      return JSON.stringify({ synths: [{ name: "bell", id: 1, play: false }] });
+    },
+  );
+  const play = player(host);
+  const synth = String.raw`SynthDef(\bell, { |freq=440| Out.ar(0, SinOsc.ar(freq) * 0.05) }).add;`;
+  assert.match(await play(`scd\`${synth}\`\nnote('a4').scsynth('bell')`), /s:bell/);
+  assert.deepEqual(renders, [`${synth}\n`]);
+  assert.match(await play("note('a4').scsynth('bell')"), /Define a SuperCollider/);
+  assert.match(await play("s('bd')"), /s:bd/);
+  assert.deepEqual(host.names.effects.sampleSpecs, []);
+  assert.equal(renders.length, 1);
+});
 
 /** Each score of the language plays what the script beside it plays. */
 async function playsAs(language: string, rows: [string, string][]): Promise<void> {

@@ -1,5 +1,5 @@
 //! Names which run only in native rustel. The browser build has no Csound,
-//! no SuperCollider, no VST3 host, no KabelSalat graph engine and no talkit
+//! no VST3 host, no KabelSalat graph engine and no talkit
 //! voice. It reads no SoundFont 2 file, and the score Worker opens no socket.
 //! Each name refuses with the reason, so a score written for native rustel
 //! stops with a clear message, and not with "is not defined".
@@ -31,14 +31,6 @@ pub const TABLE: &[Native] = &[
     refuse!("loadCsound", GLOBAL, "the web app has no Csound."),
     refuse!("loadcsound", GLOBAL, "the web app has no Csound."),
     refuse!("loadOrc", GLOBAL, "the web app has no Csound."),
-    refuse!("scsynth", BOTH, "the web app has no SuperCollider."),
-    refuse!("scd", GLOBAL, "the web app has no SuperCollider."),
-    refuse!("supercollider", GLOBAL, "the web app has no SuperCollider."),
-    refuse!(
-        "loadSuperCollider",
-        GLOBAL,
-        "the web app has no SuperCollider."
-    ),
     refuse!("vst", BOTH, "the web app hosts no VST3 plugin."),
     refuse!("vsti", BOTH, "the web app hosts no VST3 plugin."),
     refuse!(

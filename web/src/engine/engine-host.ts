@@ -40,9 +40,9 @@ export type EngineNews =
       value?: number;
     };
 
-/** What a score asks the page: the length of a sound, or without one the code of Mondo and Tidal.
+/** A score can ask the page for a duration, a synth render, or the language helpers.
  * A Worker has no network. */
-export type Question = { type: "ask"; sound?: Parameters<LengthOf> };
+export type Question = { type: "ask"; sound?: Parameters<LengthOf>; sc?: string };
 /** The answer to a `Question`. No value means that the code did not load. */
 export type Answer = { type: "told"; value?: number | string };
 
@@ -229,12 +229,12 @@ let asked: Promise<unknown> = Promise.resolve();
 let onAnswer: ((value: Answer["value"]) => void) | undefined;
 
 /** Asks the page, which answers one question at a time. */
-function ask(sound?: Question["sound"]): Promise<Answer["value"]> {
+function ask(sound?: Question["sound"], sc?: string): Promise<Answer["value"]> {
   const answer = asked.then(
     () =>
       new Promise<Answer["value"]>((resolve) => {
         onAnswer = resolve;
-        post({ type: "ask", sound } satisfies Question);
+        post({ type: "ask", sound, sc } satisfies Question);
       }),
   );
   asked = answer;
@@ -249,7 +249,7 @@ const lengthOf = ((...sound) => ask(sound)) as LengthOf;
 const loadLanguages: LoadLanguages = async () => {
   const code = await ask();
   if (code === undefined) {
-    throw new Error("Mondo and Tidal did not load. Check the connection and play the score again.");
+    throw new Error("The score language did not load. Check the connection and try again.");
   }
   return makeFunction(`${code}return languages`)().openLanguages;
 };
@@ -260,7 +260,9 @@ export async function openEngine(
   sampleRate: number,
 ): Promise<void> {
   transpilerModule = t;
-  scoreHost = await openScoreHost(e, ensureTranspiler, lengthOf, loadLanguages);
+  scoreHost = await openScoreHost(e, ensureTranspiler, lengthOf, loadLanguages, (source) =>
+    ask(undefined, source),
+  );
   engine = scoreHost.binding.exports as unknown as EngineExports;
   const address = engine.engine_init(sampleRate);
   if (address === 0) {

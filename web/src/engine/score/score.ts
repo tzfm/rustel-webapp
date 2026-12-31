@@ -11,7 +11,7 @@ import type { LanguageParser } from "../transpiler.ts";
 import { type Binding, compile, messageOf, openBinding, type PatternObject } from "./binding.ts";
 import { installHelpers } from "./helpers.ts";
 import { LANES, laneOf } from "./languages/lane.ts";
-import type { openLanguages } from "./languages.ts";
+import type { openLanguages, RenderSc } from "./languages.ts";
 import { installNames, type LengthOf, type ScoreNames } from "./names.ts";
 import { installQuery } from "./query.ts";
 import { installRegister } from "./register.ts";
@@ -19,7 +19,7 @@ import { installSurface, type Surface } from "./surface.ts";
 
 export { compile, messageOf };
 
-/** Loads Mondo and Tidal. Most scores name neither, so a worker starts without them. */
+/** Load the language helpers only when a score names one. */
 export type LoadLanguages = () => Promise<typeof openLanguages>;
 
 /** What the transpiler knows of the source before the run. */
@@ -73,13 +73,24 @@ const namesOf = (object: object): Names =>
   Object.assign(Object.create(null), Object.getOwnPropertyDescriptors(object));
 
 const IDENT_RE = /[A-Za-z_$][\w$]*/g;
-const LANGUAGES_RE = /\b(?:tidal|mondo|mondolang|mondi)\b/;
+const LANGUAGES = [
+  "tidal",
+  "mondo",
+  "mondolang",
+  "mondi",
+  "scd",
+  "supercollider",
+  "loadSuperCollider",
+  "scsynth",
+];
+const LANGUAGES_RE = new RegExp(`\\b(?:${LANGUAGES.join("|")})\\b`);
 
 export async function openScoreHost(
   module: WebAssembly.Module,
   getParser?: () => LanguageParser,
   lengthOf?: LengthOf,
   loadLanguages?: LoadLanguages,
+  renderSc?: RenderSc,
 ): Promise<ScoreHost> {
   const binding = await openBinding(module);
   const surface = installSurface(binding);
@@ -88,12 +99,13 @@ export async function openScoreHost(
   installQuery(binding, surface);
   installHelpers(surface);
   let languages: ReturnType<typeof openLanguages> | undefined;
-  for (const name of ["tidal", "mondo", "mondolang", "mondi"]) {
-    surface.scope[name] = (...args: unknown[]) => {
+  for (const name of LANGUAGES) {
+    surface.scope[name] = function (this: unknown, ...args: unknown[]) {
       if (!languages) throw new ReferenceError(`${name} is not defined`);
-      return languages[name](...args);
+      return languages.calls[name].apply(this, args);
     };
   }
+  surface.proto.scsynth = surface.scope.scsynth;
   surface.scope.initTidal = () => Promise.resolve();
   // A bare `d1` in Mondo is a note, so only a script and Tidal see the lanes.
   for (const name of LANES) surface.script[name] = laneOf(binding, name);
@@ -101,7 +113,7 @@ export async function openScoreHost(
   async function readLanguages(body: string): Promise<void> {
     if (languages || !getParser || !loadLanguages || !LANGUAGES_RE.test(body)) return;
     const open = await loadLanguages();
-    languages = open(surface, binding, getParser, names.lanes);
+    languages = open(surface, binding, getParser, names, renderSc);
   }
   const registrations = installRegister(binding, surface);
   surface.scope.register = registrations.register;
@@ -162,6 +174,7 @@ export async function openScoreHost(
   let allNames: string[] | undefined;
 
   function begin(): void {
+    languages?.reset();
     registrations.rollback();
     registrations.restore();
     names.reset();
@@ -187,7 +200,8 @@ export async function openScoreHost(
     }
     const run = new Function(used.join(","), wrapped) as (...values: unknown[]) => unknown;
     const returned = await run(...used.map((id) => paramMap.get(id)));
-    const result = names.finish(returned);
+    let result = names.finish(returned);
+    if (languages) result = await languages.finish(result);
     if (result instanceof binding.Pattern) return result;
     // A score with nothing to play yet is silence: an empty score, and a score
     // which ends in a registration, as the engine session installs the score. Any

@@ -219,6 +219,13 @@ export interface Result {
   /** Mondo that plays, and when Tidal starts in an export. Each worker loads both languages. */
   peakMondo?: number;
   onsetTidal?: number;
+  /** Requests for sc.wasm before the first SuperCollider score and by the end of the session. */
+  scBefore?: number;
+  scRequests?: number;
+  peakScSynth?: number;
+  scPitch?: number;
+  peakScd?: number;
+  scKept?: boolean;
   /** The hostile probe: each capability with what the score saw, and the tricks. */
   probe?: Record<string, Reach>;
   tricks?: Record<string, unknown>;
@@ -869,6 +876,46 @@ const REGISTER =
 const QUERY_FUNCTION = 'note("c3 e3 g3").s("sawtooth").withValue((v) => ({ ...v, gain: 0.5 }))';
 const MONDO = "mondo`$ note [c3 e3 g3] # s sawtooth # gain .8`";
 const TIDAL = 'tidal`d1 $ every 2 rev $ note "c3 e3 g3" # s "sawtooth"`';
+
+/** The first score plays a SynthDef from Strudel. The second opens as a .scd scene. */
+async function supercolliderScores(result: Result): Promise<void> {
+  result.scBefore = await (await fetch("/sc-requests")).json();
+  const source = "{ SinOsc.ar(220) * 0.05 }.play;";
+  const mixed = [
+    "scd`SynthDef(\\bell, { |freq=440| Out.ar(0, SinOsc.ar(freq)*0.05) }).add;`",
+    "note('a4').scsynth('bell')",
+  ].join("\n");
+  // Cut any tail from the preceding long sample before measuring the next source.
+  const cut = async () => {
+    await bench.stop();
+    if (snapshot().stopping || snapshot().peak > 0) await bench.stop();
+    if (!(await until(() => !snapshot().stopping && snapshot().peak === 0))) {
+      throw new Error("Audio did not stop before switching scores.");
+    }
+  };
+  await cut();
+  await bench.play(mixed);
+  result.peakScSynth = await peakWhenSounding(5000);
+  await cut();
+  result.scPitch = wavHz(await exportTestWav(mixed, 1), 0.1, 0.9);
+
+  const picker = document.getElementById("pick-score") as HTMLInputElement;
+  const drop = new DataTransfer();
+  drop.items.add(new File([source], "tone.scd"));
+  picker.files = drop.files;
+  picker.dispatchEvent(new Event("change"));
+  const opened = await until(
+    () => document.getElementById("hud-scene")?.textContent?.includes("[scd]") === true,
+  );
+  if (!opened) throw new Error("The .scd file did not open as SuperCollider.");
+  document.getElementById("play")?.click();
+  result.peakScd = await peakWhenSounding(5000);
+  const generation = snapshot().generation;
+  const refused = await refusalOf(`${source}\nPbind(\\dur, 1).play;`);
+  result.scKept =
+    refused !== undefined && (await peakOver(500)) > 0 && snapshot().generation === generation;
+  await bench.stop();
+}
 
 const names = (browserNames as string[]).filter((name) => !ALLOWED_GLOBALS.includes(name));
 // Names a global scope has in a browser, and no list holds.
@@ -1914,6 +1961,7 @@ async function scores(result: Result): Promise<void> {
   result.timeStretchPlainPeak = timeStretchPlainPeak;
   result.largeLocalSample = largeLocalSample;
   result.largeLocalStretch = largeLocalStretch;
+  await supercolliderScores(result);
 }
 
 async function closed(result: Result): Promise<void> {

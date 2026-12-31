@@ -19,6 +19,7 @@ import type { CompletionProvider, createEditor as CreateEditorFn, Editor } from 
 import type { HighlightTracker } from "./highlights.ts";
 import type { Turn } from "./launch.ts";
 import { MasterDockMeter, renderOrbitChips } from "./meter.ts";
+import { wrapScoreLanguage } from "./score-language.ts";
 import {
   defaultSet,
   isMobileViewport,
@@ -33,7 +34,6 @@ import {
   saveStoredSet,
   type ThemeId,
   type UserPrefs,
-  wrapScoreLanguage,
 } from "./share.ts";
 import { effect, signal } from "./signals.ts";
 import type { StopAction } from "./stop.ts";
@@ -116,7 +116,6 @@ const bottomHead = el("bottom-head");
 const bottomTitle = el("bottom-title");
 const bottomBody = el("bottom-body");
 const bottomClose = el<HTMLButtonElement>("bottom-close");
-const dropBanner = el("drop-banner");
 
 const errorBtn = el<HTMLButtonElement>("error");
 const pianoBar = el("piano-bar");
@@ -136,11 +135,6 @@ const masterPkEl = el("master-pk");
 const masterLufsEl = el("master-lufs");
 const toastEl = el("toast");
 const modalHost = el("modal-host");
-
-const pickScore = el<HTMLInputElement>("pick-score");
-const pickMidi = el<HTMLInputElement>("pick-midi");
-const pickSamples = el<HTMLInputElement>("pick-samples");
-const pickSet = el<HTMLInputElement>("pick-set");
 
 // ── State ────────────────────────────────────────────────────────────────────
 
@@ -969,7 +963,6 @@ async function initWorkstation(): Promise<void> {
     },
     onLaneChanged: () => toolsInstance?.onLanesUpdated(),
     modalHost,
-    dropBanner,
     onCloseModal: () => toolsInstance?.closeSheet(),
     onCloseMenu: () => menuBarInstance?.close(),
     onEscapeZen() {
@@ -978,7 +971,7 @@ async function initWorkstation(): Promise<void> {
       else setZen(false);
       return true;
     },
-    onDropFiles: (files) => void ingestFiles(files),
+    onFiles: ingestFiles,
     mountSecondaryScene: (sceneId, container) =>
       mountScenePane(
         sceneId,
@@ -1879,10 +1872,6 @@ const SHEET_ACTIONS: Record<string, SheetId> = {
 const withTools = (fn: (t: StudioTools) => void) => () => void ensureTools().then(fn);
 
 const ACTIONS: Record<string, () => void> = {
-  "file:import-score": () => pickScore.click(),
-  "file:import-midi": () => pickMidi.click(),
-  "file:import-samples": () => pickSamples.click(),
-  "file:import-set": () => pickSet.click(),
   "file:clear-samples": withTools((t) => t.clearSamples()),
   "edit:undo": () => activeEditor()?.undo(),
   "edit:redo": () => activeEditor()?.redo(),
@@ -1996,15 +1985,6 @@ for (const [node, fn] of [
   [pianoInsertBtn, () => pianoChordSnippet && editor?.insertSnippet(pianoChordSnippet)],
 ] as const) {
   node.addEventListener("click", fn);
-}
-
-for (const picker of [pickScore, pickMidi, pickSamples, pickSet]) {
-  picker.addEventListener("change", () => {
-    if (picker.files && picker.files.length > 0) {
-      void ingestFiles(picker.files, picker === pickSamples);
-      picker.value = "";
-    }
-  });
 }
 
 async function toggleDocs(): Promise<void> {

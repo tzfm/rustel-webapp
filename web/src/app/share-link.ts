@@ -1,8 +1,8 @@
 // Share links: the score in the address bar, the link a player copies, and the
-// score of a link that is opened. A link holds Mondo and Tidal scores in a mondo`...`
-// or tidal`...` call, which every player of Strudel scores can read.
+// score of a link that is opened. A link holds the score as a Strudel player reads it.
 
-import type { SceneItem, ScoreLanguage, StoredSet } from "./share.ts";
+import { type ScoreLanguage, wrapScoreLanguage } from "./score-language.ts";
+import type { SceneItem, StoredSet } from "./share.ts";
 import { decodeScoreHash, encodeScoreHash } from "./share-codec.ts";
 
 let shareHashSeq = 0;
@@ -118,6 +118,15 @@ export async function copyTextReliable(payload: string): Promise<boolean> {
 /** The score inside the language call of a link. The call has to be the whole text, written as
  * the app writes it. A score that uses such a call itself stays as it is. */
 export function unwrapScoreLanguage(code: string): { text: string; lang?: ScoreLanguage } {
+  const quoted = /^supercollider\((".*")\)$/s.exec(code)?.[1];
+  if (quoted) {
+    try {
+      const text = JSON.parse(quoted);
+      if (wrapScoreLanguage(text, "scd") === code) return { text, lang: "scd" };
+    } catch {
+      // A call written by hand can contain any Strudel expression.
+    }
+  }
   const [, lang, body] = /^(mondo|tidal)`\n(.*)\n`$/s.exec(code) ?? [];
   const escapes = /\\([\\`]|\$(?=\{))/g;
   // What is left without the escapes must not end the call or start an expression.

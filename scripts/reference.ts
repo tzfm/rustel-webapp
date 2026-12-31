@@ -46,6 +46,27 @@ const HYDRA_NAMES = new Set(
 /** What the page does in its own way. These entries stand in for the ones of native rustel. */
 const PAGE_ENTRIES: RefItem[] = [
   {
+    name: "scd",
+    synonyms: ["supercollider", "loadSuperCollider"],
+    summary: "Define a SuperCollider synth or play a function.",
+    description:
+      "The browser repeats eight seconds of a playing function. Use native rustel for Pbind and live changes to synth parameters.",
+    paramDocs: [{ name: "source", type: "string" }],
+    examples: ["scd`{ SinOsc.ar(220) * 0.05 }.play;`"],
+    tags: ["synth"],
+  },
+  {
+    name: "scsynth",
+    summary: "Play a named synth defined with scd in this score.",
+    description: "The browser renders three seconds at C4 and shifts the pitch to each note.",
+    paramDocs: [{ name: "name", type: "string" }],
+    examples: [
+      "scd`SynthDef(\\bell, { |freq=440| Out.ar(0, SinOsc.ar(freq)*0.05) }).add;`\nnote('a4').scsynth('bell')",
+    ],
+    tags: ["synth"],
+    control: true,
+  },
+  {
     name: "initHydra",
     summary: "Built-in WebGL2 Hydra visual synth (optional; Hydra chains work directly).",
     description:
@@ -247,7 +268,11 @@ export function buildReferenceJson(tables: NativeTables): RefItem[] {
     functions.set(`_${name}`, inlinePainter(item));
   }
 
-  const hydra = new Map(PAGE_ENTRIES.map((item) => [item.name, item]));
+  const hydra = new Map<string, RefItem>();
+  for (const item of PAGE_ENTRIES) {
+    if (functions.has(item.name)) functions.set(item.name, item);
+    else hydra.set(item.name, item);
+  }
   for (const entry of tables.hydra) {
     if (!HYDRA_NAMES.has(entry.name) || hydra.has(entry.name)) continue;
     hydra.set(entry.name, { ...refItem(entry), noAutocomplete: true });

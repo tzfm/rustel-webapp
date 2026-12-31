@@ -48,7 +48,7 @@ interface PwPage {
   goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
   reload(opts?: Record<string, unknown>): Promise<unknown>;
   waitForTimeout(ms: number): Promise<void>;
-  waitForFunction(fn: () => boolean, arg: undefined, opts: { timeout: number }): Promise<unknown>;
+  waitForFunction<A>(fn: (arg: A) => boolean, arg: A, opts: { timeout: number }): Promise<unknown>;
   screenshot(opts: { path: string }): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   locator(sel: string, opts?: Record<string, unknown>): PwLocator;
@@ -2802,14 +2802,23 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
     for (const [lang, sample] of [
       ["tidal", 'd1 $ n "0 2 4 7" # s "sine" # gain "0.0001"'],
       ["mondo", "s sine : note [c3 e3 g3] : gain 0.0001"],
+      ["scd", "{ SinOsc.ar(220) * 0.0001 }.play;"],
     ] as const) {
       await page.locator('#menu-bar .menu-trigger[data-m="2"]').click();
       await page.waitForTimeout(120);
       await page.locator(`.menu-item[data-action="lang:${lang}"]`).click();
       await page.waitForTimeout(120);
       await setEditorText(page, sample);
+      const before = await page.evaluate(() => window.__rustelBench.telemetry()?.generation);
       await clickCenter(page, page.locator("#play"));
-      await page.waitForTimeout(350);
+      await page.waitForFunction(
+        (previous) => {
+          const now = window.__rustelBench.telemetry();
+          return now?.playing === true && now.generation !== previous;
+        },
+        before,
+        { timeout: 5000 },
+      );
       langResults[lang] = await page.evaluate(() => ({
         badge: document.getElementById("hud-scene")?.textContent ?? "",
         err: document.getElementById("error")?.hidden
@@ -2835,16 +2844,19 @@ async function runDesktopParity(pw: PwModule, appOrigin: string): Promise<CheckR
       () => document.getElementById("hud-scene")?.textContent ?? "",
     );
     check(
-      "Whole-score Scene Language supports Tidal, Mondo, and Strudel cleanly under a Language group (omits Mini)",
+      "Scene Language offers Strudel, Mondo, Tidal and SuperCollider",
       langResults.tidal.badge.includes("[tidal]") &&
         langResults.tidal.err === "" &&
         langResults.tidal.playing &&
         langResults.mondo.badge.includes("[mondo]") &&
         langResults.mondo.err === "" &&
         langResults.mondo.playing &&
+        langResults.scd.badge.includes("[scd]") &&
+        langResults.scd.err === "" &&
+        langResults.scd.playing &&
         !langMenuInfo.hasMini &&
         langMenuInfo.groupText === "Language" &&
-        langMenuInfo.labels.join(",") === "Strudel,Mondo,Tidal" &&
+        langMenuInfo.labels.join(",") === "Strudel,Mondo,Tidal,SuperCollider" &&
         !strudelBadge.includes("["),
       JSON.stringify({ langResults, langMenuInfo, strudelBadge }),
     );

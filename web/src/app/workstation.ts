@@ -163,11 +163,10 @@ export interface WorkstationHost {
   onLaneControl?(action: "mute" | "solo" | "clear", lane?: number, value?: number): void;
   onLaneChanged?(): void;
   modalHost?: HTMLElement;
-  dropBanner?: HTMLElement;
   onCloseModal?(): void;
   onCloseMenu?(): void;
   onEscapeZen?(): boolean;
-  onDropFiles?(files: FileList): void;
+  onFiles?(files: FileList, samplesOnly?: boolean): void;
   mountSecondaryScene(sceneId: number, host: HTMLElement): () => void;
   mountPanelTab(panelId: PanelTabId, host: HTMLElement, tabId: string): () => void;
   getVisualsTabLabel?(tabId: string): string;
@@ -368,7 +367,7 @@ export class Workstation {
     this.mountMobileBar();
     this.mountLaneBar();
     this.wireGlobalKeys();
-    this.wireFileDrop();
+    this.wireFiles();
 
     this.restored = this.restorePanels();
     // As in the terminal Studio, the score has the keyboard from the start.
@@ -1319,7 +1318,9 @@ export class Workstation {
     const [dock, panel] = action.split(":");
     if (refusal) this.host.onToast?.(refusal);
     else if (Object.hasOwn(own, action)) own[action]();
-    else if ((dock === "side" && panel !== "docs") || dock === "panel")
+    else if (action.startsWith("file:import-")) {
+      document.getElementById(`pick-${action.slice("file:import-".length)}`)?.click();
+    } else if ((dock === "side" && panel !== "docs") || dock === "panel")
       void this.togglePanel(dock === "side", panel, menu);
     else if (action.startsWith("layout:")) this.applyPreset(action.slice(7) as LayoutPresetId);
     else if (action.startsWith("pane:")) {
@@ -2148,8 +2149,15 @@ export class Workstation {
     });
   }
 
-  private wireFileDrop(): void {
-    const banner = this.host.dropBanner;
+  private wireFiles(): void {
+    for (const picker of document.querySelectorAll<HTMLInputElement>('input[id^="pick-"]')) {
+      picker.addEventListener("change", () => {
+        if (!picker.files?.length) return;
+        this.host.onFiles?.(picker.files, picker.id === "pick-samples");
+        picker.value = "";
+      });
+    }
+    const banner = document.getElementById("drop-banner");
     if (!banner) return;
     const isExt = (e: DragEvent): boolean => {
       const t = e.dataTransfer?.types;
@@ -2176,7 +2184,7 @@ export class Workstation {
           if (depth === 0) banner.hidden = true;
         } else if (ev === "drop") {
           reset();
-          if (e.dataTransfer?.files?.length) this.host.onDropFiles?.(e.dataTransfer.files);
+          if (e.dataTransfer?.files?.length) this.host.onFiles?.(e.dataTransfer.files);
         }
       });
     }
@@ -2186,7 +2194,7 @@ export class Workstation {
 }
 
 const languageLabel = (language: ScoreLanguage): string =>
-  language[0].toUpperCase() + language.slice(1);
+  language === "scd" ? "SuperCollider" : language[0].toUpperCase() + language.slice(1);
 
 /** What a tab says about a language that is not Strudel. */
 const languageTag = ({ lang }: SceneItem): string =>

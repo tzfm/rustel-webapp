@@ -636,7 +636,20 @@ async function languagesCode(): Promise<string | undefined> {
 }
 
 /** Answers what a score asks. */
-const answer = ({ sound }: Question) => (sound ? lengthOf(...sound) : languagesCode());
+const answer = ({ sound, sc }: Question) =>
+  sc !== undefined
+    ? loadSamplesMod()
+        .then((m) =>
+          m.renderSc(
+            sc,
+            () => getMod("sc.wasm"),
+            engineUrl(`sc-worker.js?${BOOT_NONCE}&sc=${++stretchSeq}`),
+          ),
+        )
+        .catch(() => undefined)
+    : sound
+      ? lengthOf(...sound)
+      : languagesCode();
 
 function writeMix(mx: Int32Array, mix: Mix): void {
   mx[MX_MASTER] = floatBits(fin(mix.master));

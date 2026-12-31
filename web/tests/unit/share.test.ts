@@ -17,6 +17,7 @@ import {
   cancelScoreUrlSync,
   shareScore,
   syncScoreUrl,
+  unwrapScoreLanguage,
 } from "../../src/app/share-link.ts";
 
 test("loadPrefs clamps invalid persisted numeric bounds safely", () => {
@@ -169,6 +170,7 @@ test("loadStoredSet and saveStoredSet persist multi-scene sets and handle storag
       scenes: [
         { id: 1, name: "intro", text: 's("bd")', savedText: 's("bd")' },
         { id: 2, name: "drop", text: 'note("c3 e3")', savedText: 'note("c3")' },
+        { id: 3, name: "tone", text: "{ SinOsc.ar }.play", savedText: "", lang: "scd" as const },
       ],
     };
     assert.equal(saveStoredSet(sampleSet), true);
@@ -308,6 +310,18 @@ test("a link to a Tidal score opens as a Tidal scene, and once", async () => {
   const other = wrapScoreLanguage('-- @title night\nd1 $ s "hh"', "tidal");
   await applyScoreHash(await encodeScoreHash(other), set, "", linkName, assert.fail);
   assert.equal(set.scenes[3].name, "night 2");
+});
+
+test("a SuperCollider link opens as plain .scd text but leaves a mixed score intact", async () => {
+  const set = defaultSet("");
+  const text = `// @title tone\n// \` \${x} " ⚡\nSynth(\\tone);`;
+  const code = wrapScoreLanguage(text, "scd");
+  assert.equal(code, `supercollider(${JSON.stringify(text)})`);
+  await applyScoreHash(await encodeScoreHash(code), set, "", linkName, assert.fail);
+  assert.deepEqual(set.scenes, [{ id: 1, name: "tone", text, savedText: text, lang: "scd" }]);
+  for (const mixed of [`${code}\ns("bd")`, 'supercollider("a" + "b")', 'supercollider("\\q")']) {
+    assert.deepEqual(unwrapScoreLanguage(mixed), { text: mixed });
+  }
 });
 
 test("a link to an empty score opens nothing", async () => {
